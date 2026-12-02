@@ -26,6 +26,12 @@ jobs:
           rustup default stable
           rustup target add aarch64-apple-ios
 
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: engine -> target
+          cache-on-failure: true
+
       - name: Environment diagnostics
         run: |
           rustc --version
@@ -40,7 +46,9 @@ jobs:
           set -o pipefail
           cargo check --locked \
             --target aarch64-apple-ios \
-            -p nvforever 2>&1 | tee ../ios-build.log
+            -p nvforever \
+            --features sysinfo/unknown-ci \
+            2>&1 | tee ../ios-build.log
 
       - name: Upload diagnostics
         if: always()

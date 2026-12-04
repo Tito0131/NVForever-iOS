@@ -244,7 +244,7 @@ fn data_scan(
                     let entity=commands.spawn((Mesh3d(meshes.add(draw.shape.mesh)),MeshMaterial3d(material),draw.transform)).id();
                     commands.entity(root).add_child(entity);
                 }
-                let sun=commands.spawn((DirectionalLight{illuminance:12_000.0,shadows_enabled:false,..default()},Transform::from_rotation(Quat::from_euler(EulerRot::XYZ,-0.9,-0.6,0.0)))).id();
+                let sun=commands.spawn((DirectionalLight{illuminance:12_000.0,shadow_maps_enabled:false,..default()},Transform::from_rotation(Quat::from_euler(EulerRot::XYZ,-0.9,-0.6,0.0)))).id();
                 commands.entity(root).add_child(sun);
                 for mut v in &mut cubes{*v=Visibility::Hidden;}
                 clear.0=Color::srgb(0.53,0.62,0.70);

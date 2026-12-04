@@ -1,0 +1,151 @@
+name: Project Mojave - Engine Smoke IPA
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/ios-engine-smoke.yml'
+      - 'engine/nvforever/src/ios_smoke.rs'
+      - 'engine/nvforever/src/bin/mojave_ios.rs'
+
+permissions:
+  contents: read
+
+jobs:
+  ios-native-build:
+    runs-on: macos-15-intel
+    timeout-minutes: 180
+
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Select Xcode 26.3
+        run: sudo xcode-select -s /Applications/Xcode_26.3.app
+
+      - name: Configure Rust
+        run: |
+          rustup update stable
+          rustup default stable
+          rustup target add aarch64-apple-ios
+
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: engine -> target
+          cache-on-failure: true
+
+      - name: Environment diagnostics
+        run: |
+          rustc --version
+          cargo --version
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-path
+          df -h
+
+      - name: Compile native ARM64 engine
+        working-directory: engine
+        shell: bash
+        run: |
+          set -o pipefail
+          cargo build --locked \
+            --target aarch64-apple-ios \
+            --profile android-dev \
+            -p nvforever \
+            --bin mojave-ios \
+            --features sysinfo/unknown-ci \
+            2>&1 | tee ../ios-native-build.log
+
+      - name: Verify native executable
+        shell: bash
+        run: |
+          set -euo pipefail
+          BIN="engine/target/aarch64-apple-ios/android-dev/mojave-ios"
+          {
+            file "$BIN"
+            lipo "$BIN" -verify_arch arm64
+            xcrun vtool -show-build "$BIN"
+            otool -L "$BIN"
+            ls -lh "$BIN"
+          } 2>&1 | tee ios-binary-info.log
+
+      - name: Package native Bevy application
+        shell: bash
+        run: |
+          set -euo pipefail
+          APP="build/Payload/Mojave.app"
+          mkdir -p "$APP"
+          cp engine/target/aarch64-apple-ios/android-dev/mojave-ios "$APP/Mojave"
+          chmod 755 "$APP/Mojave"
+          cat > "$APP/Info.plist" <<'PLIST'
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>CFBundleDevelopmentRegion</key><string>en</string>
+            <key>CFBundleDisplayName</key><string>Mojave</string>
+            <key>CFBundleName</key><string>Mojave</string>
+            <key>CFBundleExecutable</key><string>Mojave</string>
+            <key>CFBundleIdentifier</key><string>com.illusionz131.mojave</string>
+            <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
+            <key>CFBundlePackageType</key><string>APPL</string>
+            <key>CFBundleShortVersionString</key><string>0.0.5</string>
+            <key>CFBundleVersion</key><string>5</string>
+            <key>CFBundleSupportedPlatforms</key><array><string>iPhoneOS</string></array>
+            <key>MinimumOSVersion</key><string>16.0</string>
+            <key>LSRequiresIPhoneOS</key><true/>
+            <key>UIDeviceFamily</key><array><integer>1</integer></array>
+            <key>UIRequiredDeviceCapabilities</key><array><string>arm64</string></array>
+            <key>UILaunchScreen</key><dict/>
+            <key>UISupportedInterfaceOrientations</key>
+            <array>
+              <string>UIInterfaceOrientationLandscapeLeft</string>
+              <string>UIInterfaceOrientationLandscapeRight</string>
+              <string>UIInterfaceOrientationPortrait</string>
+            </array>
+            <key>UIFileSharingEnabled</key><true/>
+            <key>LSSupportsOpeningDocumentsInPlace</key><true/>
+          </dict>
+          </plist>
+          PLIST
+          plutil -lint "$APP/Info.plist"
+          # winit owns UIApplicationMain; do not register the UIKit diagnostic scene delegate.
+          codesign --force --sign - "$APP"
+          codesign --verify --strict --verbose=2 "$APP"
+          (
+            cd build
+            ditto -c -k --keepParent Payload Project-Mojave-0.0.5.ipa
+          )
+          unzip -t build/Project-Mojave-0.0.5.ipa
+          python3 - <<'PY'
+          import plistlib, zipfile
+          with zipfile.ZipFile('build/Project-Mojave-0.0.5.ipa') as z:
+              prefix = 'Payload/Mojave.app/'
+              p = plistlib.loads(z.read(prefix + 'Info.plist'))
+              assert p['CFBundleShortVersionString'] == '0.0.5'
+              assert p['CFBundleIdentifier'] == 'com.illusionz131.mojave'
+              assert prefix + p['CFBundleExecutable'] in z.namelist()
+              assert prefix + '_CodeSignature/CodeResources' in z.namelist()
+          PY
+          shasum -a 256 build/Project-Mojave-0.0.5.ipa | tee build/ipa-sha256.txt
+
+      - name: Upload engine smoke IPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: Project-Mojave-0.0.5
+          path: build/Project-Mojave-0.0.5.ipa
+          if-no-files-found: error
+
+      - name: Upload diagnostics
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: Project-Mojave-0.0.5-Build-Diagnostics
+          path: |
+            ios-native-build.log
+            ios-binary-info.log
+            build/ipa-sha256.txt
+          if-no-files-found: warn

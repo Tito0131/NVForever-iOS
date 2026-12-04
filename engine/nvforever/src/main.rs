@@ -3632,3 +3632,7 @@ mod tests {
 
 #[cfg(test)]
 mod mesh_blend_shader_tests;
+
+// Project Mojave iOS engine smoke entry point; desktop/Android startup unchanged.
+#[cfg(target_os = "ios")]
+pub mod ios_smoke;

@@ -11,6 +11,7 @@ const LIMIT: usize = 16 * 1024 * 1024;
 pub(super) struct Shape {
     pub mesh: Mesh,
     pub texture: Option<String>,
+    pub alpha: Option<f32>,
 }
 pub(super) struct Preview {
     pub path: String,
@@ -58,9 +59,10 @@ struct RawShape {
     uv: Vec<[f32;2]>,
     indices: Vec<u32>,
     texture: Option<String>,
+    alpha: Option<f32>,
 }
 
-fn candidate(vfs: &Vfs, schema: &Schema, path: &str) -> Option<Preview> {
+pub(super) fn candidate(vfs: &Vfs, schema: &Schema, path: &str, normalize: bool) -> Option<Preview> {
     let bytes = vfs.read_at_most(path, LIMIT, LIMIT)?.ok()?;
     let file = NifFile::parse(&bytes, Some(schema)).ok()?;
     if file.blocks.len() > 1024 { return None; }
@@ -116,14 +118,15 @@ fn candidate(vfs: &Vfs, schema: &Schema, path: &str) -> Option<Preview> {
         if indices.is_empty() { continue; }
         let uv = md.uv_sets.into_iter().next().filter(|u| u.len()==n && u.iter().flatten().all(|f| f.is_finite())).unwrap_or_default();
         let mut texture = None;
+        let alpha = alpha_cutoff(&dec, &ancestors);
         if !uv.is_empty() {
             if let Some(raw) = diffuse(&dec, &ancestors) {
                 let key = nvf_assets::texture::resolved_path(&raw, |p| vfs.exists(p));
-                if !textures.contains_key(&key) && textures.len() < 8 {
+                if !textures.contains_key(&key) && textures.len() < if normalize { 8 } else { 4 } {
                     if let Some(Ok(bytes)) = vfs.read_at_most(&key, LIMIT, LIMIT) {
                         // Limit decoded RGBA memory; no BC GPU capability assumed.
                         if let Ok(dds) = fnv_dds::Dds::parse(&bytes) {
-                            if dds.header.width <= 2048 && dds.header.height <= 2048 {
+                            if dds.header.width <= if normalize { 2048 } else { 1024 } && dds.header.height <= if normalize { 2048 } else { 1024 } {
                                 if let Ok(image) = nvf_assets::texture::dds_image_top(&bytes, true, false) {
                                     textures.insert(key.clone(), image);
                                 }
@@ -139,15 +142,15 @@ fn candidate(vfs: &Vfs, schema: &Schema, path: &str) -> Option<Preview> {
         }
         vertices += n;
         triangles += indices.len()/3;
-        shapes.push(RawShape { positions, normals, uv, indices, texture });
+        shapes.push(RawShape { positions, normals, uv, indices, texture, alpha });
     }
-    if textured == 0 || triangles < 4 || shapes.is_empty() { return None; }
+    if (normalize && textured == 0) || triangles < 4 || shapes.is_empty() { return None; }
     let extent = (hi-lo).max_element();
     if !extent.is_finite() || extent < 0.001 { return None; }
     let center = (hi+lo)*0.5;
     let scale = 2.8/extent;
     let shapes = shapes.into_iter().map(|mut s| {
-        for p in &mut s.positions { *p = ((Vec3::from_array(*p)-center)*scale).to_array(); }
+        if normalize { for p in &mut s.positions { *p = ((Vec3::from_array(*p)-center)*scale).to_array(); } }
         let mut mesh = Mesh::new(PrimitiveTopology::TriangleList, RenderAssetUsages::RENDER_WORLD);
         mesh.insert_attribute(Mesh::ATTRIBUTE_POSITION,s.positions);
         let has_normals = !s.normals.is_empty();
@@ -155,7 +158,7 @@ fn candidate(vfs: &Vfs, schema: &Schema, path: &str) -> Option<Preview> {
         if !s.uv.is_empty() { mesh.insert_attribute(Mesh::ATTRIBUTE_UV_0,s.uv); }
         mesh.insert_indices(Indices::U32(s.indices));
         if !has_normals { mesh.compute_normals(); }
-        Shape { mesh, texture:s.texture }
+        Shape { mesh, texture:s.texture, alpha:s.alpha }
     }).collect();
     Some(Preview { path:path.into(), shapes, textures, triangles, textured })
 }
@@ -172,9 +175,30 @@ pub(super) fn prepare(vfs: &Vfs, schema: &Schema) -> Result<Preview,String> {
         else if p.contains("\\clutter\\") { 2 } else { 3 }
     });
     for path in paths.iter().take(64) {
-        if let Ok(Some(preview)) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| candidate(vfs,schema,path))) {
+        if let Ok(Some(preview)) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| candidate(vfs,schema,path,true))) {
             return Ok(preview);
         }
     }
     Err("No textured static model passed the bounded preview tests. Cube retained.".into())
+}
+
+
+// NiAlphaProperty bit 9 enables alpha testing; bit 0 requests blending.
+// First preview uses cutout approximation for blended geometry rather than
+// introducing the desktop transparent pipeline. Opaque materials stay opaque.
+fn alpha_cutoff(dec: &Decoded, chain: &[&SceneObject]) -> Option<f32> {
+    for obj in chain {
+        let Some(shape) = dec.blocks[obj.block].as_ref().ok() else { continue };
+        let Some(props) = shape.refs("properties") else { continue };
+        for &r in props {
+            if r < 0 || !dec.is_a(r as usize, "NiAlphaProperty") { continue; }
+            let Some(prop) = dec.get(r) else { continue };
+            let flags = prop.int("flags").unwrap_or(0);
+            if flags & (1<<9) != 0 {
+                return Some((prop.int("threshold").unwrap_or(128) as f32 / 255.0).clamp(0.01,0.99));
+            }
+            if flags & 1 != 0 { return Some(0.15); }
+        }
+    }
+    None
 }

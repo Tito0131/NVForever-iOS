@@ -2,6 +2,10 @@ name: Project Mojave - Native iOS Build
 
 on:
   workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/ios-native-build.yml'
 
 permissions:
   contents: read

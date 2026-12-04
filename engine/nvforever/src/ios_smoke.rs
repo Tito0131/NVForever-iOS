@@ -4,12 +4,14 @@ use bevy::input::touch::Touches;
 use std::sync::{mpsc, Mutex};
 #[path = "ios_data.rs"]
 mod ios_data;
+#[path = "ios_assets.rs"]
+mod ios_assets;
 use bevy::app::AppExit;
 use bevy::window::{MonitorSelection, WindowMode};
 use bevy::render::{RenderPlugin, settings::WgpuSettings};
 use std::{fs, io::Write, path::{Path, PathBuf}};
 
-const VERSION: &str = "0.0.6";
+const VERSION: &str = "0.0.7";
 
 fn checkpoint(path: &Path, line: &str) {
     if let Ok(mut file) = fs::OpenOptions::new().create(true).append(true).open(path) {
@@ -22,6 +24,8 @@ fn checkpoint(path: &Path, line: &str) {
 struct StartupLog(PathBuf);
 #[derive(Component)]
 struct Spin;
+#[derive(Component)]
+struct PreviewRoot;
 #[derive(Component)]
 struct StatusText;
 #[derive(Resource)]
@@ -90,7 +94,7 @@ pub fn run() -> AppExit {
             })
             .disable::<bevy::audio::AudioPlugin>())
         .add_systems(Startup, scene)
-        .add_systems(Update, (spin, frame_checkpoint, data_scan));
+        .add_systems(Update, (spin, frame_checkpoint, data_scan, preview_motion));
     checkpoint(&log, "Bevy plugins added; entering iOS window event loop");
     app.run()
 }
@@ -120,7 +124,7 @@ fn scene(
         Transform::from_xyz(4.0, 6.0, 4.0),
     ));
     commands.spawn((
-        Text::new("PROJECT MOJAVE  0.0.6\nRust / Bevy / Metal"),
+        Text::new("PROJECT MOJAVE  0.0.7\nTap header to rescan"),
         TextFont { font_size: FontSize::Px(16.0), ..default() },
         TextColor(Color::srgb(0.63, 0.95, 0.58)),
         Node { position_type: PositionType::Absolute, top: Val::Px(65.0), left: Val::Px(18.0), ..default() },
@@ -157,7 +161,7 @@ fn frame_checkpoint(mut frames: Local<u32>, log: Res<StartupLog>, mut texts: Que
         checkpoint(&log.0, "Bevy 120 Update frames: PASS (CPU schedule, not a GPU readback)");
         checkpoint(&log.0, "Check display for a rotating lit cube. Full game startup: NOT TESTED");
         for mut text in &mut texts {
-            text.0 = "PROJECT MOJAVE  0.0.6\nRust / Bevy update: PASS".into();
+            text.0 = "PROJECT MOJAVE  0.0.7\nMetal | Tap header to rescan".into();
         }
     }
 }
@@ -166,8 +170,15 @@ fn frame_checkpoint(mut frames: Local<u32>, log: Res<StartupLog>, mut texts: Que
 fn data_scan(
     mut state: ResMut<DataScan>, touches: Res<Touches>, mouse: Res<ButtonInput<MouseButton>>,
     mut texts: Query<&mut Text, With<DataText>>,
+    mut commands: Commands, mut meshes: ResMut<Assets<Mesh>>, mut images: ResMut<Assets<Image>>,
+    mut materials: ResMut<Assets<StandardMaterial>>, roots: Query<Entity, With<PreviewRoot>>,
+    mut cubes: Query<&mut Visibility, With<Spin>>, windows: Query<&Window>, log: Res<StartupLog>,
 ) {
-    if !state.started || (state.pending.is_none() && (touches.any_just_pressed() || mouse.just_pressed(MouseButton::Left))) {
+    let header_touch = touches.iter_just_pressed().any(|t| t.position().y < 112.0);
+    let header_click = mouse.just_pressed(MouseButton::Left) && windows.iter().any(|w| w.cursor_position().is_some_and(|p| p.y < 112.0));
+    if !state.started || (state.pending.is_none() && (header_touch || header_click)) {
+        for e in &roots { commands.entity(e).despawn(); }
+        for mut v in &mut cubes { *v = Visibility::Visible; }
         state.started = true;
         let game = state.game.clone();
         let schemas = state.schemas.clone();
@@ -200,7 +211,34 @@ fn data_scan(
     }
     let result = state.pending.as_ref().and_then(|rx| rx.lock().ok().map(|rx| rx.try_recv()));
     let final_text = match result {
-        Some(Ok(Ok(report))) => Some(format!("GAME DATA MANAGER\n{}\nLog: Files > Mojave", report.summary)),
+        Some(Ok(Ok(mut report))) => {
+            if let Some(preview) = report.preview.take() {
+                let name = preview.path.rsplit('\\').next().unwrap_or(&preview.path).to_string();
+                let count = preview.shapes.len();
+                let textured = preview.textured;
+                let tris = preview.triangles;
+                let handles: std::collections::BTreeMap<_,_> = preview.textures.into_iter().map(|(key,image)| (key,images.add(image))).collect();
+                let root = commands.spawn((PreviewRoot, Transform::from_xyz(0.0,0.48,0.0), Visibility::Visible)).id();
+                for shape in preview.shapes {
+                    let base = shape.texture.as_ref().and_then(|key| handles.get(key)).cloned();
+                    let material = materials.add(StandardMaterial {
+                        base_color: if base.is_some() { Color::WHITE } else { Color::srgb(0.65,0.65,0.65) },
+                        base_color_texture: base,
+                        perceptual_roughness: 0.85,
+                        cull_mode: None,
+                        ..default()
+                    });
+                    let entity = commands.spawn((Mesh3d(meshes.add(shape.mesh)), MeshMaterial3d(material), Transform::IDENTITY)).id();
+                    commands.entity(root).add_child(entity);
+                }
+                for mut v in &mut cubes { *v = Visibility::Hidden; }
+                checkpoint(&log.0,&format!("Original asset submitted to render: {} | {count} shapes | {tris} triangles | {textured} textured shapes | {} images. Visual confirmation required.", preview.path, handles.len()));
+                Some(format!("GAME DATA: PREFLIGHT PASS\nBase 8/8 | DLC 6/6 | ESM 10/10 | BSA 21/21\nMODEL: {name}\n{tris} triangles | {textured}/{count} textured\nDrag below to rotate | Pinch to zoom\nVisual check required. Logs: Files > Mojave"))
+            } else {
+                let extra = if report.passed { "\nModel preparation failed; cube retained." } else { "" };
+                Some(format!("GAME DATA MANAGER\n{}{extra}\nTap header to rescan.", report.summary.replace("Tap to rescan.", "").replace("Tap to scan again.", "")))
+            }
+        },
         Some(Ok(Err(err))) => Some(format!("GAME DATA MANAGER\n{err}\nTap to retry.")),
         Some(Err(mpsc::TryRecvError::Disconnected)) => Some("Scan interrupted. Tap to retry.".into()),
         _ => None,
@@ -209,5 +247,28 @@ fn data_scan(
         state.pending = None;
         state.progress = None;
         for mut item in &mut texts { item.0 = text.clone(); }
+    }
+}
+
+
+fn preview_motion(time: Res<Time>, touches: Res<Touches>, mut roots: Query<&mut Transform, With<PreviewRoot>>) {
+    // Only touches starting below the header are model gestures.
+    let mut active = touches.iter().filter(|t| t.start_position().y >= 112.0);
+    let first = active.next();
+    let second = active.next();
+    for mut root in &mut roots {
+        if let (Some(a), Some(b)) = (first,second) {
+            let old = a.previous_position().distance(b.previous_position());
+            let new = a.position().distance(b.position());
+            if old > 4.0 && new.is_finite() {
+                root.scale = Vec3::splat((root.scale.x * new / old).clamp(0.5,2.0));
+            }
+        } else if let Some(t) = first {
+            let delta = t.delta();
+            root.rotate_y(delta.x * 0.012);
+            root.rotate_local_x(delta.y * 0.012);
+        } else {
+            root.rotate_y(time.delta_secs() * 0.35);
+        }
     }
 }

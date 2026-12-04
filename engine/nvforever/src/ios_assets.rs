@@ -1,0 +1,180 @@
+//! Bounded static asset preview, using the original read-only NIF and DDS readers.
+//! Bevy StandardMaterial is deliberate: isolate Metal geometry/texture presentation
+//! from the desktop engine's specialized lighting and material pipelines.
+use bevy::{asset::RenderAssetUsages, mesh::{Indices, PrimitiveTopology}, prelude::*};
+use fnv_nif::{NifFile, Schema, Value, scene::{Decoded, SceneObject, mesh_data, scene_objects}};
+use fnv_vfs::Vfs;
+use std::collections::{BTreeMap, HashMap};
+
+const LIMIT: usize = 16 * 1024 * 1024;
+
+pub(super) struct Shape {
+    pub mesh: Mesh,
+    pub texture: Option<String>,
+}
+pub(super) struct Preview {
+    pub path: String,
+    pub shapes: Vec<Shape>,
+    pub textures: BTreeMap<String, Image>,
+    pub triangles: usize,
+    pub textured: usize,
+}
+
+fn chain<'a>(obj: &'a SceneObject, objects: &HashMap<usize, &'a SceneObject>) -> Option<Vec<&'a SceneObject>> {
+    let mut out = vec![obj];
+    let mut parent = obj.parent;
+    while let Some(p) = parent {
+        if out.len() >= 128 { return None; }
+        let next = *objects.get(&p)?;
+        out.push(next);
+        parent = next.parent;
+    }
+    Some(out)
+}
+
+fn diffuse(dec: &Decoded, chain: &[&SceneObject]) -> Option<String> {
+    for obj in chain {
+        let Some(shape) = dec.blocks[obj.block].as_ref().ok() else { continue };
+        let Some(props) = shape.refs("properties") else { continue };
+        for &reference in props {
+            let Some(prop) = dec.get(reference) else { continue };
+            if let Some(set) = prop.block_ref("texture_set").and_then(|r| dec.get(r)) {
+                if let Some(Value::Str { text: Some(path), .. }) = set.list("textures").and_then(|l| l.first()) {
+                    if !path.is_empty() { return Some(path.clone()); }
+                }
+            }
+            if let Some(path) = prop.strukt("base_texture").and_then(|b| b.block_ref("source"))
+                .and_then(|r| dec.get(r)).and_then(|s| s.text("file_name")) {
+                if !path.is_empty() { return Some(path.to_string()); }
+            }
+        }
+    }
+    None
+}
+
+struct RawShape {
+    positions: Vec<[f32;3]>,
+    normals: Vec<[f32;3]>,
+    uv: Vec<[f32;2]>,
+    indices: Vec<u32>,
+    texture: Option<String>,
+}
+
+fn candidate(vfs: &Vfs, schema: &Schema, path: &str) -> Option<Preview> {
+    let bytes = vfs.read_at_most(path, LIMIT, LIMIT)?.ok()?;
+    let file = NifFile::parse(&bytes, Some(schema)).ok()?;
+    if file.blocks.len() > 1024 { return None; }
+    let dec = Decoded::new(&file, &bytes, schema);
+    let objects = scene_objects(&file, &dec);
+    let by_block: HashMap<_,_> = objects.iter().map(|o| (o.block,o)).collect();
+    let mut shapes = Vec::new();
+    let mut textures = BTreeMap::new();
+    let mut lo = Vec3::splat(f32::INFINITY);
+    let mut hi = Vec3::splat(f32::NEG_INFINITY);
+    let mut vertices = 0usize;
+    let mut triangles = 0usize;
+    let mut textured = 0usize;
+    for obj in objects.iter().filter(|o| !o.is_node) {
+        if shapes.len() >= 64 { return None; }
+        let Some(ancestors) = chain(obj, &by_block) else { continue };
+        if ancestors.iter().any(|o| {
+            dec.blocks[o.block].as_ref().ok().and_then(|s| s.int("flags")).unwrap_or(0) & 1 != 0 ||
+            o.name.as_ref().is_some_and(|n| {
+                let n = n.to_ascii_lowercase();
+                n.contains("collision") || n.contains("editor marker") || n.contains("shadow")
+            })
+        }) { continue; }
+        let Ok(shape) = &dec.blocks[obj.block] else { continue };
+        if shape.block_ref("skin_instance").is_some_and(|r| r >= 0) { continue; }
+        let Some(data) = shape.block_ref("data").and_then(|r| dec.get(r)) else { continue };
+        let md = mesh_data(data);
+        let n = md.positions.len();
+        if n < 3 || md.triangles.is_empty() { continue; }
+        if vertices + n > 150_000 || triangles + md.triangles.len() > 250_000 { return None; }
+        let mut positions = Vec::with_capacity(n);
+        let mut normals = Vec::with_capacity(n);
+        let have_normals = md.normals.len() == n;
+        // Apply the source node transforms from leaf to root, then Z-up to Y-up.
+        let mut valid = true;
+        for (i, p) in md.positions.iter().enumerate() {
+            let mut p = Vec3::from_array(*p);
+            let mut normal = if have_normals { Vec3::from_array(md.normals[i]) } else { Vec3::ZERO };
+            for a in &ancestors {
+                let t = &a.transform;
+                let m = Mat3::from_cols_array(&t.rotation).transpose();
+                p = m * (p * t.scale) + Vec3::from_array(t.translation);
+                normal = m * normal;
+            }
+            p = Vec3::new(p.x, p.z, -p.y);
+            normal = Vec3::new(normal.x, normal.z, -normal.y).normalize_or_zero();
+            if !p.is_finite() || p.abs().max_element() > 1.0e7 || !normal.is_finite() { valid = false; break; }
+            positions.push(p.to_array());
+            if have_normals { normals.push(normal.to_array()); }
+        }
+        if !valid { continue; }
+        let indices: Vec<u32> = md.triangles.into_iter().filter(|t| t.iter().all(|i| (*i as usize) < n) && t[0]!=t[1] && t[1]!=t[2] && t[0]!=t[2]).flatten().collect();
+        if indices.is_empty() { continue; }
+        let uv = md.uv_sets.into_iter().next().filter(|u| u.len()==n && u.iter().flatten().all(|f| f.is_finite())).unwrap_or_default();
+        let mut texture = None;
+        if !uv.is_empty() {
+            if let Some(raw) = diffuse(&dec, &ancestors) {
+                let key = nvf_assets::texture::resolved_path(&raw, |p| vfs.exists(p));
+                if !textures.contains_key(&key) && textures.len() < 8 {
+                    if let Some(Ok(bytes)) = vfs.read_at_most(&key, LIMIT, LIMIT) {
+                        // Limit decoded RGBA memory; no BC GPU capability assumed.
+                        if let Ok(dds) = fnv_dds::Dds::parse(&bytes) {
+                            if dds.header.width <= 2048 && dds.header.height <= 2048 {
+                                if let Ok(image) = nvf_assets::texture::dds_image_top(&bytes, true, false) {
+                                    textures.insert(key.clone(), image);
+                                }
+                            }
+                        }
+                    }
+                }
+                if textures.contains_key(&key) { texture = Some(key); textured += 1; }
+            }
+        }
+        for p in &positions {
+            let p = Vec3::from_array(*p); lo = lo.min(p); hi = hi.max(p);
+        }
+        vertices += n;
+        triangles += indices.len()/3;
+        shapes.push(RawShape { positions, normals, uv, indices, texture });
+    }
+    if textured == 0 || triangles < 4 || shapes.is_empty() { return None; }
+    let extent = (hi-lo).max_element();
+    if !extent.is_finite() || extent < 0.001 { return None; }
+    let center = (hi+lo)*0.5;
+    let scale = 2.8/extent;
+    let shapes = shapes.into_iter().map(|mut s| {
+        for p in &mut s.positions { *p = ((Vec3::from_array(*p)-center)*scale).to_array(); }
+        let mut mesh = Mesh::new(PrimitiveTopology::TriangleList, RenderAssetUsages::RENDER_WORLD);
+        mesh.insert_attribute(Mesh::ATTRIBUTE_POSITION,s.positions);
+        let has_normals = !s.normals.is_empty();
+        if has_normals { mesh.insert_attribute(Mesh::ATTRIBUTE_NORMAL,s.normals); }
+        if !s.uv.is_empty() { mesh.insert_attribute(Mesh::ATTRIBUTE_UV_0,s.uv); }
+        mesh.insert_indices(Indices::U32(s.indices));
+        if !has_normals { mesh.compute_normals(); }
+        Shape { mesh, texture:s.texture }
+    }).collect();
+    Some(Preview { path:path.into(), shapes, textures, triangles, textured })
+}
+
+pub(super) fn prepare(vfs: &Vfs, schema: &Schema) -> Result<Preview,String> {
+    let mut paths = vfs.paths(|p| p.starts_with("meshes\\") && p.ends_with(".nif") &&
+        !p.contains("lod") && !p.contains("marker") &&
+        (p.contains("\\clutter\\") || p.contains("\\furniture\\") || p.contains("\\nv\\") || p.contains("nukacola")));
+    // Prefer familiar static props; then try other clutter. Exact path is discovered
+    // from the installed archives, never assumed to be present.
+    paths.sort_by_key(|p| {
+        if p.contains("nukacola") && !p.contains("sign") { 0 }
+        else if p.contains("mailbox") || p.contains("barrel") || p.contains("crate") { 1 }
+        else if p.contains("\\clutter\\") { 2 } else { 3 }
+    });
+    for path in paths.iter().take(64) {
+        if let Ok(Some(preview)) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| candidate(vfs,schema,path))) {
+            return Ok(preview);
+        }
+    }
+    Err("No textured static model passed the bounded preview tests. Cube retained.".into())
+}

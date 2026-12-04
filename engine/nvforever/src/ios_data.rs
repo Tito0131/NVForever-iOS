@@ -13,6 +13,8 @@ const PACKS: &[(&str, &[&str])] = &[
 pub(super) struct Report {
     pub summary: String,
     pub detail: String,
+    pub preview: Option<super::ios_assets::Preview>,
+    pub passed: bool,
 }
 
 fn header_ok(path: &Path, name: &str) -> Result<u64, String> {
@@ -30,7 +32,7 @@ fn header_ok(path: &Path, name: &str) -> Result<u64, String> {
 }
 
 pub(super) fn scan(game: PathBuf, schemas: PathBuf, progress: &Sender<String>) -> Report {
-    let mut detail = String::from("Project Mojave 0.0.6 — game data preflight\nRead-only input; no network\n");
+    let mut detail = String::from("Project Mojave 0.0.7 — game data preflight\nRead-only input; no network\n");
     let mut summary = String::new();
     let _ = progress.send("Checking bundled engine schemas...".into());
     let esm_schema = fnv_esm::Schema::load_dir(schemas.join("fnv"));
@@ -81,12 +83,12 @@ pub(super) fn scan(game: PathBuf, schemas: PathBuf, progress: &Sender<String>) -
     if base_count != 8 || pack_complete != 6 {
         summary.push_str("Copy all files into Mojave/Game/Data.\nTap to scan again.");
         detail.push_str("Engine parsing deferred until all required base and DLC files are present. No files changed.\n");
-        return Report { summary, detail };
+        return Report { summary, detail, preview: None, passed: false };
     }
     if let Err(e) = install.as_ref().map_err(|e| e.to_string()).and_then(|g| g.check_files().map_err(|e| e.to_string())) {
         detail.push_str(&format!("GameInstall check: FAIL {e}\n"));
         summary.push_str("Game install check failed. See log.");
-        return Report { summary, detail };
+        return Report { summary, detail, preview: None, passed: false };
     }
     let mut parsed = 0;
     for name in fnv_vfs::DEFAULT_PLUGINS {
@@ -128,6 +130,7 @@ pub(super) fn scan(game: PathBuf, schemas: PathBuf, progress: &Sender<String>) -
     let mut mounted = 0;
     let mut dds_ok = false;
     let mut nif_ok = false;
+    let mut preview = None;
     match fnv_vfs::Vfs::open_files(&data, &archives) {
         Ok(vfs) => {
             mounted = valid.keys().filter(|n| n.ends_with(".bsa") && vfs.archives().any(|a| a.eq_ignore_ascii_case(n))).count();
@@ -154,6 +157,18 @@ pub(super) fn scan(game: PathBuf, schemas: PathBuf, progress: &Sender<String>) -
                     }
                 }
             }
+            if schemas_ok && parsed == 10 && mounted == expected_archives && dds_ok && nif_ok {
+                let _ = progress.send("Preparing original textured model...".into());
+                if let Ok(schema) = &nif_schema {
+                    match super::ios_assets::prepare(&vfs, schema) {
+                        Ok(p) => {
+                            detail.push_str(&format!("Preview CPU preparation: PASS {} | {} shapes | {} triangles | {} textured shapes | {} textures\n", p.path, p.shapes.len(), p.triangles, p.textured, p.textures.len()));
+                            preview = Some(p);
+                        }
+                        Err(e) => detail.push_str(&format!("Preview preparation: FAIL {e}\n")),
+                    }
+                }
+            }
         }
         Err(e) => detail.push_str(&format!("VFS open FAIL: {e}\n")),
     }
@@ -161,5 +176,5 @@ pub(super) fn scan(game: PathBuf, schemas: PathBuf, progress: &Sender<String>) -
     let passed = schemas_ok && parsed == 10 && mounted == expected_archives && dds_ok && nif_ok;
     summary.push_str(if passed { "Preflight PASS. Tap to rescan." } else { "Preflight incomplete. See log.\nTap to rescan." });
     detail.push_str("Scope: structural parsing and sampled asset reads, not full-file hashes, GPU asset rendering, or gameplay.\n");
-    Report { summary, detail }
+    Report { summary, detail, preview, passed }
 }

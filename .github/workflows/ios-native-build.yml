@@ -60,7 +60,7 @@ jobs:
           BIN="engine/target/aarch64-apple-ios/android-dev/nvforever"
           {
             file "$BIN"
-            lipo -verify_arch arm64 "$BIN"
+            lipo "$BIN" -verify_arch arm64
             xcrun vtool -show-build "$BIN"
             otool -L "$BIN"
             ls -lh "$BIN"

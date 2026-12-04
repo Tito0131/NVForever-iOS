@@ -93,7 +93,7 @@ jobs:
             <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
             <key>CFBundlePackageType</key><string>APPL</string>
             <key>CFBundleShortVersionString</key><string>0.0.5</string>
-            <key>CFBundleVersion</key><string>5</string>
+            <key>CFBundleVersion</key><string>6</string>
             <key>CFBundleSupportedPlatforms</key><array><string>iPhoneOS</string></array>
             <key>MinimumOSVersion</key><string>16.0</string>
             <key>LSRequiresIPhoneOS</key><true/>
@@ -117,33 +117,34 @@ jobs:
           codesign --verify --strict --verbose=2 "$APP"
           (
             cd build
-            ditto -c -k --keepParent Payload Project-Mojave-0.0.5.ipa
+            ditto -c -k --keepParent Payload Project-Mojave-0.0.5.1.ipa
           )
-          unzip -t build/Project-Mojave-0.0.5.ipa
+          unzip -t build/Project-Mojave-0.0.5.1.ipa
           python3 - <<'PY'
           import plistlib, zipfile
-          with zipfile.ZipFile('build/Project-Mojave-0.0.5.ipa') as z:
+          with zipfile.ZipFile('build/Project-Mojave-0.0.5.1.ipa') as z:
               prefix = 'Payload/Mojave.app/'
               p = plistlib.loads(z.read(prefix + 'Info.plist'))
               assert p['CFBundleShortVersionString'] == '0.0.5'
+              assert p['CFBundleVersion'] == '6'
               assert p['CFBundleIdentifier'] == 'com.illusionz131.mojave'
               assert prefix + p['CFBundleExecutable'] in z.namelist()
               assert prefix + '_CodeSignature/CodeResources' in z.namelist()
           PY
-          shasum -a 256 build/Project-Mojave-0.0.5.ipa | tee build/ipa-sha256.txt
+          shasum -a 256 build/Project-Mojave-0.0.5.1.ipa | tee build/ipa-sha256.txt
 
       - name: Upload engine smoke IPA
         uses: actions/upload-artifact@v4
         with:
-          name: Project-Mojave-0.0.5
-          path: build/Project-Mojave-0.0.5.ipa
+          name: Project-Mojave-0.0.5.1
+          path: build/Project-Mojave-0.0.5.1.ipa
           if-no-files-found: error
 
       - name: Upload diagnostics
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: Project-Mojave-0.0.5-Build-Diagnostics
+          name: Project-Mojave-0.0.5.1-Build-Diagnostics
           path: |
             ios-native-build.log
             ios-binary-info.log

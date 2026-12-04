@@ -1,10 +1,11 @@
 //! First iOS engine bootstrap: no copyrighted game assets or network services.
 use bevy::prelude::*;
 use bevy::app::AppExit;
+use bevy::window::{MonitorSelection, WindowMode};
 use bevy::render::{RenderPlugin, settings::WgpuSettings};
 use std::{fs, io::Write, path::{Path, PathBuf}};
 
-const VERSION: &str = "0.0.5";
+const VERSION: &str = "0.0.5.1";
 
 fn checkpoint(path: &Path, line: &str) {
     if let Ok(mut file) = fs::OpenOptions::new().create(true).append(true).open(path) {
@@ -60,7 +61,7 @@ pub fn run() -> AppExit {
         .insert_resource(ClearColor(Color::srgb(0.025, 0.045, 0.035)))
         .add_plugins(DefaultPlugins
             .set(WindowPlugin {
-                primary_window: Some(Window { title: "Project Mojave".into(), ..default() }),
+                primary_window: Some(Window { title: "Project Mojave".into(), mode: WindowMode::BorderlessFullscreen(MonitorSelection::Primary), ..default() }),
                 ..default()
             })
             .set(RenderPlugin {
@@ -102,7 +103,7 @@ fn scene(
         Transform::from_xyz(4.0, 6.0, 4.0),
     ));
     commands.spawn((
-        Text::new("PROJECT MOJAVE  0.0.5\nRust / Bevy / Metal\nWaiting for update frames..."),
+        Text::new("PROJECT MOJAVE  0.0.5.1\nRust / Bevy / Metal\nWaiting for update frames..."),
         TextFont { font_size: FontSize::Px(16.0), ..default() },
         TextColor(Color::srgb(0.63, 0.95, 0.58)),
         Node { position_type: PositionType::Absolute, top: Val::Px(65.0), left: Val::Px(18.0), ..default() },
@@ -118,15 +119,20 @@ fn spin(time: Res<Time>, mut cubes: Query<&mut Transform, With<Spin>>) {
     }
 }
 
-fn frame_checkpoint(mut frames: Local<u32>, log: Res<StartupLog>, mut texts: Query<&mut Text, With<StatusText>>) {
+fn frame_checkpoint(mut frames: Local<u32>, log: Res<StartupLog>, mut texts: Query<&mut Text, With<StatusText>>, windows: Query<&Window>) {
     if *frames >= 120 { return; }
     *frames += 1;
     if *frames == 1 { checkpoint(&log.0, "Bevy first Update frame: PASS"); }
+    if *frames == 1 || *frames == 120 {
+        for window in &windows {
+            checkpoint(&log.0, &format!("Frame {}: window logical {:.1}x{:.1}, physical {}x{}, scale {:.2}", *frames, window.width(), window.height(), window.resolution.physical_width(), window.resolution.physical_height(), window.resolution.scale_factor()));
+        }
+    }
     if *frames == 120 {
         checkpoint(&log.0, "Bevy 120 Update frames: PASS (CPU schedule, not a GPU readback)");
         checkpoint(&log.0, "Check display for a rotating lit cube. Full game startup: NOT TESTED");
         for mut text in &mut texts {
-            text.0 = "PROJECT MOJAVE  0.0.5\nRust / Bevy update: PASS\nMetal presentation: check rotating cube\nLog: Files > Mojave".into();
+            text.0 = "PROJECT MOJAVE  0.0.5.1\nRust / Bevy update: PASS\nMetal presentation: check rotating cube\nLog: Files > Mojave".into();
         }
     }
 }

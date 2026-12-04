@@ -1,0 +1,125 @@
+name: Project Mojave - iOS Diagnostic IPA
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/ios-diagnostics.yml'
+      - 'ios/MojaveDiagnostics/**'
+
+permissions:
+  contents: read
+
+jobs:
+  diagnostic-ipa:
+    runs-on: macos-15-intel
+    timeout-minutes: 30
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v4
+
+      - name: Select Xcode
+        run: sudo xcode-select -s /Applications/Xcode_26.3.app
+
+      - name: Compile and package native diagnostic app
+        shell: bash
+        run: |
+          set -euo pipefail
+          SDK="$(xcrun --sdk iphoneos --show-sdk-path)"
+          APP="build/Payload/Mojave.app"
+          mkdir -p "$APP"
+          cat > "$APP/Info.plist" <<'PLIST'
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>CFBundleDevelopmentRegion</key><string>en</string>
+            <key>CFBundleDisplayName</key><string>Mojave</string>
+            <key>CFBundleName</key><string>Mojave</string>
+            <key>CFBundleExecutable</key><string>Mojave</string>
+            <key>CFBundleIdentifier</key><string>com.illusionz131.mojave</string>
+            <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
+            <key>CFBundlePackageType</key><string>APPL</string>
+            <key>CFBundleShortVersionString</key><string>0.0.4</string>
+            <key>CFBundleVersion</key><string>4</string>
+            <key>CFBundleSupportedPlatforms</key><array><string>iPhoneOS</string></array>
+            <key>MinimumOSVersion</key><string>16.0</string>
+            <key>LSRequiresIPhoneOS</key><true/>
+            <key>UIDeviceFamily</key><array><integer>1</integer></array>
+            <key>UIRequiredDeviceCapabilities</key><array><string>arm64</string></array>
+            <key>UILaunchScreen</key><dict/>
+            <key>UIApplicationSceneManifest</key>
+            <dict>
+              <key>UIApplicationSupportsMultipleScenes</key><false/>
+              <key>UISceneConfigurations</key>
+              <dict>
+                <key>UIWindowSceneSessionRoleApplication</key>
+                <array><dict>
+                  <key>UISceneConfigurationName</key><string>Default Configuration</string>
+                  <key>UISceneDelegateClassName</key><string>MojaveSceneDelegate</string>
+                </dict></array>
+              </dict>
+            </dict>
+            <key>UISupportedInterfaceOrientations</key>
+            <array>
+              <string>UIInterfaceOrientationPortrait</string>
+              <string>UIInterfaceOrientationLandscapeLeft</string>
+              <string>UIInterfaceOrientationLandscapeRight</string>
+            </array>
+            <key>UIFileSharingEnabled</key><true/>
+            <key>LSSupportsOpeningDocumentsInPlace</key><true/>
+          </dict>
+          </plist>
+          PLIST
+          plutil -lint "$APP/Info.plist"
+          xcrun --sdk iphoneos clang \
+            -target arm64-apple-ios16.0 -isysroot "$SDK" \
+            -fobjc-arc -fmodules -Os -Wall -Wextra \
+            ios/MojaveDiagnostics/main.m \
+            -framework UIKit -framework Foundation -framework Metal -framework QuartzCore \
+            -o "$APP/Mojave"
+          codesign --force --sign - "$APP"
+          (
+            cd build
+            ditto -c -k --keepParent Payload Project-Mojave-0.0.4.ipa
+          )
+
+      - name: Verify IPA layout and iOS executable
+        shell: bash
+        run: |
+          set -euo pipefail
+          {
+            file build/Payload/Mojave.app/Mojave
+            lipo build/Payload/Mojave.app/Mojave -verify_arch arm64
+            xcrun vtool -show-build build/Payload/Mojave.app/Mojave
+            otool -L build/Payload/Mojave.app/Mojave
+            codesign --verify --strict --verbose=2 build/Payload/Mojave.app
+            unzip -t build/Project-Mojave-0.0.4.ipa
+            shasum -a 256 build/Project-Mojave-0.0.4.ipa
+          } 2>&1 | tee build/ipa-verification.log
+          python3 - <<'PY'
+          import plistlib, zipfile
+          with zipfile.ZipFile('build/Project-Mojave-0.0.4.ipa') as z:
+              prefix = 'Payload/Mojave.app/'
+              p = plistlib.loads(z.read(prefix + 'Info.plist'))
+              assert p['CFBundleShortVersionString'] == '0.0.4'
+              assert p['CFBundleIdentifier'] == 'com.illusionz131.mojave'
+              assert prefix + p['CFBundleExecutable'] in z.namelist()
+              assert prefix + '_CodeSignature/CodeResources' in z.namelist()
+          PY
+
+      - name: Upload diagnostic IPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: Project-Mojave-0.0.4
+          path: build/Project-Mojave-0.0.4.ipa
+          if-no-files-found: error
+
+      - name: Upload verification log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: Project-Mojave-0.0.4-Build-Diagnostics
+          path: build/ipa-verification.log
+          if-no-files-found: warn

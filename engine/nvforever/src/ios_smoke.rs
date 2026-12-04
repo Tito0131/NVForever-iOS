@@ -1,11 +1,15 @@
 //! First iOS engine bootstrap: no copyrighted game assets or network services.
 use bevy::prelude::*;
+use bevy::input::touch::Touches;
+use std::sync::{mpsc, Mutex};
+#[path = "ios_data.rs"]
+mod ios_data;
 use bevy::app::AppExit;
 use bevy::window::{MonitorSelection, WindowMode};
 use bevy::render::{RenderPlugin, settings::WgpuSettings};
 use std::{fs, io::Write, path::{Path, PathBuf}};
 
-const VERSION: &str = "0.0.5.1";
+const VERSION: &str = "0.0.6";
 
 fn checkpoint(path: &Path, line: &str) {
     if let Ok(mut file) = fs::OpenOptions::new().create(true).append(true).open(path) {
@@ -20,6 +24,17 @@ struct StartupLog(PathBuf);
 struct Spin;
 #[derive(Component)]
 struct StatusText;
+#[derive(Resource)]
+struct DataScan {
+    game: PathBuf,
+    schemas: PathBuf,
+    report: PathBuf,
+    pending: Option<Mutex<mpsc::Receiver<Result<ios_data::Report, String>>>>,
+    progress: Option<Mutex<mpsc::Receiver<String>>>,
+    started: bool,
+}
+#[derive(Component)]
+struct DataText;
 
 pub fn run() -> AppExit {
     // winit owns UIApplicationMain; never run UIKit's event loop a second time.
@@ -33,7 +48,7 @@ pub fn run() -> AppExit {
         return AppExit::error();
     }
     let log = documents.join("Mojave-Engine-Diagnostics.txt");
-    let _ = fs::write(&log, format!("Project Mojave {VERSION}\nNative Rust entry: PASS\nTarget: aarch64-apple-ios\nGame data: not required for this test\nNetwork: no requests\n"));
+    let _ = fs::write(&log, format!("Project Mojave {VERSION}\nNative Rust entry: PASS\nTarget: aarch64-apple-ios\nGame data: separate read-only preflight\nNetwork: no requests\n"));
     let panic_log = log.clone();
     let previous = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
@@ -57,7 +72,9 @@ pub fn run() -> AppExit {
     }
     checkpoint(&log, "Creating Bevy app; requested backend: Metal only");
     let mut app = App::new();
-    app.insert_resource(StartupLog(log.clone()))
+    let schemas = std::env::current_exe().ok().and_then(|p| p.parent().map(|p| p.join("schemas"))).unwrap_or_else(|| PathBuf::from("schemas"));
+    app.insert_resource(DataScan { game: documents.join("Game"), schemas, report: documents.join("Mojave-Game-Diagnostics.txt"), pending: None, progress: None, started: false })
+        .insert_resource(StartupLog(log.clone()))
         .insert_resource(ClearColor(Color::srgb(0.025, 0.045, 0.035)))
         .add_plugins(DefaultPlugins
             .set(WindowPlugin {
@@ -73,7 +90,7 @@ pub fn run() -> AppExit {
             })
             .disable::<bevy::audio::AudioPlugin>())
         .add_systems(Startup, scene)
-        .add_systems(Update, (spin, frame_checkpoint));
+        .add_systems(Update, (spin, frame_checkpoint, data_scan));
     checkpoint(&log, "Bevy plugins added; entering iOS window event loop");
     app.run()
 }
@@ -103,11 +120,19 @@ fn scene(
         Transform::from_xyz(4.0, 6.0, 4.0),
     ));
     commands.spawn((
-        Text::new("PROJECT MOJAVE  0.0.5.1\nRust / Bevy / Metal\nWaiting for update frames..."),
+        Text::new("PROJECT MOJAVE  0.0.6\nRust / Bevy / Metal"),
         TextFont { font_size: FontSize::Px(16.0), ..default() },
         TextColor(Color::srgb(0.63, 0.95, 0.58)),
         Node { position_type: PositionType::Absolute, top: Val::Px(65.0), left: Val::Px(18.0), ..default() },
         StatusText,
+    ));
+    commands.spawn((
+        Text::new("GAME DATA MANAGER\nPreparing scan..."),
+        TextFont { font_size: FontSize::Px(14.0), ..default() },
+        TextColor(Color::srgb(0.70, 0.95, 0.66)),
+        BackgroundColor(Color::srgba(0.02, 0.04, 0.03, 0.94)),
+        Node { position_type: PositionType::Absolute, top: Val::Px(114.0), left: Val::Px(18.0), right: Val::Px(18.0), padding: UiRect::all(Val::Px(8.0)), ..default() },
+        DataText,
     ));
     checkpoint(&log.0, "3D scene entities spawned; visible rotating cube is presentation test");
 }
@@ -132,7 +157,57 @@ fn frame_checkpoint(mut frames: Local<u32>, log: Res<StartupLog>, mut texts: Que
         checkpoint(&log.0, "Bevy 120 Update frames: PASS (CPU schedule, not a GPU readback)");
         checkpoint(&log.0, "Check display for a rotating lit cube. Full game startup: NOT TESTED");
         for mut text in &mut texts {
-            text.0 = "PROJECT MOJAVE  0.0.5.1\nRust / Bevy update: PASS\nMetal presentation: check rotating cube\nLog: Files > Mojave".into();
+            text.0 = "PROJECT MOJAVE  0.0.6\nRust / Bevy update: PASS".into();
         }
+    }
+}
+
+
+fn data_scan(
+    mut state: ResMut<DataScan>, touches: Res<Touches>, mouse: Res<ButtonInput<MouseButton>>,
+    mut texts: Query<&mut Text, With<DataText>>,
+) {
+    if !state.started || (state.pending.is_none() && (touches.any_just_pressed() || mouse.just_pressed(MouseButton::Left))) {
+        state.started = true;
+        let game = state.game.clone();
+        let schemas = state.schemas.clone();
+        let report_path = state.report.clone();
+        let (tx, rx) = mpsc::channel();
+        let (ptx, prx) = mpsc::channel();
+        state.pending = Some(Mutex::new(rx));
+        state.progress = Some(Mutex::new(prx));
+        for mut text in &mut texts { text.0 = "GAME DATA MANAGER\nScanning...".into(); }
+        if let Err(err) = std::thread::Builder::new().name("mojave-data-scan".into()).stack_size(8*1024*1024).spawn(move || {
+            let result = std::panic::catch_unwind(|| ios_data::scan(game, schemas, &ptx))
+                .map_err(|_| "Scan worker panicked; see engine diagnostic log".to_string())
+                .and_then(|report| {
+                    let temp = report_path.with_extension("tmp");
+                    fs::write(&temp, &report.detail).and_then(|_| fs::rename(&temp, &report_path))
+                        .map_err(|e| format!("Could not save scan report: {e}"))?;
+                    Ok(report)
+                });
+            let _ = tx.send(result);
+        }) {
+            state.pending = None;
+            state.progress = None;
+            for mut text in &mut texts { text.0 = format!("Scan could not start: {err}\nTap to retry."); }
+        }
+    }
+    if let Some(progress) = &state.progress {
+        if let Some(message) = progress.lock().ok().and_then(|rx| rx.try_iter().last()) {
+            for mut text in &mut texts { text.0 = format!("GAME DATA MANAGER\n{message}\nKeep Mojave open."); }
+        }
+    }
+    let result = state.pending.as_ref().and_then(|rx| rx.lock().ok().map(|rx| rx.try_recv()));
+    let final_text = match result {
+        Some(Ok(Ok(report))) => Some(format!("GAME DATA MANAGER\n{}\nLog: Files > Mojave", report.summary)),
+        Some(Ok(Err(err))) => Some(format!("GAME DATA MANAGER\n{err}\nTap to retry.")),
+        Some(Err(mpsc::TryRecvError::Disconnected)) => Some("Scan interrupted. Tap to retry.".into()),
+        _ => None,
+    };
+    if let Some(text) = final_text {
+        state.pending = None;
+        state.progress = None;
+        for mut item in &mut texts { item.0 = text.clone(); }
     }
 }

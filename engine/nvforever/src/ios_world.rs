@@ -237,6 +237,9 @@ fn populate(vfs:&Vfs,nif:&fnv_nif::Schema,lo:&LoadOrder,ix:&WorldIndex,schema:&S
     let mut models=BTreeSet::new();let mut attempts=0;let mut target=None;
     let mut model_cache:BTreeMap<String,Option<ios_assets::Preview>>=BTreeMap::new();
     let mut cache_bytes=0usize;let mut cache_hits=0usize;
+    let mut texture_bytes=scene.textures.values().map(|im|im.data.as_ref().map_or(0,|d|d.len())).sum::<usize>();
+    let mut texture_count=scene.textures.len();
+    let mut diffuse_omissions=BTreeSet::new();
     for (_,id,p,path,size) in refs {
         if scene.placed>=max_refs || attempts>=max_refs*3 || scene.draws.len()>=max_draws {counts[2]+=1;continue;}
         if models.len()>=max_models && !models.contains(&path) {counts[2]+=1;continue;}
@@ -255,9 +258,7 @@ fn populate(vfs:&Vfs,nif:&fnv_nif::Schema,lo:&LoadOrder,ix:&WorldIndex,schema:&S
                 if scene.triangles+model.triangles>max_triangles || scene.draws.len()+model.shapes.len()>max_draws {counts[2]+=1;continue;}
         // Do not discard an entire wall or door merely because its texture exceeds
         // the scene budget. Keep its geometry, report material fallback.
-        let mut texture_bytes=scene.textures.values().map(|im|im.data.as_ref().map_or(0,|d|d.len())).sum::<usize>();
-        let mut texture_count=scene.textures.len();
-        // Diffuse images take precedence over optional normal maps, and
+         // Diffuse images take precedence over optional normal maps, and
         // reserve half the maximum texture slots for subsequent diffuse maps.
         let mut all:Vec<_>=std::mem::take(&mut model.textures).into_iter().collect();
         // Share decoded geometry and original material names, not image copies.
@@ -268,8 +269,8 @@ fn populate(vfs:&Vfs,nif:&fnv_nif::Schema,lo:&LoadOrder,ix:&WorldIndex,schema:&S
         for (key,im) in all{
             if scene.textures.contains_key(&key){continue;}
             let n=im.data.as_ref().map_or(0,|d|d.len());
-            if texture_count>=MAX_TEXTURES||texture_bytes+n>TEXTURE_BYTES{continue;}
-            if key.starts_with("normal:")&&(texture_count>=MAX_TEXTURES-80||texture_bytes+n>TEXTURE_BYTES-96*1024*1024){continue;}
+            if texture_count>=MAX_TEXTURES||texture_bytes+n>TEXTURE_BYTES{if !key.starts_with("normal:"){diffuse_omissions.insert(key);}continue;}
+            if key.starts_with("normal:")&&(texture_count>=MAX_TEXTURES-100||texture_bytes+n>TEXTURE_BYTES-160*1024*1024){continue;}
             texture_count+=1;texture_bytes+=n;model.textures.insert(key,im);
         }
 
@@ -305,6 +306,8 @@ fn populate(vfs:&Vfs,nif:&fnv_nif::Schema,lo:&LoadOrder,ix:&WorldIndex,schema:&S
         scene.placed+=1;models.insert(path.clone());
         if scene.placed<=24{scene.detail.push_str(&format!("Placed {id:08X}: {path} at {:?}\n",p.position));}
     }
+    scene.detail.push_str(&format!("Diffuse budget omissions: {} unique paths\n",diffuse_omissions.len()));
+    for path in diffuse_omissions.iter().take(24){scene.detail.push_str(&format!("Diffuse omitted: {path}\n"));}
     if !scene.interior {
         let gx=(scene.grid.0 as f32+0.5)*CELL_SIZE;let gy=(scene.grid.1 as f32+0.5)*CELL_SIZE;
         let x=(gx-origin.x)*UNIT;let z=-(gy-origin.y)*UNIT;

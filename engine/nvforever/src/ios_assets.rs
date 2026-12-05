@@ -103,6 +103,11 @@ fn diffuse(dec: &Decoded, chain: &[&SceneObject]) -> Option<String> {
         let Some(props) = shape.refs("properties") else { continue };
         for &reference in props {
             let Some(prop) = dec.get(reference) else { continue };
+            // Fallout's single-texture shader properties store a direct filename,
+            // not a BSShaderTextureSet (flags, decals, and other cutout geometry).
+            if reference>=0 && (dec.is_a(reference as usize,"BSShaderNoLightingProperty")||dec.is_a(reference as usize,"TileShaderProperty")||dec.is_a(reference as usize,"TallGrassShaderProperty")||dec.is_a(reference as usize,"SkyShaderProperty")){
+                if let Some(path)=prop.text("file_name"){if !path.is_empty(){return Some(path.to_string());}}
+            }
             if let Some(set) = prop.block_ref("texture_set").and_then(|r| dec.get(r)) {
                 if let Some(Value::Str { text: Some(path), .. }) = set.list("textures").and_then(|l| l.first()) {
                     if !path.is_empty() { return Some(path.clone()); }
@@ -167,6 +172,15 @@ fn normal_texture(vfs:&Vfs,raw:&str,textures:&mut BTreeMap<String,Image>)->Optio
     // Only the verified RGB(A) representation, never interpret two-channel
     // or signed data as a three-component normal.
     if image.texture_descriptor.format!=bevy::render::render_resource::TextureFormat::Rgba8Unorm{return None;}
+    // Keep authored mip levels but omit oversized top levels of optional normal
+    // maps. Diffuse maps retain their original resolution and alpha.
+    let d=&image.texture_descriptor;
+    let (mut w,mut h,mut mips)=(d.size.width,d.size.height,d.mip_level_count);
+    let mut offset=0usize;
+    while w.max(h)>512&&mips>1{offset+=w as usize*h as usize*4;w=(w/2).max(1);h=(h/2).max(1);mips-=1;}
+    if offset>0{
+        if let Some(data)=image.data.as_mut(){if offset<data.len(){let tail=data.split_off(offset);*data=tail;image.texture_descriptor.size.width=w;image.texture_descriptor.size.height=h;image.texture_descriptor.mip_level_count=mips;}}
+    }
     image.sampler=nvf_assets::texture::sampler();
     textures.insert(key.clone(),image);Some(key)
 }

@@ -168,7 +168,9 @@ pub(super) fn tick(mut state:ResMut<Stream>,scan:Res<DataScan>,mut walk:ResMut<W
     state.previous_camera=Some((cam.translation,now));
     let actual_grid=world::grid_at(walk.origin,cam.translation);
     let planar=Vec3::new(velocity.x,0.0,velocity.z);
-    let predicted=world::grid_at(walk.origin,cam.translation+planar.normalize_or_zero()*(if walk.running{36.0}else{24.0}));
+    // Preparation measured 8–11 s on device; anticipate a full cell while running.
+    let predicted=world::grid_at(walk.origin,cam.translation+planar.normalize_or_zero()*(if walk.running{70.0}else{40.0}));
+    let grid_distance=|a:(i32,i32),b:(i32,i32)|(a.0-b.0).abs().max((a.1-b.1).abs());
     let intended=if actual_grid!=walk.grid{actual_grid}else{predicted};
     let current_game=walk.origin+Vec3::new(cam.translation.x,-cam.translation.z,cam.translation.y)/world::UNIT;
     let edge=fnv_world::CELL_SIZE;let margin=6.0/world::UNIT;
@@ -182,7 +184,7 @@ pub(super) fn tick(mut state:ResMut<Stream>,scan:Res<DataScan>,mut walk:ResMut<W
     }
     if let Some(mut stage)=state.staging.take(){
         let ordinary=!stage.initial&&matches!(&stage.request,Request::Region{..});
-        if ordinary&&actual_grid!=stage.scene.grid&&actual_grid!=walk.grid{
+        if ordinary&&grid_distance(actual_grid,stage.scene.grid)>1&&actual_grid!=walk.grid{
             commands.entity(stage.root).despawn();state.pending=false;state.requested_grid=None;
             checkpoint(&log.0,&format!("Discarded obsolete staged region {:?}; actual {:?}",stage.scene.grid,actual_grid));return;
         }
@@ -217,7 +219,7 @@ pub(super) fn tick(mut state:ResMut<Stream>,scan:Res<DataScan>,mut walk:ResMut<W
         }
         // A ready prediction is not a world transition until its destination is current.
         // Keep the entire old world visible (and interactive) while waiting at the boundary.
-        if ordinary&&(actual_grid!=stage.scene.grid||!crossed){
+        if ordinary&&(!crossed||grid_distance(actual_grid,stage.scene.grid)>1||grid_distance(actual_grid,stage.scene.grid)>=grid_distance(actual_grid,walk.grid)){
             if stage.started.elapsed()>Duration::from_secs(20){commands.entity(stage.root).despawn();state.pending=false;state.requested_grid=None;}
             else{state.staging=Some(stage);}
             return;
@@ -269,7 +271,7 @@ pub(super) fn tick(mut state:ResMut<Stream>,scan:Res<DataScan>,mut walk:ResMut<W
             if let Some(door)=state.queued_door.take(){state.pending=false;send_door(&mut state,&scan,door);return;}
             match reply.result{
             Ok(mut scene)=>{
-                if matches!(&reply.request,Request::Region{..})&&actual_grid!=scene.grid&&actual_grid!=walk.grid{
+                if matches!(&reply.request,Request::Region{..})&&grid_distance(actual_grid,scene.grid)>1&&actual_grid!=walk.grid{
                     state.pending=false;state.requested_grid=None;checkpoint(&log.0,&format!("Discarded obsolete worker region {:?}; actual {:?}",scene.grid,actual_grid));return;
                 }
                 let same_world=!scene.interior&&!walk.interior&&scene.world==walk.world&&scene.origin==walk.origin;
@@ -299,7 +301,7 @@ pub(super) fn tick(mut state:ResMut<Stream>,scan:Res<DataScan>,mut walk:ResMut<W
     let edge=fnv_world::CELL_SIZE;
     let margin=6.0/world::UNIT;
     let outside=game.x<(walk.grid.0 as f32)*edge-margin||game.x>((walk.grid.0+1) as f32)*edge+margin||game.y<(walk.grid.1 as f32)*edge-margin||game.y>((walk.grid.1+1) as f32)*edge+margin;
-    let grid=if outside{actual_grid}else if planar.length()>=0.4&&planar.length()<=12.0{predicted}else{return;};
+    let grid=if outside&&grid_distance(actual_grid,walk.grid)>=2{actual_grid}else if planar.length()>=0.4&&planar.length()<=12.0&&grid_distance(predicted,actual_grid)<=1{predicted}else if outside{actual_grid}else{return;};
     let delta=Vec3::new((grid.0-walk.grid.0) as f32,0.0,-(grid.1-walk.grid.1) as f32);
     if grid!=walk.grid&&(outside||planar.dot(delta)>0.25)&&state.last.is_none_or(|t|t.elapsed()>Duration::from_millis(700)){
         send(&mut state,&scan,Request::Region{world,grid,origin:walk.origin});

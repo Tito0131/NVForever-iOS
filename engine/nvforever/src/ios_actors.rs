@@ -73,7 +73,7 @@ pub(super) fn ground_plans(plans:&mut [Plan],physics:&mut super::ios_physics::Sc
 }
 #[derive(Clone)]
 struct SeatPlan{entry:fnv_actor::furniture::EntryPoint,on:String,stay:String}
-struct BehaviorPlan{route:Vec<Vec3>,seat:Option<SeatPlan>}
+struct BehaviorPlan{route:Vec<Vec3>,seat:Option<SeatPlan>,repeat:bool}
 thread_local!{
     static NAV:std::cell::RefCell<Option<fnv_nav::NavGraph>>=Default::default();
     static FURN:std::cell::RefCell<Option<fnv_actor::furniture::UseIdles>>=Default::default();
@@ -148,7 +148,7 @@ pub(super) fn behavior_plans(vfs:&fnv_vfs::Vfs,nif:&fnv_nif::Schema,lo:&LoadOrde
             // In-cell sandboxes may have zero radius: stay inside the authored cell.
             let radius=if location_type==Some(1)&&stored_radius==0.0{1200.0}else{stored_radius};
             let mut seat=None;let mut goal=None;
-            if matches!(kind,5|12)&&flags&(1<<4)==0&&radius>0.0{
+            if (matches!(kind,5|12)&&flags&(1<<4)==0&&radius>0.0)||(kind==3&&radius>0.0){
                 let center=anchor.unwrap_or(from);
                 let mut candidates:Vec<_>=furniture.iter().filter(|id|!reserved.contains(*id)).filter_map(|id|{let q=fnv_world::placed::placement(lo,schema,*id)?;let dist=Vec3::from_array(q.position).distance(center);(dist<=radius).then_some((dist,*id))}).collect();
                 candidates.sort_by(|a,b|a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
@@ -175,7 +175,8 @@ pub(super) fn behavior_plans(vfs:&fnv_vfs::Vfs,nif:&fnv_nif::Schema,lo:&LoadOrde
             if let Some(route)=route{
                 if let Some((r,_))=seat.as_ref(){reserved.insert(*r);}
                 detail.push_str(&format!("Actor {:08X} package {id:08X} {name}: {} navmesh points | furniture {:?}\n",p.id,route.len(),seat.as_ref().map(|(r,_)|*r)));
-                p.behavior=Some(BehaviorPlan{route,seat:seat.map(|(_,s)|s)});
+                let repeat=matches!(kind,5|12)&&seat.is_none()&&route.len()>1;
+                p.behavior=Some(BehaviorPlan{route,seat:seat.map(|(_,s)|s),repeat});
                 break;
             }else{detail.push_str(&format!("Actor {:08X} package {id:08X} {name}: no safe local route\n",p.id));}
 
@@ -191,7 +192,7 @@ fn walk_clip(p:&Plan,data:&nvf_assets::GameData)->Option<String>{
 pub(super) struct FootContact{feet:Vec<Entity>,ground:f32,frames:u8,id:u32}
 #[derive(Component)]
 pub(super) struct Behavior{
-    route:Vec<Vec3>,index:usize,origin:Vec3,seat:Option<(fnv_actor::furniture::Frame,Playing)>,idle:Option<Playing>,
+    route:Vec<Vec3>,index:usize,origin:Vec3,seat:Option<(fnv_actor::furniture::Frame,Playing)>,idle:Option<Playing>,repeat:bool,pause:f32,
 }
 fn clip_body(clip:&nvf_assets::anim_play::Clip,t:f32)->fnv_actor::furniture::BodyAt{
     let track=|n:&str|clip.tracks.iter().find(|(name,_)|name==n).map(|(_,t)|t);
@@ -310,25 +311,37 @@ pub(super) fn load(
                     let mut playing=Playing::new(&seat.stay,&stay,node);playing.cycle_type=0;
                     (!playing.tracks.is_empty()).then_some((frames.on,playing))
                 });
-                commands.entity(actor.root).insert((walking,Behavior{route:plan.route.clone(),index:0,origin:walk.origin,seat,idle:idle_play.take()}));started=true;
+                commands.entity(actor.root).insert((walking,Behavior{route:plan.route.clone(),index:0,origin:walk.origin,seat,idle:idle_play.take(),repeat:plan.repeat,pause:0.0}));started=true;
             }
         }
     }
-    if !started{if let Some(playing)=idle_play{commands.entity(actor.root).insert(playing);}
-        if !p.creature{
+    if !started{if let Some(playing)=idle_play{commands.entity(actor.root).insert(playing);}}
+    else{checkpoint(&log.0,&format!("Actor behavior started {:08X}",p.id));}
+    if !p.creature{
             let feet:Vec<_>=skel.names.iter().enumerate().filter_map(|(i,n)|{let name=n.as_deref()?.to_ascii_lowercase();(name.contains("toe0")&&!name.contains("nub")).then(||actor.nodes[i])}).collect();
             if !feet.is_empty(){commands.entity(actor.root).insert(FootContact{feet,ground:p.transform.translation.y,frames:0,id:p.id});}
         }
-    }else{checkpoint(&log.0,&format!("Actor behavior started {:08X}",p.id));}
     if actor.drawn.is_empty(){commands.entity(actor.root).despawn();state.failed.insert(p.id);}else{state.live.insert(p.id,actor.root);}
     checkpoint(&log.0,&format!("Actor {:08X}: {} | {} drawn shapes | {} skeleton nodes | {} missing parts | {} bound idle tracks | {} live actors",p.id,p.name,actor.drawn.len(),skel.locals.len(),missing,bound,state.live.len()));
     checkpoint(&log.0,&format!("Actor spawn CPU: {:.2} ms",spawn_started.elapsed().as_secs_f32()*1000.0));
     state.pending=None;
 }
-pub(super) fn drive(mut commands:Commands,time:Res<Time>,mut actors:Query<(Entity,&mut Transform,&mut Behavior)>){
+pub(super) fn drive(mut commands:Commands,time:Res<Time>,mut actors:Query<(Entity,&mut Transform,&mut Behavior,&mut Playing)>){
     let dt=time.delta_secs().min(0.05);
-    for (entity,mut t,mut b) in &mut actors{
+    for (entity,mut t,mut b,mut playing) in &mut actors{
+        if b.pause>0.0{
+            b.pause=(b.pause-dt).max(0.0);
+            if b.pause>0.0{continue;}
+            if let Some(idle)=b.idle.as_mut(){std::mem::swap(&mut *playing,idle);}
+        }
         let Some(target)=b.route.get(b.index).copied()else{
+            // A sandbox is a persistent activity, not a one-shot travel package.
+            // Reuse the validated navmesh route in reverse after a short idle.
+            if b.repeat{
+                b.route.reverse();b.index=0;
+                if let Some(idle)=b.idle.as_mut(){std::mem::swap(&mut *playing,idle);b.pause=5.0;}
+                continue;
+            }
             if let Some((frame,playing))=b.seat.take(){t.translation=render_pos(b.origin,frame.pos);t.rotation=Quat::from_rotation_x(-std::f32::consts::FRAC_PI_2)*Quat::from_rotation_z(-frame.heading);commands.entity(entity).insert(playing);}
             else if let Some(idle)=b.idle.take(){commands.entity(entity).insert(idle);}
             commands.entity(entity).remove::<Behavior>();continue;
@@ -339,11 +352,11 @@ pub(super) fn drive(mut commands:Commands,time:Res<Time>,mut actors:Query<(Entit
         let horizontal=Vec3::new(delta.x,0.0,delta.z);if horizontal.length()>0.01{let yaw=(-horizontal.x).atan2(-horizontal.z);let basis=Quat::from_rotation_x(-std::f32::consts::FRAC_PI_2);t.rotation=t.rotation.slerp(Quat::from_rotation_y(yaw)*basis,(dt*9.0).min(1.0));}
     }
 }
-pub(super) fn contact(mut commands:Commands,log:Res<StartupLog>,mut actors:Query<(Entity,&mut Transform,&mut FootContact)>,bones:Query<&GlobalTransform>){
-    for (entity,mut root,mut contact) in &mut actors{
+pub(super) fn contact(mut commands:Commands,log:Res<StartupLog>,mut actors:Query<(Entity,&mut Transform,&mut FootContact,Option<&mut Behavior>)>,bones:Query<&GlobalTransform>){
+    for (entity,mut root,mut contact,behavior) in &mut actors{
         contact.frames=contact.frames.saturating_add(1);if contact.frames<5{continue;}
         let y=contact.feet.iter().filter_map(|e|bones.get(*e).ok().map(|b|b.translation().y)).filter(|y|y.is_finite()).min_by(f32::total_cmp);
-        if let Some(y)=y{let delta=contact.ground+0.035-y;if delta.abs()>0.06&&delta.abs()<=1.2{root.translation.y+=delta;checkpoint(&log.0,&format!("Actor visual foot contact {:08X}: {delta:+.3} m",contact.id));}}
+        if let Some(y)=y{let ground=if behavior.is_some(){root.translation.y}else{contact.ground};let delta=ground+0.035-y;if delta.abs()>0.06&&delta.abs()<=1.2{root.translation.y+=delta;if let Some(mut behavior)=behavior{for point in &mut behavior.route{point.y+=delta;}}checkpoint(&log.0,&format!("Actor visual foot contact {:08X}: {delta:+.3} m",contact.id));}}
         commands.entity(entity).remove::<FootContact>();
     }
 }

@@ -19,6 +19,7 @@ on:
       - 'engine/nvforever/src/ios_stream.rs'
       - 'engine/nvforever/src/ios_physics.rs'
       - 'engine/nvforever/src/ios_land.rs'
+      - 'engine/nvforever/src/ios_environment.rs'
       - '.github/scripts/mojave-cache.py'
       - 'engine/vendor/bevy_winit/src/winit_windows.rs'
       - 'engine/nvforever/src/bin/mojave_ios.rs'
@@ -148,8 +149,8 @@ jobs:
             <key>CFBundleIdentifier</key><string>com.illusionz131.mojave</string>
             <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
             <key>CFBundlePackageType</key><string>APPL</string>
-            <key>CFBundleShortVersionString</key><string>0.0.11</string>
-            <key>CFBundleVersion</key><string>12</string>
+            <key>CFBundleShortVersionString</key><string>0.0.12</string>
+            <key>CFBundleVersion</key><string>13</string>
             <key>CFBundleSupportedPlatforms</key><array><string>iPhoneOS</string></array>
             <key>MinimumOSVersion</key><string>16.0</string>
             <key>LSRequiresIPhoneOS</key><true/>
@@ -174,16 +175,16 @@ jobs:
           codesign --verify --strict --verbose=2 "$APP"
           (
             cd build
-            ditto -c -k --keepParent Payload Project-Mojave-0.0.11.ipa
+            ditto -c -k --keepParent Payload Project-Mojave-0.0.12.ipa
           )
-          unzip -t build/Project-Mojave-0.0.11.ipa
+          unzip -t build/Project-Mojave-0.0.12.ipa
           python3 - <<'PY'
           import plistlib, zipfile
-          with zipfile.ZipFile('build/Project-Mojave-0.0.11.ipa') as z:
+          with zipfile.ZipFile('build/Project-Mojave-0.0.12.ipa') as z:
               prefix = 'Payload/Mojave.app/'
               p = plistlib.loads(z.read(prefix + 'Info.plist'))
-              assert p['CFBundleShortVersionString'] == '0.0.11'
-              assert p['CFBundleVersion'] == '12'
+              assert p['CFBundleShortVersionString'] == '0.0.12'
+              assert p['CFBundleVersion'] == '13'
               assert p['CFBundleIdentifier'] == 'com.illusionz131.mojave'
               assert set(p['UISupportedInterfaceOrientations']) == {'UIInterfaceOrientationLandscapeLeft','UIInterfaceOrientationLandscapeRight'}
               assert prefix + p['CFBundleExecutable'] in z.namelist()
@@ -192,20 +193,20 @@ jobs:
               assert prefix + 'schemas/fnv/common.json' in z.namelist()
               assert prefix + 'schemas/nif/core.json' in z.namelist()
           PY
-          shasum -a 256 build/Project-Mojave-0.0.11.ipa | tee build/ipa-sha256.txt
+          shasum -a 256 build/Project-Mojave-0.0.12.ipa | tee build/ipa-sha256.txt
 
       - name: Upload engine smoke IPA
         uses: actions/upload-artifact@v4
         with:
-          name: Project-Mojave-0.0.11
-          path: build/Project-Mojave-0.0.11.ipa
+          name: Project-Mojave-0.0.12
+          path: build/Project-Mojave-0.0.12.ipa
           if-no-files-found: error
 
       - name: Upload diagnostics
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: Project-Mojave-0.0.11-Build-Diagnostics
+          name: Project-Mojave-0.0.12-Build-Diagnostics
           path: |
             ios-native-build.log
             ios-binary-info.log

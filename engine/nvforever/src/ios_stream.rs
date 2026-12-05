@@ -51,7 +51,7 @@ fn worker(game:PathBuf,schemas:PathBuf,rx:mpsc::Receiver<Request>,tx:mpsc::Sende
     if let Err(err)=result{let _=tx.send(Reply{request:first,result:Err(err)});}
 }
 
-pub(super) fn spawn_world(commands:&mut Commands,meshes:&mut Assets<Mesh>,images:&mut Assets<Image>,materials:&mut Assets<StandardMaterial>,draws:Vec<world::Draw>,textures:BTreeMap<String,Image>,interior:bool){
+pub(super) fn spawn_world(commands:&mut Commands,meshes:&mut Assets<Mesh>,images:&mut Assets<Image>,materials:&mut Assets<StandardMaterial>,draws:Vec<world::Draw>,textures:BTreeMap<String,Image>,environment:super::ios_environment::Environment){
     let root=commands.spawn((WorldRoot,Transform::IDENTITY,Visibility::Visible)).id();
     let handles:BTreeMap<_,_>=textures.into_iter().map(|(key,im)|(key,images.add(im))).collect();
     let mut material_cache=BTreeMap::new();
@@ -66,14 +66,10 @@ pub(super) fn spawn_world(commands:&mut Commands,meshes:&mut Assets<Mesh>,images
         })).clone();
         let mesh=if let Some(key)=draw.key{mesh_cache.entry(key).or_insert_with(||meshes.add(draw.shape.mesh)).clone()}else{meshes.add(draw.shape.mesh)};
         let entity=commands.spawn((Mesh3d(mesh),MeshMaterial3d(material),draw.transform)).id();
+        if let Some(id)=draw.dynamic{commands.entity(entity).insert(super::ios_physics::DynamicDraw{id,base:draw.transform});}
         commands.entity(root).add_child(entity);
     }
-    let sun=commands.spawn((DirectionalLight{illuminance:if interior{3500.0}else{12000.0},shadow_maps_enabled:false,..default()},Transform::from_rotation(Quat::from_euler(EulerRot::XYZ,-0.9,-0.6,0.0)))).id();
-    commands.entity(root).add_child(sun);
-    if interior{
-        let lamp=commands.spawn((PointLight{intensity:800_000.0,range:25.0,..default()},Transform::from_xyz(0.0,3.0,0.0))).id();
-        commands.entity(root).add_child(lamp);
-    }
+    super::ios_environment::spawn(commands,root,meshes,materials,&handles,environment);
 }
 
 fn send(state:&mut Stream,scan:&DataScan,request:Request)->bool{
@@ -104,10 +100,12 @@ pub(super) fn tick(mut state:ResMut<Stream>,scan:Res<DataScan>,mut walk:ResMut<W
                         checkpoint(&log.0,"Stream result no longer covers player; old region retained");
                     }else{
                         for e in &roots{commands.entity(e).despawn();}
-                        spawn_world(&mut commands,&mut meshes,&mut images,&mut materials,scene.draws,scene.textures,scene.interior);
+                        spawn_world(&mut commands,&mut meshes,&mut images,&mut materials,scene.draws,scene.textures,scene.environment);
                         if entering{cam.translation=scene.start;walk.yaw=scene.heading;walk.pitch=0.0;}
                         if returning{if let Some((_,saved,_,yaw,pitch))=state.exterior.take(){*cam=saved;walk.yaw=yaw;walk.pitch=pitch;}}
-                        walk.origin=scene.origin;walk.grid=scene.grid;walk.heights=scene.heights;walk.physics=super::ios_physics::Player::new(scene.physics,scene.origin,cam.translation,scene.interior);walk.doors=scene.doors;walk.interior=scene.interior;
+                        walk.origin=scene.origin;walk.grid=scene.grid;walk.heights=scene.heights;let mut next_physics=super::ios_physics::Player::new(scene.physics,scene.origin,cam.translation,scene.interior);
+                        if !entering&&!returning{if let (Some(next),Some(old))=(next_physics.as_mut(),walk.physics.as_ref()){next.inherit(old);}}
+                        walk.physics=next_physics;walk.doors=scene.doors;walk.interior=scene.interior;
                         walk.velocity=0.0;walk.grounded=true;
                         clear.0=if walk.interior{Color::srgb(0.045,0.045,0.04)}else{Color::srgb(0.53,0.62,0.70)};
                         for mut t in &mut texts{t.0=format!("{} | {} cells | {} objects\n{} triangles | {} textured draws",scene.name,scene.cells,scene.placed,scene.triangles,scene.textured);}

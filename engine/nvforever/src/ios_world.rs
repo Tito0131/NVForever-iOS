@@ -11,12 +11,14 @@ const MAX_TEXTURES: usize = 160;
 const TEXTURE_BYTES:usize=256*1024*1024;
 
 pub(super) struct Draw {
+    pub dynamic: Option<u32>,
     pub key: Option<(String,usize)>,
     pub shape: Shape,
     pub transform: Transform,
     pub terrain: bool,
 }
 pub(super) struct Scene {
+    pub environment: super::ios_environment::Environment,
     pub doors: Vec<Door>,
     pub interior: bool,
     pub name: String,
@@ -108,7 +110,7 @@ pub(super) fn grid_at(origin:Vec3, eye:Vec3)->(i32,i32) {
 pub(super) fn region(vfs:&Vfs,nif:&fnv_nif::Schema,lo:&LoadOrder,ix:&WorldIndex,schema:&Schema,grid:(i32,i32),origin:Vec3,progress:&Sender<String>)->Result<Scene,String>{
     let world=ix.world_by_name("WastelandNV").ok_or("WastelandNV not found")?;
     let cell=world.grid.get(&grid).and_then(|id|ix.cells.get(id)).ok_or("Exterior cell unavailable")?;
-    let mut scene=Scene { doors:Vec::new(), interior:false, name:cell.name.clone().or_else(||cell.edid.clone()).unwrap_or_else(||"Mojave Wasteland".into()), physics:super::ios_physics::ScenePhysics::new(), draws:Vec::new(), textures:BTreeMap::new(), heights:BTreeMap::new(), grid,origin,cells:0,placed:0,textured:0,triangles:0,start:Vec3::ZERO,heading:0.0,detail:format!("World {:08X} | cell {:08X} {:?} | grid {:?} | index errors {}\n",world.form_id,cell.form_id,cell.edid,grid,ix.errors.len()) };
+    let mut scene=Scene { environment:super::ios_environment::Environment::default(), doors:Vec::new(), interior:false, name:cell.name.clone().or_else(||cell.edid.clone()).unwrap_or_else(||"Mojave Wasteland".into()), physics:super::ios_physics::ScenePhysics::new(), draws:Vec::new(), textures:BTreeMap::new(), heights:BTreeMap::new(), grid,origin,cells:0,placed:0,textured:0,triangles:0,start:Vec3::ZERO,heading:0.0,detail:format!("World {:08X} | cell {:08X} {:?} | grid {:?} | index errors {}\n",world.form_id,cell.form_id,cell.edid,grid,ix.errors.len()) };
     let mut ids=BTreeSet::new();
     let _=progress.send("Preparing original Goodsprings terrain...".into());
     let half=(SIDE-1)/2;
@@ -145,21 +147,24 @@ pub(super) fn region(vfs:&Vfs,nif:&fnv_nif::Schema,lo:&LoadOrder,ix:&WorldIndex,
                 mesh.insert_attribute(Mesh::ATTRIBUTE_UV_0,uv);tex=Some(baked);
             }
             if tex.is_some(){scene.textured+=1;}
-            scene.draws.push(Draw{key:None,shape:Shape{mesh,texture:tex,alpha:None},transform:Transform::IDENTITY,terrain:true});
+            scene.draws.push(Draw{dynamic:None,key:None,shape:Shape{mesh,texture:tex,alpha:None},transform:Transform::IDENTITY,terrain:true});
         }
         scene.physics.world.add_terrain(g,h);
         scene.heights.insert(g,h.clone());scene.cells+=1;ids.extend(c.refs.iter().copied());
     }}
     if !scene.heights.contains_key(&grid) {return Err("Center terrain not prepared".into());}
     if let Some(p)=world.persistent_cell.and_then(|id|ix.cells.get(&id)) {ids.extend(p.refs.iter().copied());}
+    scene.environment=super::ios_environment::outdoor(vfs,nif,lo,schema,world.climate,&mut scene.textures);
     populate(vfs,nif,lo,ix,schema,&mut scene,ids,progress)?;
+    super::ios_environment::distant(vfs,lo,ix,schema,world,&mut scene);
+    scene.detail.push_str(&format!("Environment: {} | distant cells {} | sky parts {} | placed lights {}\n",scene.environment.label,scene.environment.distant_cells,scene.environment.sky.len(),scene.environment.lights.len()));
     Ok(scene)
 }
 
 fn populate(vfs:&Vfs,nif:&fnv_nif::Schema,lo:&LoadOrder,ix:&WorldIndex,schema:&Schema,scene:&mut Scene,ids:BTreeSet<u32>,progress:&Sender<String>)->Result<(),String>{
     let origin=scene.origin;
     let focus=if scene.interior{origin.truncate()}else{Vec2::new((scene.grid.0 as f32+0.5)*CELL_SIZE,(scene.grid.1 as f32+0.5)*CELL_SIZE)};
-    let (max_refs,max_models,max_draws,max_triangles)=if scene.interior {(720,320,1800,1_000_000)}else{(320,160,1100,750_000)};
+    let (max_refs,max_models,max_draws,max_triangles)=if scene.interior {(720,320,1800,1_000_000)}else{(420,190,1400,850_000)};
     let mut counts=[0usize;5]; // eligible, decode failures, budget omissions, npc placements, unsupported
     let _=progress.send("Resolving nearby original static placements...".into());
     let mut refs=Vec::new();
@@ -168,6 +173,7 @@ fn populate(vfs:&Vfs,nif:&fnv_nif::Schema,lo:&LoadOrder,ix:&WorldIndex,schema:&S
         if !p.position.iter().chain(p.rotation.iter()).all(|v|v.is_finite()) || !p.scale.is_finite() || !(0.05..=10.0).contains(&p.scale) || !p.draws_base_model() {continue;}
         if (!scene.interior && !scene.heights.contains_key(&fnv_world::cell_of(p.position[0],p.position[1]))) || !enabled(lo,schema,&p,0){continue;}
         let Some(base)=p.base.and_then(|b|base_object(&lo,schema,b)) else {continue};
+        if &base.sig==b"LIGH" {super::ios_environment::placed_light(lo,schema,&p,origin,&mut scene.environment);}
         if p.teleport && &base.sig==b"DOOR" {
             if let Some(door)=door_link(lo,ix,schema,&p,origin) {scene.doors.push(door);}
         }
@@ -180,11 +186,12 @@ fn populate(vfs:&Vfs,nif:&fnv_nif::Schema,lo:&LoadOrder,ix:&WorldIndex,schema:&S
         let architecture=path.contains("\\architecture\\") || path.contains("scolgs") || path.contains("goodsprings") || path.contains("house");
         let roads=path.contains("\\roads\\") || path.contains("scolroad");
         let structural=matches!(&base.sig,b"STAT"|b"SCOL"|b"DOOR");
+        let close_item=matches!(&base.sig,b"MISC"|b"ALCH"|b"WEAP"|b"AMMO"|b"ARMO"|b"BOOK") && dist<1600.0;
         let score=if scene.interior {
             // Load structural pieces throughout the cell before clutter.
             dist * if p.teleport{0.02}else if structural{0.10}else{1.0}
         }else{
-            dist/(size.clamp(80.0,1200.0).sqrt()) * if p.teleport {0.05} else if architecture {0.5} else if roads {0.7} else {1.0}
+            dist/(size.clamp(80.0,1200.0).sqrt()) * if p.teleport {0.05} else if architecture {0.5} else if roads {0.7} else if close_item {0.45} else {1.0}
         };
         counts[0]+=1;
         refs.push((score,id,p,path,size));
@@ -232,7 +239,9 @@ fn populate(vfs:&Vfs,nif:&fnv_nif::Schema,lo:&LoadOrder,ix:&WorldIndex,schema:&S
         if target.is_none() && size>300.0 && translation.xz().length()>3.0 && translation.xz().length()<40.0 {target=Some(translation);}
         // Use original NIF collision in game coordinates, not entire-building AABBs.
         // Dynamic objects are held fixed for this exploration-only stage.
-        scene.physics.add(&p,&model.collision);
+        let movable=path.contains("tumbleweed")||p.sig==*b"REFR";
+        let dynamic=scene.physics.add(&p,&model.collision,movable,path.contains("tumbleweed"));
+
         let bytes=model.triangles.saturating_mul(96);
         if !model_cache.contains_key(&path) && cache_bytes+bytes<32*1024*1024 && model_cache.len()<max_models {
             let textures=std::mem::take(&mut model.textures);
@@ -240,7 +249,7 @@ fn populate(vfs:&Vfs,nif:&fnv_nif::Schema,lo:&LoadOrder,ix:&WorldIndex,schema:&S
         }
         for (key,image) in model.textures {scene.textures.entry(key).or_insert(image);}
         scene.triangles+=model.triangles;scene.textured+=model.textured;
-        for (index,shape) in model.shapes.into_iter().enumerate() {scene.draws.push(Draw{key:Some((path.clone(),index)),shape,transform,terrain:false});}
+        for (index,shape) in model.shapes.into_iter().enumerate() {scene.draws.push(Draw{dynamic:dynamic.then_some(id),key:Some((path.clone(),index)),shape,transform,terrain:false});}
         scene.placed+=1;models.insert(path.clone());
         scene.detail.push_str(&format!("Placed {id:08X}: {path} at {:?}\n",p.position));
     }
@@ -252,6 +261,7 @@ fn populate(vfs:&Vfs,nif:&fnv_nif::Schema,lo:&LoadOrder,ix:&WorldIndex,schema:&S
     }
     scene.detail.push_str(&format!("Terrain cells {} | static refs {} | unique models {} | draw meshes {} | triangles {} | textured draws {} | textures {}\n",scene.cells,scene.placed,models.len(),scene.draws.len(),scene.triangles,scene.textured,scene.textures.len()));
     scene.detail.push_str(&format!("Original collision: {} references | {} colliders | {} conversion errors | {} budget skips\n",scene.physics.refs,scene.physics.colliders,scene.physics.errors,scene.physics.skipped));
+    scene.detail.push_str(&format!("Dynamic bodies: {} | authored lights {}\n",scene.physics.dynamic_count(),scene.environment.lights.len()));
     scene.detail.push_str(&format!("Selection: eligible {} | decode failures {} | budget omissions {} | NPC/creature placements {} | unsupported types {}\n",counts[0],counts[1],counts[2],counts[3],counts[4]));
     scene.detail.push_str(&format!("Model cache hits: {cache_hits} | linked doors: {}\n",scene.doors.len()));
     Ok(())
@@ -283,7 +293,8 @@ fn door_link(lo:&LoadOrder,ix:&WorldIndex,schema:&Schema,p:&Placement,origin:Vec
 }
 pub(super) fn interior(vfs:&Vfs,nif:&fnv_nif::Schema,lo:&LoadOrder,ix:&WorldIndex,schema:&Schema,door:&Door,progress:&Sender<String>)->Result<Scene,String>{
     let cell=ix.cells.get(&door.destination).filter(|c|c.world.is_none() && c.grid.is_none()).ok_or("Interior CELL unavailable")?;
-    let mut scene=Scene{doors:Vec::new(),interior:true,name:door.label.clone(),physics:super::ios_physics::ScenePhysics::new(),draws:Vec::new(),textures:BTreeMap::new(),heights:BTreeMap::new(),grid:(0,0),origin:door.entry,cells:1,placed:0,textured:0,triangles:0,start:Vec3::new(0.0,1.8,0.0),heading:door.heading,detail:format!("Interior CELL {:08X}: {} | XTEL entry {:?}\n",door.destination,door.label,door.entry)};
+    let mut scene=Scene{environment:super::ios_environment::Environment::default(),doors:Vec::new(),interior:true,name:door.label.clone(),physics:super::ios_physics::ScenePhysics::new(),draws:Vec::new(),textures:BTreeMap::new(),heights:BTreeMap::new(),grid:(0,0),origin:door.entry,cells:1,placed:0,textured:0,triangles:0,start:Vec3::new(0.0,1.8,0.0),heading:door.heading,detail:format!("Interior CELL {:08X}: {} | XTEL entry {:?}\n",door.destination,door.label,door.entry)};
+    scene.environment=super::ios_environment::indoor(lo,schema,cell.form_id);
     populate(vfs,nif,lo,ix,schema,&mut scene,cell.refs.iter().copied().filter(|id|ix.refs.get(id).is_some_and(|r|r.cell==cell.form_id)).collect(),progress)?;
     if scene.draws.is_empty(){return Err("No interior static geometry passed preparation".into());}
     Ok(scene)

@@ -16,12 +16,14 @@ mod ios_stream;
 mod ios_physics;
 #[path = "ios_land.rs"]
 mod ios_land;
+#[path = "ios_environment.rs"]
+mod ios_environment;
 use bevy::app::AppExit;
 use bevy::window::{MonitorSelection, WindowMode};
 use bevy::render::{RenderPlugin, settings::WgpuSettings};
 use std::{fs, io::Write, path::{Path, PathBuf}};
 
-const VERSION: &str = "0.0.11";
+const VERSION: &str = "0.0.12";
 
 fn checkpoint(path: &Path, line: &str) {
     if let Ok(mut file) = fs::OpenOptions::new().create(true).append(true).open(path) {
@@ -116,7 +118,7 @@ pub fn run() -> AppExit {
             })
             .disable::<bevy::audio::AudioPlugin>())
         .add_systems(Startup, (scene,ios_mobile::setup))
-        .add_systems(Update, (spin, frame_checkpoint, data_scan, preview_motion, ios_mobile::walk_camera, ios_mobile::hud, ios_stream::tick));
+        .add_systems(Update, (spin, frame_checkpoint, data_scan, preview_motion, ios_mobile::walk_camera, ios_mobile::hud, ios_stream::tick, ios_environment::apply, ios_physics::sync_dynamic));
     checkpoint(&log, "Bevy plugins added; entering iOS window event loop");
     app.run()
 }
@@ -128,7 +130,7 @@ fn scene(
     log: Res<StartupLog>,
 ) {
     checkpoint(&log.0, "Bevy Startup schedule: PASS");
-    commands.spawn((Camera3d::default(), ViewerCamera, Transform::from_xyz(4.0, 3.0, 6.0).looking_at(Vec3::ZERO, Vec3::Y)));
+    commands.spawn((Camera3d::default(), Projection::Perspective(PerspectiveProjection{far:2400.0,..default()}), ViewerCamera, Transform::from_xyz(4.0, 3.0, 6.0).looking_at(Vec3::ZERO, Vec3::Y)));
     let cube = meshes.add(Cuboid::new(1.8, 1.8, 1.8));
     commands.spawn((
         Mesh3d(cube),
@@ -147,7 +149,7 @@ fn scene(
         Transform::from_xyz(4.0, 6.0, 4.0),
     ));
     commands.spawn((
-        Text::new("PROJECT MOJAVE  0.0.11\nTap header to rescan"),
+        Text::new("PROJECT MOJAVE  0.0.12\nTap header to rescan"),
         TextFont { font_size: FontSize::Px(16.0), ..default() },
         TextColor(Color::srgb(0.63, 0.95, 0.58)),
         Node { position_type: PositionType::Absolute, top: Val::Px(12.0), left: Val::Px(64.0), ..default() },
@@ -184,7 +186,7 @@ fn frame_checkpoint(mut frames: Local<u32>, log: Res<StartupLog>, mut texts: Que
         checkpoint(&log.0, "Bevy 120 Update frames: PASS (CPU schedule, not a GPU readback)");
         checkpoint(&log.0, "Check display for a rotating lit cube. Full game startup: NOT TESTED");
         for mut text in &mut texts {
-            text.0 = "PROJECT MOJAVE  0.0.11\nMetal | Tap header to rescan".into();
+            text.0 = "PROJECT MOJAVE  0.0.12\nMetal | Tap header to rescan".into();
         }
     }
 }
@@ -241,7 +243,7 @@ fn data_scan(
     let final_text = match result {
         Some(Ok(Ok(mut report))) => {
             if let Some(scene) = report.world.take() {
-                ios_stream::spawn_world(&mut commands,&mut meshes,&mut images,&mut materials,scene.draws,scene.textures,scene.interior);
+                ios_stream::spawn_world(&mut commands,&mut meshes,&mut images,&mut materials,scene.draws,scene.textures,scene.environment);
                 for mut v in &mut cubes{*v=Visibility::Hidden;}
                 clear.0=Color::srgb(0.53,0.62,0.70);
                 *walk=Walk{active:true,origin:scene.origin,heights:scene.heights,yaw:scene.heading,pitch:-0.10,physics:ios_physics::Player::new(scene.physics,scene.origin,scene.start,scene.interior),grid:scene.grid,doors:scene.doors,interior:scene.interior,grounded:true,..default()};

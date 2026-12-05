@@ -107,6 +107,27 @@ impl Player{
     }
     // Keep single-body clutter state in overlapping streamed regions; restore only
     // bodies present in the new physics scene, no save-file changes.
+    pub(super) fn capture(&self,out:&mut std::collections::BTreeMap<u32,fnv_phys::BodyState>){
+        for &id in self.dynamic.keys(){
+            if let Some(b)=self.world.ref_bodies(id).first().copied(){
+                if !out.contains_key(&id)&&out.len()>=2048{if let Some(k)=out.keys().next().copied(){out.remove(&k);}}
+                out.insert(id,b);
+            }
+        }
+    }
+    pub(super) fn restore(&mut self,saved:&std::collections::BTreeMap<u32,fnv_phys::BodyState>,heights:&std::collections::BTreeMap<(i32,i32),Vec<f32>>){
+        for (&id,&(initial,_)) in &self.dynamic{
+            let Some(b)=saved.get(&id)else{continue;};
+            let p=Vec3::from_array(b.translation);
+            if !p.is_finite()||p.distance(Vec3::from_array(initial.translation))*UNIT>150.0{continue;}
+            let eye=render_eye(self.origin,b.translation);
+            if super::ios_world::ground(heights,self.origin,eye.x,eye.z).is_none(){continue;}
+            if self.world.place_ref_body(id,b.translation,&b.rotation)&&!b.sleeping{
+                for (axis,v) in b.linvel.iter().enumerate(){if v.is_finite(){self.world.set_ref_velocity(id,axis,v.clamp(-1500.0,1500.0));}}
+            }
+        }
+    }
+    #[allow(dead_code)]
     pub(super) fn inherit(&mut self,old:&Player){
         for &id in self.dynamic.keys(){
             if !old.dynamic.contains_key(&id){continue;}

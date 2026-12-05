@@ -65,7 +65,9 @@ struct RawShape {
     alpha: Option<f32>,
 }
 
-pub(super) fn candidate(vfs: &Vfs, schema: &Schema, path: &str, normalize: bool) -> Option<Preview> {
+pub(super) fn candidate(vfs:&Vfs,schema:&Schema,path:&str,normalize:bool)->Option<Preview>{candidate_inner(vfs,schema,path,normalize,false)}
+pub(super) fn lod_candidate(vfs:&Vfs,schema:&Schema,path:&str)->Option<Preview>{candidate_inner(vfs,schema,path,false,true)}
+fn candidate_inner(vfs: &Vfs, schema: &Schema, path: &str, normalize: bool, lod:bool) -> Option<Preview> {
     let bytes = vfs.read_at_most(path, LIMIT, LIMIT)?.ok()?;
     let file = NifFile::parse(&bytes, Some(schema)).ok()?;
     if file.blocks.len() > 4096 { return None; }
@@ -106,7 +108,7 @@ pub(super) fn candidate(vfs: &Vfs, schema: &Schema, path: &str, normalize: bool)
             let mut normal = if have_normals { Vec3::from_array(md.normals[i]) } else { Vec3::ZERO };
             for a in &ancestors {
                 // The placed reference replaces the first NIF root's own pose.
-                if !normalize && file.footer.roots.first().copied()==Some(a.block as i32) {continue;}
+                if !normalize && !lod && file.footer.roots.first().copied()==Some(a.block as i32) {continue;}
                 let t = &a.transform;
                 let m = Mat3::from_cols_array(&t.rotation).transpose();
                 p = m * (p * t.scale) + Vec3::from_array(t.translation);
@@ -166,7 +168,7 @@ pub(super) fn candidate(vfs: &Vfs, schema: &Schema, path: &str, normalize: bool)
         if !has_normals { mesh.compute_normals(); }
         Shape { mesh, texture:s.texture, alpha:s.alpha }
     }).collect();
-    let collision=if normalize {Vec::new()} else {
+    let collision=if normalize||lod {Vec::new()} else {
         // Original Havok shape trees are decoded by the shared engine. A model with
         // malformed collision must not prevent its valid render geometry appearing.
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(||fnv_collide::nif::collision_objects(&file,&dec).0)).unwrap_or_default()

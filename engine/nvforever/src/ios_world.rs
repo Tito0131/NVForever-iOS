@@ -11,6 +11,7 @@ const MAX_TEXTURES: usize = 160;
 const TEXTURE_BYTES:usize=256*1024*1024;
 
 pub(super) struct Draw {
+    pub stable:Option<String>,
     pub dynamic: Option<u32>,
     pub key: Option<(String,usize)>,
     pub shape: Shape,
@@ -147,7 +148,7 @@ pub(super) fn region(vfs:&Vfs,nif:&fnv_nif::Schema,lo:&LoadOrder,ix:&WorldIndex,
                 mesh.insert_attribute(Mesh::ATTRIBUTE_UV_0,uv);tex=Some(baked);
             }
             if tex.is_some(){scene.textured+=1;}
-            scene.draws.push(Draw{dynamic:None,key:None,shape:Shape{mesh,texture:tex,alpha:None},transform:Transform::IDENTITY,terrain:true});
+            scene.draws.push(Draw{stable:Some(format!("land:{}:{}:{q}",g.0,g.1)),dynamic:None,key:Some((format!("land:{}:{}:{q}:{}",g.0,g.1,tex.as_deref().unwrap_or("")),0)),shape:Shape{mesh,texture:tex,alpha:None},transform:Transform::IDENTITY,terrain:true});
         }
         scene.physics.world.add_terrain(g,h);
         scene.heights.insert(g,h.clone());scene.cells+=1;ids.extend(c.refs.iter().copied());
@@ -157,10 +158,30 @@ pub(super) fn region(vfs:&Vfs,nif:&fnv_nif::Schema,lo:&LoadOrder,ix:&WorldIndex,
     scene.environment=super::ios_environment::outdoor(vfs,nif,lo,schema,world.climate,&mut scene.textures);
     populate(vfs,nif,lo,ix,schema,&mut scene,ids,progress)?;
     super::ios_environment::distant(vfs,lo,ix,schema,world,&mut scene);
+    super::ios_environment::distant_objects(vfs,nif,&mut scene);
     scene.detail.push_str(&format!("Environment: {} | distant cells {} | sky parts {} | placed lights {}\n",scene.environment.label,scene.environment.distant_cells,scene.environment.sky.len(),scene.environment.lights.len()));
     Ok(scene)
 }
 
+thread_local! {
+    static MODELS:std::cell::RefCell<(usize,BTreeMap<String,ios_assets::Preview>)>=Default::default();
+}
+fn decoded(vfs:&Vfs,nif:&fnv_nif::Schema,path:&str)->Option<ios_assets::Preview>{
+    if let Some(m)=MODELS.with(|c|c.borrow().1.get(path).cloned()){return Some(m);}
+    let m=std::panic::catch_unwind(std::panic::AssertUnwindSafe(||ios_assets::candidate(vfs,nif,path,false))).ok().flatten()?;
+    let bytes=m.triangles.saturating_mul(128)+m.textures.values().map(|im|im.data.as_ref().map_or(0,|d|d.len())).sum::<usize>();
+    MODELS.with(|c|{
+        let mut c=c.borrow_mut();
+        if bytes<=12*1024*1024{
+            while c.0+bytes>80*1024*1024||c.1.len()>=192{
+                let Some(k)=c.1.keys().next().cloned()else{break;};
+                if let Some(old)=c.1.remove(&k){c.0=c.0.saturating_sub(old.triangles.saturating_mul(128)+old.textures.values().map(|im|im.data.as_ref().map_or(0,|d|d.len())).sum::<usize>());}
+            }
+            c.0+=bytes;c.1.insert(path.to_string(),m.clone());
+        }
+    });
+    Some(m)
+}
 fn populate(vfs:&Vfs,nif:&fnv_nif::Schema,lo:&LoadOrder,ix:&WorldIndex,schema:&Schema,scene:&mut Scene,ids:BTreeSet<u32>,progress:&Sender<String>)->Result<(),String>{
     let origin=scene.origin;
     let focus=if scene.interior{origin.truncate()}else{Vec2::new((scene.grid.0 as f32+0.5)*CELL_SIZE,(scene.grid.1 as f32+0.5)*CELL_SIZE)};
@@ -174,9 +195,7 @@ fn populate(vfs:&Vfs,nif:&fnv_nif::Schema,lo:&LoadOrder,ix:&WorldIndex,schema:&S
         if (!scene.interior && !scene.heights.contains_key(&fnv_world::cell_of(p.position[0],p.position[1]))) || !enabled(lo,schema,&p,0){continue;}
         let Some(base)=p.base.and_then(|b|base_object(&lo,schema,b)) else {continue};
         if &base.sig==b"LIGH" {super::ios_environment::placed_light(lo,schema,&p,origin,&mut scene.environment);}
-        if p.teleport && &base.sig==b"DOOR" {
-            if let Some(door)=door_link(lo,ix,schema,&p,origin) {scene.doors.push(door);}
-        }
+
         if matches!(&base.sig,b"NPC_"|b"CREA"){counts[3]+=1;continue;}
         if !matches!(&base.sig,b"STAT"|b"SCOL"|b"MSTT"|b"FURN"|b"DOOR"|b"CONT"|b"ACTI"|b"WEAP"|b"ARMO"|b"MISC"|b"ALCH"|b"AMMO"|b"BOOK"|b"KEYM"|b"INGR"|b"TERM"|b"NOTE"|b"FLOR"){counts[4]+=1;continue;}
         let Some(path)=base.world_model_path().filter(|p|p.ends_with(".nif") && !p.contains("marker") && !p.contains("collision") && !p.contains("lod") && !p.contains("\\effects\\") && !p.contains("\\fx\\") && !p.contains("fxdust") && !p.contains("fxvulture")) else {continue};
@@ -211,7 +230,7 @@ fn populate(vfs:&Vfs,nif:&fnv_nif::Schema,lo:&LoadOrder,ix:&WorldIndex,schema:&S
             let Some(cached)=cached else{continue};
             cached.clone()
         }else{
-            let prepared=std::panic::catch_unwind(std::panic::AssertUnwindSafe(||ios_assets::candidate(vfs,nif,&path,false))).ok().flatten();
+            let prepared=decoded(vfs,nif,&path);
             let Some(model)=prepared else{counts[1]+=1;if model_cache.len()<384{model_cache.insert(path.clone(),None);}if counts[1]<=30{scene.detail.push_str(&format!("Model skipped {id:08X}: {path}\n"));}continue;};
             model
         };
@@ -249,7 +268,8 @@ fn populate(vfs:&Vfs,nif:&fnv_nif::Schema,lo:&LoadOrder,ix:&WorldIndex,schema:&S
         }
         for (key,image) in model.textures {scene.textures.entry(key).or_insert(image);}
         scene.triangles+=model.triangles;scene.textured+=model.textured;
-        for (index,shape) in model.shapes.into_iter().enumerate() {scene.draws.push(Draw{dynamic:dynamic.then_some(id),key:Some((path.clone(),index)),shape,transform,terrain:false});}
+        for (index,shape) in model.shapes.into_iter().enumerate() {scene.draws.push(Draw{stable:Some(format!("ref:{id:08X}:{path}:{index}")),dynamic:dynamic.then_some(id),key:Some((path.clone(),index)),shape,transform,terrain:false});}
+        if p.teleport{if let Some(door)=door_link(lo,ix,schema,&p,origin){scene.doors.push(door);}}
         scene.placed+=1;models.insert(path.clone());
         scene.detail.push_str(&format!("Placed {id:08X}: {path} at {:?}\n",p.position));
     }

@@ -93,7 +93,7 @@ pub(super) fn hud(time:Res<Time<Real>>,walk:Res<Walk>,windows:Query<&Window>,mut
         }
         if perf.report>=10.0 {
             perf.report=0.0;
-            if let Some(w)=windows.iter().next(){checkpoint(&log.0,&format!("World update rate {:.1} FPS | max frame {:.1} ms | {}x{} physical | landscape {}",perf.fps,perf.ms,w.resolution.physical_width(),w.resolution.physical_height(),w.width()>w.height()));}
+            if let Some(w)=windows.iter().next(){checkpoint(&log.0,&format!("World update rate {:.1} FPS | max frame {:.1} ms | {}x{} physical | landscape {} | available process memory {} MiB",perf.fps,perf.ms,w.resolution.physical_width(),w.resolution.physical_height(),w.width()>w.height(),available_memory_mib()));}
         }
     }
     for (kind,mut vis,mut node,text,background) in &mut ui{
@@ -117,3 +117,12 @@ fn floor_at(walk:&Walk,x:f32,z:f32)->Option<f32>{
     if walk.interior {return (x.abs()<=20.0&&z.abs()<=20.0).then_some(0.0);}
     ios_world::ground(&walk.heights,walk.origin,x,z)
 }
+
+#[cfg(target_os="ios")]
+fn available_memory_mib()->usize{
+    extern "C"{fn os_proc_available_memory()->usize;}
+    // iOS reports memory available to this process before its system limit.
+    (unsafe{os_proc_available_memory()})/(1024*1024)
+}
+#[cfg(not(target_os="ios"))]
+fn available_memory_mib()->usize{0}

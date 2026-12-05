@@ -20,6 +20,17 @@ impl Default for Environment{
         view:ViewLight{ambient:Color::WHITE,brightness:1000.0,fog:Color::srgb(0.53,0.62,0.70),near:250.0,far:1050.0},
         sun:Color::WHITE,direction:Vec3::new(0.5,0.8,-0.3).normalize(),lux:12000.0}}
 }
+fn light_unit()->f32{1.0/bevy::camera::Exposure::default().exposure()}
+fn interior_light_from(xy:i32,z:i32)->Vec3{
+    let (az,el)=((xy as f32).to_radians(),(z as f32).to_radians());
+    -Vec3::new(az.sin()*el.cos(),az.cos()*el.cos(),el.sin())
+}
+fn lumens(brightness:f32,unit:f32)->f32{4.0*std::f32::consts::PI.powi(2)*brightness*unit}
+fn dome_color(w:[f32;3],l:[f32;3],h:[f32;3],u:[f32;3])->[f32;3]{
+    let display=|v:f32|if v<=0.0031308{12.92*v}else{1.055*v.powf(1.0/2.4)-0.055};
+    let linear=|v:f32|if v<=0.04045{v/12.92}else{((v+0.055)/1.055).powf(2.4)};
+    std::array::from_fn(|i|linear(w[0]*display(h[i])+w[1]*display(l[i])+w[2]*display(u[i])))
+}
 fn convert(p:Vec3)->Vec3{Vec3::new(p.x,p.z,-p.y)}
 fn linear(c:[f32;3])->Color{Color::linear_rgb(c[0].clamp(0.0,1.0),c[1].clamp(0.0,1.0),c[2].clamp(0.0,1.0))}
 fn rgb(c:[u8;3])->Color{Color::srgb_u8(c[0],c[1],c[2])}
@@ -29,9 +40,9 @@ fn valid_fog(near:f32,far:f32,fallback:(f32,f32))->(f32,f32){
 pub(super) fn indoor(lo:&LoadOrder,schema:&Schema,id:u32)->Environment{
     let mut e=Environment::default();e.label="interior fallback".into();e.lux=0.0;e.view.brightness=600.0;e.view.ambient=Color::srgb(0.45,0.40,0.35);e.view.fog=Color::NONE;e.view.near=0.0;e.view.far=1000.0;
     if let Some(l)=fnv_world::lighting::cell_lighting(lo,schema,id){
-        e.label=format!("CELL {id:08X} lighting");e.view.ambient=rgb(l.ambient);e.view.brightness=crate::sky::light_unit();
-        e.sun=rgb(l.directional);e.lux=std::f32::consts::PI*crate::sky::light_unit()*l.directional_fade.clamp(0.0,1.0);
-        e.direction=convert(crate::sky::interior_light_from(l.directional_rotation_xy,l.directional_rotation_z)).normalize_or(Vec3::Y);
+        e.label=format!("CELL {id:08X} lighting");e.view.ambient=rgb(l.ambient);e.view.brightness=light_unit();
+        e.sun=rgb(l.directional);e.lux=std::f32::consts::PI*light_unit()*l.directional_fade.clamp(0.0,1.0);
+        e.direction=convert(interior_light_from(l.directional_rotation_xy,l.directional_rotation_z)).normalize_or(Vec3::Y);
         if l.fog_far>l.fog_near{e.view.fog=rgb(l.fog_color);(e.view.near,e.view.far)=valid_fog(l.fog_near,l.fog_far,(0.0,1000.0));}
     }e
 }
@@ -42,7 +53,7 @@ pub(super) fn placed_light(lo:&LoadOrder,schema:&Schema,p:&fnv_world::Placement,
     if l.flags&(NEGATIVE|OFF_BY_DEFAULT)!=0||l.color==[0;3]||!l.fade.is_finite()||l.fade<=0.0{return;}
     let radius=fnv_world::lighting::placed_light_radius(l.radius,fnv_world::lighting::ref_xrds(lo,schema,p.form_id))*UNIT;
     if !radius.is_finite()||radius<=0.0{return;}
-    e.lights.push(Lamp{position:convert(Vec3::from_array(p.position)-origin)*UNIT,color:rgb(l.color),radius:radius.clamp(0.3,60.0),intensity:crate::lights::lumens(l.fade.clamp(0.0,4.0)*p.scale,crate::sky::light_unit()).clamp(0.0,2_000_000.0)});
+    e.lights.push(Lamp{position:convert(Vec3::from_array(p.position)-origin)*UNIT,color:rgb(l.color),radius:radius.clamp(0.3,60.0),intensity:lumens(l.fade.clamp(0.0,4.0)*p.scale,light_unit()).clamp(0.0,2_000_000.0)});
 }
 fn sky_shapes(vfs:&Vfs,nif:&fnv_nif::Schema,path:&str)->Vec<fnv_nif::scene::MeshData>{
     let Some(Ok(bytes))=vfs.read_at_most(path,8*1024*1024,8*1024*1024)else{return vec![];};
@@ -73,16 +84,16 @@ pub(super) fn outdoor(vfs:&Vfs,nif:&fnv_nif::Schema,lo:&LoadOrder,schema:&Schema
     let Some(w)=sky::default_weather(&c,|_|None).and_then(|id|sky::weather(lo,schema,id)).or_else(||c.weathers.iter().max_by_key(|w|w.chance).and_then(|w|sky::weather(lo,schema,w.weather)))else{return e;};
     e.label=format!("{} at noon",w.edid.as_deref().unwrap_or("authored weather"));
     let color=|t|w.color(&c,t,hour);
-    e.sun=linear(color(ColorType::Sunlight));e.view.ambient=linear(color(ColorType::Ambient));e.view.brightness=crate::sky::light_unit()*0.9;
+    e.sun=linear(color(ColorType::Sunlight));e.view.ambient=linear(color(ColorType::Ambient));e.view.brightness=light_unit()*1.30;
     e.direction=convert(Vec3::from_array(sky::sun_direction(&c,hour,9.0f32.to_radians()))).normalize_or(Vec3::Y);
-    e.lux=std::f32::consts::PI*crate::sky::light_unit()*0.75;
+    e.lux=std::f32::consts::PI*light_unit()*1.05;
     e.view.fog=linear(color(ColorType::Fog));(e.view.near,e.view.far)=valid_fog(w.fog[0],w.fog[1],(250.0,1050.0));
     // Original atmosphere uses RGB vertex weights for horizon/lower/upper.
     let (h,l,u)=(color(ColorType::Horizon),color(ColorType::SkyLower),color(ColorType::SkyUpper));
     for md in sky_shapes(vfs,nif,"meshes\\sky\\atmosphere.nif").into_iter().take(1){
         let colors=md.positions.iter().enumerate().map(|(i,p)|{
             let weights=md.colors.get(i).copied().unwrap_or_else(||{let t=(Vec3::from_array(*p).normalize_or_zero().z*2.0).clamp(0.0,1.0);[0.0,1.0-t,t,1.0]});
-            let v=crate::sky::dome_color([weights[0],weights[1],weights[2]],l,h,u);[v[0],v[1],v[2],1.0]
+            let v=dome_color([weights[0],weights[1],weights[2]],l,h,u);[v[0],v[1],v[2],1.0]
         }).collect();
         if let Some(mesh)=mesh(md,1800.0,colors){e.sky.push(SkyPart{mesh,texture:None,blend:false});}
     }
@@ -98,34 +109,96 @@ pub(super) fn outdoor(vfs:&Vfs,nif:&fnv_nif::Schema,lo:&LoadOrder,schema:&Schema
 
 // Distant render-only landscape made from actual LAND heights, not invented mountains.
 // Merge into one mesh and leave the verified 3x3 collision/streaming region unchanged.
+thread_local!{
+    static HEIGHTS:std::cell::RefCell<BTreeMap<u32,Vec<f32>>>=Default::default();
+}
+fn far_heights(lo:&LoadOrder,schema:&Schema,id:u32)->Option<Vec<f32>>{
+    if let Some(h)=HEIGHTS.with(|c|c.borrow().get(&id).cloned()){return Some(h);}
+    let h=load_land(lo,schema,id,LandParts::HEIGHTS)?.heights?;
+    if h.len()!=SIDE*SIDE||h.iter().any(|z|!z.is_finite()){return None;}
+    HEIGHTS.with(|c|{let mut c=c.borrow_mut();if c.len()>=2048{if let Some(k)=c.keys().next().copied(){c.remove(&k);}}c.insert(id,h.clone());});
+    Some(h)
+}
 pub(super) fn distant(vfs:&Vfs,lo:&LoadOrder,ix:&WorldIndex,schema:&Schema,world:&fnv_world::index::Worldspace,scene:&mut Scene){
-    let mut pos=Vec::new();let mut uv=Vec::new();let mut colors=Vec::new();let mut idx=Vec::new();let mut count=0usize;
+    // Fixed 4x4-cell chunks allow overlapping render assets to survive a cell change.
+    let mut chunks:BTreeMap<(i32,i32),Vec<((i32,i32),u32)>>=BTreeMap::new();
     for dy in -12i32..=12{for dx in -12i32..=12{
-        let ring=dx.abs().max(dy.abs());if ring<=1{continue;}
+        if dx.abs().max(dy.abs())<=1{continue;}
         let g=(scene.grid.0+dx,scene.grid.1+dy);
-        let Some(c)=world.grid.get(&g).and_then(|id|ix.cells.get(id))else{continue;};
-        let Some(h)=c.land.and_then(|id|load_land(lo,schema,id,LandParts::HEIGHTS)).and_then(|l|l.heights)else{continue;};
-        if h.len()!=SIDE*SIDE||h.iter().any(|z|!z.is_finite()){continue;}
-        // Same step at every far-cell boundary. A narrow skirt covers the near/far seam.
-        let step=4usize;let n=(SIDE-1)/step+1;let first=pos.len() as u32;
-        for y in 0..n{for x in 0..n{
-            let xx=x*step;let yy=y*step;
-            let gx=g.0 as f32*CELL_SIZE+xx as f32*CELL_SIZE/(SIDE-1) as f32;
-            let gy=g.1 as f32*CELL_SIZE+yy as f32*CELL_SIZE/(SIDE-1) as f32;
-            pos.push((convert(Vec3::new(gx,gy,h[yy*SIDE+xx])-scene.origin)*UNIT).to_array());
-            uv.push([gx/512.0,gy/512.0]);colors.push([0.82,0.80,0.75,1.0]);
-        }}
-        for y in 0..n-1{for x in 0..n-1{let a=first+(y*n+x) as u32;let b=a+1;let c=a+n as u32;let d=c+1;idx.extend([a,b,d,a,d,c]);}}
-        count+=1;
+        let Some(id)=world.grid.get(&g).and_then(|id|ix.cells.get(id)).and_then(|c|c.land)else{continue;};
+        chunks.entry((g.0.div_euclid(4),g.1.div_euclid(4))).or_default().push((g,id));
     }}
-    if idx.is_empty(){return;}
-    let mut mesh=Mesh::new(PrimitiveTopology::TriangleList,RenderAssetUsages::RENDER_WORLD);
-    mesh.insert_attribute(Mesh::ATTRIBUTE_POSITION,pos);mesh.insert_attribute(Mesh::ATTRIBUTE_UV_0,uv);mesh.insert_attribute(Mesh::ATTRIBUTE_COLOR,colors);
-    scene.triangles+=idx.len()/3;mesh.insert_indices(Indices::U32(idx));mesh.compute_normals();
     let tex=super::ios_world::texture(vfs,DEFAULT_DIFFUSE,&mut scene.textures);
-    if tex.is_some(){scene.textured+=1;}
-    scene.draws.push(Draw{dynamic:None,key:None,shape:Shape{mesh,texture:tex,alpha:None},transform:Transform::IDENTITY,terrain:true});
-    scene.environment.distant_cells=count;
+    for ((cx,cy),cells) in chunks{
+        let mut pos=Vec::new();let mut uv=Vec::new();let mut colors=Vec::new();let mut idx=Vec::new();let mut mask=0u16;
+        for (g,id) in cells{
+            let Some(h)=far_heights(lo,schema,id)else{continue;};
+            mask|=1u16<<((g.0.rem_euclid(4)*4+g.1.rem_euclid(4)) as u32);
+            let step=4usize;let n=(SIDE-1)/step+1;let first=pos.len() as u32;
+            for y in 0..n{for x in 0..n{
+                let xx=x*step;let yy=y*step;
+                let gx=g.0 as f32*CELL_SIZE+xx as f32*CELL_SIZE/(SIDE-1) as f32;
+                let gy=g.1 as f32*CELL_SIZE+yy as f32*CELL_SIZE/(SIDE-1) as f32;
+                pos.push((convert(Vec3::new(gx,gy,h[yy*SIDE+xx])-scene.origin)*UNIT).to_array());
+                uv.push([gx/512.0,gy/512.0]);colors.push([0.82,0.80,0.75,1.0]);
+            }}
+            for y in 0..n-1{for x in 0..n-1{let a=first+(y*n+x) as u32;let b=a+1;let c=a+n as u32;let d=c+1;idx.extend([a,b,d,a,d,c]);}}
+            // Seam skirts at the high-detail boundary only. Original cell heights
+            // are unchanged; these close vertical cracks caused by decimation.
+            for (neighbor,edge) in [((g.0-1,g.1),0),((g.0+1,g.1),1),((g.0,g.1-1),2),((g.0,g.1+1),3)]{
+                if !scene.heights.contains_key(&neighbor){continue;}
+                for k in 0..n-1{
+                    let at=|k:usize|->u32{first+match edge{0=>k*n,1=>k*n+n-1,2=>k,_=>(n-1)*n+k} as u32};
+                    let a=at(k);let b=at(k+1);let c=pos.len() as u32;let d=c+1;
+                    for j in [a,b]{let mut p=pos[j as usize];p[1]-=3.0;pos.push(p);uv.push(uv[j as usize]);colors.push(colors[j as usize]);}
+                    idx.extend([a,b,d,a,d,c]);
+                }
+            }
+            scene.environment.distant_cells+=1;
+        }
+        if idx.is_empty(){continue;}
+        let mut mesh=Mesh::new(PrimitiveTopology::TriangleList,RenderAssetUsages::RENDER_WORLD);
+        mesh.insert_attribute(Mesh::ATTRIBUTE_POSITION,pos);mesh.insert_attribute(Mesh::ATTRIBUTE_UV_0,uv);mesh.insert_attribute(Mesh::ATTRIBUTE_COLOR,colors);
+        scene.triangles+=idx.len()/3;mesh.insert_indices(Indices::U32(idx));mesh.compute_normals();
+        if tex.is_some(){scene.textured+=1;}
+        // The near region affects skirts, so include its center only when adjacent.
+        let adjacent=(cx*4..cx*4+4).any(|x|(x-scene.grid.0).abs()<=2)&&(cy*4..cy*4+4).any(|y|(y-scene.grid.1).abs()<=2);
+        let key=if adjacent{format!("far:{cx}:{cy}:{mask}:{}:{}",scene.grid.0,scene.grid.1)}else{format!("far:{cx}:{cy}:{mask}")};
+        scene.draws.push(Draw{stable:Some(key.clone()),dynamic:None,key:Some((key,0)),shape:Shape{mesh,texture:tex.clone(),alpha:None},transform:Transform::IDENTITY,terrain:true});
+    }
+}
+
+// Read original object-block NIFs, retaining their authored world transforms.
+// Fully distant blocks only: never overlay the near 3x3 world or its physics.
+pub(super) fn distant_objects(vfs:&Vfs,nif:&fnv_nif::Schema,scene:&mut Scene){
+    let mut count=0;let mut triangles=0usize;
+    let (gx,gy)=scene.grid;
+    let mut blocks=Vec::new();
+    for y in (gy.div_euclid(4)-3)..=(gy.div_euclid(4)+3){for x in (gx.div_euclid(4)-3)..=(gx.div_euclid(4)+3){
+        let (cx,cy)=(x*4,y*4);
+        if cx<=gx+1&&cx+3>=gx-1&&cy<=gy+1&&cy+3>=gy-1{continue;}
+        blocks.push(((cx+2-gx).pow(2)+(cy+2-gy).pow(2),cx,cy));
+    }}
+    blocks.sort();
+    for (_,x,y) in blocks{
+        if count>=16||triangles>=150_000{break;}
+        let path=format!("meshes\\landscape\\lod\\blocks\\wastelandnv.level4.x{x}.y{y}.nif");
+        let Some(mut m)=std::panic::catch_unwind(std::panic::AssertUnwindSafe(||super::ios_assets::lod_candidate(vfs,nif,&path))).ok().flatten()else{continue;};
+        if triangles+m.triangles>150_000{continue;}
+        // LOD is optional; do not displace the near world's texture allocation.
+        let mut bytes=scene.textures.values().map(|im|im.data.as_ref().map_or(0,|d|d.len())).sum::<usize>();
+        for (key,image) in std::mem::take(&mut m.textures){
+            let n=image.data.as_ref().map_or(0,|d|d.len());
+            if !scene.textures.contains_key(&key)&&scene.textures.len()<176&&bytes+n<=272*1024*1024{scene.textures.insert(key,image);bytes+=n;}
+        }
+        for (i,mut shape) in m.shapes.into_iter().enumerate(){
+            if shape.texture.as_ref().is_some_and(|k|!scene.textures.contains_key(k)){shape.texture=None;}
+            if shape.texture.is_some(){scene.textured+=1;}
+            scene.draws.push(Draw{stable:Some(format!("lod:{path}:{i}")),dynamic:None,key:Some((path.clone(),i)),shape,transform:Transform::from_translation(-convert(scene.origin)*UNIT).with_scale(Vec3::splat(UNIT)),terrain:false});
+        }
+        triangles+=m.triangles;scene.triangles+=m.triangles;count+=1;
+    }
+    scene.detail.push_str(&format!("Original distant object blocks: {count} | {triangles} triangles\n"));
 }
 #[derive(Component)]
 pub(super) struct SkyFollow;

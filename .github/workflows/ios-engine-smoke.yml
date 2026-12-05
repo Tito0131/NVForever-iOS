@@ -7,6 +7,11 @@ on:
         description: 'Clean uncached validation build (same tested runtime optimization profile)'
         type: boolean
         default: false
+      runner:
+        description: 'Optional Apple Silicon runner benchmark (Intel retains existing caches)'
+        type: choice
+        options: [macos-15-intel, macos-15]
+        default: macos-15-intel
   push:
     branches: [main]
     paths:
@@ -23,16 +28,19 @@ on:
       - '.github/scripts/mojave-cache.py'
       - 'engine/vendor/bevy_winit/src/winit_windows.rs'
       - 'engine/nvforever/src/bin/mojave_ios.rs'
+      - 'engine/mojave-ios/**'
+      - 'engine/Cargo.toml'
+      - 'engine/Cargo.lock'
 
 permissions:
   contents: read
 
 jobs:
   ios-native-build:
-    runs-on: macos-15-intel
+    runs-on: ${{ inputs.runner || 'macos-15-intel' }}
     timeout-minutes: 180
     env:
-      CARGO_INCREMENTAL: '0'
+      CARGO_INCREMENTAL: '1'
 
     steps:
       - name: Checkout source
@@ -57,9 +65,11 @@ jobs:
             engine/target/aarch64-apple-ios/android-dev
             engine/target/android-dev
             engine/target/mojave-source-mtimes.json
-          key: mojave-native-v2-Darwin-x64-rust1.100.1-xcode26.3-${{ hashFiles('engine/Cargo.lock', 'Cargo.lock') }}-${{ github.sha }}
+          key: mojave-native-v3-${{ runner.os }}-${{ runner.arch }}-rust1.100.1-xcode26.3-${{ hashFiles('engine/Cargo.lock', 'Cargo.lock') }}-${{ github.sha }}
           restore-keys: |
-            mojave-native-v2-Darwin-x64-rust1.100.1-xcode26.3-${{ hashFiles('engine/Cargo.lock', 'Cargo.lock') }}-
+            mojave-native-v3-${{ runner.os }}-${{ runner.arch }}-rust1.100.1-xcode26.3-${{ hashFiles('engine/Cargo.lock', 'Cargo.lock') }}-
+            mojave-native-v3-${{ runner.os }}-${{ runner.arch }}-rust1.100.1-xcode26.3-
+            mojave-native-v2-${{ runner.os }}-${{ runner.arch }}-rust1.100.1-xcode26.3-
 
       - name: Restore unchanged source timestamps
         if: ${{ !inputs.clean_validation && steps.native-cache.outputs.cache-matched-key != '' }}
@@ -77,7 +87,9 @@ jobs:
 
       - name: Environment diagnostics
         run: |
+          uname -m
           rustc --version
+          cargo metadata --locked --no-deps --format-version 1 --manifest-path engine/Cargo.toml > ios-workspace.json
           cargo --version
           xcodebuild -version
           xcrun --sdk iphoneos --show-sdk-path
@@ -91,9 +103,8 @@ jobs:
           cargo build --locked --timings \
             --target aarch64-apple-ios \
             --profile android-dev \
-            -p nvforever \
+            -p mojave-ios \
             --bin mojave-ios \
-            --features sysinfo/unknown-ci \
             2>&1 | tee ../ios-native-build.log
 
       - name: Record source timestamps
@@ -109,7 +120,7 @@ jobs:
             engine/target/aarch64-apple-ios/android-dev
             engine/target/android-dev
             engine/target/mojave-source-mtimes.json
-          key: mojave-native-v2-Darwin-x64-rust1.100.1-xcode26.3-${{ hashFiles('engine/Cargo.lock', 'Cargo.lock') }}-${{ github.sha }}
+          key: mojave-native-v3-${{ runner.os }}-${{ runner.arch }}-rust1.100.1-xcode26.3-${{ hashFiles('engine/Cargo.lock', 'Cargo.lock') }}-${{ github.sha }}
 
       - name: Verify native executable
         shell: bash
@@ -149,8 +160,8 @@ jobs:
             <key>CFBundleIdentifier</key><string>com.illusionz131.mojave</string>
             <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
             <key>CFBundlePackageType</key><string>APPL</string>
-            <key>CFBundleShortVersionString</key><string>0.0.12</string>
-            <key>CFBundleVersion</key><string>13</string>
+            <key>CFBundleShortVersionString</key><string>0.0.13</string>
+            <key>CFBundleVersion</key><string>14</string>
             <key>CFBundleSupportedPlatforms</key><array><string>iPhoneOS</string></array>
             <key>MinimumOSVersion</key><string>16.0</string>
             <key>LSRequiresIPhoneOS</key><true/>
@@ -175,16 +186,16 @@ jobs:
           codesign --verify --strict --verbose=2 "$APP"
           (
             cd build
-            ditto -c -k --keepParent Payload Project-Mojave-0.0.12.ipa
+            ditto -c -k --keepParent Payload Project-Mojave-0.0.13.ipa
           )
-          unzip -t build/Project-Mojave-0.0.12.ipa
+          unzip -t build/Project-Mojave-0.0.13.ipa
           python3 - <<'PY'
           import plistlib, zipfile
-          with zipfile.ZipFile('build/Project-Mojave-0.0.12.ipa') as z:
+          with zipfile.ZipFile('build/Project-Mojave-0.0.13.ipa') as z:
               prefix = 'Payload/Mojave.app/'
               p = plistlib.loads(z.read(prefix + 'Info.plist'))
-              assert p['CFBundleShortVersionString'] == '0.0.12'
-              assert p['CFBundleVersion'] == '13'
+              assert p['CFBundleShortVersionString'] == '0.0.13'
+              assert p['CFBundleVersion'] == '14'
               assert p['CFBundleIdentifier'] == 'com.illusionz131.mojave'
               assert set(p['UISupportedInterfaceOrientations']) == {'UIInterfaceOrientationLandscapeLeft','UIInterfaceOrientationLandscapeRight'}
               assert prefix + p['CFBundleExecutable'] in z.namelist()
@@ -193,22 +204,23 @@ jobs:
               assert prefix + 'schemas/fnv/common.json' in z.namelist()
               assert prefix + 'schemas/nif/core.json' in z.namelist()
           PY
-          shasum -a 256 build/Project-Mojave-0.0.12.ipa | tee build/ipa-sha256.txt
+          shasum -a 256 build/Project-Mojave-0.0.13.ipa | tee build/ipa-sha256.txt
 
       - name: Upload engine smoke IPA
         uses: actions/upload-artifact@v4
         with:
-          name: Project-Mojave-0.0.12
-          path: build/Project-Mojave-0.0.12.ipa
+          name: Project-Mojave-0.0.13
+          path: build/Project-Mojave-0.0.13.ipa
           if-no-files-found: error
 
       - name: Upload diagnostics
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: Project-Mojave-0.0.12-Build-Diagnostics
+          name: Project-Mojave-0.0.13-Build-Diagnostics
           path: |
             ios-native-build.log
+            ios-workspace.json
             ios-binary-info.log
             build/ipa-sha256.txt
             engine/target/cargo-timings/cargo-timing*.html

@@ -1,0 +1,20 @@
+[package]
+name = "mojave-ios"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+bevy.workspace = true
+fnv-collide.workspace = true
+fnv-dds.workspace = true
+fnv-esm.workspace = true
+fnv-install.workspace = true
+fnv-nif.workspace = true
+fnv-phys.workspace = true
+fnv-vfs.workspace = true
+fnv-world.workspace = true
+nvf-assets.workspace = true
+serde_json = "1"
+wgpu = { version = "30", default-features = false, features = ["vulkan"] }

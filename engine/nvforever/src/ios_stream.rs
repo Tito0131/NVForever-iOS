@@ -13,6 +13,9 @@ pub(super) struct Stream{
     pending:bool,
     last:Option<Instant>,
     exterior:Option<(Vec3,Transform,(i32,i32),f32,f32)>,
+    staging:Option<Stage>,
+    live:RenderCache,
+    saved:std::collections::BTreeMap<u32,fnv_phys::BodyState>,
 }
 
 fn worker(game:PathBuf,schemas:PathBuf,rx:mpsc::Receiver<Request>,tx:mpsc::Sender<Reply>){
@@ -51,25 +54,59 @@ fn worker(game:PathBuf,schemas:PathBuf,rx:mpsc::Receiver<Request>,tx:mpsc::Sende
     if let Err(err)=result{let _=tx.send(Reply{request:first,result:Err(err)});}
 }
 
-pub(super) fn spawn_world(commands:&mut Commands,meshes:&mut Assets<Mesh>,images:&mut Assets<Image>,materials:&mut Assets<StandardMaterial>,draws:Vec<world::Draw>,textures:BTreeMap<String,Image>,environment:super::ios_environment::Environment){
-    let root=commands.spawn((WorldRoot,Transform::IDENTITY,Visibility::Visible)).id();
-    let handles:BTreeMap<_,_>=textures.into_iter().map(|(key,im)|(key,images.add(im))).collect();
-    let mut material_cache=BTreeMap::new();
-    let mut mesh_cache:BTreeMap<(String,usize),Handle<Mesh>>=BTreeMap::new();
-    for draw in draws{
-        let tex=draw.shape.texture.as_ref().and_then(|k|handles.get(k)).cloned();
-        let key=(draw.shape.texture.clone(),draw.shape.alpha.map(|v|(v*255.0) as u8),draw.terrain);
-        let material=material_cache.entry(key).or_insert_with(||materials.add(StandardMaterial{
+type MaterialKey=(Option<String>,Option<u8>,bool);
+#[derive(Default)]
+struct RenderCache{
+    images:BTreeMap<String,Handle<Image>>,
+    meshes:BTreeMap<(String,usize),Handle<Mesh>>,
+    materials:BTreeMap<MaterialKey,Handle<StandardMaterial>>,
+}
+#[derive(Component)]
+pub(super) struct StableDraw(String);
+fn signature(d:&world::Draw)->Option<String>{
+    if d.dynamic.is_some(){return None;}
+    Some(format!("{}|{:?}|{:?}",d.stable.as_ref()?,d.shape.texture,d.shape.alpha))
+}
+struct Stage{
+    scene:world::Scene,
+    request:Request,
+    root:Entity,
+    images:std::collections::VecDeque<(String,Image)>,
+    draws:std::collections::VecDeque<world::Draw>,
+    cache:RenderCache,
+    reuse:BTreeMap<String,Entity>,
+    retained:Vec<Entity>,
+    started:Instant,
+    ready_frames:u8,
+}
+fn put_image(cache:&mut RenderCache,old:&RenderCache,images:&mut Assets<Image>,key:String,image:Image){
+    let handle=old.images.get(&key).cloned().unwrap_or_else(||images.add(image));
+    cache.images.insert(key,handle);
+}
+fn put_draw(commands:&mut Commands,root:Entity,cache:&mut RenderCache,old:&RenderCache,meshes:&mut Assets<Mesh>,materials:&mut Assets<StandardMaterial>,draw:world::Draw){
+    let signature=signature(&draw);
+    let tex=draw.shape.texture.as_ref().and_then(|k|cache.images.get(k)).cloned();
+    let key=(draw.shape.texture.clone(),draw.shape.alpha.map(|v|(v*255.0) as u8),draw.terrain);
+    let material=cache.materials.entry(key.clone()).or_insert_with(||{
+        // If texture was retained, the old material references that same handle.
+        old.materials.get(&key).cloned().unwrap_or_else(||materials.add(StandardMaterial{
             base_color:if tex.is_some(){Color::WHITE}else if draw.terrain{Color::srgb(0.48,0.39,0.26)}else{Color::srgb(0.65,0.65,0.65)},
             base_color_texture:tex,perceptual_roughness:0.9,cull_mode:None,
             alpha_mode:draw.shape.alpha.map(AlphaMode::Mask).unwrap_or(AlphaMode::Opaque),..default()
-        })).clone();
-        let mesh=if let Some(key)=draw.key{mesh_cache.entry(key).or_insert_with(||meshes.add(draw.shape.mesh)).clone()}else{meshes.add(draw.shape.mesh)};
-        let entity=commands.spawn((Mesh3d(mesh),MeshMaterial3d(material),draw.transform)).id();
-        if let Some(id)=draw.dynamic{commands.entity(entity).insert(super::ios_physics::DynamicDraw{id,base:draw.transform});}
-        commands.entity(root).add_child(entity);
-    }
-    super::ios_environment::spawn(commands,root,meshes,materials,&handles,environment);
+        }))
+    }).clone();
+    let mesh=if let Some(key)=draw.key{cache.meshes.entry(key.clone()).or_insert_with(||old.meshes.get(&key).cloned().unwrap_or_else(||meshes.add(draw.shape.mesh))).clone()}else{meshes.add(draw.shape.mesh)};
+    let entity=commands.spawn((Mesh3d(mesh),MeshMaterial3d(material),draw.transform)).id();
+    if let Some(id)=draw.dynamic{commands.entity(entity).insert(super::ios_physics::DynamicDraw{id,base:draw.transform});}
+    if let Some(key)=signature{commands.entity(entity).insert(StableDraw(key));}
+    commands.entity(root).add_child(entity);
+}
+pub(super) fn spawn_world(commands:&mut Commands,meshes:&mut Assets<Mesh>,images:&mut Assets<Image>,materials:&mut Assets<StandardMaterial>,draws:Vec<world::Draw>,textures:BTreeMap<String,Image>,environment:super::ios_environment::Environment){
+    let root=commands.spawn((WorldRoot,Transform::IDENTITY,Visibility::Visible)).id();
+    let mut cache=RenderCache::default();let old=RenderCache::default();
+    for (key,image) in textures{put_image(&mut cache,&old,images,key,image);}
+    for draw in draws{put_draw(commands,root,&mut cache,&old,meshes,materials,draw);}
+    super::ios_environment::spawn(commands,root,meshes,materials,&cache.images,environment);
 }
 
 fn send(state:&mut Stream,scan:&DataScan,request:Request)->bool{
@@ -85,38 +122,74 @@ fn send(state:&mut Stream,scan:&DataScan,request:Request)->bool{
     else{state.tx=None;state.rx=None;false}
 }
 
-pub(super) fn tick(mut state:ResMut<Stream>,scan:Res<DataScan>,mut walk:ResMut<Walk>,mut camera:Query<&mut Transform,With<ViewerCamera>>,touches:Res<Touches>,windows:Query<&Window>,roots:Query<Entity,With<WorldRoot>>,mut commands:Commands,mut meshes:ResMut<Assets<Mesh>>,mut images:ResMut<Assets<Image>>,mut materials:ResMut<Assets<StandardMaterial>>,mut texts:Query<&mut Text,With<DataText>>,mut clear:ResMut<ClearColor>,log:Res<StartupLog>){
-    if !walk.active || scan.pending.is_some(){if state.tx.is_some(){*state=Stream::default();}return;}
+pub(super) fn tick(mut state:ResMut<Stream>,scan:Res<DataScan>,mut walk:ResMut<Walk>,mut camera:Query<&mut Transform,With<ViewerCamera>>,touches:Res<Touches>,windows:Query<&Window>,roots:Query<Entity,With<WorldRoot>>,mut commands:Commands,mut meshes:ResMut<Assets<Mesh>>,mut images:ResMut<Assets<Image>>,mut materials:ResMut<Assets<StandardMaterial>>,mut texts:Query<&mut Text,With<DataText>>,mut clear:ResMut<ClearColor>,log:Res<StartupLog>,stable:Query<(Entity,&StableDraw)>){
+    if !walk.active || scan.pending.is_some(){if state.tx.is_some()||state.staging.is_some(){*state=Stream::default();}return;}
     let Some(mut cam)=camera.iter_mut().next() else{return;};
-    let received=state.rx.as_ref().and_then(|r|r.lock().ok().map(|r|r.try_recv()));
-    match received{
-        Some(Ok(reply))=>{
-            state.pending=false;
-            match reply.result{
-                Ok(scene)=>{
-                    let entering=matches!(&reply.request,Request::Interior(_));
-                    let returning=walk.interior&&!scene.interior;
-                    if !scene.interior&&!returning && world::ground(&scene.heights,scene.origin,cam.translation.x,cam.translation.z).is_none(){
-                        checkpoint(&log.0,"Stream result no longer covers player; old region retained");
-                    }else{
-                        for e in &roots{commands.entity(e).despawn();}
-                        spawn_world(&mut commands,&mut meshes,&mut images,&mut materials,scene.draws,scene.textures,scene.environment);
-                        if entering{cam.translation=scene.start;walk.yaw=scene.heading;walk.pitch=0.0;}
-                        if returning{if let Some((_,saved,_,yaw,pitch))=state.exterior.take(){*cam=saved;walk.yaw=yaw;walk.pitch=pitch;}}
-                        walk.origin=scene.origin;walk.grid=scene.grid;walk.heights=scene.heights;let mut next_physics=super::ios_physics::Player::new(scene.physics,scene.origin,cam.translation,scene.interior);
-                        if !entering&&!returning{if let (Some(next),Some(old))=(next_physics.as_mut(),walk.physics.as_ref()){next.inherit(old);}}
-                        walk.physics=next_physics;walk.doors=scene.doors;walk.interior=scene.interior;
-                        walk.velocity=0.0;walk.grounded=true;
-                        clear.0=if walk.interior{Color::srgb(0.045,0.045,0.04)}else{Color::srgb(0.53,0.62,0.70)};
-                        for mut t in &mut texts{t.0=format!("{} | {} cells | {} objects\n{} triangles | {} textured draws",scene.name,scene.cells,scene.placed,scene.triangles,scene.textured);}
-                        checkpoint(&log.0,&format!("World transition PASS: {} grid {:?} | {} cells | {} objects | {} triangles | interior {}",scene.name,scene.grid,scene.cells,scene.placed,scene.triangles,scene.interior));
-                        // Append scene record details to engine log; game preflight remains intact.
-                        checkpoint(&log.0,&scene.detail);
-                    }
-                }
-                Err(e)=>{checkpoint(&log.0,&format!("World transition FAIL: {e}"));walk.interaction=format!("Load failed: {e}");state.last=Some(Instant::now());return;}
+    if let Some(mut stage)=state.staging.take(){
+        let start=Instant::now();
+        // Upload at most 8 MiB of fresh texture data or eight images per update.
+        let mut bytes=0usize;let mut count=0;
+        while count<8&&bytes<8*1024*1024&&start.elapsed()<Duration::from_millis(3){
+            let Some((key,image))=stage.images.pop_front()else{break;};
+            if !state.live.images.contains_key(&key){bytes+=image.data.as_ref().map_or(0,|d|d.len());}
+            put_image(&mut stage.cache,&state.live,&mut images,key,image);count+=1;
+        }
+        if stage.images.is_empty(){
+            for _ in 0..48{
+                if start.elapsed()>Duration::from_millis(4){break;}
+                let Some(draw)=stage.draws.pop_front()else{break;};
+                if let Some(entity)=signature(&draw).and_then(|k|stage.reuse.remove(&k)){
+                    stage.retained.push(entity);
+                }else{put_draw(&mut commands,stage.root,&mut stage.cache,&state.live,&mut meshes,&mut materials,draw);}
             }
         }
+        if !stage.images.is_empty()||!stage.draws.is_empty()||stage.ready_frames<3{
+            if stage.images.is_empty()&&stage.draws.is_empty(){stage.ready_frames+=1;}
+            state.staging=Some(stage);walk.interaction="Streaming world assets...".into();return;
+        }
+        let scene=stage.scene;
+        let entering=matches!(&stage.request,Request::Interior(_));
+        let returning=walk.interior&&!scene.interior;
+        if !scene.interior&&!returning&&world::ground(&scene.heights,scene.origin,cam.translation.x,cam.translation.z).is_none(){
+            commands.entity(stage.root).despawn();state.pending=false;
+            checkpoint(&log.0,"Prepared region no longer covers player; previous world retained");
+        }else{
+            let started=Instant::now();
+            // Reparent common static draws before retiring outgoing roots.
+            for &entity in &stage.retained{commands.entity(stage.root).add_child(entity);}
+            for e in &roots{if e!=stage.root{commands.entity(e).despawn();}}
+            commands.entity(stage.root).insert(Visibility::Visible);
+            super::ios_environment::spawn(&mut commands,stage.root,&mut meshes,&mut materials,&stage.cache.images,scene.environment);
+            if entering{cam.translation=scene.start;walk.yaw=scene.heading;walk.pitch=0.0;}
+            if returning{if let Some((_,saved,_,yaw,pitch))=state.exterior.take(){*cam=saved;walk.yaw=yaw;walk.pitch=pitch;}}
+            if !walk.interior{if let Some(old)=walk.physics.as_ref(){old.capture(&mut state.saved);}}
+            let mut next=super::ios_physics::Player::new(scene.physics,scene.origin,cam.translation,scene.interior);
+            if !scene.interior{if let Some(p)=next.as_mut(){p.restore(&state.saved,&scene.heights);}}
+            walk.origin=scene.origin;walk.grid=scene.grid;walk.heights=scene.heights;walk.physics=next;walk.doors=scene.doors;walk.interior=scene.interior;
+            walk.velocity=0.0;walk.grounded=true;
+            state.live=stage.cache;state.pending=false;
+            clear.0=if walk.interior{Color::srgb(0.045,0.045,0.04)}else{Color::srgb(0.53,0.62,0.70)};
+            for mut t in &mut texts{t.0=format!("{} | {} cells | {} objects\n{} triangles | {} textured draws",scene.name,scene.cells,scene.placed,scene.triangles,scene.textured);}
+            checkpoint(&log.0,&format!("World transition PASS: {} grid {:?} | {} cells | {} objects | {} triangles | interior {}",scene.name,scene.grid,scene.cells,scene.placed,scene.triangles,scene.interior));
+            checkpoint(&log.0,&format!("Streaming: {} retained draws | {:.1} ms staged | {:.1} ms commit | {} live images | {} saved exterior bodies",stage.retained.len(),stage.started.elapsed().as_secs_f32()*1000.0,started.elapsed().as_secs_f32()*1000.0,state.live.images.len(),state.saved.len()));
+            checkpoint(&log.0,&scene.detail);
+        }
+    }
+    let received=state.rx.as_ref().and_then(|r|r.lock().ok().map(|r|r.try_recv()));
+    match received{
+        Some(Ok(reply))=>match reply.result{
+            Ok(mut scene)=>{
+                let same_world=!scene.interior&&!walk.interior&&scene.origin==walk.origin;
+                if !same_world{state.live=RenderCache::default();}
+                let reuse=if same_world&&!state.live.images.is_empty(){stable.iter().map(|(e,k)|(k.0.clone(),e)).collect()}else{BTreeMap::new()};
+                let root=commands.spawn((WorldRoot,Transform::IDENTITY,Visibility::Hidden)).id();
+                let images=std::mem::take(&mut scene.textures).into_iter().collect();
+                let draws=std::mem::take(&mut scene.draws).into();
+                state.staging=Some(Stage{scene,request:reply.request,root,images,draws,cache:RenderCache::default(),reuse,retained:Vec::new(),started:Instant::now(),ready_frames:0});
+                walk.interaction="Streaming world assets...".into();return;
+            }
+            Err(e)=>{state.pending=false;checkpoint(&log.0,&format!("World transition FAIL: {e}"));walk.interaction=format!("Load failed: {e}");state.last=Some(Instant::now());return;}
+        },
         Some(Err(mpsc::TryRecvError::Disconnected))=>{state.pending=false;state.tx=None;state.rx=None;state.last=Some(Instant::now());checkpoint(&log.0,"World worker disconnected; old scene retained");}
         _=>{}
     }

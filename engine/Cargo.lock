@@ -4827,6 +4827,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "mojave-ios"
+version = "0.8.1"
+dependencies = [
+ "bevy",
+ "fnv-collide",
+ "fnv-dds",
+ "fnv-esm",
+ "fnv-install",
+ "fnv-nif",
+ "fnv-phys",
+ "fnv-vfs",
+ "fnv-world",
+ "nvf-assets",
+ "serde_json",
+ "wgpu",
+]
+
+[[package]]
 name = "moxcms"
 version = "0.8.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"

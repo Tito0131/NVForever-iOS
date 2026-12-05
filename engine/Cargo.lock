@@ -4836,6 +4836,7 @@ dependencies = [
  "fnv-dds",
  "fnv-esm",
  "fnv-install",
+ "fnv-nav",
  "fnv-nif",
  "fnv-phys",
  "fnv-sim",

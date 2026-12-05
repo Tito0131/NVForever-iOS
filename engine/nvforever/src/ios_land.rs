@@ -5,6 +5,7 @@ use fnv_esm::{LoadOrder,Schema};
 use fnv_vfs::Vfs;
 use std::collections::BTreeMap;
 const N:usize=512;
+thread_local!{static BAKED:std::cell::RefCell<(BTreeMap<String,Image>,std::collections::VecDeque<String>)>=Default::default();}
 fn opacity(g:&[f32;289],u:f32,v:f32)->f32{
     let x=(u.floor() as usize).min(15);let y=(v.floor() as usize).min(15);
     let fx=u-x as f32;let fy=v-y as f32;
@@ -29,8 +30,10 @@ fn sample(im:&Image,u:f32,v:f32,lut:&[f32;256])->Option<[f32;3]>{
     let (a,b,c,d)=(pixel(ix,iy)?,pixel(ix+1,iy)?,pixel(ix,iy+1)?,pixel(ix+1,iy+1)?);
     Some(std::array::from_fn(|k|(a[k]+(b[k]-a[k])*fx)*(1.0-fy)+(c[k]+(d[k]-c[k])*fx)*fy))
 }
-pub(super) fn blend(vfs:&Vfs,lo:&LoadOrder,schema:&Schema,land:&Land,q:u8,grid:(i32,i32),base:Option<&str>,textures:&mut BTreeMap<String,Image>)->Option<String>{
+pub(super) fn blend(vfs:&Vfs,lo:&LoadOrder,schema:&Schema,land:&Land,q:u8,world:u32,grid:(i32,i32),base:Option<&str>,textures:&mut BTreeMap<String,Image>)->Option<String>{
     let base=base?;
+    let key=format!("mojave-land-{world:08X}-{}-{}-{q}",grid.0,grid.1);
+    if let Some(image)=BAKED.with(|c|{let mut c=c.borrow_mut();let image=c.0.get(&key).cloned()?;c.1.retain(|k|k!=&key);c.1.push_back(key.clone());Some(image)}){textures.insert(key.clone(),image);return Some(key);}
     let mut overlays:Vec<_>=land.layers.iter().filter(|l|!l.base&&l.quadrant==q&&!l.alpha.is_empty()).collect();
     if overlays.is_empty(){return None;}
     overlays.sort_by_key(|l|l.layer);
@@ -54,9 +57,9 @@ pub(super) fn blend(vfs:&Vfs,lo:&LoadOrder,schema:&Schema,land:&Land,q:u8,grid:(
         }
         data.extend([srgb(color[0]),srgb(color[1]),srgb(color[2]),255]);
     }}
-    let key=format!("mojave-land-{}-{}-{q}",grid.0,grid.1);
     let mut image=Image::new(Extent3d{width:N as u32,height:N as u32,depth_or_array_layers:1},TextureDimension::D2,data,TextureFormat::Rgba8UnormSrgb,RenderAssetUsages::RENDER_WORLD);
     image.sampler=nvf_assets::texture::sampler();
+    BAKED.with(|c|{let mut c=c.borrow_mut();while c.0.len()>=96{if let Some(old)=c.1.pop_front(){c.0.remove(&old);}else{break;}}c.0.insert(key.clone(),image.clone());c.1.push_back(key.clone());});
     textures.insert(key.clone(),image);
     Some(key)
 }

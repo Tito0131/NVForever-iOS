@@ -20,8 +20,9 @@ pub(super) struct Shape {
 pub(super) struct Surface{
     pub normal:Option<String>,
     pub roughness:u8,
+    pub flags:u8, // bit0 decal, bit1 unlit, bit2 authored specular, bit3 blend, bit4 additive, bit5 multiply
 }
-impl Default for Surface{fn default()->Self{Self{normal:None,roughness:230}}}
+impl Default for Surface{fn default()->Self{Self{normal:None,roughness:230,flags:0}}}
 #[derive(Clone)]
 pub(super) struct Motion{
     track:std::sync::Arc<fnv_nif::anim::TransformTrack>,
@@ -119,13 +120,25 @@ fn diffuse(dec: &Decoded, chain: &[&SceneObject]) -> Option<String> {
 // Fallout texture-set slot 1 is the original tangent-space normal map.
 // Legacy NiMaterialProperty supplies the original gloss exponent; translate
 // it to a bounded StandardMaterial roughness rather than inventing metalness.
-fn surface(dec:&Decoded,chain:&[&SceneObject])->(Option<String>,u8){
-    let mut normal=None;let mut roughness=None;
+fn surface(dec:&Decoded,chain:&[&SceneObject])->(Option<String>,u8,u8){
+    let mut normal=None;let mut roughness=None;let mut flags=0u8;
     for obj in chain{
         let Ok(shape)=&dec.blocks[obj.block]else{continue;};
         let Some(props)=shape.refs("properties")else{continue;};
         for &r in props{
             let Some(p)=dec.get(r)else{continue;};
+            if r>=0&&dec.is_a(r as usize,"BSShaderProperty"){
+                let f=p.int("shader_flags").unwrap_or(0) as u32;let f2=p.int("shader_flags_2").unwrap_or(0) as u32;
+                if f&((1<<26)|(1<<27))!=0||f2&(1<<21)!=0{flags|=1;}
+                if f&1!=0{flags|=4;}
+                if dec.is_a(r as usize,"BSShaderNoLightingProperty"){flags|=2;}
+            }
+            if r>=0&&dec.is_a(r as usize,"NiAlphaProperty"){
+                let f=p.int("flags").unwrap_or(0) as u32;
+                if f&1!=0&&f&(1<<9)==0{flags|=8;let src=(f>>1)&15;let dst=(f>>5)&15;
+                    if dst==0&&(src==0||src==6){flags|=16;}else if src==4&&dst==1{flags|=32;}
+                }
+            }
             if normal.is_none(){
                 if let Some(set)=p.block_ref("texture_set").and_then(|r|dec.get(r)){
                     if let Some(Value::Str{text:Some(path),..})=set.list("textures").and_then(|l|l.get(1)){
@@ -140,7 +153,7 @@ fn surface(dec:&Decoded,chain:&[&SceneObject])->(Option<String>,u8){
             }
         }
     }
-    (normal,roughness.unwrap_or(230))
+    (normal,roughness.unwrap_or(230),flags)
 }
 fn normal_texture(vfs:&Vfs,raw:&str,textures:&mut BTreeMap<String,Image>)->Option<String>{
     let path=nvf_assets::texture::resolved_path(raw,|p|vfs.exists(p));
@@ -273,8 +286,8 @@ fn candidate_inner(vfs: &Vfs, schema: &Schema, path: &str, normalize: bool, lod:
         }
         let mut look=Surface::default();
         if !normalize&&!lod{
-            let (raw,roughness)=surface(&dec,&ancestors);look.roughness=roughness;
-            if texture.is_some()&&!uv.is_empty(){
+            let (raw,roughness,flags)=surface(&dec,&ancestors);look.roughness=roughness;look.flags=flags;
+            if texture.is_some()&&!uv.is_empty()&&flags&3==0{
                 // Prefer explicitly named normal maps, then a verified sibling _n file.
                 let raw=raw.or_else(||texture.as_deref().and_then(|p|p.strip_suffix(".dds")).map(|p|format!("{p}_n.dds")).filter(|p|vfs.exists(p)));
                 if let Some(raw)=raw{look.normal=normal_texture(vfs,&raw,&mut textures);}
@@ -286,7 +299,7 @@ fn candidate_inner(vfs: &Vfs, schema: &Schema, path: &str, normalize: bool, lod:
         }
         vertices += n;
         triangles += indices.len()/3;
-        let colors=if md.colors.len()==n&&md.colors.iter().flatten().all(|v|v.is_finite()){md.colors.into_iter().map(|c|[c[0].clamp(0.0,1.0),c[1].clamp(0.0,1.0),c[2].clamp(0.0,1.0),if alpha.is_some(){c[3].clamp(0.0,1.0)}else{1.0}]).collect()}else{Vec::new()};
+        let colors=if md.colors.len()==n&&md.colors.iter().flatten().all(|v|v.is_finite()){md.colors.into_iter().map(|c|[c[0].clamp(0.0,1.0),c[1].clamp(0.0,1.0),c[2].clamp(0.0,1.0),if alpha.is_some()||look.flags&8!=0{c[3].clamp(0.0,1.0)}else{1.0}]).collect()}else{Vec::new()};
         shapes.push(RawShape { positions, normals, uv, colors,indices, texture, alpha,look,motion });
     }
     if (normalize && textured == 0) || triangles == 0 || shapes.is_empty() { return None; }

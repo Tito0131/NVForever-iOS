@@ -23,6 +23,8 @@ pub(super) struct Scene {
     pub actors:Vec<super::ios_actors::Plan>,
     pub doors: Vec<Door>,
     pub interior: bool,
+    pub world:Option<u32>,
+    pub cell_id:u32,
     pub name: String,
     pub physics: super::ios_physics::ScenePhysics,
     pub draws: Vec<Draw>,
@@ -102,17 +104,17 @@ pub(super) fn prepare(vfs:&Vfs, nif:&fnv_nif::Schema, paths:&BTreeMap<&str,PathB
     let center_land=load_land(&lo,schema,center_id,LandParts::HEIGHTS).and_then(|l| l.heights).ok_or("Goodsprings heightmap unavailable")?;
     if center_land.len()!=SIDE*SIDE || center_land.iter().any(|h| !h.is_finite()) {return Err("Invalid center LAND heights".into());}
     let origin=Vec3::new((grid.0 as f32+0.5)*CELL_SIZE,(grid.1 as f32+0.5)*CELL_SIZE,center_land[SIDE*SIDE/2]);
-    region(vfs,nif,&lo,&ix,schema,grid,origin,progress)
+    region(vfs,nif,&lo,&ix,schema,world.form_id,grid,origin,progress)
 }
 
 pub(super) fn grid_at(origin:Vec3, eye:Vec3)->(i32,i32) {
     fnv_world::cell_of(eye.x/UNIT+origin.x,-eye.z/UNIT+origin.y)
 }
 
-pub(super) fn region(vfs:&Vfs,nif:&fnv_nif::Schema,lo:&LoadOrder,ix:&WorldIndex,schema:&Schema,grid:(i32,i32),origin:Vec3,progress:&Sender<String>)->Result<Scene,String>{
-    let world=ix.world_by_name("WastelandNV").ok_or("WastelandNV not found")?;
+pub(super) fn region(vfs:&Vfs,nif:&fnv_nif::Schema,lo:&LoadOrder,ix:&WorldIndex,schema:&Schema,world_id:u32,grid:(i32,i32),origin:Vec3,progress:&Sender<String>)->Result<Scene,String>{
+    let world=ix.worldspaces.get(&world_id).ok_or("Exterior worldspace unavailable")?;
     let cell=world.grid.get(&grid).and_then(|id|ix.cells.get(id)).ok_or("Exterior cell unavailable")?;
-    let mut scene=Scene { environment:super::ios_environment::Environment::default(),actors:Vec::new(), doors:Vec::new(), interior:false, name:cell.name.clone().or_else(||cell.edid.clone()).unwrap_or_else(||"Mojave Wasteland".into()), physics:super::ios_physics::ScenePhysics::new(), draws:Vec::new(), textures:BTreeMap::new(), heights:BTreeMap::new(), grid,origin,cells:0,placed:0,textured:0,triangles:0,start:Vec3::ZERO,heading:0.0,detail:format!("World {:08X} | cell {:08X} {:?} | grid {:?} | index errors {}\n",world.form_id,cell.form_id,cell.edid,grid,ix.errors.len()) };
+    let mut scene=Scene { environment:super::ios_environment::Environment::default(),actors:Vec::new(), doors:Vec::new(), interior:false,world:Some(world_id),cell_id:cell.form_id, name:cell.name.clone().or_else(||cell.edid.clone()).unwrap_or_else(||"Mojave Wasteland".into()), physics:super::ios_physics::ScenePhysics::new(), draws:Vec::new(), textures:BTreeMap::new(), heights:BTreeMap::new(), grid,origin,cells:0,placed:0,textured:0,triangles:0,start:Vec3::ZERO,heading:0.0,detail:format!("World {:08X} | cell {:08X} {:?} | grid {:?} | index errors {}\n",world.form_id,cell.form_id,cell.edid,grid,ix.errors.len()) };
     let mut ids=BTreeSet::new();
     let _=progress.send("Preparing original Goodsprings terrain...".into());
     let half=(SIDE-1)/2;
@@ -144,7 +146,7 @@ pub(super) fn region(vfs:&Vfs,nif:&fnv_nif::Schema,lo:&LoadOrder,ix:&WorldIndex,
             let raw=land.layers.iter().find(|l|l.base && l.quadrant==q as u8).and_then(|l|l.texture)
                 .and_then(|id|land_texture(&lo,schema,id)).and_then(|t|t.diffuse).unwrap_or_else(||DEFAULT_DIFFUSE.into());
             let mut tex=texture(vfs,&raw,&mut scene.textures).or_else(||texture(vfs,DEFAULT_DIFFUSE,&mut scene.textures));
-            if let Some(baked)=super::ios_land::blend(vfs,lo,schema,&land,q as u8,g,tex.as_deref(),&mut scene.textures){
+            if let Some(baked)=super::ios_land::blend(vfs,lo,schema,&land,q as u8,world_id,g,tex.as_deref(),&mut scene.textures){
                 let uv:Vec<[f32;2]>=(0..n*n).map(|i|[(i%n) as f32/half as f32,(i/n) as f32/half as f32]).collect();
                 mesh.insert_attribute(Mesh::ATTRIBUTE_UV_0,uv);tex=Some(baked);
             }
@@ -159,26 +161,26 @@ pub(super) fn region(vfs:&Vfs,nif:&fnv_nif::Schema,lo:&LoadOrder,ix:&WorldIndex,
     scene.environment=super::ios_environment::outdoor(vfs,nif,lo,schema,world.climate,&mut scene.textures);
     populate(vfs,nif,lo,ix,schema,&mut scene,ids,progress)?;
     super::ios_environment::distant(vfs,lo,ix,schema,world,&mut scene);
-    super::ios_environment::distant_objects(vfs,nif,&mut scene);
+    if let Some(name)=world.edid.as_deref(){super::ios_environment::distant_objects(vfs,nif,&mut scene,&name.to_ascii_lowercase());}
     scene.detail.push_str(&format!("Environment: {} | distant cells {} | sky parts {} | placed lights {}\n",scene.environment.label,scene.environment.distant_cells,scene.environment.sky.len(),scene.environment.lights.len()));
     Ok(scene)
 }
 
 thread_local! {
-    static MODELS:std::cell::RefCell<(usize,BTreeMap<String,ios_assets::Preview>)>=Default::default();
+    static MODELS:std::cell::RefCell<(usize,BTreeMap<String,ios_assets::Preview>,std::collections::VecDeque<String>)>=Default::default();
 }
 fn decoded(vfs:&Vfs,nif:&fnv_nif::Schema,path:&str)->Option<ios_assets::Preview>{
-    if let Some(m)=MODELS.with(|c|c.borrow().1.get(path).cloned()){return Some(m);}
+    if let Some(m)=MODELS.with(|c|{let mut c=c.borrow_mut();let m=c.1.get(path).cloned()?;c.2.retain(|k|k!=path);c.2.push_back(path.into());Some(m)}){return Some(m);}
     let m=std::panic::catch_unwind(std::panic::AssertUnwindSafe(||ios_assets::candidate(vfs,nif,path,false))).ok().flatten()?;
     let bytes=m.triangles.saturating_mul(128)+m.textures.values().map(|im|im.data.as_ref().map_or(0,|d|d.len())).sum::<usize>();
     MODELS.with(|c|{
         let mut c=c.borrow_mut();
         if bytes<=12*1024*1024{
-            while c.0+bytes>80*1024*1024||c.1.len()>=192{
-                let Some(k)=c.1.keys().next().cloned()else{break;};
+            while c.0+bytes>192*1024*1024||c.1.len()>=384{
+                let Some(k)=c.2.pop_front()else{break;};
                 if let Some(old)=c.1.remove(&k){c.0=c.0.saturating_sub(old.triangles.saturating_mul(128)+old.textures.values().map(|im|im.data.as_ref().map_or(0,|d|d.len())).sum::<usize>());}
             }
-            c.0+=bytes;c.1.insert(path.to_string(),m.clone());
+            c.0+=bytes;c.1.insert(path.to_string(),m.clone());c.2.push_back(path.into());
         }
     });
     Some(m)
@@ -187,7 +189,7 @@ fn populate(vfs:&Vfs,nif:&fnv_nif::Schema,lo:&LoadOrder,ix:&WorldIndex,schema:&S
     let origin=scene.origin;
     let focus=if scene.interior{origin.truncate()}else{Vec2::new((scene.grid.0 as f32+0.5)*CELL_SIZE,(scene.grid.1 as f32+0.5)*CELL_SIZE)};
     let (max_models,max_draws,max_triangles)=if scene.interior {(384,2100,1_000_000)}else{(384,2600,1_350_000)};
-    let mut actor_refs=Vec::new();
+    let mut actor_refs=Vec::new();let mut furniture_refs=Vec::new();
     let mut counts=[0usize;5]; // eligible, decode failures, budget omissions, npc placements, unsupported
     let _=progress.send("Resolving nearby original static placements...".into());
     let mut refs=Vec::new();
@@ -196,6 +198,8 @@ fn populate(vfs:&Vfs,nif:&fnv_nif::Schema,lo:&LoadOrder,ix:&WorldIndex,schema:&S
         if !p.position.iter().chain(p.rotation.iter()).all(|v|v.is_finite()) || !p.scale.is_finite() || !(0.05..=10.0).contains(&p.scale) || !p.draws_base_model() {continue;}
         if (!scene.interior && !scene.heights.contains_key(&fnv_world::cell_of(p.position[0],p.position[1]))) || !enabled(lo,schema,&p,0){continue;}
         let Some(base)=p.base.and_then(|b|base_object(&lo,schema,b)) else {continue};
+        if &base.sig==b"FURN"{furniture_refs.push(p.form_id);}
+        if &base.sig==b"DOOR"&&p.teleport{if let Some(door)=door_link(lo,ix,schema,&p,origin){scene.doors.push(door);}}
         if &base.sig==b"LIGH" {super::ios_environment::placed_light(lo,schema,&p,origin,&mut scene.environment);}
 
         if matches!(&base.sig,b"NPC_"|b"CREA"|b"LVLN"|b"LVLC"){counts[3]+=1;actor_refs.push((p,matches!(&base.sig,b"CREA"|b"LVLC")));continue;}
@@ -279,9 +283,8 @@ fn populate(vfs:&Vfs,nif:&fnv_nif::Schema,lo:&LoadOrder,ix:&WorldIndex,schema:&S
         for (key,image) in model.textures {scene.textures.entry(key).or_insert(image);}
         scene.triangles+=model.triangles;scene.textured+=model.textured;
         for (index,shape) in model.shapes.into_iter().enumerate() {scene.draws.push(Draw{stable:Some(format!("ref:{id:08X}:{path}:{index}")),dynamic:dynamic.then_some(id),key:Some((path.clone(),index)),shape,transform,terrain:false});}
-        if p.teleport{if let Some(door)=door_link(lo,ix,schema,&p,origin){scene.doors.push(door);}}
         scene.placed+=1;models.insert(path.clone());
-        scene.detail.push_str(&format!("Placed {id:08X}: {path} at {:?}\n",p.position));
+        if scene.placed<=24{scene.detail.push_str(&format!("Placed {id:08X}: {path} at {:?}\n",p.position));}
     }
     if !scene.interior {
         let gx=(scene.grid.0 as f32+0.5)*CELL_SIZE;let gy=(scene.grid.1 as f32+0.5)*CELL_SIZE;
@@ -296,6 +299,8 @@ fn populate(vfs:&Vfs,nif:&fnv_nif::Schema,lo:&LoadOrder,ix:&WorldIndex,schema:&S
     scene.detail.push_str(&format!("Material detail: {} normal-mapped draws | {} animated draws | {} MiB decoded texture data\n",scene.draws.iter().filter(|d|d.shape.look.normal.is_some()).count(),scene.draws.iter().filter(|d|d.shape.motion.is_some()).count(),scene.textures.values().map(|im|im.data.as_ref().map_or(0,|d|d.len())).sum::<usize>()/(1024*1024)));
     scene.actors=super::ios_actors::plans(lo,schema,actor_refs,origin,focus,scene.interior,&mut scene.detail);
     super::ios_actors::ground_plans(&mut scene.actors,&mut scene.physics,origin,&mut scene.detail);
+    super::ios_actors::behavior_plans(vfs,nif,lo,ix,schema,&mut scene.actors,origin,scene.world,scene.cell_id,&furniture_refs,&mut scene.detail);
+    for door in &scene.doors{scene.detail.push_str(&format!("Door link {:08X} -> {:08X} | cell {:08X} | {:?} | {}\n",door.source,door.destination_ref,door.destination,door.world,door.label));}
     scene.detail.push_str(&format!("Model cache hits: {cache_hits} | linked doors: {}\n",scene.doors.len()));
     Ok(())
 }
@@ -304,7 +309,10 @@ fn populate(vfs:&Vfs,nif:&fnv_nif::Schema,lo:&LoadOrder,ix:&WorldIndex,schema:&S
 #[derive(Clone)]
 pub(super) struct Door {
     pub pos:Vec3,
+    pub source:u32,
+    pub destination_ref:u32,
     pub destination:u32,
+    pub world:Option<u32>,
     pub entry:Vec3,
     pub heading:f32,
     pub label:String,
@@ -316,17 +324,26 @@ fn door_link(lo:&LoadOrder,ix:&WorldIndex,schema:&Schema,p:&Placement,origin:Vec
     let x=fields.get(b"XTEL")?;
     let dest=global(lo,pi,formid_of(x.get("door")?)?)?;
     let cell=ix.cells.get(&ix.refs.get(&dest)?.cell)?;
-    if cell.world.is_some() || cell.grid.is_some(){return None;}
     let pr=x.get("pos_rot")?;
     let entry=Vec3::from_array(vec3(pr.get("position")?)?);
     let rot=vec3(pr.get("rotation_radians")?)?;
     if !entry.is_finite() || !rot[2].is_finite(){return None;}
-    Some(Door{pos:convert(Vec3::from_array(p.position)-origin)*UNIT,destination:cell.form_id,entry,heading:-rot[2],
-        label:cell.name.clone().or_else(||cell.edid.clone()).unwrap_or_else(||format!("Interior {:08X}",cell.form_id))})
+    Some(Door{pos:convert(Vec3::from_array(p.position)-origin)*UNIT,source:p.form_id,destination_ref:dest,destination:cell.form_id,world:cell.world,entry,heading:-rot[2],
+        label:cell.name.clone().or_else(||cell.edid.clone()).unwrap_or_else(||format!("Destination {:08X}",cell.form_id))})
 }
-pub(super) fn interior(vfs:&Vfs,nif:&fnv_nif::Schema,lo:&LoadOrder,ix:&WorldIndex,schema:&Schema,door:&Door,progress:&Sender<String>)->Result<Scene,String>{
+pub(super) fn destination(vfs:&Vfs,nif:&fnv_nif::Schema,lo:&LoadOrder,ix:&WorldIndex,schema:&Schema,door:&Door,known_origin:Option<Vec3>,progress:&Sender<String>)->Result<Scene,String>{
+    if let Some(world)=door.world{
+        let grid=fnv_world::cell_of(door.entry.x,door.entry.y);
+        let origin=known_origin.unwrap_or(door.entry);
+        let mut scene=region(vfs,nif,lo,ix,schema,world,grid,origin,progress)?;
+        scene.start=convert(door.entry-origin)*UNIT+Vec3::Y*1.8;scene.heading=door.heading;
+        scene.detail.push_str(&format!("XTEL {:08X} -> {:08X} | exterior arrival {:?}\n",door.source,door.destination_ref,door.entry));
+        Ok(scene)
+    }else{interior(vfs,nif,lo,ix,schema,door,progress)}
+}
+fn interior(vfs:&Vfs,nif:&fnv_nif::Schema,lo:&LoadOrder,ix:&WorldIndex,schema:&Schema,door:&Door,progress:&Sender<String>)->Result<Scene,String>{
     let cell=ix.cells.get(&door.destination).filter(|c|c.world.is_none() && c.grid.is_none()).ok_or("Interior CELL unavailable")?;
-    let mut scene=Scene{environment:super::ios_environment::Environment::default(),actors:Vec::new(),doors:Vec::new(),interior:true,name:door.label.clone(),physics:super::ios_physics::ScenePhysics::new(),draws:Vec::new(),textures:BTreeMap::new(),heights:BTreeMap::new(),grid:(0,0),origin:door.entry,cells:1,placed:0,textured:0,triangles:0,start:Vec3::new(0.0,1.8,0.0),heading:door.heading,detail:format!("Interior CELL {:08X}: {} | XTEL entry {:?}\n",door.destination,door.label,door.entry)};
+    let mut scene=Scene{environment:super::ios_environment::Environment::default(),actors:Vec::new(),doors:Vec::new(),interior:true,world:None,cell_id:cell.form_id,name:door.label.clone(),physics:super::ios_physics::ScenePhysics::new(),draws:Vec::new(),textures:BTreeMap::new(),heights:BTreeMap::new(),grid:(0,0),origin:door.entry,cells:1,placed:0,textured:0,triangles:0,start:Vec3::new(0.0,1.8,0.0),heading:door.heading,detail:format!("Interior CELL {:08X}: {} | XTEL entry {:?}\n",door.destination,door.label,door.entry)};
     scene.environment=super::ios_environment::indoor(lo,schema,cell.form_id);
     populate(vfs,nif,lo,ix,schema,&mut scene,cell.refs.iter().copied().filter(|id|ix.refs.get(id).is_some_and(|r|r.cell==cell.form_id)).collect(),progress)?;
     if scene.draws.is_empty(){return Err("No interior static geometry passed preparation".into());}

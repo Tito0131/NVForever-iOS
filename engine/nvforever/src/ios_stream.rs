@@ -4,7 +4,7 @@ use std::{collections::BTreeMap,path::PathBuf,sync::{mpsc,Mutex},time::{Duration
 use super::{ios_world as world,ios_assets,DataScan,Walk,ViewerCamera,WorldRoot,DataText,StartupLog,checkpoint};
 
 #[derive(Clone)]
-enum Request { Region{grid:(i32,i32),origin:Vec3}, Interior(world::Door) }
+enum Request { Region{world:u32,grid:(i32,i32),origin:Vec3}, Door{door:world::Door,origin:Option<Vec3>} }
 struct Reply{request:Request,result:Result<world::Scene,String>}
 #[derive(Resource,Default)]
 pub(super) struct Stream{
@@ -12,7 +12,10 @@ pub(super) struct Stream{
     rx:Option<Mutex<mpsc::Receiver<Reply>>>,
     pending:bool,
     last:Option<Instant>,
-    exterior:Option<(Vec3,Transform,(i32,i32),f32,f32)>,
+    origins:BTreeMap<u32,Vec3>,
+    queued_door:Option<world::Door>,
+    door_loading:bool,
+    previous_camera:Option<(Vec3,Instant)>,
     staging:Option<Stage>,
     initial:Option<world::Scene>,
     live:RenderCache,
@@ -44,10 +47,12 @@ fn worker(game:PathBuf,schemas:PathBuf,rx:mpsc::Receiver<Request>,tx:mpsc::Sende
         // Drop receiver: progress messages are deliberately not accumulated.
         drop(_ignored);
         for request in std::iter::once(first.clone()).chain(rx.iter()){
-            let result=std::panic::catch_unwind(std::panic::AssertUnwindSafe(||match &request{
-                Request::Region{grid,origin}=>world::region(&vfs,&nif,&lo,&ix,&schema,*grid,*origin,&progress),
-                Request::Interior(door)=>world::interior(&vfs,&nif,&lo,&ix,&schema,door,&progress),
+            let prep=Instant::now();
+            let mut result=std::panic::catch_unwind(std::panic::AssertUnwindSafe(||match &request{
+                Request::Region{world,grid,origin}=>world::region(&vfs,&nif,&lo,&ix,&schema,*world,*grid,*origin,&progress),
+                Request::Door{door,origin}=>world::destination(&vfs,&nif,&lo,&ix,&schema,door,*origin,&progress),
             })).unwrap_or_else(|_|Err("World worker preparation panicked".into()));
+            if let Ok(scene)=&mut result{scene.detail.push_str(&format!("Worker preparation: {:.1} ms\n",prep.elapsed().as_secs_f32()*1000.0));}
             if tx.send(Reply{request,result}).is_err(){break;}
         }
         Ok::<(),String>(())
@@ -55,7 +60,8 @@ fn worker(game:PathBuf,schemas:PathBuf,rx:mpsc::Receiver<Request>,tx:mpsc::Sende
     if let Err(err)=result{let _=tx.send(Reply{request:first,result:Err(err)});}
 }
 
-type MaterialKey=(Option<String>,Option<String>,u8,Option<u8>,bool);
+type MaterialKey=(Option<String>,Option<String>,u8,Option<u8>,bool,u8);
+fn material_key(draw:&world::Draw)->MaterialKey{(draw.shape.texture.clone(),draw.shape.look.normal.clone(),draw.shape.look.roughness,draw.shape.alpha.map(|v|(v*255.0) as u8),draw.terrain,draw.shape.look.flags)}
 #[derive(Default)]
 struct RenderCache{
     images:BTreeMap<String,Handle<Image>>,
@@ -66,7 +72,7 @@ struct RenderCache{
 pub(super) struct StableDraw(String);
 fn signature(d:&world::Draw)->Option<String>{
     if d.dynamic.is_some()||d.shape.motion.is_some(){return None;}
-    Some(format!("{}|{:?}|{:?}|{}|{:?}",d.stable.as_ref()?,d.shape.texture,d.shape.look.normal,d.shape.look.roughness,d.shape.alpha))
+    Some(format!("{}|{:?}|{:?}|{}|{:?}|{}",d.stable.as_ref()?,d.shape.texture,d.shape.look.normal,d.shape.look.roughness,d.shape.alpha,d.shape.look.flags))
 }
 struct Stage{
     initial:bool,
@@ -89,20 +95,20 @@ fn put_draw(commands:&mut Commands,root:Entity,cache:&mut RenderCache,old:&Rende
     let signature=signature(&draw);
     let tex=draw.shape.texture.as_ref().and_then(|k|cache.images.get(k)).cloned();
     let normal=draw.shape.look.normal.as_ref().and_then(|k|cache.images.get(k)).cloned();
-    let key=(draw.shape.texture.clone(),draw.shape.look.normal.clone(),draw.shape.look.roughness,draw.shape.alpha.map(|v|(v*255.0) as u8),draw.terrain);
+    let key=material_key(&draw);let flags=draw.shape.look.flags;
     let material=cache.materials.entry(key.clone()).or_insert_with(||{
         // If texture was retained, the old material references that same handle.
         old.materials.get(&key).cloned().unwrap_or_else(||materials.add(StandardMaterial{
             base_color:if tex.is_some(){Color::WHITE}else if draw.terrain{Color::srgb(0.48,0.39,0.26)}else{Color::srgb(0.65,0.65,0.65)},
-            base_color_texture:tex,normal_map_texture:normal,flip_normal_map_y:true,perceptual_roughness:(draw.shape.look.roughness as f32/255.0).max(if draw.terrain{0.9}else{0.60}),reflectance:if draw.terrain{0.12}else{0.24},cull_mode:None,
-            alpha_mode:draw.shape.alpha.map(AlphaMode::Mask).unwrap_or(AlphaMode::Opaque),..default()
+            base_color_texture:tex,normal_map_texture:normal,flip_normal_map_y:true,perceptual_roughness:(draw.shape.look.roughness as f32/255.0).max(if draw.terrain{0.9}else{0.60}),reflectance:if flags&4!=0&&flags&3==0{0.24}else{0.0},unlit:flags&2!=0,depth_bias:if flags&1!=0{2.0}else{0.0},cull_mode:None,
+            alpha_mode:if flags&16!=0{AlphaMode::Add}else if flags&32!=0{AlphaMode::Multiply}else if flags&8!=0{AlphaMode::Blend}else{draw.shape.alpha.map(AlphaMode::Mask).unwrap_or(AlphaMode::Opaque)},..default()
         }))
     }).clone();
     let distant=draw.stable.as_ref().is_some_and(|k|k.starts_with("far:")||k.starts_with("lod:"));
     let motion=draw.shape.motion;
     let mesh=if let Some(key)=draw.key{cache.meshes.entry(key.clone()).or_insert_with(||old.meshes.get(&key).cloned().unwrap_or_else(||meshes.add(draw.shape.mesh))).clone()}else{meshes.add(draw.shape.mesh)};
     let entity=commands.spawn((Mesh3d(mesh),MeshMaterial3d(material),draw.transform)).id();
-    if distant{commands.entity(entity).insert(bevy::light::NotShadowCaster);}
+    if distant||flags&11!=0{commands.entity(entity).insert(bevy::light::NotShadowCaster);}
     if let Some(id)=draw.dynamic{commands.entity(entity).insert(super::ios_physics::DynamicDraw{id,base:draw.transform});}
     else if let Some(motion)=motion{commands.entity(entity).insert(super::ios_assets::AnimatedDraw{motion,base:draw.transform});}
     if let Some(key)=signature{commands.entity(entity).insert(StableDraw(key));}
@@ -131,29 +137,45 @@ fn send(state:&mut Stream,scan:&DataScan,request:Request)->bool{
         if std::thread::Builder::new().name("mojave-world-stream".into()).stack_size(8*1024*1024).spawn(move||worker(game,schemas,rx,reply)).is_err(){return false;}
         state.tx=Some(tx);state.rx=Some(Mutex::new(reader));
     }
-    state.last=Some(Instant::now());
+    state.last=Some(Instant::now());state.door_loading=matches!(&request,Request::Door{..});
     if state.tx.as_ref().is_some_and(|tx|tx.send(request).is_ok()){state.pending=true;true}
     else{state.tx=None;state.rx=None;false}
 }
 
+fn send_door(state:&mut Stream,scan:&DataScan,door:world::Door)->bool{
+    let origin=door.world.and_then(|id|state.origins.get(&id).copied());
+    send(state,scan,Request::Door{door,origin})
+}
 pub(super) fn tick(mut state:ResMut<Stream>,scan:Res<DataScan>,mut walk:ResMut<Walk>,mut camera:Query<&mut Transform,With<ViewerCamera>>,touches:Res<Touches>,windows:Query<&Window>,roots:Query<Entity,With<WorldRoot>>,mut commands:Commands,mut meshes:ResMut<Assets<Mesh>>,mut images:ResMut<Assets<Image>>,mut materials:ResMut<Assets<StandardMaterial>>,mut texts:Query<&mut Text,With<DataText>>,mut clear:ResMut<ClearColor>,log:Res<StartupLog>,stable:Query<(Entity,&StableDraw)>,actors:Query<(Entity,&super::ios_actors::ActorRoot)>){
     if scan.pending.is_some()||(!walk.active&&!state.loading_first()){
         if state.tx.is_some()||state.staging.is_some()||state.initial.is_some(){*state=Stream::default();}
         return;
     }
     let Some(mut cam)=camera.iter_mut().next() else{return;};
+    // Read interaction before any pending/staging early return. A door is a higher-priority request.
+    let forward=cam.rotation*Vec3::NEG_Z;
+    let door=walk.doors.iter().filter_map(|d|{let offset=d.pos+Vec3::Y*0.8-cam.translation;let dist=offset.length();(dist<4.8&&forward.dot(offset.normalize_or_zero())>0.35).then_some((dist,d))}).min_by(|a,b|a.0.total_cmp(&b.0)).map(|(_,d)|d.clone());
+    let use_pressed=windows.iter().next().is_some_and(|w|touches.iter_just_pressed().any(|t|t.position().distance(Vec2::new(w.width()-95.0,w.height()-139.0))<=39.0));
+    if walk.active&&!state.door_loading&&use_pressed{if let Some(door)=door.clone(){
+        checkpoint(&log.0,&format!("Door requested {:08X} -> {:08X}",door.source,door.destination_ref));
+        state.queued_door=Some(door);
+        if let Some(stage)=state.staging.take(){commands.entity(stage.root).despawn();state.pending=false;}
+    }}
+    if !state.pending{if let Some(door)=state.queued_door.take(){send_door(&mut state,&scan,door);}}
+    let now=Instant::now();let velocity=state.previous_camera.map(|(p,t)|{let dt=now.duration_since(t).as_secs_f32();if dt>0.0001&&dt<0.2{(cam.translation-p)/dt}else{Vec3::ZERO}}).unwrap_or(Vec3::ZERO);
+    state.previous_camera=Some((cam.translation,now));
     if let Some(mut scene)=state.initial.take(){
         let root=commands.spawn((WorldRoot,Transform::IDENTITY,Visibility::Hidden)).id();
         let images=std::mem::take(&mut scene.textures).into_iter().collect();
         let draws=std::mem::take(&mut scene.draws).into();
-        let request=Request::Region{grid:scene.grid,origin:scene.origin};
+        let request=Request::Region{world:scene.world.unwrap_or(0x000DA726),grid:scene.grid,origin:scene.origin};
         state.staging=Some(Stage{initial:true,scene,request,root,images,draws,cache:RenderCache::default(),reuse:BTreeMap::new(),retained:Vec::new(),started:Instant::now(),ready_frames:0});
     }
     if let Some(mut stage)=state.staging.take(){
         let start=Instant::now();
         // Upload at most 8 MiB of fresh texture data or eight images per update.
         let mut bytes=0usize;let mut count=0;
-        let (image_limit,byte_limit,draw_limit)=if stage.initial{(8,8*1024*1024,48)}else{(4,4*1024*1024,32)};
+        let (image_limit,byte_limit,draw_limit)=if stage.initial||state.door_loading{(8,8*1024*1024,64)}else{(6,6*1024*1024,48)};
         while count<image_limit&&bytes<byte_limit&&start.elapsed()<Duration::from_millis(3){
             let Some((key,image))=stage.images.pop_front()else{break;};
             if !state.live.images.contains_key(&key){bytes+=image.data.as_ref().map_or(0,|d|d.len());}
@@ -164,6 +186,8 @@ pub(super) fn tick(mut state:ResMut<Stream>,scan:Res<DataScan>,mut walk:ResMut<W
                 if start.elapsed()>Duration::from_millis(4){break;}
                 let Some(draw)=stage.draws.pop_front()else{break;};
                 if let Some(entity)=signature(&draw).and_then(|k|stage.reuse.remove(&k)){
+                    if let Some(key)=draw.key.as_ref(){if let Some(h)=state.live.meshes.get(key){stage.cache.meshes.insert(key.clone(),h.clone());}}
+                    let key=material_key(&draw);if let Some(h)=state.live.materials.get(&key){stage.cache.materials.insert(key,h.clone());}
                     stage.retained.push(entity);
                 }else{put_draw(&mut commands,stage.root,&mut stage.cache,&state.live,&mut meshes,&mut materials,draw);}
             }
@@ -171,12 +195,12 @@ pub(super) fn tick(mut state:ResMut<Stream>,scan:Res<DataScan>,mut walk:ResMut<W
         if !stage.images.is_empty()||!stage.draws.is_empty()||stage.ready_frames<3{
             if stage.images.is_empty()&&stage.draws.is_empty(){stage.ready_frames+=1;}
             if stage.initial{for mut txt in &mut texts{txt.0=format!("Loading Goodsprings...\n{} images | {} meshes remaining",stage.images.len(),stage.draws.len());}}
-            state.staging=Some(stage);walk.interaction="Streaming world assets...".into();return;
+            state.staging=Some(stage);walk.interaction=if state.door_loading||state.queued_door.is_some(){"Loading door destination...".into()}else{door.as_ref().map(|d|format!("USE: {}",d.label)).unwrap_or_default()};return;
         }
         let scene=stage.scene;
-        let entering=matches!(&stage.request,Request::Interior(_));
-        let returning=walk.interior&&!scene.interior;
-        if !stage.initial&&!scene.interior&&!returning&&world::ground(&scene.heights,scene.origin,cam.translation.x,cam.translation.z).is_none(){
+        let teleport=matches!(&stage.request,Request::Door{..});
+        let same_world=!scene.interior&&!walk.interior&&scene.world==walk.world&&scene.origin==walk.origin;
+        if !stage.initial&&!scene.interior&&!teleport&&world::ground(&scene.heights,scene.origin,cam.translation.x,cam.translation.z).is_none(){
             commands.entity(stage.root).despawn();state.pending=false;
             checkpoint(&log.0,"Prepared region no longer covers player; previous world retained");
         }else{
@@ -184,7 +208,7 @@ pub(super) fn tick(mut state:ResMut<Stream>,scan:Res<DataScan>,mut walk:ResMut<W
             // Reparent common static draws before retiring outgoing roots.
             for &entity in &stage.retained{commands.entity(stage.root).add_child(entity);}
             let mut retained_actors=0;
-            if !stage.initial&&!entering&&!returning&&!scene.interior&&!walk.interior&&scene.origin==walk.origin{
+            if !stage.initial&&!teleport&&same_world{
                 for (entity,actor) in &actors{
                     if scene.actors.iter().any(|p|p.id==actor.0){commands.entity(stage.root).add_child(entity);retained_actors+=1;}
                 }
@@ -193,16 +217,16 @@ pub(super) fn tick(mut state:ResMut<Stream>,scan:Res<DataScan>,mut walk:ResMut<W
             for e in &roots{if e!=stage.root{commands.entity(e).despawn();}}
             commands.entity(stage.root).insert(Visibility::Visible);
             super::ios_environment::spawn(&mut commands,stage.root,&mut meshes,&mut materials,&stage.cache.images,scene.environment);
-            if stage.initial||entering{cam.translation=scene.start;walk.yaw=scene.heading;walk.pitch=if stage.initial{-0.10}else{0.0};cam.rotation=Quat::from_euler(EulerRot::YXZ,walk.yaw,walk.pitch,0.0);}
+            if stage.initial||teleport{cam.translation=scene.start;walk.yaw=scene.heading;walk.pitch=if stage.initial{-0.10}else{0.0};cam.rotation=Quat::from_euler(EulerRot::YXZ,walk.yaw,walk.pitch,0.0);}
             if stage.initial{walk.active=true;}
             commands.insert_resource(super::ios_actors::Region{root:stage.root,plans:scene.actors});
-            if returning{if let Some((_,saved,_,yaw,pitch))=state.exterior.take(){*cam=saved;walk.yaw=yaw;walk.pitch=pitch;}}
             if !walk.interior{if let Some(old)=walk.physics.as_ref(){old.capture(&mut state.saved);}}
             let mut next=super::ios_physics::Player::new(scene.physics,scene.origin,cam.translation,scene.interior);
             if !scene.interior{if let Some(p)=next.as_mut(){p.restore(&state.saved,&scene.heights);}}
-            walk.origin=scene.origin;walk.grid=scene.grid;walk.heights=scene.heights;walk.physics=next;walk.doors=scene.doors;walk.interior=scene.interior;
+            if let Some(id)=scene.world{state.origins.insert(id,scene.origin);}
+            walk.world=scene.world;walk.origin=scene.origin;walk.grid=scene.grid;walk.heights=scene.heights;walk.physics=next;walk.doors=scene.doors;walk.interior=scene.interior;
             walk.velocity=0.0;walk.grounded=true;
-            state.live=stage.cache;state.pending=false;
+            state.live=stage.cache;state.pending=false;state.door_loading=false;state.previous_camera=None;
             clear.0=if walk.interior{Color::srgb(0.045,0.045,0.04)}else{Color::srgb(0.53,0.62,0.70)};
             for mut t in &mut texts{t.0=format!("{} | {} cells | {} objects\n{} triangles | {} textured draws",scene.name,scene.cells,scene.placed,scene.triangles,scene.textured);}
             checkpoint(&log.0,&format!("World transition PASS: {} grid {:?} | {} cells | {} objects | {} triangles | interior {}",scene.name,scene.grid,scene.cells,scene.placed,scene.triangles,scene.interior));
@@ -212,41 +236,40 @@ pub(super) fn tick(mut state:ResMut<Stream>,scan:Res<DataScan>,mut walk:ResMut<W
     }
     let received=state.rx.as_ref().and_then(|r|r.lock().ok().map(|r|r.try_recv()));
     match received{
-        Some(Ok(reply))=>match reply.result{
+        Some(Ok(reply))=>{
+            // A door selected while a region decoded is never lost behind that region.
+            if let Some(door)=state.queued_door.take(){state.pending=false;send_door(&mut state,&scan,door);return;}
+            match reply.result{
             Ok(mut scene)=>{
-                let same_world=!scene.interior&&!walk.interior&&scene.origin==walk.origin;
+                let same_world=!scene.interior&&!walk.interior&&scene.world==walk.world&&scene.origin==walk.origin;
                 if !same_world{state.live=RenderCache::default();}
                 let reuse=if same_world&&!state.live.images.is_empty(){stable.iter().map(|(e,k)|(k.0.clone(),e)).collect()}else{BTreeMap::new()};
                 let root=commands.spawn((WorldRoot,Transform::IDENTITY,Visibility::Hidden)).id();
                 let images=std::mem::take(&mut scene.textures).into_iter().collect();
                 let draws=std::mem::take(&mut scene.draws).into();
                 state.staging=Some(Stage{initial:false,scene,request:reply.request,root,images,draws,cache:RenderCache::default(),reuse,retained:Vec::new(),started:Instant::now(),ready_frames:0});
-                walk.interaction="Streaming world assets...".into();return;
+                walk.interaction=if state.door_loading{"Loading door destination...".into()}else{door.as_ref().map(|d|format!("USE: {}",d.label)).unwrap_or_default()};return;
             }
-            Err(e)=>{state.pending=false;checkpoint(&log.0,&format!("World transition FAIL: {e}"));walk.interaction=format!("Load failed: {e}");state.last=Some(Instant::now());return;}
-        },
-        Some(Err(mpsc::TryRecvError::Disconnected))=>{state.pending=false;state.tx=None;state.rx=None;state.last=Some(Instant::now());checkpoint(&log.0,"World worker disconnected; old scene retained");}
+            Err(e)=>{state.pending=false;state.door_loading=false;checkpoint(&log.0,&format!("World transition FAIL: {e}"));walk.interaction=format!("Load failed: {e}");state.last=Some(Instant::now());return;}
+        }},
+        Some(Err(mpsc::TryRecvError::Disconnected))=>{state.pending=false;state.door_loading=false;state.tx=None;state.rx=None;state.last=Some(Instant::now());checkpoint(&log.0,"World worker disconnected; old scene retained");}
         _=>{}
     }
-    if state.pending{walk.interaction="Loading original world data...".into();return;}
-    let use_pressed=windows.iter().next().is_some_and(|w|touches.iter_just_pressed().any(|t|t.position().distance(Vec2::new(w.width()-95.0,w.height()-139.0))<=39.0));
-    if walk.interior{
-        walk.interaction="Interior preview | USE: return outside".into();
-        if use_pressed{if let Some((origin,_,grid,_,_))=state.exterior.as_ref(){let req=Request::Region{grid:*grid,origin:*origin};send(&mut state,&scan,req);}}
+    if state.pending{
+        walk.interaction=if state.door_loading||state.queued_door.is_some(){"Loading door destination...".into()}else{door.as_ref().map(|d|format!("USE: {}",d.label)).unwrap_or_default()};
         return;
     }
-    let forward=cam.rotation*Vec3::NEG_Z;
-    let door=walk.doors.iter().filter_map(|d|{
-        let offset=d.pos+Vec3::Y*0.8-cam.translation;let dist=offset.length();
-        (dist<4.8 && forward.dot(offset.normalize_or_zero())>0.35).then_some((dist,d))
-    }).min_by(|a,b|a.0.total_cmp(&b.0)).map(|(_,d)|d.clone());
     walk.interaction=door.as_ref().map(|d|format!("USE: {}",d.label)).unwrap_or_default();
-    if use_pressed{if let Some(door)=door{
-        state.exterior=Some((walk.origin,*cam,walk.grid,walk.yaw,walk.pitch));
-        send(&mut state,&scan,Request::Interior(door));return;
-    }}
-    let grid=world::grid_at(walk.origin,cam.translation);
-    if grid!=walk.grid&&state.last.is_none_or(|t|t.elapsed()>Duration::from_secs(3)){
-        send(&mut state,&scan,Request::Region{grid,origin:walk.origin});
+    if walk.interior{return;}
+    let Some(world)=walk.world else{return;};
+    // Prepare ahead of the player's boundary crossing rather than after it.
+    // Directional hysteresis prevents immediate reverse loads after an early commit.
+    let planar=Vec3::new(velocity.x,0.0,velocity.z);
+    if planar.length()<0.4||planar.length()>12.0{return;}
+    let projected=cam.translation+planar.normalize_or_zero()*(if walk.running{26.0}else{18.0});
+    let grid=world::grid_at(walk.origin,projected);
+    let delta=Vec3::new((grid.0-walk.grid.0) as f32,0.0,-(grid.1-walk.grid.1) as f32);
+    if grid!=walk.grid&&planar.dot(delta)>0.25&&state.last.is_none_or(|t|t.elapsed()>Duration::from_millis(900)){
+        send(&mut state,&scan,Request::Region{world,grid,origin:walk.origin});
     }
 }

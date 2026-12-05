@@ -12,6 +12,7 @@ fnv-collide.workspace = true
 fnv-dds.workspace = true
 fnv-esm.workspace = true
 fnv-install.workspace = true
+fnv-nav.workspace = true
 fnv-nif.workspace = true
 fnv-phys.workspace = true
 fnv-sim.workspace = true

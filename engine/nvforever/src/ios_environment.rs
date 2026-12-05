@@ -122,9 +122,10 @@ fn far_heights(lo:&LoadOrder,schema:&Schema,id:u32)->Option<Vec<f32>>{
 pub(super) fn distant(vfs:&Vfs,lo:&LoadOrder,ix:&WorldIndex,schema:&Schema,world:&fnv_world::index::Worldspace,scene:&mut Scene){
     // Fixed 4x4-cell chunks allow overlapping render assets to survive a cell change.
     let mut chunks:BTreeMap<(i32,i32),Vec<((i32,i32),u32)>>=BTreeMap::new();
-    for dy in -12i32..=12{for dx in -12i32..=12{
-        if dx.abs().max(dy.abs())<=1{continue;}
-        let g=(scene.grid.0+dx,scene.grid.1+dy);
+    let (cx,cy)=(scene.grid.0.div_euclid(4),scene.grid.1.div_euclid(4));
+    for y in (cy-3)*4..(cy+4)*4{for x in (cx-3)*4..(cx+4)*4{
+        let g=(x,y);
+        if scene.heights.contains_key(&g){continue;}
         let Some(id)=world.grid.get(&g).and_then(|id|ix.cells.get(id)).and_then(|c|c.land)else{continue;};
         chunks.entry((g.0.div_euclid(4),g.1.div_euclid(4))).or_default().push((g,id));
     }}
@@ -170,25 +171,35 @@ pub(super) fn distant(vfs:&Vfs,lo:&LoadOrder,ix:&WorldIndex,schema:&Schema,world
 
 // Read original object-block NIFs, retaining their authored world transforms.
 // Fully distant blocks only: never overlay the near 3x3 world or its physics.
-pub(super) fn distant_objects(vfs:&Vfs,nif:&fnv_nif::Schema,scene:&mut Scene){
+thread_local!{static LOD_CACHE:std::cell::RefCell<(BTreeMap<String,super::ios_assets::Preview>,std::collections::VecDeque<String>,usize)>=Default::default();}
+fn lod_model(vfs:&Vfs,nif:&fnv_nif::Schema,path:&str)->Option<super::ios_assets::Preview>{
+    if let Some(m)=LOD_CACHE.with(|c|{let mut c=c.borrow_mut();let m=c.0.get(path).cloned()?;c.1.retain(|k|k!=path);c.1.push_back(path.into());Some(m)}){return Some(m);}
+    let m=std::panic::catch_unwind(std::panic::AssertUnwindSafe(||super::ios_assets::lod_candidate(vfs,nif,path))).ok().flatten()?;
+    let size=|m:&super::ios_assets::Preview|m.triangles*128+m.textures.values().map(|i|i.data.as_ref().map_or(0,|d|d.len())).sum::<usize>();
+    let n=size(&m);if n<=16*1024*1024{LOD_CACHE.with(|c|{let mut c=c.borrow_mut();while c.2+n>96*1024*1024||c.0.len()>=64{let Some(k)=c.1.pop_front()else{break;};if let Some(old)=c.0.remove(&k){c.2=c.2.saturating_sub(size(&old));}}c.2+=n;c.0.insert(path.into(),m.clone());c.1.push_back(path.into());});}Some(m)
+}
+pub(super) fn distant_objects(vfs:&Vfs,nif:&fnv_nif::Schema,scene:&mut Scene,world_name:&str){
     let mut count=0;let mut triangles=0usize;let mut found=0;let mut failed=0;let mut limited=0;
     let (gx,gy)=scene.grid;
     let mut blocks=Vec::new();
     for y in (gy.div_euclid(4)-3)..=(gy.div_euclid(4)+3){for x in (gx.div_euclid(4)-3)..=(gx.div_euclid(4)+3){
         let (cx,cy)=(x*4,y*4);
         // Include overlapping blocks, but remove triangles in the active full cells.
-        blocks.push(((cx+2-gx).pow(2)+(cy+2-gy).pow(2),cx,cy));
+        // Quantize the selection centre to the 4x4 LOD grid, preventing unrelated distant swaps every cell.
+        let (ax,ay)=(gx.div_euclid(4)*4+2,gy.div_euclid(4)*4+2);
+        blocks.push(((cx+2-ax).pow(2)+(cy+2-ay).pow(2),cx,cy));
     }}
     blocks.sort();
     for (_,x,y) in blocks{
         if count>=24||triangles>=240_000{break;}
-        let path=format!("meshes\\landscape\\lod\\wastelandnv\\blocks\\wastelandnv.level4.x{x}.y{y}.nif");
+        let path=format!("meshes\\landscape\\lod\\{world_name}\\blocks\\{world_name}.level4.x{x}.y{y}.nif");
         if !vfs.exists(&path){continue;}
         found+=1;
-        let Some(mut m)=std::panic::catch_unwind(std::panic::AssertUnwindSafe(||super::ios_assets::lod_candidate(vfs,nif,&path))).ok().flatten()else{failed+=1;if failed<=4{scene.detail.push_str(&format!("LOD decode skipped: {path}\n"));}continue;};
+        let Some(mut m)=lod_model(vfs,nif,&path)else{failed+=1;if failed<=4{scene.detail.push_str(&format!("LOD decode skipped: {path}\n"));}continue;};
         if triangles+m.triangles>240_000{limited+=1;continue;}
         let overlap=x<=gx+1&&x+3>=gx-1&&y<=gy+1&&y+3>=gy-1;
-        let mask=if overlap{format!(":{gx}:{gy}")}else{String::new()};
+        let bits=(0..16).fold(0u16,|mask,i|if scene.heights.contains_key(&(x+i%4,y+i/4)){mask|(1u16<<i)}else{mask});
+        let mask=if overlap{format!(":{bits:04x}")}else{String::new()};
         if overlap{
             for shape in &mut m.shapes{
                 use bevy::mesh::VertexAttributeValues;

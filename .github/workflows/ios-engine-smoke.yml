@@ -100,7 +100,8 @@ jobs:
         shell: bash
         run: |
           set -o pipefail
-          cargo build --locked --timings \
+          # Report why Cargo invalidates restored artifacts; no optimization changes.
+          CARGO_LOG=cargo::core::compiler::fingerprint=info cargo build --locked --timings \
             --target aarch64-apple-ios \
             --profile android-dev \
             -p mojave-ios \

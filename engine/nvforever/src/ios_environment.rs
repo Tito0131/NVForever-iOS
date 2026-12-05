@@ -223,7 +223,7 @@ pub(super) fn distant_objects(vfs:&Vfs,nif:&fnv_nif::Schema,scene:&mut Scene){
 #[derive(Component)]
 pub(super) struct SkyFollow;
 #[derive(Component)]
-struct CloudDrift(f32);
+pub(super) struct CloudDrift(f32);
 pub(super) fn spawn(commands:&mut Commands,root:Entity,meshes:&mut Assets<Mesh>,materials:&mut Assets<StandardMaterial>,handles:&BTreeMap<String,Handle<Image>>,e:Environment){
     let sun=commands.spawn((DirectionalLight{color:e.sun,illuminance:e.lux,shadow_maps_enabled:e.shadows,..default()},bevy::light::CascadeShadowConfigBuilder{num_cascades:2,first_cascade_far_bound:22.0,maximum_distance:120.0,minimum_distance:0.15,..default()}.build(),Transform::IDENTITY.looking_to(-e.direction,if e.direction.y.abs()>0.98{Vec3::Z}else{Vec3::Y}))).id();
     commands.entity(root).add_child(sun);

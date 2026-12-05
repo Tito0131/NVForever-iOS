@@ -94,13 +94,13 @@ fn destination_ref(lo:&LoadOrder,schema:&Schema,p:&fnv_world::fields::Fields,act
 }
 fn seat_plan(vfs:&fnv_vfs::Vfs,nif:&fnv_nif::Schema,lo:&LoadOrder,schema:&Schema,p:&Plan,reference:u32,from:[f32;3])->Option<SeatPlan>{
     use fnv_actor::furniture as f;
-    let placed=fnv_world::placement(lo,schema,reference)?;let base=placed.base?;
+    let placed=fnv_world::placed::placement(lo,schema,reference)?;let base=placed.base?;
     if placed.deleted()||placed.initially_disabled(){return None;}
     let record=fields(lo,schema,base)?;
     if &record.sig!=b"FURN"{return None;}
     let flags=read_u32(&record.raw(b"MNAM")?.data,0)?;
     if flags&0x4000_0000==0{return None;}
-    let path=fnv_world::base_object(lo,schema,base)?.world_model_path()?;
+    let path=fnv_world::placed::base_object(lo,schema,base)?.world_model_path()?;
     let bytes=vfs.read_at_most(&path,16*1024*1024,16*1024*1024)?.ok()?;
     let markers=fnv_actor::furniture_facts::read_markers(&bytes,nif)?;
     let points=f::entry_points(&markers,placed.position,placed.rotation[2],placed.scale);
@@ -140,18 +140,18 @@ pub(super) fn behavior_plans(vfs:&fnv_vfs::Vfs,nif:&fnv_nif::Schema,lo:&LoadOrde
             let loc=destination_ref(lo,schema,&pkg,p.id,b"PLDT",6);
             let target=destination_ref(lo,schema,&pkg,p.id,b"PTDT",3);
             let in_space=|id:u32|ix.refs.get(&id).and_then(|r|ix.cells.get(&r.cell)).is_some_and(|c|match world{Some(w)=>c.world==Some(w),None=>c.form_id==cell});
-            let anchor=loc.filter(|id|in_space(*id)).and_then(|id|fnv_world::placement(lo,schema,id)).map(|r|Vec3::from_array(r.position));
+            let anchor=loc.filter(|id|in_space(*id)).and_then(|id|fnv_world::placed::placement(lo,schema,id)).map(|r|Vec3::from_array(r.position));
             let radius=pkg.raw(b"PLDT").and_then(|r|read_u32(&r.data,8)).unwrap_or(0).min(2000) as f32;
             let mut seat=None;let mut goal=None;
             if matches!(kind,5|12)&&flags&(1<<4)==0&&radius>0.0{
                 let center=anchor.unwrap_or(from);
-                let mut candidates:Vec<_>=furniture.iter().filter(|id|!reserved.contains(*id)).filter_map(|id|{let q=fnv_world::placement(lo,schema,*id)?;let dist=Vec3::from_array(q.position).distance(center);(dist<=radius).then_some((dist,*id))}).collect();
+                let mut candidates:Vec<_>=furniture.iter().filter(|id|!reserved.contains(*id)).filter_map(|id|{let q=fnv_world::placed::placement(lo,schema,*id)?;let dist=Vec3::from_array(q.position).distance(center);(dist<=radius).then_some((dist,*id))}).collect();
                 candidates.sort_by(|a,b|a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
                 for (_,r) in candidates.into_iter().take(8){if let Some(plan)=seat_plan(vfs,nif,lo,schema,p,r,from.to_array()){goal=Some(Vec3::from_array(plan.entry.pos));seat=Some((r,plan));break;}}
             }else if kind==8&&flags&(1<<2)!=0{
                 if let Some(r)=target.or(loc).filter(|r|in_space(*r)&&!reserved.contains(r)){if let Some(plan)=seat_plan(vfs,nif,lo,schema,p,r,from.to_array()){goal=Some(Vec3::from_array(plan.entry.pos));seat=Some((r,plan));}}
             }
-            if goal.is_none()&&matches!(kind,6|13|14){goal=anchor.or_else(||target.filter(|id|in_space(*id)).and_then(|id|fnv_world::placement(lo,schema,id)).map(|r|Vec3::from_array(r.position)));}
+            if goal.is_none()&&matches!(kind,6|13|14){goal=anchor.or_else(||target.filter(|id|in_space(*id)).and_then(|id|fnv_world::placed::placement(lo,schema,id)).map(|r|Vec3::from_array(r.position)));}
             // For sandbox/wander with no available furniture, choose a bounded point within
             // the original package radius, but only walk when the original navmesh gives a route.
             if goal.is_none()&&matches!(kind,5|12)&&flags&(1<<5)==0&&radius>40.0{
@@ -182,7 +182,7 @@ fn walk_clip(p:&Plan,data:&nvf_assets::GameData)->Option<String>{
     clip_candidates(folder,if p.female{Body::Female}else{Body::Male},"mt",Move::Forward).into_iter().find(|k|data.vfs.exists(k))
 }
 #[derive(Component)]
-struct Behavior{
+pub(super) struct Behavior{
     route:Vec<Vec3>,index:usize,origin:Vec3,seat:Option<(fnv_actor::furniture::Frame,Playing)>,idle:Option<Playing>,
 }
 fn clip_body(clip:&nvf_assets::anim_play::Clip,t:f32)->fnv_actor::furniture::BodyAt{

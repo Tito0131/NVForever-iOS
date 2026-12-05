@@ -18,7 +18,7 @@ impl MenuReadability {
     }
 }
 impl Default for MenuReadability {
-    fn default() -> Self { Self::for_platform(cfg!(target_os = "android")) }
+    fn default() -> Self { Self::for_platform(cfg!(any(target_os = "android", target_os = "ios"))) }
 }
 fn fit(value: f32) -> f32 {
     if !value.is_finite() { return 1.0; }

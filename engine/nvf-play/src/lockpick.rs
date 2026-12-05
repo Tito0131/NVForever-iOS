@@ -349,7 +349,7 @@ pub struct LockpickPlugin;
 
 impl Plugin for LockpickPlugin {
     fn build(&self, app: &mut App) {
-        #[cfg(target_os = "android")]
+        #[cfg(any(target_os = "android", target_os = "ios"))]
         touch::install(app);
         let steps = match std::env::var("NVF_PLAY_TEST_LOCKPICK").map(|v| parse_aid(&v)) {
             Ok(Ok(a)) => a,
@@ -372,7 +372,7 @@ impl Plugin for LockpickPlugin {
             .add_message::<OpenLockpick>()
             .add_message::<LockpickInput>()
             .add_message::<LockOpened>();
-        #[cfg(target_os = "android")]
+        #[cfg(any(target_os = "android", target_os = "ios"))]
         app.add_systems(
             Update,
             (run_aid, open, (touch::input, keys, buttons, apply, step).chain().run_if(in_state(PlayState::Menu)), pointer, screen::draw, screen::draw_debug, screen::fade)
@@ -381,7 +381,7 @@ impl Plugin for LockpickPlugin {
                 .in_set(PlaySet::Ui),
         )
         .add_systems(OnExit(PlayState::Menu), (close, touch::clear));
-        #[cfg(not(target_os = "android"))]
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
         app.add_systems(
             Update,
             (run_aid, open, (keys, buttons, apply, step).chain().run_if(in_state(PlayState::Menu)), pointer, screen::draw, screen::draw_debug, screen::fade)

@@ -1,6 +1,6 @@
 //! Original split-thumb lockpicking input. Puzzle rules remain in fnv-game/lockpick.
 // Desktop skips `lockpick::touch::install` so touch lockpick runtime stays Android/test-only.
-#![cfg_attr(not(any(target_os = "android", test)), allow(dead_code))]
+#![cfg_attr(not(any(target_os = "android", target_os = "ios", test)), allow(dead_code))]
 use super::{LockpickInput, LockpickScreen, KEY_DEGREES};
 use crate::{
     bindings::ControlInput,
@@ -26,7 +26,7 @@ pub(super) struct Hints(pub bool);
 impl Hints {
     pub(super) fn for_platform(android: bool) -> Self { Self(!android) }
 }
-impl Default for Hints { fn default() -> Self { Self::for_platform(cfg!(target_os = "android")) } }
+impl Default for Hints { fn default() -> Self { Self::for_platform(cfg!(any(target_os = "android", target_os = "ios"))) } }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Scheme {
     Off,
@@ -51,7 +51,7 @@ pub struct Options {
 impl Default for Options {
     fn default() -> Self {
         Self {
-            scheme: if cfg!(target_os = "android") {
+            scheme: if cfg!(any(target_os = "android", target_os = "ios")) {
                 Scheme::Arc
             } else {
                 Scheme::Off
@@ -309,11 +309,11 @@ pub(super) fn install(app: &mut App) {
             Update,
             draw.after(crate::PlaySet::Ui).after(crate::ui_colour::Recolour).before(crate::PlaySet::Sync),
         );
-    if cfg!(target_os = "android") {
+    if cfg!(any(target_os = "android", target_os = "ios")) {
         register(app)
     }
 }
-#[cfg(target_os = "android")]
+#[cfg(any(target_os = "android", target_os = "ios"))]
 pub(super) fn clear(mut gestures: ResMut<Gestures>, mut held: ResMut<HeldTorque>) {
     gestures.cancel();
     *held = HeldTorque::default();

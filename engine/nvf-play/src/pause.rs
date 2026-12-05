@@ -1380,7 +1380,7 @@ const MENU_FONTS: [&str; 2] = ["Original", "Sharp"];
 
 /// Settings menu UI scale key in `[Settings]` (7-choice list: 80%..=200%, default 100%).
 pub const SETTINGS_MENU_SCALE_KEY: &str = "settings-menu-scale-v1";
-#[cfg(any(target_os = "android", test))]
+#[cfg(any(target_os = "android", target_os = "ios", test))]
 const SETTINGS_MENU_SCALES: [f32; 7] = [0.8, 1.0, 1.2, 1.4, 1.6, 1.8, 2.0];
 
 /// Independent UI scale for the pause Settings page, taking effect immediately.
@@ -1400,18 +1400,18 @@ impl SettingsMenuScale {
     }
 }
 
-#[cfg(any(target_os = "android", test))]
+#[cfg(any(target_os = "android", target_os = "ios", test))]
 fn settings_menu_scale_names() -> Vec<String> {
     SETTINGS_MENU_SCALES.iter().map(|s| format!("{:.0}%", s * 100.0)).collect()
 }
 
-#[cfg(target_os = "android")]
+#[cfg(any(target_os = "android", target_os = "ios"))]
 fn settings_menu_scale_chosen(w: &World) -> String {
     let scale = w.get_resource::<SettingsMenuScale>().map_or(1.0, |s| s.scale());
     settings_menu_scale_names()[crate::settings::nearest(&SETTINGS_MENU_SCALES, scale)].clone()
 }
 
-#[cfg(any(target_os = "android", test))]
+#[cfg(any(target_os = "android", target_os = "ios", test))]
 fn take_settings_menu_scale(w: &mut World, text: &str) -> bool {
     let names = settings_menu_scale_names();
     let Some(i) = crate::settings::choice_of(text, &names, |v| {
@@ -1935,7 +1935,7 @@ impl Plugin for PausePlugin {
         );
         app.init_resource::<MenuFont>();
         app.init_resource::<SettingsMenuScale>();
-        #[cfg(target_os = "android")]
+        #[cfg(any(target_os = "android", target_os = "ios"))]
         add_choice_list(
             app,
             Setting {

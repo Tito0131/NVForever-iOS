@@ -207,8 +207,10 @@ fn data_scan(
     mut commands: Commands, mut meshes: ResMut<Assets<Mesh>>, mut images: ResMut<Assets<Image>>,
     mut materials: ResMut<Assets<StandardMaterial>>, roots: Query<Entity, With<PreviewRoot>>,
     mut cubes: Query<&mut Visibility, Or<(With<Spin>,With<PreviewFloor>)>>, windows: Query<&Window>, log: Res<StartupLog>,
-    world_roots: Query<Entity,With<WorldRoot>>, mut camera: Query<&mut Transform,With<ViewerCamera>>, mut walk: ResMut<Walk>, mut clear: ResMut<ClearColor>,mut stream:ResMut<ios_stream::Stream>,
+    world_roots: Query<Entity,With<WorldRoot>>, mut camera: Query<&mut Transform,With<ViewerCamera>>, world_state: (ResMut<Walk>, ResMut<ClearColor>, ResMut<ios_stream::Stream>),
 ) {
+    // Group related world resources to stay below Bevy's function-system arity limit.
+    let (mut walk, mut clear, mut stream) = world_state;
     let header_touch = touches.iter_just_pressed().any(|t| t.position().y < 45.0 && t.position().x < 340.0);
     let header_click = mouse.just_pressed(MouseButton::Left) && windows.iter().any(|w| w.cursor_position().is_some_and(|p| p.y < 45.0 && p.x < 340.0));
     if !state.started || (state.pending.is_none() && !stream.loading_first() && (header_touch || header_click)) {

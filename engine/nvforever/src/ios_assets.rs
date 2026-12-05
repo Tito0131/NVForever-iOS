@@ -150,7 +150,7 @@ fn normal_texture(vfs:&Vfs,raw:&str,textures:&mut BTreeMap<String,Image>)->Optio
     let bytes=vfs.read_at_most(&path,LIMIT,LIMIT)?.ok()?;
     let dds=fnv_dds::Dds::parse(&bytes).ok()?;
     if dds.header.width>2048||dds.header.height>2048{return None;}
-    let mut image=nvf_assets::texture::dds_image_top(&bytes,false,false).ok()?;
+    let mut image=nvf_assets::texture::dds_image(&bytes,false,false).or_else(|_|nvf_assets::texture::dds_image_top(&bytes,false,false)).ok()?;
     // Only the verified RGB(A) representation, never interpret two-channel
     // or signed data as a three-component normal.
     if image.texture_descriptor.format!=bevy::render::render_resource::TextureFormat::Rgba8Unorm{return None;}
@@ -259,7 +259,8 @@ fn candidate_inner(vfs: &Vfs, schema: &Schema, path: &str, normalize: bool, lod:
                         // Limit decoded RGBA memory; no BC GPU capability assumed.
                         if let Ok(dds) = fnv_dds::Dds::parse(&bytes) {
                             if dds.header.width <= 2048 && dds.header.height <= 2048 {
-                                if let Ok(mut image) = nvf_assets::texture::dds_image_top(&bytes, true, false) {
+                                let decoded=if lod||normalize{nvf_assets::texture::dds_image_top(&bytes,true,false)}else{nvf_assets::texture::dds_image(&bytes,true,false).or_else(|_|nvf_assets::texture::dds_image_top(&bytes,true,false))};
+                                if let Ok(mut image) = decoded {
                                     image.sampler = nvf_assets::texture::sampler();
                                     textures.insert(key.clone(), image);
                                 }
@@ -285,7 +286,7 @@ fn candidate_inner(vfs: &Vfs, schema: &Schema, path: &str, normalize: bool, lod:
         }
         vertices += n;
         triangles += indices.len()/3;
-        let colors=if md.colors.len()==n&&md.colors.iter().flatten().all(|v|v.is_finite()){md.colors.into_iter().map(|c|[c[0].clamp(0.0,1.0),c[1].clamp(0.0,1.0),c[2].clamp(0.0,1.0),c[3].clamp(0.0,1.0)]).collect()}else{Vec::new()};
+        let colors=if md.colors.len()==n&&md.colors.iter().flatten().all(|v|v.is_finite()){md.colors.into_iter().map(|c|[c[0].clamp(0.0,1.0),c[1].clamp(0.0,1.0),c[2].clamp(0.0,1.0),if alpha.is_some(){c[3].clamp(0.0,1.0)}else{1.0}]).collect()}else{Vec::new()};
         shapes.push(RawShape { positions, normals, uv, colors,indices, texture, alpha,look,motion });
     }
     if (normalize && textured == 0) || triangles == 0 || shapes.is_empty() { return None; }

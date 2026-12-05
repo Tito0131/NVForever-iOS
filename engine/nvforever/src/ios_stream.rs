@@ -94,7 +94,7 @@ fn put_draw(commands:&mut Commands,root:Entity,cache:&mut RenderCache,old:&Rende
         // If texture was retained, the old material references that same handle.
         old.materials.get(&key).cloned().unwrap_or_else(||materials.add(StandardMaterial{
             base_color:if tex.is_some(){Color::WHITE}else if draw.terrain{Color::srgb(0.48,0.39,0.26)}else{Color::srgb(0.65,0.65,0.65)},
-            base_color_texture:tex,normal_map_texture:normal,flip_normal_map_y:true,perceptual_roughness:draw.shape.look.roughness as f32/255.0,cull_mode:None,
+            base_color_texture:tex,normal_map_texture:normal,flip_normal_map_y:true,perceptual_roughness:(draw.shape.look.roughness as f32/255.0).max(if draw.terrain{0.9}else{0.60}),reflectance:if draw.terrain{0.12}else{0.24},cull_mode:None,
             alpha_mode:draw.shape.alpha.map(AlphaMode::Mask).unwrap_or(AlphaMode::Opaque),..default()
         }))
     }).clone();
@@ -136,7 +136,7 @@ fn send(state:&mut Stream,scan:&DataScan,request:Request)->bool{
     else{state.tx=None;state.rx=None;false}
 }
 
-pub(super) fn tick(mut state:ResMut<Stream>,scan:Res<DataScan>,mut walk:ResMut<Walk>,mut camera:Query<&mut Transform,With<ViewerCamera>>,touches:Res<Touches>,windows:Query<&Window>,roots:Query<Entity,With<WorldRoot>>,mut commands:Commands,mut meshes:ResMut<Assets<Mesh>>,mut images:ResMut<Assets<Image>>,mut materials:ResMut<Assets<StandardMaterial>>,mut texts:Query<&mut Text,With<DataText>>,mut clear:ResMut<ClearColor>,log:Res<StartupLog>,stable:Query<(Entity,&StableDraw)>){
+pub(super) fn tick(mut state:ResMut<Stream>,scan:Res<DataScan>,mut walk:ResMut<Walk>,mut camera:Query<&mut Transform,With<ViewerCamera>>,touches:Res<Touches>,windows:Query<&Window>,roots:Query<Entity,With<WorldRoot>>,mut commands:Commands,mut meshes:ResMut<Assets<Mesh>>,mut images:ResMut<Assets<Image>>,mut materials:ResMut<Assets<StandardMaterial>>,mut texts:Query<&mut Text,With<DataText>>,mut clear:ResMut<ClearColor>,log:Res<StartupLog>,stable:Query<(Entity,&StableDraw)>,actors:Query<(Entity,&super::ios_actors::ActorRoot)>){
     if scan.pending.is_some()||(!walk.active&&!state.loading_first()){
         if state.tx.is_some()||state.staging.is_some()||state.initial.is_some(){*state=Stream::default();}
         return;
@@ -153,13 +153,14 @@ pub(super) fn tick(mut state:ResMut<Stream>,scan:Res<DataScan>,mut walk:ResMut<W
         let start=Instant::now();
         // Upload at most 8 MiB of fresh texture data or eight images per update.
         let mut bytes=0usize;let mut count=0;
-        while count<8&&bytes<8*1024*1024&&start.elapsed()<Duration::from_millis(3){
+        let (image_limit,byte_limit,draw_limit)=if stage.initial{(8,8*1024*1024,48)}else{(4,4*1024*1024,32)};
+        while count<image_limit&&bytes<byte_limit&&start.elapsed()<Duration::from_millis(3){
             let Some((key,image))=stage.images.pop_front()else{break;};
             if !state.live.images.contains_key(&key){bytes+=image.data.as_ref().map_or(0,|d|d.len());}
             put_image(&mut stage.cache,&state.live,&mut images,key,image);count+=1;
         }
         if stage.images.is_empty(){
-            for _ in 0..48{
+            for _ in 0..draw_limit{
                 if start.elapsed()>Duration::from_millis(4){break;}
                 let Some(draw)=stage.draws.pop_front()else{break;};
                 if let Some(entity)=signature(&draw).and_then(|k|stage.reuse.remove(&k)){
@@ -182,6 +183,13 @@ pub(super) fn tick(mut state:ResMut<Stream>,scan:Res<DataScan>,mut walk:ResMut<W
             let started=Instant::now();
             // Reparent common static draws before retiring outgoing roots.
             for &entity in &stage.retained{commands.entity(stage.root).add_child(entity);}
+            let mut retained_actors=0;
+            if !stage.initial&&!entering&&!returning&&!scene.interior&&!walk.interior&&scene.origin==walk.origin{
+                for (entity,actor) in &actors{
+                    if scene.actors.iter().any(|p|p.id==actor.0){commands.entity(stage.root).add_child(entity);retained_actors+=1;}
+                }
+            }
+            checkpoint(&log.0,&format!("Actor transition: {retained_actors} retained"));
             for e in &roots{if e!=stage.root{commands.entity(e).despawn();}}
             commands.entity(stage.root).insert(Visibility::Visible);
             super::ios_environment::spawn(&mut commands,stage.root,&mut meshes,&mut materials,&stage.cache.images,scene.environment);

@@ -56,7 +56,7 @@ pub(super) fn texture(vfs: &Vfs, path: &str, textures: &mut BTreeMap<String,Imag
     let bytes = vfs.read_at_most(&key,16*1024*1024,16*1024*1024)?.ok()?;
     let dds = fnv_dds::Dds::parse(&bytes).ok()?;
     if dds.header.width > 1024 || dds.header.height > 1024 { return None; }
-    let mut image = nvf_assets::texture::dds_image_top(&bytes,true,false).ok()?;
+    let mut image = nvf_assets::texture::dds_image(&bytes,true,false).or_else(|_|nvf_assets::texture::dds_image_top(&bytes,true,false)).ok()?;
     image.sampler = nvf_assets::texture::sampler();
     textures.insert(key.clone(),image);
     Some(key)
@@ -295,6 +295,7 @@ fn populate(vfs:&Vfs,nif:&fnv_nif::Schema,lo:&LoadOrder,ix:&WorldIndex,schema:&S
     scene.detail.push_str(&format!("Selection: eligible {} | decode failures {} | budget omissions {} | NPC/creature placements {} | unsupported types {}\n",counts[0],counts[1],counts[2],counts[3],counts[4]));
     scene.detail.push_str(&format!("Material detail: {} normal-mapped draws | {} animated draws | {} MiB decoded texture data\n",scene.draws.iter().filter(|d|d.shape.look.normal.is_some()).count(),scene.draws.iter().filter(|d|d.shape.motion.is_some()).count(),scene.textures.values().map(|im|im.data.as_ref().map_or(0,|d|d.len())).sum::<usize>()/(1024*1024)));
     scene.actors=super::ios_actors::plans(lo,schema,actor_refs,origin,focus,scene.interior,&mut scene.detail);
+    super::ios_actors::ground_plans(&mut scene.actors,&mut scene.physics,origin,&mut scene.detail);
     scene.detail.push_str(&format!("Model cache hits: {cache_hits} | linked doors: {}\n",scene.doors.len()));
     Ok(())
 }

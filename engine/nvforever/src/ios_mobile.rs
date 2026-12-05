@@ -83,21 +83,21 @@ pub(super) fn walk_camera(time:Res<Time>,touches:Res<Touches>,windows:Query<&Win
 }
 
 #[derive(Default)]
-pub(super) struct Perf { seconds:f32,frames:u32, peak:f32,report:f32,fps:f32,ms:f32,active:bool }
+pub(super) struct Perf { seconds:f32,frames:u32, peak:f32,report:f32,fps:f32,ms:f32,active:bool,interval_frames:u32,interval_peak:f32,slow:u32,very_slow:u32 }
 pub(super) fn hud(time:Res<Time<Real>>,walk:Res<Walk>,windows:Query<&Window>,mut perf:Local<Perf>,log:Res<StartupLog>,mut ui:Query<(&Hud,&mut Visibility,&mut Node,Option<&mut Text>,Option<&mut BackgroundColor>)>) {
     let dt=time.delta_secs();
-    if !walk.active{perf.active=false;perf.seconds=0.0;perf.frames=0;perf.peak=0.0;perf.report=0.0;}
+    if !walk.active{perf.active=false;perf.seconds=0.0;perf.frames=0;perf.peak=0.0;perf.report=0.0;perf.interval_frames=0;perf.interval_peak=0.0;perf.slow=0;perf.very_slow=0;}
     let eligible=perf.active&&walk.active;
     perf.active=walk.active;
     if eligible&&dt>0.5{checkpoint(&log.0,&format!("Long frame or suspension: {:.1} ms",dt*1000.0));}
     if eligible&&dt>0.0 {
-        perf.seconds+=dt;perf.frames+=1;perf.peak=perf.peak.max(dt*1000.0);perf.report+=dt;
+        perf.seconds+=dt;perf.frames+=1;perf.peak=perf.peak.max(dt*1000.0);perf.report+=dt;perf.interval_frames+=1;perf.interval_peak=perf.interval_peak.max(dt*1000.0);if dt>0.025{perf.slow+=1;}if dt>0.050{perf.very_slow+=1;}
         if perf.seconds>=1.0 {
             perf.fps=perf.frames as f32/perf.seconds;perf.ms=perf.peak;perf.seconds=0.0;perf.frames=0;perf.peak=0.0;
         }
         if perf.report>=10.0 {
-            perf.report=0.0;
-            if let Some(w)=windows.iter().next(){checkpoint(&log.0,&format!("World update rate {:.1} FPS | max frame {:.1} ms | {}x{} physical | landscape {} | available process memory {} MiB",perf.fps,perf.ms,w.resolution.physical_width(),w.resolution.physical_height(),w.width()>w.height(),available_memory_mib()));}
+            if let Some(w)=windows.iter().next(){checkpoint(&log.0,&format!("World update rate {:.1} FPS | max frame {:.1} ms | {}x{} physical | landscape {} | available process memory {} MiB | slow frames >25ms {} | >50ms {} | sample frames {}",perf.interval_frames as f32/perf.report,perf.interval_peak,w.resolution.physical_width(),w.resolution.physical_height(),w.width()>w.height(),available_memory_mib(),perf.slow,perf.very_slow,perf.interval_frames));}
+            perf.report=0.0;perf.interval_frames=0;perf.interval_peak=0.0;perf.slow=0;perf.very_slow=0;
         }
     }
     for (kind,mut vis,mut node,text,background) in &mut ui{

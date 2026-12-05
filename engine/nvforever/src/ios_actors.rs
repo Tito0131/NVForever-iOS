@@ -9,11 +9,13 @@ use std::collections::{BTreeMap,BTreeSet};
 use super::{StartupLog,ViewerCamera,Walk,checkpoint,ios_world::UNIT};
 const ACTIVE:usize=12;
 pub(super) struct Plan{
-    id:u32,name:String,skeleton:String,parts:Vec<Part>,hat:bool,
+    pub(super) id:u32,name:String,skeleton:String,parts:Vec<Part>,hat:bool,
     creature:bool,female:bool,transform:Transform,clip:Option<String>,
 }
 #[derive(Resource)]
 pub(super) struct Region{pub root:Entity,pub plans:Vec<Plan>}
+#[derive(Component)]
+pub(super) struct ActorRoot(pub u32);
 thread_local!{
     static FORMS:std::cell::RefCell<Option<(ActorForms,FormStore)>>=Default::default();
 }
@@ -37,7 +39,7 @@ pub(super) fn plans(lo:&LoadOrder,schema:&Schema,mut refs:Vec<(Placement,bool)>,
                 (a.edid.unwrap_or_else(||format!("{base:08X}")),a.skeleton,a.parts,a.base_scale,false,false,clip)
             }else{
                 let Ok(a)=resolver.resolve(FormId(base),FormId(p.form_id))else{unresolved+=1;continue;};
-                (a.edid.unwrap_or_else(||format!("{base:08X}")),a.skeleton,a.parts,a.height,a.hat,a.female,None)
+                (a.edid.unwrap_or_else(||format!("{base:08X}")),a.skeleton,a.parts,a.height*a.race_height,a.hat,a.female,None)
             };
             if parts.is_empty()||parts.len()>32||!scale.is_finite()||!(0.1..=10.0).contains(&scale){unresolved+=1;continue;}
             let pos=Vec3::from_array(p.position)-origin;
@@ -51,6 +53,23 @@ pub(super) fn plans(lo:&LoadOrder,schema:&Schema,mut refs:Vec<(Placement,bool)>,
         detail.push_str(&format!("Actor foundation: {} appearance plans | {} unresolved | {:.1} ms preparation\n",out.len(),unresolved,started.elapsed().as_secs_f32()*1000.0));
         out
     })
+}
+pub(super) fn ground_plans(plans:&mut [Plan],physics:&mut super::ios_physics::ScenePhysics,origin:Vec3,detail:&mut String){
+    let filter=fnv_phys::Filter{no_dynamic:true,no_actors:true,..default()};
+    let queries=physics.world.queries_no_hitvol();
+    let mut adjusted=0;let mut unsupported=0;
+    for p in plans{
+        if p.skeleton.contains("raven"){continue;}
+        let pos=p.transform.translation;
+        let game=origin+Vec3::new(pos.x,-pos.z,pos.y)/UNIT;
+        let hits=queries.ray_all((game+Vec3::Z*35.0).to_array(),[0.0,0.0,-1.0],125.0,&filter);
+        let hit=hits.iter().filter(|h|h.normal[2]>0.55&&h.point[2].is_finite()).min_by(|a,b|(a.point[2]-game.z).abs().total_cmp(&(b.point[2]-game.z).abs()));
+        if let Some(hit)=hit{
+            let delta=(hit.point[2]-game.z)*UNIT;
+            if delta.abs()>0.025{p.transform.translation.y+=delta;adjusted+=1;detail.push_str(&format!("Actor grounding {:08X}: {delta:+.3} m\n",p.id));}
+        }else{unsupported+=1;}
+    }
+    detail.push_str(&format!("Actor contact: {adjusted} corrected | {unsupported} no nearby supporting surface\n"));
 }
 fn idle_path(p:&Plan,data:&nvf_assets::GameData)->Option<String>{
     let folder=p.skeleton.rsplit_once('\\')?.0;
@@ -67,31 +86,36 @@ fn idle_path(p:&Plan,data:&nvf_assets::GameData)->Option<String>{
 pub(super) struct State{
     root:Option<Entity>,live:BTreeMap<u32,Entity>,failed:BTreeSet<u32>,
     pending:Option<u32>,regions:usize,timer:f32,
+    materials:std::collections::HashMap<bevy::asset::AssetId<NifMaterial>,Handle<StandardMaterial>>,
 }
 pub(super) fn load(
     mut commands:Commands,region:Option<Res<Region>>,walk:Res<Walk>,camera:Query<&Transform,With<ViewerCamera>>,
     time:Res<Time>,log:Res<StartupLog>,mut state:Local<State>,
     mut cache:ResMut<ActorParts>,mut models:ModelCtx,mut standard:ResMut<Assets<StandardMaterial>>,
+    roots:Query<(Entity,&ActorRoot)>,
 ){
     let Some(region)=region else{return;};
     if !walk.active{return;}
     let Some(cam)=camera.iter().next()else{return;};
     if state.root!=Some(region.root){
-        state.root=Some(region.root);state.live.clear();state.failed.clear();state.pending=None;state.regions+=1;
-        // Bounded mobile actor cache, independent from static-world assets.
-        if state.regions%5==0{*cache=ActorParts::default();*models.cache=Default::default();*models.textures=Default::default();}
+        state.root=Some(region.root);state.live=roots.iter().filter(|(_,r)|region.plans.iter().any(|p|p.id==r.0)).map(|(entity,r)|(r.0,entity)).collect();state.failed.clear();state.pending=None;state.regions+=1;
+        checkpoint(&log.0,&format!("Actor region reuse: {} retained",state.live.len()));
+        // Bounded caches; do not evict the entire actor cache at every few cells.
+        if state.regions%12==0&&state.live.is_empty(){*cache=ActorParts::default();*models.cache=Default::default();*models.textures=Default::default();state.materials.clear();}
     }
     cache.take_fetched(&mut models,time.elapsed_secs_f64());
     state.timer+=time.delta_secs();
     if state.timer<0.15{return;}state.timer=0.0;
     let distance=|p:&Plan|p.transform.translation.distance(cam.translation);
-    let mut near:Vec<_>=region.plans.iter().filter(|p|distance(p)<if walk.interior{55.0}else{65.0}).collect();
-    near.sort_by(|a,b|distance(a).total_cmp(&distance(b)).then(a.id.cmp(&b.id)));
+    let radius=if walk.interior{55.0}else{65.0};
+    let mut near:Vec<_>=region.plans.iter().filter(|p|distance(p)<radius+if state.live.contains_key(&p.id){15.0}else{0.0}).collect();
+    let rank=|p:&Plan|distance(p)-if state.live.contains_key(&p.id){10.0}else{0.0};
+    near.sort_by(|a,b|rank(a).total_cmp(&rank(b)).then(a.id.cmp(&b.id)));
     near.truncate(ACTIVE);
     let wanted:BTreeSet<_>=near.iter().map(|p|p.id).collect();
     let gone:Vec<_>=state.live.keys().filter(|id|!wanted.contains(id)).copied().collect();
     for id in gone{if let Some(entity)=state.live.remove(&id){commands.entity(entity).despawn();}}
-    let next=state.pending.and_then(|id|near.iter().copied().find(|p|p.id==id)).or_else(||near.into_iter().find(|p|!state.live.contains_key(&p.id)&&!state.failed.contains(&p.id)));
+    let next=state.pending.and_then(|id|near.iter().copied().find(|p|p.id==id&&!state.live.contains_key(&id)&&!state.failed.contains(&id))).or_else(||near.into_iter().find(|p|!state.live.contains_key(&p.id)&&!state.failed.contains(&p.id)));
     let Some(p)=next else{state.pending=None;return;};
     state.pending=Some(p.id);
     let mut ctx=ActorCtx{cache:&mut cache,models:&mut models};
@@ -119,15 +143,21 @@ pub(super) fn load(
     }
     if parts.is_empty(){state.failed.insert(p.id);state.pending=None;checkpoint(&log.0,&format!("Actor {:08X}: no parts",p.id));return;}
     let clip=idle.as_deref().and_then(|path|ctx.clip(path));
+    let spawn_started=std::time::Instant::now();
     let actor=spawn_actor(&mut commands,region.root,p.transform,&skel,&parts);
+    commands.entity(actor.root).insert(ActorRoot(p.id));
     // Reuse the original skeleton, skinning, and material preparation, but use the
     // verified StandardMaterial Metal pipeline rather than enabling desktop shaders.
     for ((&entity,&pi),&si) in actor.drawn.iter().zip(&actor.part_of).zip(&actor.shape_of){
         let Some(part)=parts.get(pi)else{continue;};
         let Some(handle)=part.materials.get(si)else{continue;};
         if let Some(mat)=ctx.models.materials.get(handle){
-            let standard=standard.add(mat.base.clone());
-            commands.entity(entity).remove::<MeshMaterial3d<NifMaterial>>().insert(MeshMaterial3d(standard));
+            if state.materials.len()>=512{state.materials.clear();}
+            let material=state.materials.entry(handle.id()).or_insert_with(||{
+                let mut base=mat.base.clone();base.perceptual_roughness=base.perceptual_roughness.max(0.65);base.reflectance=base.reflectance.min(0.25);
+                standard.add(base)
+            }).clone();
+            commands.entity(entity).remove::<MeshMaterial3d<NifMaterial>>().insert(MeshMaterial3d(material));
         }
     }
     let mut bound=0;
@@ -139,6 +169,7 @@ pub(super) fn load(
     }
     if actor.drawn.is_empty(){commands.entity(actor.root).despawn();state.failed.insert(p.id);}else{state.live.insert(p.id,actor.root);}
     checkpoint(&log.0,&format!("Actor {:08X}: {} | {} drawn shapes | {} skeleton nodes | {} missing parts | {} bound idle tracks | {} live actors",p.id,p.name,actor.drawn.len(),skel.locals.len(),missing,bound,state.live.len()));
+    checkpoint(&log.0,&format!("Actor spawn CPU: {:.2} ms",spawn_started.elapsed().as_secs_f32()*1000.0));
     state.pending=None;
 }
 pub(super) fn animate(time:Res<Time>,mut playing:Query<&mut Playing>,mut transforms:Query<&mut Transform>){

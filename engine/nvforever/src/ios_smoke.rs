@@ -25,7 +25,7 @@ use bevy::window::{MonitorSelection, WindowMode};
 use bevy::render::{RenderPlugin, settings::WgpuSettings};
 use std::{fs, io::Write, path::{Path, PathBuf}};
 
-const VERSION: &str = "0.0.15";
+const VERSION: &str = "0.0.16";
 
 fn checkpoint(path: &Path, line: &str) {
     if let Ok(mut file) = fs::OpenOptions::new().create(true).append(true).open(path) {
@@ -124,10 +124,10 @@ pub fn run() -> AppExit {
         .init_resource::<nvf_assets::actor::ActorParts>()
         .init_resource::<nvf_assets::model::ModelCache>()
         .init_resource::<nvf_assets::texture::TextureCache>()
-        .add_systems(Update,ios_actors::load.run_if(resource_exists::<nvf_assets::GameData>))
+        .add_systems(Update,ios_actors::load.after(ios_stream::tick).run_if(resource_exists::<nvf_assets::GameData>))
         .add_systems(Update,ios_actors::animate)
         .add_systems(Startup, (scene,ios_mobile::setup))
-        .add_systems(Update, (spin, frame_checkpoint, data_scan, preview_motion, ios_mobile::walk_camera, ios_mobile::hud, ios_stream::tick, ios_environment::apply, ios_physics::sync_dynamic, ios_assets::animate));
+        .add_systems(Update, (spin, frame_checkpoint, data_scan, preview_motion, ios_mobile::walk_camera, ios_mobile::hud, ios_stream::tick.after(ios_mobile::walk_camera), ios_environment::apply.after(ios_stream::tick), ios_physics::sync_dynamic.after(ios_stream::tick), ios_assets::animate));
     checkpoint(&log, "Bevy plugins added; entering iOS window event loop");
     app.run()
 }
@@ -158,7 +158,7 @@ fn scene(
         Transform::from_xyz(4.0, 6.0, 4.0),
     ));
     commands.spawn((
-        Text::new("PROJECT MOJAVE  0.0.15\nTap header to rescan"),
+        Text::new("PROJECT MOJAVE  0.0.16\nTap header to rescan"),
         TextFont { font_size: FontSize::Px(16.0), ..default() },
         TextColor(Color::srgb(0.63, 0.95, 0.58)),
         Node { position_type: PositionType::Absolute, top: Val::Px(12.0), left: Val::Px(64.0), ..default() },
@@ -195,7 +195,7 @@ fn frame_checkpoint(mut frames: Local<u32>, log: Res<StartupLog>, mut texts: Que
         checkpoint(&log.0, "Bevy 120 Update frames: PASS (CPU schedule, not a GPU readback)");
         checkpoint(&log.0, "Check display for a rotating lit cube. Full game startup: NOT TESTED");
         for mut text in &mut texts {
-            text.0 = "PROJECT MOJAVE  0.0.15\nMetal | Tap header to rescan".into();
+            text.0 = "PROJECT MOJAVE  0.0.16\nMetal | Tap header to rescan".into();
         }
     }
 }

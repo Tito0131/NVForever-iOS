@@ -40,7 +40,7 @@ fn valid_fog(near:f32,far:f32,fallback:(f32,f32))->(f32,f32){
 pub(super) fn indoor(lo:&LoadOrder,schema:&Schema,id:u32)->Environment{
     let mut e=Environment::default();e.label="interior fallback".into();e.shadows=false;e.lux=0.0;e.view.brightness=600.0;e.view.ambient=Color::srgb(0.45,0.40,0.35);e.view.fog=Color::NONE;e.view.near=0.0;e.view.far=1000.0;
     if let Some(l)=fnv_world::lighting::cell_lighting(lo,schema,id){
-        e.label=format!("CELL {id:08X} lighting");e.view.ambient=rgb(l.ambient);e.view.brightness=light_unit();
+        e.label=format!("CELL {id:08X} lighting");e.view.ambient=rgb(l.ambient);e.view.brightness=light_unit()*1.20;
         e.sun=rgb(l.directional);e.lux=std::f32::consts::PI*light_unit()*l.directional_fade.clamp(0.0,1.0);
         e.direction=convert(interior_light_from(l.directional_rotation_xy,l.directional_rotation_z)).normalize_or(Vec3::Y);
         if l.fog_far>l.fog_near{e.view.fog=rgb(l.fog_color);(e.view.near,e.view.far)=valid_fog(l.fog_near,l.fog_far,(0.0,1000.0));}
@@ -53,7 +53,7 @@ pub(super) fn placed_light(lo:&LoadOrder,schema:&Schema,p:&fnv_world::Placement,
     if l.flags&(NEGATIVE|OFF_BY_DEFAULT)!=0||l.color==[0;3]||!l.fade.is_finite()||l.fade<=0.0{return;}
     let radius=fnv_world::lighting::placed_light_radius(l.radius,fnv_world::lighting::ref_xrds(lo,schema,p.form_id))*UNIT;
     if !radius.is_finite()||radius<=0.0{return;}
-    e.lights.push(Lamp{position:convert(Vec3::from_array(p.position)-origin)*UNIT,color:rgb(l.color),radius:radius.clamp(0.3,60.0),intensity:lumens(l.fade.clamp(0.0,4.0)*p.scale,light_unit()).clamp(0.0,2_000_000.0)});
+    e.lights.push(Lamp{position:convert(Vec3::from_array(p.position)-origin)*UNIT,color:rgb(l.color),radius:radius.clamp(0.3,60.0),intensity:lumens(l.fade.clamp(0.0,4.0)*p.scale,light_unit()).clamp(0.0,1_200_000.0)});
 }
 fn sky_shapes(vfs:&Vfs,nif:&fnv_nif::Schema,path:&str)->Vec<fnv_nif::scene::MeshData>{
     let Some(Ok(bytes))=vfs.read_at_most(path,8*1024*1024,8*1024*1024)else{return vec![];};
@@ -226,7 +226,7 @@ pub(super) struct SkyFollow;
 #[derive(Component)]
 pub(super) struct CloudDrift(f32);
 pub(super) fn spawn(commands:&mut Commands,root:Entity,meshes:&mut Assets<Mesh>,materials:&mut Assets<StandardMaterial>,handles:&BTreeMap<String,Handle<Image>>,e:Environment){
-    let sun=commands.spawn((DirectionalLight{color:e.sun,illuminance:e.lux,shadow_maps_enabled:e.shadows,..default()},bevy::light::CascadeShadowConfigBuilder{num_cascades:2,first_cascade_far_bound:15.0,maximum_distance:100.0,minimum_distance:0.15,..default()}.build(),Transform::IDENTITY.looking_to(-e.direction,if e.direction.y.abs()>0.98{Vec3::Z}else{Vec3::Y}))).id();
+    let sun=commands.spawn((DirectionalLight{color:e.sun,illuminance:e.lux,shadow_maps_enabled:e.shadows,shadow_depth_bias:bevy::light::DirectionalLight::DEFAULT_SHADOW_DEPTH_BIAS*1.25,shadow_normal_bias:bevy::light::DirectionalLight::DEFAULT_SHADOW_NORMAL_BIAS*1.20,..default()},bevy::light::CascadeShadowConfigBuilder{num_cascades:2,first_cascade_far_bound:15.0,maximum_distance:100.0,minimum_distance:0.15,..default()}.build(),Transform::IDENTITY.looking_to(-e.direction,if e.direction.y.abs()>0.98{Vec3::Z}else{Vec3::Y}))).id();
     commands.entity(root).add_child(sun);
     for lamp in e.lights{
         let ent=commands.spawn((PointLight{color:lamp.color,intensity:lamp.intensity,range:lamp.radius,..default()},Transform::from_translation(lamp.position))).id();

@@ -162,8 +162,8 @@ jobs:
             <key>CFBundleIdentifier</key><string>com.illusionz131.mojave</string>
             <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
             <key>CFBundlePackageType</key><string>APPL</string>
-            <key>CFBundleShortVersionString</key><string>0.0.15</string>
-            <key>CFBundleVersion</key><string>16</string>
+            <key>CFBundleShortVersionString</key><string>0.0.16</string>
+            <key>CFBundleVersion</key><string>17</string>
             <key>CFBundleSupportedPlatforms</key><array><string>iPhoneOS</string></array>
             <key>MinimumOSVersion</key><string>16.0</string>
             <key>LSRequiresIPhoneOS</key><true/>
@@ -188,16 +188,16 @@ jobs:
           codesign --verify --strict --verbose=2 "$APP"
           (
             cd build
-            ditto -c -k --keepParent Payload Project-Mojave-0.0.15.ipa
+            ditto -c -k --keepParent Payload Project-Mojave-0.0.16.ipa
           )
-          unzip -t build/Project-Mojave-0.0.15.ipa
+          unzip -t build/Project-Mojave-0.0.16.ipa
           python3 - <<'PY'
           import plistlib, zipfile
-          with zipfile.ZipFile('build/Project-Mojave-0.0.15.ipa') as z:
+          with zipfile.ZipFile('build/Project-Mojave-0.0.16.ipa') as z:
               prefix = 'Payload/Mojave.app/'
               p = plistlib.loads(z.read(prefix + 'Info.plist'))
-              assert p['CFBundleShortVersionString'] == '0.0.15'
-              assert p['CFBundleVersion'] == '16'
+              assert p['CFBundleShortVersionString'] == '0.0.16'
+              assert p['CFBundleVersion'] == '17'
               assert p['CFBundleIdentifier'] == 'com.illusionz131.mojave'
               assert set(p['UISupportedInterfaceOrientations']) == {'UIInterfaceOrientationLandscapeLeft','UIInterfaceOrientationLandscapeRight'}
               assert prefix + p['CFBundleExecutable'] in z.namelist()
@@ -206,20 +206,20 @@ jobs:
               assert prefix + 'schemas/fnv/common.json' in z.namelist()
               assert prefix + 'schemas/nif/core.json' in z.namelist()
           PY
-          shasum -a 256 build/Project-Mojave-0.0.15.ipa | tee build/ipa-sha256.txt
+          shasum -a 256 build/Project-Mojave-0.0.16.ipa | tee build/ipa-sha256.txt
 
       - name: Upload engine smoke IPA
         uses: actions/upload-artifact@v4
         with:
-          name: Project-Mojave-0.0.15
-          path: build/Project-Mojave-0.0.15.ipa
+          name: Project-Mojave-0.0.16
+          path: build/Project-Mojave-0.0.16.ipa
           if-no-files-found: error
 
       - name: Upload diagnostics
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: Project-Mojave-0.0.15-Build-Diagnostics
+          name: Project-Mojave-0.0.16-Build-Diagnostics
           path: |
             ios-native-build.log
             ios-workspace.json

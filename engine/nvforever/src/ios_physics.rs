@@ -44,6 +44,7 @@ pub(super) struct Player{
     accumulator:f32,
     jump:bool,
     safe:[f32;3],
+    previous_feet:[f32;3],
     interior:bool,
     dynamic:std::collections::BTreeMap<u32,(fnv_phys::BodyState,bool)>,
 }
@@ -64,7 +65,7 @@ impl Player{
         let mut character=world.add_character(0x14,CharacterParams::default(),feet);
         let feet=world.character_spot(&character,feet).unwrap_or(feet);
         world.place_character(&mut character,feet);
-        Some(Self{world,character,origin,accumulator:0.0,jump:false,safe:feet,interior,dynamic:scene.dynamic})
+        Some(Self{world,character,origin,accumulator:0.0,jump:false,safe:feet,previous_feet:feet,interior,dynamic:scene.dynamic})
     }
     pub fn advance(&mut self,dt:f32,velocity:Vec3,heading:Quat,jump:bool,heights:&std::collections::BTreeMap<(i32,i32),Vec<f32>>)->(Vec3,bool){
         self.accumulator=(self.accumulator+dt.max(0.0)).min(0.10);
@@ -72,7 +73,7 @@ impl Player{
         let forward=heading*Vec3::NEG_Z;
         while self.accumulator>=1.0/60.0 {
             self.accumulator-=1.0/60.0;
-            let prev=self.character.feet;
+            let prev=self.character.feet;self.previous_feet=prev;
             let step=self.world.move_character(&mut self.character,CharacterInput{velocity:[velocity.x/UNIT,-velocity.z/UNIT],jump:std::mem::take(&mut self.jump),view:Some([forward.x,-forward.z]),..default()});
             if !self.interior {for (&id,&(_,wind)) in &self.dynamic {if wind {self.world.blow(id,[125.0,45.0],85.0,1.0/60.0);}}}
             self.world.step();
@@ -84,7 +85,11 @@ impl Player{
                 self.world.place_character(&mut self.character,self.safe);
             }else if step.grounded{self.safe=step.feet;}
         }
-        (render_eye(self.origin,self.character.feet),self.character.grounded)
+        let current=Vec3::from_array(self.character.feet);
+        let previous=Vec3::from_array(self.previous_feet);
+        // Reset interpolation across large safety teleports; keep solver state authoritative.
+        let feet=if previous.distance(current)*UNIT>0.8{current}else{previous.lerp(current,(self.accumulator*60.0).clamp(0.0,1.0))};
+        (render_eye(self.origin,feet.to_array()),self.character.grounded)
     }
 }
 

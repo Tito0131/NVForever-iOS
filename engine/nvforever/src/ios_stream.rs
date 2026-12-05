@@ -170,6 +170,9 @@ pub(super) fn tick(mut state:ResMut<Stream>,scan:Res<DataScan>,mut walk:ResMut<W
     let planar=Vec3::new(velocity.x,0.0,velocity.z);
     let predicted=world::grid_at(walk.origin,cam.translation+planar.normalize_or_zero()*(if walk.running{36.0}else{24.0}));
     let intended=if actual_grid!=walk.grid{actual_grid}else{predicted};
+    let current_game=walk.origin+Vec3::new(cam.translation.x,-cam.translation.z,cam.translation.y)/world::UNIT;
+    let edge=fnv_world::CELL_SIZE;let margin=6.0/world::UNIT;
+    let crossed=current_game.x<walk.grid.0 as f32*edge-margin||current_game.x>(walk.grid.0+1) as f32*edge+margin||current_game.y<walk.grid.1 as f32*edge-margin||current_game.y>(walk.grid.1+1) as f32*edge+margin;
     if let Some(mut scene)=state.initial.take(){
         let root=commands.spawn((WorldRoot,Transform::IDENTITY,Visibility::Hidden)).id();
         let images=std::mem::take(&mut scene.textures).into_iter().collect();
@@ -214,7 +217,7 @@ pub(super) fn tick(mut state:ResMut<Stream>,scan:Res<DataScan>,mut walk:ResMut<W
         }
         // A ready prediction is not a world transition until its destination is current.
         // Keep the entire old world visible (and interactive) while waiting at the boundary.
-        if ordinary&&actual_grid!=stage.scene.grid{
+        if ordinary&&(actual_grid!=stage.scene.grid||!crossed){
             if stage.started.elapsed()>Duration::from_secs(20){commands.entity(stage.root).despawn();state.pending=false;state.requested_grid=None;}
             else{state.staging=Some(stage);}
             return;
@@ -244,7 +247,7 @@ pub(super) fn tick(mut state:ResMut<Stream>,scan:Res<DataScan>,mut walk:ResMut<W
             commands.insert_resource(super::ios_actors::Region{root:stage.root,plans:scene.actors});
             if !walk.interior{if let Some(old)=walk.physics.as_ref(){old.capture(&mut state.saved);}}
             let mut next=super::ios_physics::Player::new(scene.physics,scene.origin,cam.translation,scene.interior);
-            if !scene.interior{if let Some(p)=next.as_mut(){p.restore(&state.saved,&scene.heights);}}
+            if !scene.interior{if let Some(p)=next.as_mut(){p.restore(&state.saved,&scene.heights);if same_world&&!teleport{if let Some(old)=walk.physics.as_ref(){p.continue_character(old);}}}}
             if let Some(id)=scene.world{state.origins.insert(id,scene.origin);}
             walk.world=scene.world;walk.origin=scene.origin;walk.grid=scene.grid;walk.heights=scene.heights;walk.physics=next;walk.doors=scene.doors;walk.interior=scene.interior;
             walk.velocity=0.0;walk.grounded=true;
@@ -254,6 +257,9 @@ pub(super) fn tick(mut state:ResMut<Stream>,scan:Res<DataScan>,mut walk:ResMut<W
             checkpoint(&log.0,&format!("World transition PASS: {} grid {:?} | {} cells | {} objects | {} triangles | interior {}",scene.name,scene.grid,scene.cells,scene.placed,scene.triangles,scene.interior));
             checkpoint(&log.0,&format!("Streaming: {} retained draws | {:.1} ms staged | {:.1} ms commit | {} live images | {} saved exterior bodies",stage.retained.len(),stage.started.elapsed().as_secs_f32()*1000.0,started.elapsed().as_secs_f32()*1000.0,state.live.images.len(),state.saved.len()));
             checkpoint(&log.0,&scene.detail);
+            // Camera and world identity may have changed during a teleport. Never
+            // schedule another request using coordinates sampled before that commit.
+            return;
         }
     }
     let received=state.rx.as_ref().and_then(|r|r.lock().ok().map(|r|r.try_recv()));

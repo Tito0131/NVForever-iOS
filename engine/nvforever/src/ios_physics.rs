@@ -132,6 +132,23 @@ impl Player{
             }
         }
     }
+    // Carry authoritative controller state across ordinary region changes only.
+    // The new world has new rigid-body handles, so never copy the Character itself.
+    pub(super) fn continue_character(&mut self,old:&Player){
+        if self.origin!=old.origin||self.interior||old.interior{return;}
+        self.world.place_character(&mut self.character,old.character.feet);
+        self.character.vertical_speed=old.character.vertical_speed;
+        self.character.grounded=old.character.grounded;
+        self.character.velocity=old.character.velocity;
+        self.character.air_full=old.character.air_full;
+        self.character.air_time=old.character.air_time;
+        self.character.since_landing=old.character.since_landing;
+        self.character.walked_off_z=old.character.walked_off_z;
+        self.character.air_top_z=old.character.air_top_z;
+        self.character.gap=old.character.gap;
+        self.previous_feet=old.previous_feet;self.safe=old.safe;
+        self.accumulator=old.accumulator;self.jump=old.jump;
+    }
     #[allow(dead_code)]
     pub(super) fn inherit(&mut self,old:&Player){
         for &id in self.dynamic.keys(){

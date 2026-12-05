@@ -250,8 +250,6 @@ fn populate(vfs:&Vfs,nif:&fnv_nif::Schema,lo:&LoadOrder,ix:&WorldIndex,schema:&S
         }else{
             let prepared=decoded(vfs,nif,&path);
             let Some(model)=prepared else{counts[1]+=1;if model_cache.len()<384{model_cache.insert(path.clone(),None);}if counts[1]<=30{scene.detail.push_str(&format!("Model skipped {id:08X}: {path}\n"));}continue;};
-            let bytes=model.triangles.saturating_mul(96)+model.textures.values().map(|im|im.data.as_ref().map_or(0,|d|d.len())).sum::<usize>();
-            if cache_bytes+bytes<160*1024*1024&&model_cache.len()<max_models{model_cache.insert(path.clone(),Some(model.clone()));cache_bytes+=bytes;}
             model
         };
                 if scene.triangles+model.triangles>max_triangles || scene.draws.len()+model.shapes.len()>max_draws {counts[2]+=1;continue;}
@@ -262,6 +260,10 @@ fn populate(vfs:&Vfs,nif:&fnv_nif::Schema,lo:&LoadOrder,ix:&WorldIndex,schema:&S
         // Diffuse images take precedence over optional normal maps, and
         // reserve half the maximum texture slots for subsequent diffuse maps.
         let mut all:Vec<_>=std::mem::take(&mut model.textures).into_iter().collect();
+        // Share decoded geometry and original material names, not image copies.
+        // The first accepted instance admits textures once for the entire scene.
+        let bytes=model.triangles.saturating_mul(96);
+        if !model_cache.contains_key(&path)&&cache_bytes+bytes<96*1024*1024&&model_cache.len()<max_models{model_cache.insert(path.clone(),Some(model.clone()));cache_bytes+=bytes;}
         all.sort_by_key(|(key,_)|key.starts_with("normal:"));
         for (key,im) in all{
             if scene.textures.contains_key(&key){continue;}

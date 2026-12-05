@@ -1069,7 +1069,7 @@ pub fn render_plugin(benchmarking: bool) -> bevy::render::RenderPlugin {
     // open by the exterior prepass when its draw list is still being built.
     let disabled_features = benchmarking.then_some(wgpu::Features::PIPELINE_STATISTICS_QUERY);
     bevy::render::RenderPlugin {
-        render_creation: bevy::render::settings::WgpuSettings { adapter_name, memory_hints, disabled_features, ..default() }.into(),
+        render_creation: bevy::render::settings::WgpuSettings { adapter_name, memory_hints, disabled_features, #[cfg(target_os = "ios")] backends: Some(wgpu::Backends::METAL), ..default() }.into(),
         ..default()
     }
 }

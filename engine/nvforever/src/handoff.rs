@@ -391,6 +391,15 @@ pub fn leave(
                     Err(error) => { warn!("load: {error}; staying"); uncover.write(Uncover); }
                 }
             }
+            #[cfg(target_os = "ios")]
+            {
+                match crate::ios_platform::queue_restart(r.as_ref().map(|v| v.path.as_path())) {
+                    Ok(()) => warn!("iOS: load/menu request saved. Close and reopen Mojave to apply it."),
+                    Err(e) => warn!("iOS: could not queue load/menu request: {e}"),
+                }
+                uncover.write(Uncover);
+                return;
+            }
             #[cfg(not(target_os = "android"))]
             let started = {
                 let mut args = new_run_args(&keep, r.as_ref(), window.single().ok().map(|(e, w)| placement(w, e)), &file);

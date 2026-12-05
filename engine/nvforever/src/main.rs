@@ -26,8 +26,10 @@ macro_rules! eprintln {
 mod activators;
 #[cfg(target_os = "android")]
 mod android;
-#[cfg(any(target_os = "android", test))]
+#[cfg(any(target_os = "android", target_os = "ios", test))]
 mod touch;
+#[cfg(target_os = "ios")]
+pub mod ios_platform;
 #[cfg(any(target_os = "android", test))]
 mod android_controller;
 #[cfg(any(target_os = "android", test))]
@@ -1323,7 +1325,7 @@ pub fn run_android() {
     }
 }
 
-fn run_with_args(line: Vec<String>) -> AppExit {
+pub(crate) fn run_with_args(line: Vec<String>) -> AppExit {
     let launched = std::time::Instant::now();
     let mut line = with_default_mode(line);
     if let Some(dir) = std::env::current_exe().ok().and_then(|e| e.parent().map(std::path::Path::to_path_buf)) {
@@ -2092,6 +2094,11 @@ fn run_with_args(line: Vec<String>) -> AppExit {
         app.insert_resource(bevy::winit::WinitSettings::mobile());
         app.add_plugins((touch::TouchControlsPlugin, android_controller::AndroidControllersPlugin::native(), android_loading::AndroidLoadingPlugin, android_render_diagnostics::AndroidRenderDiagnosticsPlugin, android_render_admission::AndroidRenderAdmissionPlugin));
     }
+    #[cfg(target_os = "ios")]
+    {
+        app.insert_resource(bevy::winit::WinitSettings::mobile());
+        app.add_plugins(touch::TouchControlsPlugin);
+    }
     // NVF_FIXED_FRAME_TIME_MS=<ms>: every frame moves the clocks on by that much, whatever the
     // real frame took (Bevy's `TimeUpdateStrategy::ManualDuration`, set before Bevy's time
     // plugin, which keeps it), so the test aids reach the same view on the same frame in every
@@ -2248,11 +2255,13 @@ fn run_with_args(line: Vec<String>) -> AppExit {
             primary_window: Some(Window {
                 title: "NVForever".into(),
                 mode: args.window.mode(),
-                resolution: if cfg!(target_os = "android") {
+                resolution: if cfg!(any(target_os = "android", target_os = "ios")) {
                     bevy::window::WindowResolution::new(w, h)
                 } else {
                     bevy::window::WindowResolution::new(w, h).with_scale_factor_override(1.0)
                 },
+                prefers_status_bar_hidden: cfg!(target_os = "ios"),
+                prefers_home_indicator_hidden: cfg!(target_os = "ios"),
                 position: args.window_at.map_or(WindowPosition::Automatic, WindowPosition::At),
                 // Player 2's window in split screen never takes the focus (split.rs) ...
                 focused: args.split_p2.is_none(),
@@ -2498,7 +2507,7 @@ fn run_with_args(line: Vec<String>) -> AppExit {
     .add_systems(Startup, move || cpu_placed.report())
     .add_plugins(start_times::StartTimesPlugin);
     // Android keeps local crash logs but exposes neither player-report collection nor its form.
-    if !cfg!(target_os = "android") {
+    if !cfg!(any(target_os = "android", target_os = "ios")) {
         app.add_plugins(reports::ReportsPlugin { plugins: args.plugins.clone(), data: args.data().to_path_buf(), mo2: fnv_install::mo2::usvfs_loaded(), mo2_folders: report_mo2_folders(&args), handoff: args.handoff.is_some(), start_kind: if args.load.is_some() { "save_load" } else { "new_game" } });
     }
     app.add_systems(Last, (crash::note_place, crash::test_device_lost, events_log::note_context, stray_commands::report))

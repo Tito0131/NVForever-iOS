@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Preserve Cargo source mtimes only for byte-identical tracked files.
 A fresh checkout otherwise invalidates workspace path-dependency fingerprints.
-Run restore before compilation; snapshot after a successful compilation.
+Run restore before compilation; snapshot after a completed compilation attempt,
+including failures, to preserve successfully built dependencies.
 """
 import hashlib, json, os, pathlib, subprocess, sys
 root=pathlib.Path.cwd()

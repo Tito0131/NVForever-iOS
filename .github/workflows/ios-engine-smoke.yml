@@ -100,6 +100,7 @@ jobs:
           df -h
 
       - name: Compile native ARM64 engine
+        id: native-compile
         working-directory: engine
         shell: bash
         run: |
@@ -114,11 +115,13 @@ jobs:
             2>&1 | tee ../ios-native-build.log
 
       - name: Record source timestamps
-        if: ${{ !inputs.clean_validation }}
+        id: source-mtimes
+        # Preserve completed dependencies even when a later crate fails.
+        if: ${{ !cancelled() && !inputs.clean_validation && (steps.native-compile.outcome == 'success' || steps.native-compile.outcome == 'failure') }}
         run: python3 .github/scripts/mojave-cache.py save
 
       - name: Save rolling native development cache
-        if: ${{ !inputs.clean_validation && steps.native-cache.outputs.cache-hit != 'true' }}
+        if: ${{ !cancelled() && !inputs.clean_validation && steps.source-mtimes.outcome == 'success' && steps.native-cache.outputs.cache-hit != 'true' }}
         continue-on-error: true
         uses: actions/cache/save@v4
         with:

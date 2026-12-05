@@ -29,7 +29,7 @@ pub struct TouchDialogue {
 }
 impl Default for TouchDialogue {
     fn default() -> Self {
-        Self::for_platform(cfg!(target_os = "android"))
+        Self::for_platform(cfg!(any(target_os = "android", target_os = "ios")))
     }
 }
 impl TouchDialogue {
@@ -76,7 +76,7 @@ struct TouchLayout {
     confirm_text: f32,
 }
 impl Default for TouchLayout {
-    fn default() -> Self { Self::for_platform(cfg!(target_os = "android")) }
+    fn default() -> Self { Self::for_platform(cfg!(any(target_os = "android", target_os = "ios"))) }
 }
 impl TouchLayout {
     fn for_platform(android: bool) -> Self {
@@ -94,11 +94,11 @@ fn scale(v: f32) -> f32 {
         1.0
     }
 }
-#[cfg(any(target_os = "android", test))]
+#[cfg(any(target_os = "android", target_os = "ios", test))]
 fn part(v: f32) -> f32 {
     (scale(v) - 0.75) / 1.25
 }
-#[cfg(any(target_os = "android", test))]
+#[cfg(any(target_os = "android", target_os = "ios", test))]
 fn from_part(v: f32) -> f32 {
     scale(
         0.75 + if v.is_finite() {
@@ -108,11 +108,11 @@ fn from_part(v: f32) -> f32 {
         } * 1.25,
     )
 }
-#[cfg(any(target_os = "android", test))]
+#[cfg(any(target_os = "android", target_os = "ios", test))]
 fn shown(v: f32) -> String {
     format!("{:.0}%", from_part(v) * 100.0)
 }
-#[cfg(any(target_os = "android", test))]
+#[cfg(any(target_os = "android", target_os = "ios", test))]
 fn mode(w: &World) -> String {
     if w.resource::<TouchDialogue>().confirm {
         "Select then confirm"
@@ -121,7 +121,7 @@ fn mode(w: &World) -> String {
     }
     .into()
 }
-#[cfg(any(target_os = "android", test))]
+#[cfg(any(target_os = "android", target_os = "ios", test))]
 fn set_mode(w: &mut World, name: &str) -> bool {
     let confirm = match name {
         "Select then confirm" => true,
@@ -132,7 +132,7 @@ fn set_mode(w: &mut World, name: &str) -> bool {
     true
 }
 
-#[cfg(any(target_os = "android", test))]
+#[cfg(any(target_os = "android", target_os = "ios", test))]
 fn set_enabled(world: &mut World, enabled: bool) {
     if world.resource::<TouchDialogue>().enabled == enabled { return; }
     world.resource_mut::<TouchDialogue>().enabled = enabled;
@@ -176,7 +176,7 @@ pub(crate) fn install(app: &mut App) {
                 .in_set(crate::PlaySet::Ui)
                 .after(crate::dialogue_menu::DrawMenu),
         );
-    #[cfg(any(target_os = "android", test))]
+    #[cfg(any(target_os = "android", target_os = "ios", test))]
     {
         use crate::settings::{add_choice_list, add_setting, ChoiceList, Setting, Slider};
         add_setting(app, Setting { key: "touch-dialogue", group: crate::pause::GROUP_MENUS, label: "Touch dialogue",
@@ -1450,7 +1450,7 @@ mod tests {
         assert!(rows
             .iter()
             .enumerate()
-            .all(|(i, r)| r.0 == i && r.1 == percent(100.0) && r.2 == px(if cfg!(target_os = "android") { 48.0 } else { 56.0 })));
+            .all(|(i, r)| r.0 == i && r.1 == percent(100.0) && r.2 == px(if cfg!(any(target_os = "android", target_os = "ios")) { 48.0 } else { 56.0 })));
         {
             let mut menu = app.world_mut().resource_mut::<DialogueMenu>();
             let v = menu.view.as_mut().unwrap();

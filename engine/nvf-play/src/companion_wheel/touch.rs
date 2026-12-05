@@ -20,7 +20,7 @@ pub struct Settings {
 impl Default for Settings {
     fn default() -> Self {
         Self {
-            enabled: cfg!(target_os = "android"),
+            enabled: cfg!(any(target_os = "android", target_os = "ios")),
             drag_release: false,
             allow_write: true,
         }
@@ -80,7 +80,7 @@ impl Settings {
     }
 }
 pub(super) fn load(mut settings: ResMut<Settings>) {
-    if !cfg!(target_os = "android") {
+    if !cfg!(any(target_os = "android", target_os = "ios")) {
         return;
     }
     let Some(home) = fnv_install::EngineHome::default_root() else {

@@ -137,7 +137,7 @@ pub struct State {
 }
 impl Default for State {
     fn default() -> Self {
-        Self::for_platform(cfg!(target_os = "android"))
+        Self::for_platform(cfg!(any(target_os = "android", target_os = "ios")))
     }
 }
 impl State {

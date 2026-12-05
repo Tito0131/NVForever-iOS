@@ -263,7 +263,7 @@ impl Plugin for CompanionWheelPlugin {
             .add_systems(Update, touch::draw.after(draw).in_set(PlaySet::Ui))
             .add_systems(OnExit(PlayState::Menu), close)
             .add_systems(Last, report);
-        #[cfg(any(target_os = "android", test))]
+        #[cfg(any(target_os = "android", target_os = "ios", test))]
         touch::register(app);
     }
 }

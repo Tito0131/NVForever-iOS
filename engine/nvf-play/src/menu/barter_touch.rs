@@ -18,9 +18,9 @@ const MAX_IDS: usize = 32;
 const PLAYER: FormId = FormId::PLAYER_REF;
 
 #[derive(Resource)]
-#[cfg_attr(not(target_os = "android"), derive(Default))]
+#[cfg_attr(not(any(target_os = "android", target_os = "ios")), derive(Default))]
 pub struct Options { pub enabled: bool }
-#[cfg(target_os = "android")]
+#[cfg(any(target_os = "android", target_os = "ios"))]
 impl Default for Options { fn default() -> Self { Self { enabled: true } } }
 
 /// Supplied by the sole raw-input owner. Camera is an actual full-window UI target;
@@ -425,7 +425,7 @@ pub fn install(app: &mut App) {
         .add_message::<MenuInput>()
         .add_systems(Update, dispatch.in_set(Dispatch).before(super::MenuSystems).run_if(resource_exists::<crate::sim::SimState>))
         .add_systems(Update, view::draw.after(super::MenuSystems));
-    #[cfg(any(target_os = "android", test))]
+    #[cfg(any(target_os = "android", target_os = "ios", test))]
     register_settings(app);
 }
 

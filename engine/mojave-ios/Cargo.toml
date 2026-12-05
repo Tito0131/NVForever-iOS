@@ -7,12 +7,14 @@ publish = false
 
 [dependencies]
 bevy.workspace = true
+fnv-actor.workspace = true
 fnv-collide.workspace = true
 fnv-dds.workspace = true
 fnv-esm.workspace = true
 fnv-install.workspace = true
 fnv-nif.workspace = true
 fnv-phys.workspace = true
+fnv-sim.workspace = true
 fnv-vfs.workspace = true
 fnv-world.workspace = true
 nvf-assets.workspace = true

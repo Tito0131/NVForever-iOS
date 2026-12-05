@@ -18,12 +18,14 @@ mod ios_physics;
 mod ios_land;
 #[path = "ios_environment.rs"]
 mod ios_environment;
+#[path = "ios_actors.rs"]
+mod ios_actors;
 use bevy::app::AppExit;
 use bevy::window::{MonitorSelection, WindowMode};
 use bevy::render::{RenderPlugin, settings::WgpuSettings};
 use std::{fs, io::Write, path::{Path, PathBuf}};
 
-const VERSION: &str = "0.0.14";
+const VERSION: &str = "0.0.15";
 
 fn checkpoint(path: &Path, line: &str) {
     if let Ok(mut file) = fs::OpenOptions::new().create(true).append(true).open(path) {
@@ -118,6 +120,12 @@ pub fn run() -> AppExit {
                 ..default()
             })
             .disable::<bevy::audio::AudioPlugin>())
+        .init_asset::<nvf_assets::NifMaterial>()
+        .init_resource::<nvf_assets::actor::ActorParts>()
+        .init_resource::<nvf_assets::model::ModelCache>()
+        .init_resource::<nvf_assets::texture::TextureCache>()
+        .add_systems(Update,ios_actors::load.run_if(resource_exists::<nvf_assets::GameData>))
+        .add_systems(Update,ios_actors::animate)
         .add_systems(Startup, (scene,ios_mobile::setup))
         .add_systems(Update, (spin, frame_checkpoint, data_scan, preview_motion, ios_mobile::walk_camera, ios_mobile::hud, ios_stream::tick, ios_environment::apply, ios_physics::sync_dynamic, ios_assets::animate));
     checkpoint(&log, "Bevy plugins added; entering iOS window event loop");
@@ -150,7 +158,7 @@ fn scene(
         Transform::from_xyz(4.0, 6.0, 4.0),
     ));
     commands.spawn((
-        Text::new("PROJECT MOJAVE  0.0.14\nTap header to rescan"),
+        Text::new("PROJECT MOJAVE  0.0.15\nTap header to rescan"),
         TextFont { font_size: FontSize::Px(16.0), ..default() },
         TextColor(Color::srgb(0.63, 0.95, 0.58)),
         Node { position_type: PositionType::Absolute, top: Val::Px(12.0), left: Val::Px(64.0), ..default() },
@@ -187,7 +195,7 @@ fn frame_checkpoint(mut frames: Local<u32>, log: Res<StartupLog>, mut texts: Que
         checkpoint(&log.0, "Bevy 120 Update frames: PASS (CPU schedule, not a GPU readback)");
         checkpoint(&log.0, "Check display for a rotating lit cube. Full game startup: NOT TESTED");
         for mut text in &mut texts {
-            text.0 = "PROJECT MOJAVE  0.0.14\nMetal | Tap header to rescan".into();
+            text.0 = "PROJECT MOJAVE  0.0.15\nMetal | Tap header to rescan".into();
         }
     }
 }
@@ -199,14 +207,15 @@ fn data_scan(
     mut commands: Commands, mut meshes: ResMut<Assets<Mesh>>, mut images: ResMut<Assets<Image>>,
     mut materials: ResMut<Assets<StandardMaterial>>, roots: Query<Entity, With<PreviewRoot>>,
     mut cubes: Query<&mut Visibility, Or<(With<Spin>,With<PreviewFloor>)>>, windows: Query<&Window>, log: Res<StartupLog>,
-    world_roots: Query<Entity,With<WorldRoot>>, mut camera: Query<&mut Transform,With<ViewerCamera>>, mut walk: ResMut<Walk>, mut clear: ResMut<ClearColor>,
+    world_roots: Query<Entity,With<WorldRoot>>, mut camera: Query<&mut Transform,With<ViewerCamera>>, mut walk: ResMut<Walk>, mut clear: ResMut<ClearColor>,mut stream:ResMut<ios_stream::Stream>,
 ) {
     let header_touch = touches.iter_just_pressed().any(|t| t.position().y < 45.0 && t.position().x < 340.0);
     let header_click = mouse.just_pressed(MouseButton::Left) && windows.iter().any(|w| w.cursor_position().is_some_and(|p| p.y < 45.0 && p.x < 340.0));
-    if !state.started || (state.pending.is_none() && (header_touch || header_click)) {
+    if !state.started || (state.pending.is_none() && !stream.loading_first() && (header_touch || header_click)) {
         for e in &roots { commands.entity(e).despawn(); }
         for e in &world_roots { commands.entity(e).despawn(); }
         *walk = Walk::default();
+        *stream=ios_stream::Stream::default();commands.remove_resource::<ios_actors::Region>();commands.remove_resource::<nvf_assets::GameData>();
         clear.0=Color::srgb(0.025,0.045,0.035);
         for mut c in &mut camera { *c=Transform::from_xyz(4.0,3.0,6.0).looking_at(Vec3::ZERO,Vec3::Y); }
         for mut v in &mut cubes { *v = Visibility::Visible; }
@@ -244,13 +253,11 @@ fn data_scan(
     let final_text = match result {
         Some(Ok(Ok(mut report))) => {
             if let Some(scene) = report.world.take() {
-                ios_stream::spawn_world(&mut commands,&mut meshes,&mut images,&mut materials,scene.draws,scene.textures,scene.environment);
+                if let Some(data)=report.actor_data.take(){commands.insert_resource(data);}
                 for mut v in &mut cubes{*v=Visibility::Hidden;}
-                clear.0=Color::srgb(0.53,0.62,0.70);
-                *walk=Walk{active:true,origin:scene.origin,heights:scene.heights,yaw:scene.heading,pitch:-0.10,physics:ios_physics::Player::new(scene.physics,scene.origin,scene.start,scene.interior),grid:scene.grid,doors:scene.doors,interior:scene.interior,grounded:true,..default()};
-                for mut c in &mut camera{c.translation=scene.start;c.rotation=Quat::from_euler(EulerRot::YXZ,walk.yaw,walk.pitch,0.0);}
-                checkpoint(&log.0,&format!("Goodsprings scene submitted: {:?}, {} terrain cells, {} placed static refs, {} triangles, {} textured draws. Visual check required.",scene.grid,scene.cells,scene.placed,scene.triangles,scene.textured));
-                Some(format!("GOODSPRINGS | {} cells | {} objects\n{} triangles | {} textured draws",scene.cells,scene.placed,scene.triangles,scene.textured))
+                clear.0=Color::srgb(0.025,0.045,0.035);
+                stream.begin(scene);
+                Some("Preparing Goodsprings render assets...".into())
             } else if let Some(preview) = report.preview.take() {
                 let name = preview.path.rsplit('\\').next().unwrap_or(&preview.path).to_string();
                 let count = preview.shapes.len();

@@ -4831,12 +4831,14 @@ name = "mojave-ios"
 version = "0.8.1"
 dependencies = [
  "bevy",
+ "fnv-actor",
  "fnv-collide",
  "fnv-dds",
  "fnv-esm",
  "fnv-install",
  "fnv-nif",
  "fnv-phys",
+ "fnv-sim",
  "fnv-vfs",
  "fnv-world",
  "nvf-assets",

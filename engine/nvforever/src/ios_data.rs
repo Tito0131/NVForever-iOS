@@ -16,6 +16,7 @@ pub(super) struct Report {
     pub preview: Option<super::ios_assets::Preview>,
     pub passed: bool,
     pub world: Option<super::ios_world::Scene>,
+    pub actor_data:Option<nvf_assets::GameData>,
 }
 
 fn header_ok(path: &Path, name: &str) -> Result<u64, String> {
@@ -33,11 +34,11 @@ fn header_ok(path: &Path, name: &str) -> Result<u64, String> {
 }
 
 pub(super) fn scan(game: PathBuf, schemas: PathBuf, progress: &Sender<String>) -> Report {
-    let mut detail = String::from("Project Mojave 0.0.14 — game data preflight\nRead-only input; no network\n");
+    let mut detail = String::from("Project Mojave 0.0.15 — game data preflight\nRead-only input; no network\n");
     let mut summary = String::new();
     let _ = progress.send("Checking bundled engine schemas...".into());
     let esm_schema = fnv_esm::Schema::load_dir(schemas.join("fnv"));
-    let nif_schema = fnv_nif::Schema::load_dir(&schemas.join("nif"));
+    let nif_schema = fnv_nif::Schema::load_dir(&schemas.join("nif")).map(std::sync::Arc::new);
     let script = fs::File::open(schemas.join("script/functions.json"))
         .map_err(|e| e.to_string()).and_then(|f| serde_json::from_reader::<_, serde_json::Value>(f).map(|_| ()).map_err(|e| e.to_string()));
     let schemas_ok = esm_schema.is_ok() && nif_schema.is_ok() && script.is_ok();
@@ -84,12 +85,12 @@ pub(super) fn scan(game: PathBuf, schemas: PathBuf, progress: &Sender<String>) -
     if base_count != 8 || pack_complete != 6 {
         summary.push_str("Copy all files into Mojave/Game/Data.\nTap to scan again.");
         detail.push_str("Engine parsing deferred until all required base and DLC files are present. No files changed.\n");
-        return Report { summary, detail, preview: None, passed: false, world: None };
+        return Report { summary, detail, preview: None, passed: false, world: None,actor_data:None };
     }
     if let Err(e) = install.as_ref().map_err(|e| e.to_string()).and_then(|g| g.check_files().map_err(|e| e.to_string())) {
         detail.push_str(&format!("GameInstall check: FAIL {e}\n"));
         summary.push_str("Game install check failed. See log.");
-        return Report { summary, detail, preview: None, passed: false, world: None };
+        return Report { summary, detail, preview: None, passed: false, world: None,actor_data:None };
     }
     let mut parsed = 0;
     for name in fnv_vfs::DEFAULT_PLUGINS {
@@ -133,8 +134,10 @@ pub(super) fn scan(game: PathBuf, schemas: PathBuf, progress: &Sender<String>) -
     let mut nif_ok = false;
     let mut preview = None;
     let mut world_scene = None;
+    let mut actor_data=None;
     match fnv_vfs::Vfs::open_files(&data, &archives) {
         Ok(vfs) => {
+            let vfs=std::sync::Arc::new(vfs);
             mounted = valid.keys().filter(|n| n.ends_with(".bsa") && vfs.archives().any(|a| a.eq_ignore_ascii_case(n))).count();
             for (name, why) in vfs.broken_archives() { detail.push_str(&format!("BSA FAIL {name}: {why}\n")); }
             detail.push_str(&format!("Required archives mounted: {mounted}/{expected_archives}\n"));
@@ -164,7 +167,7 @@ pub(super) fn scan(game: PathBuf, schemas: PathBuf, progress: &Sender<String>) -
                 if let Ok(schema) = &nif_schema {
                     if let Ok(esm) = &esm_schema {
                         match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| super::ios_world::prepare(&vfs, schema, &valid, esm, progress))) {
-                            Ok(Ok(scene)) => { detail.push_str("World CPU preparation: PASS\n"); detail.push_str(&scene.detail); world_scene = Some(scene); }
+                            Ok(Ok(scene)) => { detail.push_str("World CPU preparation: PASS\n"); detail.push_str(&scene.detail); world_scene = Some(scene);actor_data=Some(nvf_assets::GameData::new(vfs.clone(),schema.clone())); }
                             Ok(Err(e)) => detail.push_str(&format!("World preparation FAIL: {e}\n")),
                             Err(_) => detail.push_str("World preparation panicked; retaining original asset fallback\n"),
                         }
@@ -185,5 +188,5 @@ pub(super) fn scan(game: PathBuf, schemas: PathBuf, progress: &Sender<String>) -
     let passed = schemas_ok && parsed == 10 && mounted == expected_archives && dds_ok && nif_ok;
     summary.push_str(if passed { "Preflight PASS. Tap to rescan." } else { "Preflight incomplete. See log.\nTap to rescan." });
     detail.push_str("Scope: structural parsing and sampled asset reads, not full-file hashes, GPU asset rendering, or gameplay.\n");
-    Report { summary, detail, preview, passed, world: world_scene }
+    Report { summary, detail, preview, passed, world: world_scene,actor_data }
 }

@@ -83,10 +83,14 @@ pub(super) fn walk_camera(time:Res<Time>,touches:Res<Touches>,windows:Query<&Win
 }
 
 #[derive(Default)]
-pub(super) struct Perf { seconds:f32,frames:u32, peak:f32,report:f32,fps:f32,ms:f32 }
+pub(super) struct Perf { seconds:f32,frames:u32, peak:f32,report:f32,fps:f32,ms:f32,active:bool }
 pub(super) fn hud(time:Res<Time<Real>>,walk:Res<Walk>,windows:Query<&Window>,mut perf:Local<Perf>,log:Res<StartupLog>,mut ui:Query<(&Hud,&mut Visibility,&mut Node,Option<&mut Text>,Option<&mut BackgroundColor>)>) {
     let dt=time.delta_secs();
-    if walk.active&&dt>0.0 {
+    if !walk.active{perf.active=false;perf.seconds=0.0;perf.frames=0;perf.peak=0.0;perf.report=0.0;}
+    let eligible=perf.active&&walk.active;
+    perf.active=walk.active;
+    if eligible&&dt>0.5{checkpoint(&log.0,&format!("Long frame or suspension: {:.1} ms",dt*1000.0));}
+    if eligible&&dt>0.0 {
         perf.seconds+=dt;perf.frames+=1;perf.peak=perf.peak.max(dt*1000.0);perf.report+=dt;
         if perf.seconds>=1.0 {
             perf.fps=perf.frames as f32/perf.seconds;perf.ms=perf.peak;perf.seconds=0.0;perf.frames=0;perf.peak=0.0;

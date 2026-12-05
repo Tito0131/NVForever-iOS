@@ -84,7 +84,7 @@ pub(super) fn outdoor(vfs:&Vfs,nif:&fnv_nif::Schema,lo:&LoadOrder,schema:&Schema
     let Some(w)=sky::default_weather(&c,|_|None).and_then(|id|sky::weather(lo,schema,id)).or_else(||c.weathers.iter().max_by_key(|w|w.chance).and_then(|w|sky::weather(lo,schema,w.weather)))else{return e;};
     e.label=format!("{} at noon",w.edid.as_deref().unwrap_or("authored weather"));
     let color=|t|w.color(&c,t,hour);
-    e.sun=linear(color(ColorType::Sunlight));e.view.ambient=linear(color(ColorType::Ambient));e.view.brightness=light_unit()*1.12;
+    e.sun=linear(color(ColorType::Sunlight));e.view.ambient=linear(color(ColorType::Ambient));e.view.brightness=light_unit()*1.24;
     e.direction=convert(Vec3::from_array(sky::sun_direction(&c,hour,9.0f32.to_radians()))).normalize_or(Vec3::Y);
     e.lux=std::f32::consts::PI*light_unit()*1.05;
     e.view.fog=linear(color(ColorType::Fog));(e.view.near,e.view.far)=valid_fog(w.fog[0],w.fog[1],(250.0,1050.0));
@@ -212,8 +212,9 @@ pub(super) fn distant_objects(vfs:&Vfs,nif:&fnv_nif::Schema,scene:&mut Scene){
         }
         for (i,mut shape) in m.shapes.into_iter().enumerate(){
             if shape.mesh.indices().is_some_and(|i|i.len()==0){continue;}
-            if shape.texture.as_ref().is_some_and(|k|!scene.textures.contains_key(k)){shape.texture=None;}
-            if shape.texture.is_some(){scene.textured+=1;}
+            // Missing cutout atlas must not turn distant foliage into opaque planes.
+            if shape.texture.as_ref().is_none_or(|k|!scene.textures.contains_key(k)){continue;}
+            scene.textured+=1;
             scene.draws.push(Draw{stable:Some(format!("lod:{path}{mask}:{i}")),dynamic:None,key:Some((format!("{path}{mask}"),i)),shape,transform:Transform::from_translation(-convert(scene.origin)*UNIT).with_scale(Vec3::splat(UNIT)),terrain:false});
         }
         triangles+=m.triangles;scene.triangles+=m.triangles;count+=1;
@@ -225,7 +226,7 @@ pub(super) struct SkyFollow;
 #[derive(Component)]
 pub(super) struct CloudDrift(f32);
 pub(super) fn spawn(commands:&mut Commands,root:Entity,meshes:&mut Assets<Mesh>,materials:&mut Assets<StandardMaterial>,handles:&BTreeMap<String,Handle<Image>>,e:Environment){
-    let sun=commands.spawn((DirectionalLight{color:e.sun,illuminance:e.lux,shadow_maps_enabled:e.shadows,..default()},bevy::light::CascadeShadowConfigBuilder{num_cascades:2,first_cascade_far_bound:22.0,maximum_distance:120.0,minimum_distance:0.15,..default()}.build(),Transform::IDENTITY.looking_to(-e.direction,if e.direction.y.abs()>0.98{Vec3::Z}else{Vec3::Y}))).id();
+    let sun=commands.spawn((DirectionalLight{color:e.sun,illuminance:e.lux,shadow_maps_enabled:e.shadows,..default()},bevy::light::CascadeShadowConfigBuilder{num_cascades:2,first_cascade_far_bound:15.0,maximum_distance:100.0,minimum_distance:0.15,..default()}.build(),Transform::IDENTITY.looking_to(-e.direction,if e.direction.y.abs()>0.98{Vec3::Z}else{Vec3::Y}))).id();
     commands.entity(root).add_child(sun);
     for lamp in e.lights{
         let ent=commands.spawn((PointLight{color:lamp.color,intensity:lamp.intensity,range:lamp.radius,..default()},Transform::from_translation(lamp.position))).id();

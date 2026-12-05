@@ -14,6 +14,7 @@ pub(super) struct Stream{
     last:Option<Instant>,
     exterior:Option<(Vec3,Transform,(i32,i32),f32,f32)>,
     staging:Option<Stage>,
+    initial:Option<world::Scene>,
     live:RenderCache,
     saved:std::collections::BTreeMap<u32,fnv_phys::BodyState>,
 }
@@ -68,6 +69,7 @@ fn signature(d:&world::Draw)->Option<String>{
     Some(format!("{}|{:?}|{:?}|{}|{:?}",d.stable.as_ref()?,d.shape.texture,d.shape.look.normal,d.shape.look.roughness,d.shape.alpha))
 }
 struct Stage{
+    initial:bool,
     scene:world::Scene,
     request:Request,
     root:Entity,
@@ -106,6 +108,7 @@ fn put_draw(commands:&mut Commands,root:Entity,cache:&mut RenderCache,old:&Rende
     if let Some(key)=signature{commands.entity(entity).insert(StableDraw(key));}
     commands.entity(root).add_child(entity);
 }
+#[allow(dead_code)]
 pub(super) fn spawn_world(commands:&mut Commands,meshes:&mut Assets<Mesh>,images:&mut Assets<Image>,materials:&mut Assets<StandardMaterial>,draws:Vec<world::Draw>,textures:BTreeMap<String,Image>,environment:super::ios_environment::Environment){
     let root=commands.spawn((WorldRoot,Transform::IDENTITY,Visibility::Visible)).id();
     let mut cache=RenderCache::default();let old=RenderCache::default();
@@ -114,6 +117,12 @@ pub(super) fn spawn_world(commands:&mut Commands,meshes:&mut Assets<Mesh>,images
     super::ios_environment::spawn(commands,root,meshes,materials,&cache.images,environment);
 }
 
+impl Stream{
+    pub(super) fn begin(&mut self,scene:world::Scene){
+        *self=Self::default();self.initial=Some(scene);self.pending=true;
+    }
+    pub(super) fn loading_first(&self)->bool{self.initial.is_some()||self.staging.as_ref().is_some_and(|s|s.initial)}
+}
 fn send(state:&mut Stream,scan:&DataScan,request:Request)->bool{
     if state.tx.is_none(){
         let (tx,rx)=mpsc::channel();
@@ -128,8 +137,18 @@ fn send(state:&mut Stream,scan:&DataScan,request:Request)->bool{
 }
 
 pub(super) fn tick(mut state:ResMut<Stream>,scan:Res<DataScan>,mut walk:ResMut<Walk>,mut camera:Query<&mut Transform,With<ViewerCamera>>,touches:Res<Touches>,windows:Query<&Window>,roots:Query<Entity,With<WorldRoot>>,mut commands:Commands,mut meshes:ResMut<Assets<Mesh>>,mut images:ResMut<Assets<Image>>,mut materials:ResMut<Assets<StandardMaterial>>,mut texts:Query<&mut Text,With<DataText>>,mut clear:ResMut<ClearColor>,log:Res<StartupLog>,stable:Query<(Entity,&StableDraw)>){
-    if !walk.active || scan.pending.is_some(){if state.tx.is_some()||state.staging.is_some(){*state=Stream::default();}return;}
+    if scan.pending.is_some()||(!walk.active&&!state.loading_first()){
+        if state.tx.is_some()||state.staging.is_some()||state.initial.is_some(){*state=Stream::default();}
+        return;
+    }
     let Some(mut cam)=camera.iter_mut().next() else{return;};
+    if let Some(mut scene)=state.initial.take(){
+        let root=commands.spawn((WorldRoot,Transform::IDENTITY,Visibility::Hidden)).id();
+        let images=std::mem::take(&mut scene.textures).into_iter().collect();
+        let draws=std::mem::take(&mut scene.draws).into();
+        let request=Request::Region{grid:scene.grid,origin:scene.origin};
+        state.staging=Some(Stage{initial:true,scene,request,root,images,draws,cache:RenderCache::default(),reuse:BTreeMap::new(),retained:Vec::new(),started:Instant::now(),ready_frames:0});
+    }
     if let Some(mut stage)=state.staging.take(){
         let start=Instant::now();
         // Upload at most 8 MiB of fresh texture data or eight images per update.
@@ -150,12 +169,13 @@ pub(super) fn tick(mut state:ResMut<Stream>,scan:Res<DataScan>,mut walk:ResMut<W
         }
         if !stage.images.is_empty()||!stage.draws.is_empty()||stage.ready_frames<3{
             if stage.images.is_empty()&&stage.draws.is_empty(){stage.ready_frames+=1;}
+            if stage.initial{for mut txt in &mut texts{txt.0=format!("Loading Goodsprings...\n{} images | {} meshes remaining",stage.images.len(),stage.draws.len());}}
             state.staging=Some(stage);walk.interaction="Streaming world assets...".into();return;
         }
         let scene=stage.scene;
         let entering=matches!(&stage.request,Request::Interior(_));
         let returning=walk.interior&&!scene.interior;
-        if !scene.interior&&!returning&&world::ground(&scene.heights,scene.origin,cam.translation.x,cam.translation.z).is_none(){
+        if !stage.initial&&!scene.interior&&!returning&&world::ground(&scene.heights,scene.origin,cam.translation.x,cam.translation.z).is_none(){
             commands.entity(stage.root).despawn();state.pending=false;
             checkpoint(&log.0,"Prepared region no longer covers player; previous world retained");
         }else{
@@ -165,7 +185,9 @@ pub(super) fn tick(mut state:ResMut<Stream>,scan:Res<DataScan>,mut walk:ResMut<W
             for e in &roots{if e!=stage.root{commands.entity(e).despawn();}}
             commands.entity(stage.root).insert(Visibility::Visible);
             super::ios_environment::spawn(&mut commands,stage.root,&mut meshes,&mut materials,&stage.cache.images,scene.environment);
-            if entering{cam.translation=scene.start;walk.yaw=scene.heading;walk.pitch=0.0;}
+            if stage.initial||entering{cam.translation=scene.start;walk.yaw=scene.heading;walk.pitch=if stage.initial{-0.10}else{0.0};cam.rotation=Quat::from_euler(EulerRot::YXZ,walk.yaw,walk.pitch,0.0);}
+            if stage.initial{walk.active=true;}
+            commands.insert_resource(super::ios_actors::Region{root:stage.root,plans:scene.actors});
             if returning{if let Some((_,saved,_,yaw,pitch))=state.exterior.take(){*cam=saved;walk.yaw=yaw;walk.pitch=pitch;}}
             if !walk.interior{if let Some(old)=walk.physics.as_ref(){old.capture(&mut state.saved);}}
             let mut next=super::ios_physics::Player::new(scene.physics,scene.origin,cam.translation,scene.interior);
@@ -190,7 +212,7 @@ pub(super) fn tick(mut state:ResMut<Stream>,scan:Res<DataScan>,mut walk:ResMut<W
                 let root=commands.spawn((WorldRoot,Transform::IDENTITY,Visibility::Hidden)).id();
                 let images=std::mem::take(&mut scene.textures).into_iter().collect();
                 let draws=std::mem::take(&mut scene.draws).into();
-                state.staging=Some(Stage{scene,request:reply.request,root,images,draws,cache:RenderCache::default(),reuse,retained:Vec::new(),started:Instant::now(),ready_frames:0});
+                state.staging=Some(Stage{initial:false,scene,request:reply.request,root,images,draws,cache:RenderCache::default(),reuse,retained:Vec::new(),started:Instant::now(),ready_frames:0});
                 walk.interaction="Streaming world assets...".into();return;
             }
             Err(e)=>{state.pending=false;checkpoint(&log.0,&format!("World transition FAIL: {e}"));walk.interaction=format!("Load failed: {e}");state.last=Some(Instant::now());return;}

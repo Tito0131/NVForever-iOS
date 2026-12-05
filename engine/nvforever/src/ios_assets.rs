@@ -161,6 +161,7 @@ struct RawShape {
     positions: Vec<[f32;3]>,
     normals: Vec<[f32;3]>,
     uv: Vec<[f32;2]>,
+    colors:Vec<[f32;4]>,
     indices: Vec<u32>,
     texture: Option<String>,
     alpha: Option<f32>,
@@ -176,7 +177,27 @@ fn candidate_inner(vfs: &Vfs, schema: &Schema, path: &str, normalize: bool, lod:
     if file.blocks.len() > if lod{8192}else{4096} { return None; }
     let dec = Decoded::new(&file, &bytes, schema);
     let objects = scene_objects(&file, &dec);
-    let tracks=if !normalize&&!lod&&path.contains("windmill"){nvf_assets::model::free_transform_tracks(&file,&dec)}else{Vec::new()};
+    let mut tracks=if !normalize&&!lod&&path.contains("windmill"){nvf_assets::model::free_transform_tracks(&file,&dec)}else{Vec::new()};
+    if !normalize&&!lod&&path.contains("windmill"){
+        // Some windmill models use manager-driven sequences rather than free controllers.
+        for seq in fnv_nif::anim::sequences(&file,&dec){
+            let clip=nvf_assets::anim_play::Clip::from_sequence(&seq);
+            let name=clip.name.to_ascii_lowercase();
+            if !(name.contains("idle")||name.contains("loop")||name.contains("spin"))||clip.check().is_err()||clip.stop<=clip.start{continue;}
+            let cycle=nvf_assets::anim_play::OwnCycle{start:clip.start,stop:clip.stop,frequency:clip.frequency.max(0.001),phase:0.0,cycle_type:0};
+            for (name,track) in clip.tracks{if !tracks.iter().any(|(n,_,_)|n.eq_ignore_ascii_case(&name)){tracks.push((name,track,cycle));}}
+        }
+        // For an explicitly spinning windmill, accept its inactive standalone
+        // controller when no sequence or active controller supplied that node.
+        if tracks.is_empty(){
+            if let Some(clip)=nvf_assets::model::effect_clip(&file,&dec,None){
+                if clip.stop>clip.start&&clip.check().is_ok(){
+                    let cycle=nvf_assets::anim_play::OwnCycle{start:clip.start,stop:clip.stop,frequency:clip.frequency.max(0.001),phase:0.0,cycle_type:0};
+                    tracks.extend(clip.tracks.into_iter().map(|(n,t)|(n,t,cycle)));
+                }
+            }
+        }
+    }
     let by_block: HashMap<_,_> = objects.iter().map(|o| (o.block,o)).collect();
     let mut shapes = Vec::new();
     let mut textures = BTreeMap::new();
@@ -229,7 +250,7 @@ fn candidate_inner(vfs: &Vfs, schema: &Schema, path: &str, normalize: bool, lod:
         if indices.is_empty() { continue; }
         let uv = md.uv_sets.into_iter().next().filter(|u| u.len()==n && u.iter().flatten().all(|f| f.is_finite())).unwrap_or_default();
         let mut texture = None;
-        let alpha = alpha_cutoff(&dec, &ancestors);
+        let alpha = alpha_cutoff(&dec, &ancestors).or_else(||lod.then_some(0.5));
         if !uv.is_empty() {
             if let Some(raw) = diffuse(&dec, &ancestors) {
                 let key = nvf_assets::texture::resolved_path(&raw, |p| vfs.exists(p));
@@ -264,7 +285,8 @@ fn candidate_inner(vfs: &Vfs, schema: &Schema, path: &str, normalize: bool, lod:
         }
         vertices += n;
         triangles += indices.len()/3;
-        shapes.push(RawShape { positions, normals, uv, indices, texture, alpha,look,motion });
+        let colors=if md.colors.len()==n&&md.colors.iter().flatten().all(|v|v.is_finite()){md.colors.into_iter().map(|c|[c[0].clamp(0.0,1.0),c[1].clamp(0.0,1.0),c[2].clamp(0.0,1.0),c[3].clamp(0.0,1.0)]).collect()}else{Vec::new()};
+        shapes.push(RawShape { positions, normals, uv, colors,indices, texture, alpha,look,motion });
     }
     if (normalize && textured == 0) || triangles == 0 || shapes.is_empty() { return None; }
     let extent = (hi-lo).max_element();
@@ -278,6 +300,7 @@ fn candidate_inner(vfs: &Vfs, schema: &Schema, path: &str, normalize: bool, lod:
         let has_normals = !s.normals.is_empty();
         if has_normals { mesh.insert_attribute(Mesh::ATTRIBUTE_NORMAL,s.normals); }
         if !s.uv.is_empty() { mesh.insert_attribute(Mesh::ATTRIBUTE_UV_0,s.uv); }
+        if !s.colors.is_empty(){mesh.insert_attribute(Mesh::ATTRIBUTE_COLOR,s.colors);}
         mesh.insert_indices(Indices::U32(s.indices));
         if !has_normals { mesh.compute_normals(); }
         if s.look.normal.is_some()&&mesh.generate_tangents().is_err(){s.look.normal=None;}

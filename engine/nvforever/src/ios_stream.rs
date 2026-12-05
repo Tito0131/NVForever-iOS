@@ -1,6 +1,6 @@
 //! Background rolling region preparation and original teleport-door interior preview.
 use bevy::{prelude::*,input::touch::Touches};
-use std::{collections::BTreeMap,path::PathBuf,sync::{mpsc,Mutex},time::{Duration,Instant}};
+use std::{collections::BTreeMap,path::PathBuf,sync::{mpsc,Mutex,Arc,atomic::{AtomicBool,Ordering}},time::{Duration,Instant}};
 use super::{ios_world as world,ios_assets,DataScan,Walk,ViewerCamera,WorldRoot,DataText,StartupLog,checkpoint};
 
 #[derive(Clone)]
@@ -11,6 +11,8 @@ pub(super) struct Stream{
     tx:Option<mpsc::Sender<Request>>,
     rx:Option<Mutex<mpsc::Receiver<Reply>>>,
     pending:bool,
+    cancel:Arc<AtomicBool>,
+    door_requested_at:Option<Instant>,
     last:Option<Instant>,
     origins:BTreeMap<u32,Vec3>,
     queued_door:Option<world::Door>,
@@ -23,7 +25,8 @@ pub(super) struct Stream{
     saved:std::collections::BTreeMap<u32,fnv_phys::BodyState>,
 }
 
-fn worker(game:PathBuf,schemas:PathBuf,rx:mpsc::Receiver<Request>,tx:mpsc::Sender<Reply>){
+fn worker(game:PathBuf,schemas:PathBuf,rx:mpsc::Receiver<Request>,tx:mpsc::Sender<Reply>,cancel:Arc<AtomicBool>){
+    world::set_cancel(cancel);
     // Wait for first transition before mounting another read-only world context.
     let Ok(first)=rx.recv() else{return;};
     let result=(||{
@@ -72,7 +75,7 @@ struct RenderCache{
 #[derive(Component)]
 pub(super) struct StableDraw(String);
 fn signature(d:&world::Draw)->Option<String>{
-    if d.dynamic.is_some()||d.shape.motion.is_some(){return None;}
+    if d.dynamic.is_some()||d.shape.motion.is_some()||d.shape.look.morph.is_some(){return None;}
     Some(format!("{}|{:?}|{:?}|{}|{:?}|{}",d.stable.as_ref()?,d.shape.texture,d.shape.look.normal,d.shape.look.roughness,d.shape.alpha,d.shape.look.flags))
 }
 struct Stage{
@@ -106,10 +109,12 @@ fn put_draw(commands:&mut Commands,root:Entity,cache:&mut RenderCache,old:&Rende
         }))
     }).clone();
     let distant=draw.stable.as_ref().is_some_and(|k|k.starts_with("far:")||k.starts_with("lod:"));
+    let morph=draw.shape.look.morph.clone();
     let motion=draw.shape.motion;
     let mesh=if let Some(key)=draw.key{cache.meshes.entry(key.clone()).or_insert_with(||old.meshes.get(&key).cloned().unwrap_or_else(||meshes.add(draw.shape.mesh))).clone()}else{meshes.add(draw.shape.mesh)};
     let entity=commands.spawn((Mesh3d(mesh),MeshMaterial3d(material),draw.transform)).id();
     if distant||flags&11!=0{commands.entity(entity).insert(bevy::light::NotShadowCaster);}
+    if let Some(morph)=morph{commands.entity(entity).insert(super::ios_assets::MorphDraw(morph));}
     if let Some(id)=draw.dynamic{commands.entity(entity).insert(super::ios_physics::DynamicDraw{id,base:draw.transform});}
     else if let Some(motion)=motion{commands.entity(entity).insert(super::ios_assets::AnimatedDraw{motion,base:draw.transform});}
     if let Some(key)=signature{commands.entity(entity).insert(StableDraw(key));}
@@ -134,10 +139,11 @@ fn send(state:&mut Stream,scan:&DataScan,request:Request)->bool{
     if state.tx.is_none(){
         let (tx,rx)=mpsc::channel();
         let (reply,reader)=mpsc::channel();
-        let game=scan.game.clone();let schemas=scan.schemas.clone();
-        if std::thread::Builder::new().name("mojave-world-stream".into()).stack_size(8*1024*1024).spawn(move||worker(game,schemas,rx,reply)).is_err(){return false;}
+        let game=scan.game.clone();let schemas=scan.schemas.clone();let cancel=state.cancel.clone();
+        if std::thread::Builder::new().name("mojave-world-stream".into()).stack_size(8*1024*1024).spawn(move||worker(game,schemas,rx,reply,cancel)).is_err(){return false;}
         state.tx=Some(tx);state.rx=Some(Mutex::new(reader));
     }
+    state.cancel.store(false,Ordering::Relaxed);
     state.last=Some(Instant::now());state.door_loading=matches!(&request,Request::Door{..});
     state.requested_grid=match &request{Request::Region{grid,..}=>Some(*grid),_=>None};
     if state.tx.as_ref().is_some_and(|tx|tx.send(request).is_ok()){state.pending=true;true}
@@ -161,7 +167,9 @@ pub(super) fn tick(mut state:ResMut<Stream>,scan:Res<DataScan>,mut walk:ResMut<W
     if walk.active&&!state.door_loading&&use_pressed{if let Some(door)=door.clone(){
         checkpoint(&log.0,&format!("Door requested {:08X} -> {:08X}",door.source,door.destination_ref));
         state.queued_door=Some(door);
+        state.door_requested_at=Some(Instant::now());
         if let Some(stage)=state.staging.take(){commands.entity(stage.root).despawn();state.pending=false;}
+        else if state.pending{state.cancel.store(true,Ordering::Relaxed);checkpoint(&log.0,"Door priority: cancelling exterior preparation");}
     }}
     if !state.pending{if let Some(door)=state.queued_door.take(){send_door(&mut state,&scan,door);}}
     let now=Instant::now();let velocity=state.previous_camera.map(|(p,t)|{let dt=now.duration_since(t).as_secs_f32();if dt>0.0001&&dt<0.2{(cam.translation-p)/dt}else{Vec3::ZERO}}).unwrap_or(Vec3::ZERO);
@@ -169,10 +177,9 @@ pub(super) fn tick(mut state:ResMut<Stream>,scan:Res<DataScan>,mut walk:ResMut<W
     let actual_grid=world::grid_at(walk.origin,cam.translation);
     let planar=Vec3::new(velocity.x,0.0,velocity.z);
     // Preparation measured 8–11 s on device; anticipate a full cell while running.
-    let predicted=world::grid_at(walk.origin,cam.translation+planar.normalize_or_zero()*(if walk.running{70.0}else{40.0}));
+    let predicted=world::grid_at(walk.origin,cam.translation+planar.normalize_or_zero()*(if walk.running{105.0}else{55.0}));
     let grid_distance=|a:(i32,i32),b:(i32,i32)|(a.0-b.0).abs().max((a.1-b.1).abs());
-    let intended=if actual_grid!=walk.grid{actual_grid}else{predicted};
-    let current_game=walk.origin+Vec3::new(cam.translation.x,-cam.translation.z,cam.translation.y)/world::UNIT;
+     let current_game=walk.origin+Vec3::new(cam.translation.x,-cam.translation.z,cam.translation.y)/world::UNIT;
     let edge=fnv_world::CELL_SIZE;let margin=6.0/world::UNIT;
     let crossed=current_game.x<walk.grid.0 as f32*edge-margin||current_game.x>(walk.grid.0+1) as f32*edge+margin||current_game.y<walk.grid.1 as f32*edge-margin||current_game.y>(walk.grid.1+1) as f32*edge+margin;
     if let Some(mut scene)=state.initial.take(){
@@ -184,15 +191,11 @@ pub(super) fn tick(mut state:ResMut<Stream>,scan:Res<DataScan>,mut walk:ResMut<W
     }
     if let Some(mut stage)=state.staging.take(){
         let ordinary=!stage.initial&&matches!(&stage.request,Request::Region{..});
-        if ordinary&&grid_distance(actual_grid,stage.scene.grid)>1&&actual_grid!=walk.grid{
+        if ordinary&&grid_distance(actual_grid,stage.scene.grid)>world::NEAR_RADIUS&&actual_grid!=walk.grid{
             commands.entity(stage.root).despawn();state.pending=false;state.requested_grid=None;
             checkpoint(&log.0,&format!("Discarded obsolete staged region {:?}; actual {:?}",stage.scene.grid,actual_grid));return;
         }
-        if ordinary&&actual_grid==walk.grid&&intended!=stage.scene.grid&&planar.length()>0.5&&stage.started.elapsed()>Duration::from_secs(1){
-            commands.entity(stage.root).despawn();state.pending=false;state.requested_grid=None;
-            checkpoint(&log.0,"Discarded reversed prediction before commit");return;
-        }
-        let start=Instant::now();
+         let start=Instant::now();
         // Upload at most 8 MiB of fresh texture data or eight images per update.
         let mut bytes=0usize;let mut count=0;
         let (image_limit,byte_limit,draw_limit)=if stage.initial||state.door_loading{(8,8*1024*1024,64)}else{(6,6*1024*1024,48)};
@@ -219,7 +222,7 @@ pub(super) fn tick(mut state:ResMut<Stream>,scan:Res<DataScan>,mut walk:ResMut<W
         }
         // A ready prediction is not a world transition until its destination is current.
         // Keep the entire old world visible (and interactive) while waiting at the boundary.
-        if ordinary&&(!crossed||grid_distance(actual_grid,stage.scene.grid)>1||grid_distance(actual_grid,stage.scene.grid)>=grid_distance(actual_grid,walk.grid)){
+        if ordinary&&(!crossed||grid_distance(actual_grid,stage.scene.grid)>world::NEAR_RADIUS||grid_distance(actual_grid,stage.scene.grid)>=grid_distance(actual_grid,walk.grid)){
             if stage.started.elapsed()>Duration::from_secs(20){commands.entity(stage.root).despawn();state.pending=false;state.requested_grid=None;}
             else{state.staging=Some(stage);}
             return;
@@ -259,6 +262,7 @@ pub(super) fn tick(mut state:ResMut<Stream>,scan:Res<DataScan>,mut walk:ResMut<W
             checkpoint(&log.0,&format!("World transition PASS: {} grid {:?} | {} cells | {} objects | {} triangles | interior {}",scene.name,scene.grid,scene.cells,scene.placed,scene.triangles,scene.interior));
             checkpoint(&log.0,&format!("Streaming: {} retained draws | {:.1} ms staged | {:.1} ms commit | {} live images | {} saved exterior bodies",stage.retained.len(),stage.started.elapsed().as_secs_f32()*1000.0,started.elapsed().as_secs_f32()*1000.0,state.live.images.len(),state.saved.len()));
             checkpoint(&log.0,&scene.detail);
+            if teleport{if let Some(t)=state.door_requested_at.take(){checkpoint(&log.0,&format!("Door total latency: {:.1} ms",t.elapsed().as_secs_f32()*1000.0));}}
             // Camera and world identity may have changed during a teleport. Never
             // schedule another request using coordinates sampled before that commit.
             return;
@@ -271,11 +275,16 @@ pub(super) fn tick(mut state:ResMut<Stream>,scan:Res<DataScan>,mut walk:ResMut<W
             if let Some(door)=state.queued_door.take(){state.pending=false;send_door(&mut state,&scan,door);return;}
             match reply.result{
             Ok(mut scene)=>{
-                if matches!(&reply.request,Request::Region{..})&&grid_distance(actual_grid,scene.grid)>1&&actual_grid!=walk.grid{
+                if matches!(&reply.request,Request::Region{..})&&grid_distance(actual_grid,scene.grid)>world::NEAR_RADIUS&&actual_grid!=walk.grid{
                     state.pending=false;state.requested_grid=None;checkpoint(&log.0,&format!("Discarded obsolete worker region {:?}; actual {:?}",scene.grid,actual_grid));return;
                 }
                 let same_world=!scene.interior&&!walk.interior&&scene.world==walk.world&&scene.origin==walk.origin;
-                if !same_world{state.live=RenderCache::default();}
+                if !same_world{
+                    // Texture keys are archive paths (baked terrain also includes world ID).
+                    // Preserve those GPU handles during a door transition, but never reuse
+                    // world-space mesh keys across different origins.
+                    state.live.meshes.clear();
+                }
                 let reuse=if same_world&&!state.live.images.is_empty(){stable.iter().map(|(e,k)|(k.0.clone(),e)).collect()}else{BTreeMap::new()};
                 let root=commands.spawn((WorldRoot,Transform::IDENTITY,Visibility::Hidden)).id();
                 let images=std::mem::take(&mut scene.textures).into_iter().collect();
@@ -301,7 +310,7 @@ pub(super) fn tick(mut state:ResMut<Stream>,scan:Res<DataScan>,mut walk:ResMut<W
     let edge=fnv_world::CELL_SIZE;
     let margin=6.0/world::UNIT;
     let outside=game.x<(walk.grid.0 as f32)*edge-margin||game.x>((walk.grid.0+1) as f32)*edge+margin||game.y<(walk.grid.1 as f32)*edge-margin||game.y>((walk.grid.1+1) as f32)*edge+margin;
-    let grid=if outside&&grid_distance(actual_grid,walk.grid)>=2{actual_grid}else if planar.length()>=0.4&&planar.length()<=12.0&&grid_distance(predicted,actual_grid)<=1{predicted}else if outside{actual_grid}else{return;};
+    let grid=if planar.length()>=0.4&&planar.length()<=12.0&&grid_distance(predicted,actual_grid)<=world::NEAR_RADIUS{predicted}else if outside{actual_grid}else{return;};
     let delta=Vec3::new((grid.0-walk.grid.0) as f32,0.0,-(grid.1-walk.grid.1) as f32);
     if grid!=walk.grid&&(outside||planar.dot(delta)>0.25)&&state.last.is_none_or(|t|t.elapsed()>Duration::from_millis(700)){
         send(&mut state,&scan,Request::Region{world,grid,origin:walk.origin});

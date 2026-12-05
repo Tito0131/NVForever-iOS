@@ -51,16 +51,27 @@ pub(super) fn blend(vfs:&Vfs,lo:&LoadOrder,schema:&Schema,land:&Land,q:u8,world:
     if layers.is_empty(){return None;}
     let mut data=Vec::with_capacity(N*N*4);let lut=linear_table();
     let base_image=textures.get(base)?;
-    for y in 0..N{for x in 0..N{
-        let u=(x as f32+0.5)/N as f32;let v=(y as f32+0.5)/N as f32;
-        // A quadrant is 2048 game units; original diffuse repeats every 256.
-        let mut color=sample(base_image,u*8.0,v*8.0,&lut)?;
-        for (key,alpha) in &layers{
-            let a=opacity(alpha,u*16.0,v*16.0);
-            if a>0.0{if let Some(c)=textures.get(key).and_then(|im|sample(im,u*8.0,v*8.0,&lut)){for k in 0..3{color[k]+=a*(c[k]-color[k]);}}}
+    // The eight repeated diffuse tiles have identical bilinear samples.
+    // Sample each source once per tile, not once per quadrant pixel.
+    const TILE:usize=N/8;
+    let tile=|im:&Image|->Option<Vec<[f32;3]>>{
+        (0..TILE*TILE).map(|i|sample(im,((i%TILE) as f32+0.5)/TILE as f32,((i/TILE) as f32+0.5)/TILE as f32,&lut)).collect()
+    };
+    let base_tile=tile(base_image)?;
+    let tiles:Vec<_>=layers.iter().filter_map(|(key,alpha)|Some((tile(textures.get(key)?)?,alpha))).collect();
+    for y in 0..N{
+        if super::ios_world::cancelled(){return None;}
+        for x in 0..N{
+            let u=(x as f32+0.5)/N as f32;let v=(y as f32+0.5)/N as f32;
+            let i=(y%TILE)*TILE+x%TILE;
+            let mut color=base_tile[i];
+            for (pixels,alpha) in &tiles{
+                let a=opacity(alpha,u*16.0,v*16.0);
+                if a>0.0{let c=pixels[i];for k in 0..3{color[k]+=a*(c[k]-color[k]);}}
+            }
+            data.extend([srgb(color[0]),srgb(color[1]),srgb(color[2]),255]);
         }
-        data.extend([srgb(color[0]),srgb(color[1]),srgb(color[2]),255]);
-    }}
+    }
     let mut image=Image::new(Extent3d{width:N as u32,height:N as u32,depth_or_array_layers:1},TextureDimension::D2,data,TextureFormat::Rgba8UnormSrgb,RenderAssetUsages::RENDER_WORLD);
     // A baked landscape quadrant needs its own full mip chain, not just the top level.
     let mut chain=image.data.take()?;let mut offset=0usize;let mut side=N;let mut levels=1;

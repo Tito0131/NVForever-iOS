@@ -192,7 +192,7 @@ fn walk_clip(p:&Plan,data:&nvf_assets::GameData)->Option<String>{
 pub(super) struct FootContact{feet:Vec<Entity>,ground:f32,frames:u8,id:u32}
 #[derive(Component)]
 pub(super) struct Behavior{
-    route:Vec<Vec3>,index:usize,origin:Vec3,seat:Option<(fnv_actor::furniture::Frame,Playing)>,idle:Option<Playing>,repeat:bool,pause:f32,
+    route:Vec<Vec3>,index:usize,origin:Vec3,seat:Option<(fnv_actor::furniture::UseFrames,Playing,Playing,Option<Entity>)>,settling:Option<(fnv_actor::furniture::Frame,Playing,Option<Entity>)>,idle:Option<Playing>,repeat:bool,pause:f32,
 }
 fn clip_body(clip:&nvf_assets::anim_play::Clip,t:f32)->fnv_actor::furniture::BodyAt{
     let track=|n:&str|clip.tracks.iter().find(|(name,_)|name==n).map(|(_,t)|t);
@@ -308,10 +308,11 @@ pub(super) fn load(
                     let on=ctx.clip(&seat.on)?;let stay=ctx.clip(&seat.stay)?;
                     let ends=fnv_actor::furniture::ClipEnds{start:clip_body(&on,on.start),stop:clip_body(&on,on.stop)};
                     let frames=fnv_actor::furniture::UseFrames::new(&seat.entry,&ends,clip_body(&stay,stay.start).yaw);
+                    let mut entry=Playing::new(&seat.on,&on,node);entry.cycle_type=2;
                     let mut playing=Playing::new(&seat.stay,&stay,node);playing.cycle_type=0;
-                    (!playing.tracks.is_empty()).then_some((frames.on,playing))
+                    (!entry.tracks.is_empty()&&!playing.tracks.is_empty()).then_some((frames,entry,playing,node("Bip01")))
                 });
-                commands.entity(actor.root).insert((walking,Behavior{route:plan.route.clone(),index:0,origin:walk.origin,seat,idle:idle_play.take(),repeat:plan.repeat,pause:0.0}));started=true;
+                commands.entity(actor.root).insert((walking,Behavior{route:plan.route.clone(),index:0,origin:walk.origin,seat,settling:None,idle:idle_play.take(),repeat:plan.repeat,pause:0.0}));started=true;
             }
         }
     }
@@ -326,9 +327,18 @@ pub(super) fn load(
     checkpoint(&log.0,&format!("Actor spawn CPU: {:.2} ms",spawn_started.elapsed().as_secs_f32()*1000.0));
     state.pending=None;
 }
-pub(super) fn drive(mut commands:Commands,time:Res<Time>,mut actors:Query<(Entity,&mut Transform,&mut Behavior,&mut Playing)>){
+pub(super) fn drive(mut commands:Commands,time:Res<Time>,log:Res<StartupLog>,mut actors:Query<(Entity,&mut Transform,&mut Behavior,&mut Playing),With<ActorRoot>>,mut bones:Query<&mut Transform,Without<ActorRoot>>){
     let dt=time.delta_secs().min(0.05);
     for (entity,mut t,mut b,mut playing) in &mut actors{
+        if b.settling.is_some(){
+            if playing.time+0.0001<playing.stop{continue;}
+            if let Some((frame,stay,bip))=b.settling.take(){
+                t.translation=render_pos(b.origin,frame.pos);t.rotation=Quat::from_rotation_x(-std::f32::consts::FRAC_PI_2)*Quat::from_rotation_z(-frame.heading);
+                if let Some(bip)=bip{if let Ok(mut bone)=bones.get_mut(bip){bone.translation.x=0.0;bone.translation.y=0.0;}}
+                *playing=stay;checkpoint(&log.0,"Furniture transition: entry clip completed; seated loop");
+            }
+            commands.entity(entity).remove::<Behavior>();continue;
+        }
         if b.pause>0.0{
             b.pause=(b.pause-dt).max(0.0);
             if b.pause>0.0{continue;}
@@ -342,7 +352,10 @@ pub(super) fn drive(mut commands:Commands,time:Res<Time>,mut actors:Query<(Entit
                 if let Some(idle)=b.idle.as_mut(){std::mem::swap(&mut *playing,idle);b.pause=5.0;}
                 continue;
             }
-            if let Some((frame,playing))=b.seat.take(){t.translation=render_pos(b.origin,frame.pos);t.rotation=Quat::from_rotation_x(-std::f32::consts::FRAC_PI_2)*Quat::from_rotation_z(-frame.heading);commands.entity(entity).insert(playing);}
+            if let Some((frames,entry,stay,bip))=b.seat.take(){
+                t.translation=render_pos(b.origin,frames.clip.pos);t.rotation=Quat::from_rotation_x(-std::f32::consts::FRAC_PI_2)*Quat::from_rotation_z(-frames.clip.heading);
+                *playing=entry;b.settling=Some((frames.on,stay,bip));checkpoint(&log.0,"Furniture transition: playing authored getting-on clip");continue;
+            }
             else if let Some(idle)=b.idle.take(){commands.entity(entity).insert(idle);}
             commands.entity(entity).remove::<Behavior>();continue;
         };

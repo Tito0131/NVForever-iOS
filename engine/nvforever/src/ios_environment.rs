@@ -131,6 +131,7 @@ pub(super) fn distant(vfs:&Vfs,lo:&LoadOrder,ix:&WorldIndex,schema:&Schema,world
     }}
     let tex=super::ios_world::texture(vfs,DEFAULT_DIFFUSE,&mut scene.textures);
     for ((cx,cy),cells) in chunks{
+        if super::ios_world::cancelled(){return;}
         let mut pos=Vec::new();let mut uv=Vec::new();let mut colors=Vec::new();let mut idx=Vec::new();let mut mask=0u16;
         for (g,id) in cells{
             let Some(h)=far_heights(lo,schema,id)else{continue;};
@@ -191,6 +192,7 @@ pub(super) fn distant_objects(vfs:&Vfs,nif:&fnv_nif::Schema,scene:&mut Scene,wor
     }}
     blocks.sort();
     for (_,x,y) in blocks{
+        if super::ios_world::cancelled(){return;}
         if count>=24||triangles>=240_000{break;}
         let path=format!("meshes\\landscape\\lod\\{world_name}\\blocks\\{world_name}.level4.x{x}.y{y}.nif");
         if !vfs.exists(&path){continue;}

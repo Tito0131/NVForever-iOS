@@ -19,10 +19,12 @@ pub(super) struct Shape {
 #[derive(Clone)]
 pub(super) struct Surface{
     pub normal:Option<String>,
+    pub missing_diffuse:Option<String>,
+    pub morph:Option<std::sync::Arc<nvf_assets::morph::ShapeMorph>>,
     pub roughness:u8,
     pub flags:u8, // bit0 decal, bit1 unlit, bit2 authored specular, bit3 blend, bit4 additive, bit5 multiply
 }
-impl Default for Surface{fn default()->Self{Self{normal:None,roughness:230,flags:0}}}
+impl Default for Surface{fn default()->Self{Self{normal:None,missing_diffuse:None,morph:None,roughness:230,flags:0}}}
 #[derive(Clone)]
 pub(super) struct Motion{
     track:std::sync::Arc<fnv_nif::anim::TransformTrack>,
@@ -51,6 +53,23 @@ pub(super) fn animate(time:Res<Time>,mut q:Query<(&AnimatedDraw,&mut Transform),
         if let Some(delta)=a.motion.delta(clock){
             let m=Mat4::from_scale_rotation_translation(a.base.scale,a.base.rotation,a.base.translation)*delta;
             if m.is_finite(){*t=Transform::from_matrix(m);}
+        }
+    }
+}
+#[derive(Component)]
+pub(super) struct MorphDraw(pub std::sync::Arc<nvf_assets::morph::ShapeMorph>);
+pub(super) fn animate_morphs(time:Res<Time>,mut last:Local<f32>,mut meshes:ResMut<Assets<Mesh>>,q:Query<(&MorphDraw,&Mesh3d,&InheritedVisibility)>){
+    let now=time.elapsed_secs();
+    if now-*last<1.0/30.0{return;}
+    *last=now;
+    let mut seen=std::collections::HashSet::new();
+    for (m,h,v) in &q{
+        if !v.get()||!seen.insert(h.id()){continue;}
+        let weights=m.0.weights(now);
+        if weights.iter().any(|x|!x.is_finite()){continue;}
+        if let Some(mesh)=meshes.get_mut(h.id()).as_deref_mut(){
+            let positions=m.0.positions(&weights);
+            if positions.len()==mesh.count_vertices(){mesh.insert_attribute(Mesh::ATTRIBUTE_POSITION,positions);}
         }
     }
 }
@@ -225,6 +244,17 @@ fn candidate_inner(vfs: &Vfs, schema: &Schema, path: &str, normalize: bool, lod:
             }
         }
     }
+    let morphs:HashMap<usize,_>=if !normalize&&!lod{
+        fnv_nif::anim::geom_morphers(&file,&dec).into_iter().filter_map(|mut g|{
+            let target=usize::try_from(g.target).ok()?;
+            if !g.is_free()||!g.relative||g.morphs.len()<2||g.morphs.iter().any(|m|m.vectors.len()!=g.num_vertices)||!g.moves(){return None;}
+            if (g.flags>>1)&3==2{
+                let seam=(1..g.morphs.len()).map(|i|(g.weight_at(i,g.start_time)-g.weight_at(i,g.stop_time)).abs()).fold(0.0,f32::max);
+                if seam>0.01{return None;}g.flags&=!0x6;
+            }
+            Some((target,g))
+        }).collect()
+    }else{HashMap::new()};
     let by_block: HashMap<_,_> = objects.iter().map(|o| (o.block,o)).collect();
     let mut shapes = Vec::new();
     let mut textures = BTreeMap::new();
@@ -244,7 +274,7 @@ fn candidate_inner(vfs: &Vfs, schema: &Schema, path: &str, normalize: bool, lod:
             })
         }) { continue; }
         let Ok(shape) = &dec.blocks[obj.block] else { continue };
-        if shape.block_ref("skin_instance").is_some_and(|r| r >= 0) { continue; }
+        if shape.block_ref("skin_instance").is_some_and(|r| r >= 0) && !(path.contains("flag")&&morphs.contains_key(&obj.block)){ continue; }
         let Some(data) = shape.block_ref("data").and_then(|r| dec.get(r)) else { continue };
         let md = mesh_data(data);
         let n = md.positions.len();
@@ -277,6 +307,7 @@ fn candidate_inner(vfs: &Vfs, schema: &Schema, path: &str, normalize: bool, lod:
         if indices.is_empty() { continue; }
         let uv = md.uv_sets.into_iter().next().filter(|u| u.len()==n && u.iter().flatten().all(|f| f.is_finite())).unwrap_or_default();
         let mut texture = None;
+        let mut missing_diffuse=None;
         let alpha = alpha_cutoff(&dec, &ancestors).or_else(||lod.then_some(0.5));
         if !uv.is_empty() {
             if let Some(raw) = diffuse(&dec, &ancestors) {
@@ -296,9 +327,28 @@ fn candidate_inner(vfs: &Vfs, schema: &Schema, path: &str, normalize: bool, lod:
                     }
                 }
                 if textures.contains_key(&key) { texture = Some(key); textured += 1; }
+                else{missing_diffuse=Some(key);}
             }
         }
         let mut look=Surface::default();
+        look.missing_diffuse=missing_diffuse;
+        if let Some(g)=morphs.get(&obj.block).filter(|g|g.num_vertices==n){
+            // Static iOS meshes bake ancestor transforms; morph offsets use the
+            // same linear transforms (no translations), then Z-up to Y-up.
+            let convert_offset=|v:[f32;3]|{
+                let mut p=Vec3::from_array(v);
+                for a in &ancestors{
+                    if file.footer.roots.first().copied()==Some(a.block as i32){continue;}
+                    let t=&a.transform;p=Mat3::from_cols_array(&t.rotation).transpose()*(p*t.scale);
+                }
+                [p.x,p.z,-p.y]
+            };
+            look.morph=Some(std::sync::Arc::new(nvf_assets::morph::ShapeMorph{
+                label:format!("{path}:{}",obj.block),base:positions.clone(),
+                offsets:g.morphs[1..].iter().map(|m|(m.vectors.iter().copied().map(convert_offset).collect(),m.weight.clone())).collect(),
+                cycle:nvf_assets::anim_play::OwnCycle{start:g.start_time,stop:g.stop_time,frequency:g.frequency.max(1e-6),phase:g.phase,cycle_type:(g.flags>>1)&3},
+            }));
+        }
         if !normalize&&!lod{
             let (raw,roughness,flags)=surface(&dec,&ancestors);look.roughness=roughness;look.flags=flags;
             if texture.is_some()&&!uv.is_empty()&&flags&3==0{
@@ -323,7 +373,7 @@ fn candidate_inner(vfs: &Vfs, schema: &Schema, path: &str, normalize: bool, lod:
     let scale = 2.8/extent;
     let shapes = shapes.into_iter().map(|mut s| {
         if normalize { for p in &mut s.positions { *p = ((Vec3::from_array(*p)-center)*scale).to_array(); } }
-        let mut mesh = Mesh::new(PrimitiveTopology::TriangleList, RenderAssetUsages::RENDER_WORLD);
+        let mut mesh = Mesh::new(PrimitiveTopology::TriangleList, if s.look.morph.is_some(){RenderAssetUsages::all()}else{RenderAssetUsages::RENDER_WORLD});
         mesh.insert_attribute(Mesh::ATTRIBUTE_POSITION,s.positions);
         let has_normals = !s.normals.is_empty();
         if has_normals { mesh.insert_attribute(Mesh::ATTRIBUTE_NORMAL,s.normals); }

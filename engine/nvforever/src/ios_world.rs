@@ -10,6 +10,11 @@ pub(super) const UNIT: f32 = 0.014;
 const MAX_TEXTURES: usize = 480;
 const TEXTURE_BYTES:usize=512*1024*1024;
 pub(super) const NEAR_RADIUS:i32=2;
+// A worker-local cancellation token leaves startup and ordinary data scans untouched.
+thread_local!{static CANCEL:std::cell::RefCell<Option<std::sync::Arc<std::sync::atomic::AtomicBool>>>=Default::default();}
+pub(super) fn set_cancel(token:std::sync::Arc<std::sync::atomic::AtomicBool>){CANCEL.with(|c|*c.borrow_mut()=Some(token));}
+pub(super) fn cancelled()->bool{CANCEL.with(|c|c.borrow().as_ref().is_some_and(|v|v.load(std::sync::atomic::Ordering::Relaxed)))}
+fn check_cancel()->Result<(),String>{if cancelled(){Err("Region preparation superseded".into())}else{Ok(())}}
 
 pub(super) struct Draw {
     pub stable:Option<String>,
@@ -120,11 +125,13 @@ pub(super) fn region(vfs:&Vfs,nif:&fnv_nif::Schema,lo:&LoadOrder,ix:&WorldIndex,
     let _=progress.send("Preparing original Goodsprings terrain...".into());
     let half=(SIDE-1)/2;
     for dy in -NEAR_RADIUS..=NEAR_RADIUS { for dx in -NEAR_RADIUS..=NEAR_RADIUS {
+        check_cancel()?;
         let g=(grid.0+dx,grid.1+dy);
         let Some(c)=world.grid.get(&g).and_then(|id| ix.cells.get(id)) else {continue};
         let Some(land)=c.land.and_then(|id| load_land(&lo,schema,id,LandParts::ALL)) else {continue};
         let Some(h)=land.heights.as_ref().filter(|h|h.len()==SIDE*SIDE && h.iter().all(|x|x.is_finite())) else {continue};
         for q in 0..4 {
+            check_cancel()?;
             let ox=(q%2)*half; let oy=(q/2)*half;
             let n=half+1;
             let mut pos=Vec::new();let mut uv=Vec::new();let mut col=Vec::new();
@@ -166,10 +173,14 @@ pub(super) fn region(vfs:&Vfs,nif:&fnv_nif::Schema,lo:&LoadOrder,ix:&WorldIndex,
             for &id in &p.refs{if let Some(p)=placement(lo,schema,id){if p.position.iter().all(|v|v.is_finite()){out.entry(fnv_world::cell_of(p.position[0],p.position[1])).or_default().push(id);}}}out
         });for g in scene.heights.keys(){if let Some(v)=by_grid.get(g){ids.extend(v.iter().copied());}}});
     }
+    check_cancel()?;
     scene.environment=super::ios_environment::outdoor(vfs,nif,lo,schema,world.climate,&mut scene.textures);
     populate(vfs,nif,lo,ix,schema,&mut scene,ids,progress)?;
+    check_cancel()?;
     super::ios_environment::distant(vfs,lo,ix,schema,world,&mut scene);
+    check_cancel()?;
     if let Some(name)=world.edid.as_deref(){super::ios_environment::distant_objects(vfs,nif,&mut scene,&name.to_ascii_lowercase());}
+    check_cancel()?;
     scene.detail.push_str(&format!("Environment: {} | distant cells {} | sky parts {} | placed lights {}\n",scene.environment.label,scene.environment.distant_cells,scene.environment.sky.len(),scene.environment.lights.len()));
     Ok(scene)
 }
@@ -203,6 +214,7 @@ fn populate(vfs:&Vfs,nif:&fnv_nif::Schema,lo:&LoadOrder,ix:&WorldIndex,schema:&S
     let _=progress.send("Resolving nearby original static placements...".into());
     let mut refs=Vec::new();
     for id in ids {
+        check_cancel()?;
         let Some(p)=placement(&lo,schema,id) else {continue};
         if !p.position.iter().chain(p.rotation.iter()).all(|v|v.is_finite()) || !p.scale.is_finite() || !(0.05..=10.0).contains(&p.scale) || !p.draws_base_model() {continue;}
         if (!scene.interior && !scene.heights.contains_key(&fnv_world::cell_of(p.position[0],p.position[1]))) || !enabled(lo,schema,&p,0){continue;}
@@ -240,7 +252,10 @@ fn populate(vfs:&Vfs,nif:&fnv_nif::Schema,lo:&LoadOrder,ix:&WorldIndex,schema:&S
     let mut texture_bytes=scene.textures.values().map(|im|im.data.as_ref().map_or(0,|d|d.len())).sum::<usize>();
     let mut texture_count=scene.textures.len();
     let mut diffuse_omissions=BTreeSet::new();
+    let mut missing_materials=BTreeSet::new();
+    let mut morph_draws=0usize;
     for (_,id,p,path,size) in refs {
+        check_cancel()?;
         if scene.placed>=max_refs || attempts>=max_refs*3 || scene.draws.len()>=max_draws {counts[2]+=1;continue;}
         if models.len()>=max_models && !models.contains(&path) {counts[2]+=1;continue;}
         attempts+=1;
@@ -278,6 +293,10 @@ fn populate(vfs:&Vfs,nif:&fnv_nif::Schema,lo:&LoadOrder,ix:&WorldIndex,schema:&S
             if shape.texture.as_ref().is_some_and(|k|!scene.textures.contains_key(k)&&!model.textures.contains_key(k)){shape.texture=None;}
             if shape.texture.is_none()||shape.look.normal.as_ref().is_some_and(|k|!scene.textures.contains_key(k)&&!model.textures.contains_key(k)){shape.look.normal=None;}
         }
+        for shape in &model.shapes{
+            if let Some(raw)=shape.look.missing_diffuse.as_ref(){missing_materials.insert(format!("{path} -> {raw}"));}
+            if shape.look.morph.is_some(){morph_draws+=1;}
+        }
         model.textured=model.shapes.iter().filter(|s|s.texture.is_some()).count();
         let m=Mat3::from_cols_array(&fnv_world::transform::ref_rotation(p.rotation)).transpose();
         let basis=Quat::from_rotation_x(-std::f32::consts::FRAC_PI_2);
@@ -306,6 +325,8 @@ fn populate(vfs:&Vfs,nif:&fnv_nif::Schema,lo:&LoadOrder,ix:&WorldIndex,schema:&S
         scene.placed+=1;models.insert(path.clone());
         if scene.placed<=24{scene.detail.push_str(&format!("Placed {id:08X}: {path} at {:?}\n",p.position));}
     }
+    scene.detail.push_str(&format!("Authored vertex morph draws: {morph_draws} | unresolved material paths: {}\n",missing_materials.len()));
+    for path in missing_materials.iter().take(32){scene.detail.push_str(&format!("Unresolved material: {path}\n"));}
     scene.detail.push_str(&format!("Diffuse budget omissions: {} unique paths\n",diffuse_omissions.len()));
     for path in diffuse_omissions.iter().take(24){scene.detail.push_str(&format!("Diffuse omitted: {path}\n"));}
     if !scene.interior {
@@ -321,6 +342,7 @@ fn populate(vfs:&Vfs,nif:&fnv_nif::Schema,lo:&LoadOrder,ix:&WorldIndex,schema:&S
     scene.detail.push_str(&format!("Material detail: {} normal-mapped draws | {} animated draws | {} MiB decoded texture data\n",scene.draws.iter().filter(|d|d.shape.look.normal.is_some()).count(),scene.draws.iter().filter(|d|d.shape.motion.is_some()).count(),scene.textures.values().map(|im|im.data.as_ref().map_or(0,|d|d.len())).sum::<usize>()/(1024*1024)));
     scene.actors=super::ios_actors::plans(lo,schema,actor_refs,origin,focus,scene.interior,&mut scene.detail);
     super::ios_actors::ground_plans(&mut scene.actors,&mut scene.physics,origin,&mut scene.detail);
+    check_cancel()?;
     super::ios_actors::behavior_plans(vfs,nif,lo,ix,schema,&mut scene.actors,origin,scene.world,scene.cell_id,&furniture_refs,&mut scene.detail);
     for door in &scene.doors{scene.detail.push_str(&format!("Door link {:08X} -> {:08X} | cell {:08X} | {:?} | {}\n",door.source,door.destination_ref,door.destination,door.world,door.label));}
     scene.detail.push_str(&format!("Model cache hits: {cache_hits} | linked doors: {}\n",scene.doors.len()));

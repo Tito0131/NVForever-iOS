@@ -13,6 +13,66 @@ pub(super) struct Shape {
     pub mesh: Mesh,
     pub texture: Option<String>,
     pub alpha: Option<f32>,
+    pub look:Surface,
+    pub motion:Option<Motion>,
+}
+#[derive(Clone)]
+pub(super) struct Surface{
+    pub normal:Option<String>,
+    pub roughness:u8,
+}
+impl Default for Surface{fn default()->Self{Self{normal:None,roughness:230}}}
+#[derive(Clone)]
+pub(super) struct Motion{
+    track:std::sync::Arc<fnv_nif::anim::TransformTrack>,
+    cycle:nvf_assets::anim_play::OwnCycle,
+    bind:Transform,
+    parent:Mat4,
+    inv:Mat4,
+}
+impl Motion{
+    fn delta(&self,clock:f32)->Option<Mat4>{
+        let t=self.cycle.time(clock);
+        let mut p=self.bind;
+        if let Some(v)=self.track.translation.sample(t){p.translation=Vec3::from_array(v);}
+        if let Some([w,x,y,z])=self.track.rotation_at(t){p.rotation=Quat::from_xyzw(x,y,z,w).normalize();}
+        if let Some([v])=self.track.scale.sample(t){if v.is_finite()&&v>0.001{p.scale=Vec3::splat(v);}}
+        let b=Mat4::from_quat(Quat::from_rotation_x(-std::f32::consts::FRAC_PI_2));
+        let m=b*self.parent*Mat4::from_scale_rotation_translation(p.scale,p.rotation,p.translation)*self.inv*b.inverse();
+        m.is_finite().then_some(m)
+    }
+}
+#[derive(Component)]
+pub(super) struct AnimatedDraw{pub motion:Motion,pub base:Transform}
+pub(super) fn animate(time:Res<Time>,mut q:Query<(&AnimatedDraw,&mut Transform),Without<super::ios_physics::DynamicDraw>>){
+    let clock=time.elapsed_secs();
+    for (a,mut t) in &mut q{
+        if let Some(delta)=a.motion.delta(clock){
+            let m=Mat4::from_scale_rotation_translation(a.base.scale,a.base.rotation,a.base.translation)*delta;
+            if m.is_finite(){*t=Transform::from_matrix(m);}
+        }
+    }
+}
+fn local(o:&SceneObject)->Transform{
+    let t=&o.transform;
+    Transform{translation:Vec3::from_array(t.translation),rotation:Quat::from_mat3(&Mat3::from_cols_array(&t.rotation).transpose()).normalize(),scale:Vec3::splat(t.scale)}
+}
+fn matrix(t:Transform)->Mat4{Mat4::from_scale_rotation_translation(t.scale,t.rotation,t.translation)}
+fn motion_for(chain:&[&SceneObject],root:Option<i32>,tracks:&[(String,std::sync::Arc<fnv_nif::anim::TransformTrack>,nvf_assets::anim_play::OwnCycle)])->Option<Motion>{
+    // Baked mesh is in root-local space. A single authored ancestor can be
+    // applied as parent * sampled * inverse(bind) * inverse(parent).
+    for (i,node) in chain.iter().enumerate(){
+        if Some(node.block as i32)==root{continue;}
+        let Some(name)=node.name.as_deref()else{continue;};
+        let Some((_,track,cycle))=tracks.iter().find(|(n,_,_)|n.eq_ignore_ascii_case(name))else{continue;};
+        let bind=local(node);
+        if !bind.scale.is_finite()||bind.scale.min_element()<=0.001{continue;}
+        let mut parent=Mat4::IDENTITY;
+        for n in chain.iter().skip(i+1){if Some(n.block as i32)!=root{parent=matrix(local(n))*parent;}}
+        let inv=(parent*matrix(bind)).inverse();
+        if parent.is_finite()&&inv.is_finite(){return Some(Motion{track:track.clone(),cycle:*cycle,bind,parent,inv});}
+    }
+    None
 }
 #[derive(Clone)]
 pub(super) struct Preview {
@@ -56,6 +116,47 @@ fn diffuse(dec: &Decoded, chain: &[&SceneObject]) -> Option<String> {
     None
 }
 
+// Fallout texture-set slot 1 is the original tangent-space normal map.
+// Legacy NiMaterialProperty supplies the original gloss exponent; translate
+// it to a bounded StandardMaterial roughness rather than inventing metalness.
+fn surface(dec:&Decoded,chain:&[&SceneObject])->(Option<String>,u8){
+    let mut normal=None;let mut roughness=None;
+    for obj in chain{
+        let Ok(shape)=&dec.blocks[obj.block]else{continue;};
+        let Some(props)=shape.refs("properties")else{continue;};
+        for &r in props{
+            let Some(p)=dec.get(r)else{continue;};
+            if normal.is_none(){
+                if let Some(set)=p.block_ref("texture_set").and_then(|r|dec.get(r)){
+                    if let Some(Value::Str{text:Some(path),..})=set.list("textures").and_then(|l|l.get(1)){
+                        if !path.is_empty(){normal=Some(path.clone());}
+                    }
+                }
+            }
+            if roughness.is_none()&&r>=0&&dec.is_a(r as usize,"NiMaterialProperty"){
+                if let Some(g)=p.float("glossiness"){if g.is_finite()&&g>=0.0{
+                    roughness=Some(((2.0/(g+2.0)).powf(0.25).clamp(0.22,1.0)*255.0) as u8);
+                }}
+            }
+        }
+    }
+    (normal,roughness.unwrap_or(230))
+}
+fn normal_texture(vfs:&Vfs,raw:&str,textures:&mut BTreeMap<String,Image>)->Option<String>{
+    let path=nvf_assets::texture::resolved_path(raw,|p|vfs.exists(p));
+    let key=format!("normal:{path}");
+    if textures.contains_key(&key){return Some(key);}
+    if textures.len()>=48{return None;}
+    let bytes=vfs.read_at_most(&path,LIMIT,LIMIT)?.ok()?;
+    let dds=fnv_dds::Dds::parse(&bytes).ok()?;
+    if dds.header.width>2048||dds.header.height>2048{return None;}
+    let mut image=nvf_assets::texture::dds_image_top(&bytes,false,false).ok()?;
+    // Only the verified RGB(A) representation, never interpret two-channel
+    // or signed data as a three-component normal.
+    if image.texture_descriptor.format!=bevy::render::render_resource::TextureFormat::Rgba8Unorm{return None;}
+    image.sampler=nvf_assets::texture::sampler();
+    textures.insert(key.clone(),image);Some(key)
+}
 struct RawShape {
     positions: Vec<[f32;3]>,
     normals: Vec<[f32;3]>,
@@ -63,6 +164,8 @@ struct RawShape {
     indices: Vec<u32>,
     texture: Option<String>,
     alpha: Option<f32>,
+    look:Surface,
+    motion:Option<Motion>,
 }
 
 pub(super) fn candidate(vfs:&Vfs,schema:&Schema,path:&str,normalize:bool)->Option<Preview>{candidate_inner(vfs,schema,path,normalize,false)}
@@ -70,9 +173,10 @@ pub(super) fn lod_candidate(vfs:&Vfs,schema:&Schema,path:&str)->Option<Preview>{
 fn candidate_inner(vfs: &Vfs, schema: &Schema, path: &str, normalize: bool, lod:bool) -> Option<Preview> {
     let bytes = vfs.read_at_most(path, LIMIT, LIMIT)?.ok()?;
     let file = NifFile::parse(&bytes, Some(schema)).ok()?;
-    if file.blocks.len() > 4096 { return None; }
+    if file.blocks.len() > if lod{8192}else{4096} { return None; }
     let dec = Decoded::new(&file, &bytes, schema);
     let objects = scene_objects(&file, &dec);
+    let tracks=if !normalize&&!lod&&path.contains("windmill"){nvf_assets::model::free_transform_tracks(&file,&dec)}else{Vec::new()};
     let by_block: HashMap<_,_> = objects.iter().map(|o| (o.block,o)).collect();
     let mut shapes = Vec::new();
     let mut textures = BTreeMap::new();
@@ -82,7 +186,7 @@ fn candidate_inner(vfs: &Vfs, schema: &Schema, path: &str, normalize: bool, lod:
     let mut triangles = 0usize;
     let mut textured = 0usize;
     for obj in objects.iter().filter(|o| !o.is_node) {
-        if shapes.len() >= 192 { return None; }
+        if shapes.len() >= if lod{384}else{192} { if lod{break;}return None; }
         let Some(ancestors) = chain(obj, &by_block) else { continue };
         if ancestors.iter().any(|o| {
             dec.blocks[o.block].as_ref().ok().and_then(|s| s.int("flags")).unwrap_or(0) & 1 != 0 ||
@@ -97,7 +201,7 @@ fn candidate_inner(vfs: &Vfs, schema: &Schema, path: &str, normalize: bool, lod:
         let md = mesh_data(data);
         let n = md.positions.len();
         if n < 3 || md.triangles.is_empty() { continue; }
-        if vertices + n > 150_000 || triangles + md.triangles.len() > 250_000 { return None; }
+        if vertices + n > 150_000 || triangles + md.triangles.len() > 250_000 { if lod{continue;}return None; }
         let mut positions = Vec::with_capacity(n);
         let mut normals = Vec::with_capacity(n);
         let have_normals = md.normals.len() == n;
@@ -145,12 +249,22 @@ fn candidate_inner(vfs: &Vfs, schema: &Schema, path: &str, normalize: bool, lod:
                 if textures.contains_key(&key) { texture = Some(key); textured += 1; }
             }
         }
+        let mut look=Surface::default();
+        if !normalize&&!lod{
+            let (raw,roughness)=surface(&dec,&ancestors);look.roughness=roughness;
+            if texture.is_some()&&!uv.is_empty(){
+                // Prefer explicitly named normal maps, then a verified sibling _n file.
+                let raw=raw.or_else(||texture.as_deref().and_then(|p|p.strip_suffix(".dds")).map(|p|format!("{p}_n.dds")).filter(|p|vfs.exists(p)));
+                if let Some(raw)=raw{look.normal=normal_texture(vfs,&raw,&mut textures);}
+            }
+        }
+        let motion=if tracks.is_empty(){None}else{motion_for(&ancestors,file.footer.roots.first().copied(),&tracks)};
         for p in &positions {
             let p = Vec3::from_array(*p); lo = lo.min(p); hi = hi.max(p);
         }
         vertices += n;
         triangles += indices.len()/3;
-        shapes.push(RawShape { positions, normals, uv, indices, texture, alpha });
+        shapes.push(RawShape { positions, normals, uv, indices, texture, alpha,look,motion });
     }
     if (normalize && textured == 0) || triangles == 0 || shapes.is_empty() { return None; }
     let extent = (hi-lo).max_element();
@@ -166,7 +280,8 @@ fn candidate_inner(vfs: &Vfs, schema: &Schema, path: &str, normalize: bool, lod:
         if !s.uv.is_empty() { mesh.insert_attribute(Mesh::ATTRIBUTE_UV_0,s.uv); }
         mesh.insert_indices(Indices::U32(s.indices));
         if !has_normals { mesh.compute_normals(); }
-        Shape { mesh, texture:s.texture, alpha:s.alpha }
+        if s.look.normal.is_some()&&mesh.generate_tangents().is_err(){s.look.normal=None;}
+        Shape { mesh, texture:s.texture, alpha:s.alpha,look:s.look,motion:s.motion }
     }).collect();
     let collision=if normalize||lod {Vec::new()} else {
         // Original Havok shape trees are decoded by the shared engine. A model with

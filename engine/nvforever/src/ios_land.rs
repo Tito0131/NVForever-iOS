@@ -11,13 +11,23 @@ fn opacity(g:&[f32;289],u:f32,v:f32)->f32{
     let (a,b,c,d)=(g[y*17+x],g[y*17+x+1],g[(y+1)*17+x],g[(y+1)*17+x+1]);
     if fx>=fy{a+(b-a)*fx+(d-b)*fy}else{a+(d-c)*fx+(c-a)*fy}
 }
-fn sample(im:&Image,u:f32,v:f32)->Option<[f32;3]>{
+fn linear_table()->[f32;256]{std::array::from_fn(|i|{let v=i as f32/255.0;if v<=0.04045{v/12.92}else{((v+0.055)/1.055).powf(2.4)}})}
+fn srgb(v:f32)->u8{let v=v.clamp(0.0,1.0);((if v<=0.0031308{12.92*v}else{1.055*v.powf(1.0/2.4)-0.055})*255.0).round() as u8}
+fn sample(im:&Image,u:f32,v:f32,lut:&[f32;256])->Option<[f32;3]>{
     if !matches!(im.texture_descriptor.format,TextureFormat::Rgba8UnormSrgb|TextureFormat::Rgba8Unorm){return None;}
     let (w,h)=(im.width() as usize,im.height() as usize);
     if w==0||h==0{return None;}
-    let i=((v.rem_euclid(1.0)*h as f32) as usize*w+(u.rem_euclid(1.0)*w as f32) as usize)*4;
-    let d=im.data.as_ref()?.get(i..i+3)?;
-    Some([d[0] as f32,d[1] as f32,d[2] as f32])
+    let (x,y)=(u.rem_euclid(1.0)*w as f32-0.5,v.rem_euclid(1.0)*h as f32-0.5);
+    let (ix,iy)=(x.floor() as i32,y.floor() as i32);
+    let (fx,fy)=(x-x.floor(),y-y.floor());
+    let data=im.data.as_ref()?;
+    let pixel=|x:i32,y:i32|->Option<[f32;3]>{
+        let i=(y.rem_euclid(h as i32) as usize*w+x.rem_euclid(w as i32) as usize)*4;
+        let d=data.get(i..i+3)?;
+        Some([lut[d[0] as usize],lut[d[1] as usize],lut[d[2] as usize]])
+    };
+    let (a,b,c,d)=(pixel(ix,iy)?,pixel(ix+1,iy)?,pixel(ix,iy+1)?,pixel(ix+1,iy+1)?);
+    Some(std::array::from_fn(|k|(a[k]+(b[k]-a[k])*fx)*(1.0-fy)+(c[k]+(d[k]-c[k])*fx)*fy))
 }
 pub(super) fn blend(vfs:&Vfs,lo:&LoadOrder,schema:&Schema,land:&Land,q:u8,grid:(i32,i32),base:Option<&str>,textures:&mut BTreeMap<String,Image>)->Option<String>{
     let base=base?;
@@ -32,20 +42,21 @@ pub(super) fn blend(vfs:&Vfs,lo:&LoadOrder,schema:&Schema,land:&Land,q:u8,grid:(
         layers.push((key,alpha));
     }
     if layers.is_empty(){return None;}
-    let mut data=Vec::with_capacity(N*N*4);
+    let mut data=Vec::with_capacity(N*N*4);let lut=linear_table();
     let base_image=textures.get(base)?;
     for y in 0..N{for x in 0..N{
         let u=(x as f32+0.5)/N as f32;let v=(y as f32+0.5)/N as f32;
         // A quadrant is 2048 game units; original diffuse repeats every 256.
-        let mut color=sample(base_image,u*8.0,v*8.0)?;
+        let mut color=sample(base_image,u*8.0,v*8.0,&lut)?;
         for (key,alpha) in &layers{
             let a=opacity(alpha,u*16.0,v*16.0);
-            if a>0.0{if let Some(c)=textures.get(key).and_then(|im|sample(im,u*8.0,v*8.0)){for k in 0..3{color[k]+=a*(c[k]-color[k]);}}}
+            if a>0.0{if let Some(c)=textures.get(key).and_then(|im|sample(im,u*8.0,v*8.0,&lut)){for k in 0..3{color[k]+=a*(c[k]-color[k]);}}}
         }
-        data.extend([color[0] as u8,color[1] as u8,color[2] as u8,255]);
+        data.extend([srgb(color[0]),srgb(color[1]),srgb(color[2]),255]);
     }}
     let key=format!("mojave-land-{}-{}-{q}",grid.0,grid.1);
-    let image=Image::new(Extent3d{width:N as u32,height:N as u32,depth_or_array_layers:1},TextureDimension::D2,data,TextureFormat::Rgba8UnormSrgb,RenderAssetUsages::RENDER_WORLD);
+    let mut image=Image::new(Extent3d{width:N as u32,height:N as u32,depth_or_array_layers:1},TextureDimension::D2,data,TextureFormat::Rgba8UnormSrgb,RenderAssetUsages::RENDER_WORLD);
+    image.sampler=nvf_assets::texture::sampler();
     textures.insert(key.clone(),image);
     Some(key)
 }

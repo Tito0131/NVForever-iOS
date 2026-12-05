@@ -13,12 +13,12 @@ pub(super) struct Lamp{position:Vec3,color:Color,radius:f32,intensity:f32}
 pub(super) struct ViewLight{ambient:Color,brightness:f32,fog:Color,near:f32,far:f32}
 pub(super) struct Environment{
     pub label:String,pub distant_cells:usize,pub sky:Vec<SkyPart>,pub lights:Vec<Lamp>,
-    view:ViewLight,sun:Color,direction:Vec3,lux:f32,
+    view:ViewLight,sun:Color,direction:Vec3,lux:f32,shadows:bool,
 }
 impl Default for Environment{
     fn default()->Self{Self{label:"fallback daylight".into(),distant_cells:0,sky:Vec::new(),lights:Vec::new(),
         view:ViewLight{ambient:Color::WHITE,brightness:1000.0,fog:Color::srgb(0.53,0.62,0.70),near:250.0,far:1050.0},
-        sun:Color::WHITE,direction:Vec3::new(0.5,0.8,-0.3).normalize(),lux:12000.0}}
+        sun:Color::WHITE,direction:Vec3::new(0.5,0.8,-0.3).normalize(),lux:12000.0,shadows:true}}
 }
 fn light_unit()->f32{1.0/bevy::camera::Exposure::default().exposure()}
 fn interior_light_from(xy:i32,z:i32)->Vec3{
@@ -38,7 +38,7 @@ fn valid_fog(near:f32,far:f32,fallback:(f32,f32))->(f32,f32){
     if near.is_finite()&&far.is_finite()&&far>near&&far>0.0{(near.max(0.0)*UNIT,far*UNIT)}else{fallback}
 }
 pub(super) fn indoor(lo:&LoadOrder,schema:&Schema,id:u32)->Environment{
-    let mut e=Environment::default();e.label="interior fallback".into();e.lux=0.0;e.view.brightness=600.0;e.view.ambient=Color::srgb(0.45,0.40,0.35);e.view.fog=Color::NONE;e.view.near=0.0;e.view.far=1000.0;
+    let mut e=Environment::default();e.label="interior fallback".into();e.shadows=false;e.lux=0.0;e.view.brightness=600.0;e.view.ambient=Color::srgb(0.45,0.40,0.35);e.view.fog=Color::NONE;e.view.near=0.0;e.view.far=1000.0;
     if let Some(l)=fnv_world::lighting::cell_lighting(lo,schema,id){
         e.label=format!("CELL {id:08X} lighting");e.view.ambient=rgb(l.ambient);e.view.brightness=light_unit();
         e.sun=rgb(l.directional);e.lux=std::f32::consts::PI*light_unit()*l.directional_fade.clamp(0.0,1.0);
@@ -84,7 +84,7 @@ pub(super) fn outdoor(vfs:&Vfs,nif:&fnv_nif::Schema,lo:&LoadOrder,schema:&Schema
     let Some(w)=sky::default_weather(&c,|_|None).and_then(|id|sky::weather(lo,schema,id)).or_else(||c.weathers.iter().max_by_key(|w|w.chance).and_then(|w|sky::weather(lo,schema,w.weather)))else{return e;};
     e.label=format!("{} at noon",w.edid.as_deref().unwrap_or("authored weather"));
     let color=|t|w.color(&c,t,hour);
-    e.sun=linear(color(ColorType::Sunlight));e.view.ambient=linear(color(ColorType::Ambient));e.view.brightness=light_unit()*1.30;
+    e.sun=linear(color(ColorType::Sunlight));e.view.ambient=linear(color(ColorType::Ambient));e.view.brightness=light_unit()*1.12;
     e.direction=convert(Vec3::from_array(sky::sun_direction(&c,hour,9.0f32.to_radians()))).normalize_or(Vec3::Y);
     e.lux=std::f32::consts::PI*light_unit()*1.05;
     e.view.fog=linear(color(ColorType::Fog));(e.view.near,e.view.far)=valid_fog(w.fog[0],w.fog[1],(250.0,1050.0));
@@ -164,59 +164,83 @@ pub(super) fn distant(vfs:&Vfs,lo:&LoadOrder,ix:&WorldIndex,schema:&Schema,world
         // The near region affects skirts, so include its center only when adjacent.
         let adjacent=(cx*4..cx*4+4).any(|x|(x-scene.grid.0).abs()<=2)&&(cy*4..cy*4+4).any(|y|(y-scene.grid.1).abs()<=2);
         let key=if adjacent{format!("far:{cx}:{cy}:{mask}:{}:{}",scene.grid.0,scene.grid.1)}else{format!("far:{cx}:{cy}:{mask}")};
-        scene.draws.push(Draw{stable:Some(key.clone()),dynamic:None,key:Some((key,0)),shape:Shape{mesh,texture:tex.clone(),alpha:None},transform:Transform::IDENTITY,terrain:true});
+        scene.draws.push(Draw{stable:Some(key.clone()),dynamic:None,key:Some((key,0)),shape:Shape{mesh,texture:tex.clone(),alpha:None,look:Default::default(),motion:None},transform:Transform::IDENTITY,terrain:true});
     }
 }
 
 // Read original object-block NIFs, retaining their authored world transforms.
 // Fully distant blocks only: never overlay the near 3x3 world or its physics.
 pub(super) fn distant_objects(vfs:&Vfs,nif:&fnv_nif::Schema,scene:&mut Scene){
-    let mut count=0;let mut triangles=0usize;
+    let mut count=0;let mut triangles=0usize;let mut found=0;let mut failed=0;let mut limited=0;
     let (gx,gy)=scene.grid;
     let mut blocks=Vec::new();
     for y in (gy.div_euclid(4)-3)..=(gy.div_euclid(4)+3){for x in (gx.div_euclid(4)-3)..=(gx.div_euclid(4)+3){
         let (cx,cy)=(x*4,y*4);
-        if cx<=gx+1&&cx+3>=gx-1&&cy<=gy+1&&cy+3>=gy-1{continue;}
+        // Include overlapping blocks, but remove triangles in the active full cells.
         blocks.push(((cx+2-gx).pow(2)+(cy+2-gy).pow(2),cx,cy));
     }}
     blocks.sort();
     for (_,x,y) in blocks{
-        if count>=16||triangles>=150_000{break;}
-        let path=format!("meshes\\landscape\\lod\\blocks\\wastelandnv.level4.x{x}.y{y}.nif");
-        let Some(mut m)=std::panic::catch_unwind(std::panic::AssertUnwindSafe(||super::ios_assets::lod_candidate(vfs,nif,&path))).ok().flatten()else{continue;};
-        if triangles+m.triangles>150_000{continue;}
+        if count>=24||triangles>=240_000{break;}
+        let path=format!("meshes\\landscape\\lod\\wastelandnv\\blocks\\wastelandnv.level4.x{x}.y{y}.nif");
+        if !vfs.exists(&path){continue;}
+        found+=1;
+        let Some(mut m)=std::panic::catch_unwind(std::panic::AssertUnwindSafe(||super::ios_assets::lod_candidate(vfs,nif,&path))).ok().flatten()else{failed+=1;if failed<=4{scene.detail.push_str(&format!("LOD decode skipped: {path}\n"));}continue;};
+        if triangles+m.triangles>240_000{limited+=1;continue;}
+        let overlap=x<=gx+1&&x+3>=gx-1&&y<=gy+1&&y+3>=gy-1;
+        let mask=if overlap{format!(":{gx}:{gy}")}else{String::new()};
+        if overlap{
+            for shape in &mut m.shapes{
+                use bevy::mesh::VertexAttributeValues;
+                let Some(VertexAttributeValues::Float32x3(pos))=shape.mesh.attribute(Mesh::ATTRIBUTE_POSITION)else{continue;};
+                let Some(Indices::U32(indices))=shape.mesh.indices()else{continue;};
+                let kept:Vec<u32>=indices.chunks_exact(3).filter(|tri|{
+                    let v=(Vec3::from_array(pos[tri[0] as usize])+Vec3::from_array(pos[tri[1] as usize])+Vec3::from_array(pos[tri[2] as usize]))/3.0;
+                    let cell=fnv_world::cell_of(v.x,-v.z);
+                    !scene.heights.contains_key(&cell)
+                }).flatten().copied().collect();
+                shape.mesh.insert_indices(Indices::U32(kept));
+            }
+            m.triangles=m.shapes.iter().map(|s|s.mesh.indices().map_or(0,|i|i.len()/3)).sum();
+        }
+        if m.triangles==0{continue;}
         // LOD is optional; do not displace the near world's texture allocation.
         let mut bytes=scene.textures.values().map(|im|im.data.as_ref().map_or(0,|d|d.len())).sum::<usize>();
         for (key,image) in std::mem::take(&mut m.textures){
             let n=image.data.as_ref().map_or(0,|d|d.len());
-            if !scene.textures.contains_key(&key)&&scene.textures.len()<176&&bytes+n<=272*1024*1024{scene.textures.insert(key,image);bytes+=n;}
+            if !scene.textures.contains_key(&key)&&scene.textures.len()<344&&bytes+n<=416*1024*1024{scene.textures.insert(key,image);bytes+=n;}
         }
         for (i,mut shape) in m.shapes.into_iter().enumerate(){
+            if shape.mesh.indices().is_some_and(|i|i.len()==0){continue;}
             if shape.texture.as_ref().is_some_and(|k|!scene.textures.contains_key(k)){shape.texture=None;}
             if shape.texture.is_some(){scene.textured+=1;}
-            scene.draws.push(Draw{stable:Some(format!("lod:{path}:{i}")),dynamic:None,key:Some((path.clone(),i)),shape,transform:Transform::from_translation(-convert(scene.origin)*UNIT).with_scale(Vec3::splat(UNIT)),terrain:false});
+            scene.draws.push(Draw{stable:Some(format!("lod:{path}{mask}:{i}")),dynamic:None,key:Some((format!("{path}{mask}"),i)),shape,transform:Transform::from_translation(-convert(scene.origin)*UNIT).with_scale(Vec3::splat(UNIT)),terrain:false});
         }
         triangles+=m.triangles;scene.triangles+=m.triangles;count+=1;
     }
-    scene.detail.push_str(&format!("Original distant object blocks: {count} | {triangles} triangles\n"));
+    scene.detail.push_str(&format!("Original distant object blocks: {count} | {triangles} triangles | {found} archive matches | {failed} decode failures | {limited} budget skips\n"));
 }
 #[derive(Component)]
 pub(super) struct SkyFollow;
+#[derive(Component)]
+struct CloudDrift(f32);
 pub(super) fn spawn(commands:&mut Commands,root:Entity,meshes:&mut Assets<Mesh>,materials:&mut Assets<StandardMaterial>,handles:&BTreeMap<String,Handle<Image>>,e:Environment){
-    let sun=commands.spawn((DirectionalLight{color:e.sun,illuminance:e.lux,shadow_maps_enabled:false,..default()},Transform::IDENTITY.looking_to(-e.direction,if e.direction.y.abs()>0.98{Vec3::Z}else{Vec3::Y}))).id();
+    let sun=commands.spawn((DirectionalLight{color:e.sun,illuminance:e.lux,shadow_maps_enabled:e.shadows,..default()},bevy::light::CascadeShadowConfigBuilder{num_cascades:2,first_cascade_far_bound:22.0,maximum_distance:120.0,minimum_distance:0.15,..default()}.build(),Transform::IDENTITY.looking_to(-e.direction,if e.direction.y.abs()>0.98{Vec3::Z}else{Vec3::Y}))).id();
     commands.entity(root).add_child(sun);
     for lamp in e.lights{
         let ent=commands.spawn((PointLight{color:lamp.color,intensity:lamp.intensity,range:lamp.radius,..default()},Transform::from_translation(lamp.position))).id();
         commands.entity(root).add_child(ent);
     }
-    for part in e.sky{
+    for (i,part) in e.sky.into_iter().enumerate(){
+        let cloud=part.blend;
         let tex=part.texture.as_ref().and_then(|k|handles.get(k)).cloned();
-        let ent=commands.spawn((SkyFollow,Mesh3d(meshes.add(part.mesh)),MeshMaterial3d(materials.add(StandardMaterial{unlit:true,fog_enabled:false,cull_mode:None,base_color_texture:tex,alpha_mode:if part.blend{AlphaMode::Blend}else{AlphaMode::Opaque},..default()})),Transform::IDENTITY)).id();
+        let ent=commands.spawn((SkyFollow,bevy::light::NotShadowCaster,bevy::light::NotShadowReceiver,Mesh3d(meshes.add(part.mesh)),MeshMaterial3d(materials.add(StandardMaterial{unlit:true,fog_enabled:false,cull_mode:None,base_color_texture:tex,alpha_mode:if part.blend{AlphaMode::Blend}else{AlphaMode::Opaque},..default()})),Transform::IDENTITY)).id();
+        if cloud{commands.entity(ent).insert(CloudDrift(0.0008*(i as f32+1.0)));}
         commands.entity(root).add_child(ent);
     }
     commands.insert_resource(e.view);
 }
-pub(super) fn apply(mut commands:Commands,walk:Res<super::Walk>,view:Option<Res<ViewLight>>,mut ambient:ResMut<GlobalAmbientLight>,camera:Query<(Entity,&Transform),With<super::ViewerCamera>>,mut sky:Query<&mut Transform,(With<SkyFollow>,Without<super::ViewerCamera>)>){
+pub(super) fn apply(mut commands:Commands,walk:Res<super::Walk>,view:Option<Res<ViewLight>>,mut ambient:ResMut<GlobalAmbientLight>,camera:Query<(Entity,&Transform),With<super::ViewerCamera>>,time:Res<Time>,mut sky:Query<(&mut Transform,Option<&CloudDrift>),(With<SkyFollow>,Without<super::ViewerCamera>)>){
     let Some((entity,cam))=camera.iter().next()else{return;};
     if !walk.active{
         if view.is_some(){commands.remove_resource::<ViewLight>();commands.entity(entity).remove::<DistanceFog>();*ambient=GlobalAmbientLight::default();}
@@ -226,5 +250,5 @@ pub(super) fn apply(mut commands:Commands,walk:Res<super::Walk>,view:Option<Res<
         ambient.color=view.ambient;ambient.brightness=view.brightness;
         commands.entity(entity).insert(DistanceFog{color:view.fog,falloff:FogFalloff::Linear{start:view.near,end:view.far},..default()});
     }}
-    for mut t in &mut sky{if t.translation!=cam.translation{t.translation=cam.translation;}}
+    for (mut t,cloud) in &mut sky{if t.translation!=cam.translation{t.translation=cam.translation;}if let Some(c)=cloud{t.rotation=Quat::from_rotation_y((time.elapsed_secs()*c.0).rem_euclid(std::f32::consts::TAU));}}
 }

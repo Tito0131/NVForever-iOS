@@ -54,7 +54,7 @@ fn worker(game:PathBuf,schemas:PathBuf,rx:mpsc::Receiver<Request>,tx:mpsc::Sende
     if let Err(err)=result{let _=tx.send(Reply{request:first,result:Err(err)});}
 }
 
-type MaterialKey=(Option<String>,Option<u8>,bool);
+type MaterialKey=(Option<String>,Option<String>,u8,Option<u8>,bool);
 #[derive(Default)]
 struct RenderCache{
     images:BTreeMap<String,Handle<Image>>,
@@ -64,8 +64,8 @@ struct RenderCache{
 #[derive(Component)]
 pub(super) struct StableDraw(String);
 fn signature(d:&world::Draw)->Option<String>{
-    if d.dynamic.is_some(){return None;}
-    Some(format!("{}|{:?}|{:?}",d.stable.as_ref()?,d.shape.texture,d.shape.alpha))
+    if d.dynamic.is_some()||d.shape.motion.is_some(){return None;}
+    Some(format!("{}|{:?}|{:?}|{}|{:?}",d.stable.as_ref()?,d.shape.texture,d.shape.look.normal,d.shape.look.roughness,d.shape.alpha))
 }
 struct Stage{
     scene:world::Scene,
@@ -86,18 +86,23 @@ fn put_image(cache:&mut RenderCache,old:&RenderCache,images:&mut Assets<Image>,k
 fn put_draw(commands:&mut Commands,root:Entity,cache:&mut RenderCache,old:&RenderCache,meshes:&mut Assets<Mesh>,materials:&mut Assets<StandardMaterial>,draw:world::Draw){
     let signature=signature(&draw);
     let tex=draw.shape.texture.as_ref().and_then(|k|cache.images.get(k)).cloned();
-    let key=(draw.shape.texture.clone(),draw.shape.alpha.map(|v|(v*255.0) as u8),draw.terrain);
+    let normal=draw.shape.look.normal.as_ref().and_then(|k|cache.images.get(k)).cloned();
+    let key=(draw.shape.texture.clone(),draw.shape.look.normal.clone(),draw.shape.look.roughness,draw.shape.alpha.map(|v|(v*255.0) as u8),draw.terrain);
     let material=cache.materials.entry(key.clone()).or_insert_with(||{
         // If texture was retained, the old material references that same handle.
         old.materials.get(&key).cloned().unwrap_or_else(||materials.add(StandardMaterial{
             base_color:if tex.is_some(){Color::WHITE}else if draw.terrain{Color::srgb(0.48,0.39,0.26)}else{Color::srgb(0.65,0.65,0.65)},
-            base_color_texture:tex,perceptual_roughness:0.9,cull_mode:None,
+            base_color_texture:tex,normal_map_texture:normal,flip_normal_map_y:true,perceptual_roughness:draw.shape.look.roughness as f32/255.0,cull_mode:None,
             alpha_mode:draw.shape.alpha.map(AlphaMode::Mask).unwrap_or(AlphaMode::Opaque),..default()
         }))
     }).clone();
+    let distant=draw.stable.as_ref().is_some_and(|k|k.starts_with("far:")||k.starts_with("lod:"));
+    let motion=draw.shape.motion;
     let mesh=if let Some(key)=draw.key{cache.meshes.entry(key.clone()).or_insert_with(||old.meshes.get(&key).cloned().unwrap_or_else(||meshes.add(draw.shape.mesh))).clone()}else{meshes.add(draw.shape.mesh)};
     let entity=commands.spawn((Mesh3d(mesh),MeshMaterial3d(material),draw.transform)).id();
+    if distant{commands.entity(entity).insert(bevy::light::NotShadowCaster);}
     if let Some(id)=draw.dynamic{commands.entity(entity).insert(super::ios_physics::DynamicDraw{id,base:draw.transform});}
+    else if let Some(motion)=motion{commands.entity(entity).insert(super::ios_assets::AnimatedDraw{motion,base:draw.transform});}
     if let Some(key)=signature{commands.entity(entity).insert(StableDraw(key));}
     commands.entity(root).add_child(entity);
 }

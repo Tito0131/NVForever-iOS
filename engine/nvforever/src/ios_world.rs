@@ -7,8 +7,8 @@ use std::{collections::{BTreeMap, BTreeSet}, path::PathBuf, sync::mpsc::Sender};
 use super::ios_assets::{self, Shape};
 
 pub(super) const UNIT: f32 = 0.014;
-const MAX_TEXTURES: usize = 160;
-const TEXTURE_BYTES:usize=256*1024*1024;
+const MAX_TEXTURES: usize = 320;
+const TEXTURE_BYTES:usize=384*1024*1024;
 
 pub(super) struct Draw {
     pub stable:Option<String>,
@@ -148,7 +148,7 @@ pub(super) fn region(vfs:&Vfs,nif:&fnv_nif::Schema,lo:&LoadOrder,ix:&WorldIndex,
                 mesh.insert_attribute(Mesh::ATTRIBUTE_UV_0,uv);tex=Some(baked);
             }
             if tex.is_some(){scene.textured+=1;}
-            scene.draws.push(Draw{stable:Some(format!("land:{}:{}:{q}",g.0,g.1)),dynamic:None,key:Some((format!("land:{}:{}:{q}:{}",g.0,g.1,tex.as_deref().unwrap_or("")),0)),shape:Shape{mesh,texture:tex,alpha:None},transform:Transform::IDENTITY,terrain:true});
+            scene.draws.push(Draw{stable:Some(format!("land:{}:{}:{q}",g.0,g.1)),dynamic:None,key:Some((format!("land:{}:{}:{q}:{}",g.0,g.1,tex.as_deref().unwrap_or("")),0)),shape:Shape{mesh,texture:tex,alpha:None,look:Default::default(),motion:None},transform:Transform::IDENTITY,terrain:true});
         }
         scene.physics.world.add_terrain(g,h);
         scene.heights.insert(g,h.clone());scene.cells+=1;ids.extend(c.refs.iter().copied());
@@ -185,7 +185,7 @@ fn decoded(vfs:&Vfs,nif:&fnv_nif::Schema,path:&str)->Option<ios_assets::Preview>
 fn populate(vfs:&Vfs,nif:&fnv_nif::Schema,lo:&LoadOrder,ix:&WorldIndex,schema:&Schema,scene:&mut Scene,ids:BTreeSet<u32>,progress:&Sender<String>)->Result<(),String>{
     let origin=scene.origin;
     let focus=if scene.interior{origin.truncate()}else{Vec2::new((scene.grid.0 as f32+0.5)*CELL_SIZE,(scene.grid.1 as f32+0.5)*CELL_SIZE)};
-    let (max_refs,max_models,max_draws,max_triangles)=if scene.interior {(720,320,1800,1_000_000)}else{(420,190,1400,850_000)};
+    let (max_refs,max_models,max_draws,max_triangles)=if scene.interior {(720,320,1800,1_000_000)}else{(720,280,2200,1_200_000)};
     let mut counts=[0usize;5]; // eligible, decode failures, budget omissions, npc placements, unsupported
     let _=progress.send("Resolving nearby original static placements...".into());
     let mut refs=Vec::new();
@@ -239,14 +239,25 @@ fn populate(vfs:&Vfs,nif:&fnv_nif::Schema,lo:&LoadOrder,ix:&WorldIndex,schema:&S
         // the scene budget. Keep its geometry, report material fallback.
         let mut texture_bytes=scene.textures.values().map(|im|im.data.as_ref().map_or(0,|d|d.len())).sum::<usize>();
         let mut texture_count=scene.textures.len();
-        model.textures.retain(|key,im|{
+        // Diffuse images take precedence over optional normal maps, and
+        // reserve half the maximum texture slots for subsequent diffuse maps.
+        let all=std::mem::take(&mut model.textures);
+        for (key,im) in all{
+            if scene.textures.contains_key(&key){continue;}
+            let n=im.data.as_ref().map_or(0,|d|d.len());
+            if texture_count>=MAX_TEXTURES||texture_bytes+n>TEXTURE_BYTES{continue;}
+            if key.starts_with("normal:")&&(texture_count>=MAX_TEXTURES-80||texture_bytes+n>TEXTURE_BYTES-96*1024*1024){continue;}
+            texture_count+=1;texture_bytes+=n;model.textures.insert(key,im);
+        }
+        /*
             if scene.textures.contains_key(key){return false;}
             let n=im.data.as_ref().map_or(0,|d|d.len());
             if texture_count>=MAX_TEXTURES||texture_bytes+n>TEXTURE_BYTES{return false;}
             texture_count+=1;texture_bytes+=n;true
-        });
+        });*/
         for shape in &mut model.shapes{
             if shape.texture.as_ref().is_some_and(|k|!scene.textures.contains_key(k)&&!model.textures.contains_key(k)){shape.texture=None;}
+            if shape.texture.is_none()||shape.look.normal.as_ref().is_some_and(|k|!scene.textures.contains_key(k)&&!model.textures.contains_key(k)){shape.look.normal=None;}
         }
         model.textured=model.shapes.iter().filter(|s|s.texture.is_some()).count();
         let m=Mat3::from_cols_array(&fnv_world::transform::ref_rotation(p.rotation)).transpose();
@@ -283,6 +294,7 @@ fn populate(vfs:&Vfs,nif:&fnv_nif::Schema,lo:&LoadOrder,ix:&WorldIndex,schema:&S
     scene.detail.push_str(&format!("Original collision: {} references | {} colliders | {} conversion errors | {} budget skips\n",scene.physics.refs,scene.physics.colliders,scene.physics.errors,scene.physics.skipped));
     scene.detail.push_str(&format!("Dynamic bodies: {} | authored lights {}\n",scene.physics.dynamic_count(),scene.environment.lights.len()));
     scene.detail.push_str(&format!("Selection: eligible {} | decode failures {} | budget omissions {} | NPC/creature placements {} | unsupported types {}\n",counts[0],counts[1],counts[2],counts[3],counts[4]));
+    scene.detail.push_str(&format!("Material detail: {} normal-mapped draws | {} animated draws | {} MiB decoded texture data\n",scene.draws.iter().filter(|d|d.shape.look.normal.is_some()).count(),scene.draws.iter().filter(|d|d.shape.motion.is_some()).count(),scene.textures.values().map(|im|im.data.as_ref().map_or(0,|d|d.len())).sum::<usize>()/(1024*1024)));
     scene.detail.push_str(&format!("Model cache hits: {cache_hits} | linked doors: {}\n",scene.doors.len()));
     Ok(())
 }

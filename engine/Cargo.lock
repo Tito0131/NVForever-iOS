@@ -4835,6 +4835,7 @@ dependencies = [
  "fnv-collide",
  "fnv-dds",
  "fnv-esm",
+ "fnv-game",
  "fnv-install",
  "fnv-nav",
  "fnv-nif",

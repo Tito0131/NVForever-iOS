@@ -11,6 +11,7 @@ fnv-actor.workspace = true
 fnv-collide.workspace = true
 fnv-dds.workspace = true
 fnv-esm.workspace = true
+fnv-game.workspace = true
 fnv-install.workspace = true
 fnv-nav.workspace = true
 fnv-nif.workspace = true

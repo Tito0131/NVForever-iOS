@@ -1,7 +1,7 @@
 //! Background rolling region preparation and original teleport-door interior preview.
 use bevy::{prelude::*,input::touch::Touches};
 use std::{collections::BTreeMap,path::PathBuf,sync::{mpsc,Mutex,Arc,atomic::{AtomicBool,Ordering}},time::{Duration,Instant}};
-use super::{ios_world as world,ios_assets,DataScan,Walk,ViewerCamera,WorldRoot,DataText,StartupLog,checkpoint};
+use super::{ios_world as world,DataScan,Walk,ViewerCamera,WorldRoot,DataText,StartupLog,checkpoint};
 
 #[derive(Clone)]
 enum Request { Region{world:u32,grid:(i32,i32),origin:Vec3}, Door{door:world::Door,origin:Option<Vec3>} }
@@ -265,7 +265,7 @@ pub(super) fn tick(mut state:ResMut<Stream>,scan:Res<DataScan>,mut walk:ResMut<W
             if !scene.interior{if let Some(p)=next.as_mut(){p.restore(&state.saved,&scene.heights);if same_world&&!teleport{if let Some(old)=walk.physics.as_ref(){p.continue_character(old);}}}}
             if let Some(id)=scene.world{state.origins.insert(id,scene.origin);}
             walk.world=scene.world;walk.origin=scene.origin;walk.grid=scene.grid;walk.heights=scene.heights;walk.physics=next;walk.doors=scene.doors;walk.interior=scene.interior;walk.game.items=scene.items;
-            for d in &walk.doors{if d.destination_ref==0{walk.game.open.entry(d.source).or_insert(d.default_open);}}
+            { let w=&mut *walk; for d in &w.doors{if d.destination_ref==0{w.game.open.entry(d.source).or_insert(d.default_open);}} }
             let collected:Vec<_>=walk.game.collected.iter().copied().collect();
             let open:Vec<_>=walk.doors.iter().filter(|d|d.destination_ref==0&&walk.game.open.get(&d.source)==Some(&true)).map(|d|d.source).collect();
             if let Some(physics)=walk.physics.as_mut(){for id in collected{physics.remove_pickup(id);}for id in open{physics.door_open(id,true);}}

@@ -132,7 +132,7 @@ pub(super) fn distant(vfs:&Vfs,lo:&LoadOrder,ix:&WorldIndex,schema:&Schema,world
     let tex=super::ios_world::texture(vfs,DEFAULT_DIFFUSE,&mut scene.textures);
     for ((cx,cy),cells) in chunks{
         if super::ios_world::cancelled(){return;}
-        let mut pos=Vec::new();let mut uv=Vec::new();let mut colors=Vec::new();let mut idx=Vec::new();let mut mask=0u16;
+        let mut pos=Vec::new();let mut uv=Vec::new();let mut colors=Vec::new();let mut idx=Vec::new();let mut mask=0u16;let mut skirts=0u64;
         for (g,id) in cells{
             let Some(h)=far_heights(lo,schema,id)else{continue;};
             mask|=1u16<<((g.0.rem_euclid(4)*4+g.1.rem_euclid(4)) as u32);
@@ -149,6 +149,8 @@ pub(super) fn distant(vfs:&Vfs,lo:&LoadOrder,ix:&WorldIndex,schema:&Schema,world
             // are unchanged; these close vertical cracks caused by decimation.
             for (neighbor,edge) in [((g.0-1,g.1),0),((g.0+1,g.1),1),((g.0,g.1-1),2),((g.0,g.1+1),3)]{
                 if !scene.heights.contains_key(&neighbor){continue;}
+                let cell_bit=(g.0.rem_euclid(4)*4+g.1.rem_euclid(4)) as u32;
+                skirts|=1u64<<(cell_bit*4+edge as u32);
                 for k in 0..n-1{
                     let at=|k:usize|->u32{first+match edge{0=>k*n,1=>k*n+n-1,2=>k,_=>(n-1)*n+k} as u32};
                     let a=at(k);let b=at(k+1);let c=pos.len() as u32;let d=c+1;
@@ -163,9 +165,8 @@ pub(super) fn distant(vfs:&Vfs,lo:&LoadOrder,ix:&WorldIndex,schema:&Schema,world
         mesh.insert_attribute(Mesh::ATTRIBUTE_POSITION,pos);mesh.insert_attribute(Mesh::ATTRIBUTE_UV_0,uv);mesh.insert_attribute(Mesh::ATTRIBUTE_COLOR,colors);
         scene.triangles+=idx.len()/3;mesh.insert_indices(Indices::U32(idx));mesh.compute_normals();
         if tex.is_some(){scene.textured+=1;}
-        // The near region affects skirts, so include its center only when adjacent.
-        let adjacent=(cx*4..cx*4+4).any(|x|(x-scene.grid.0).abs()<=super::ios_world::NEAR_RADIUS+1)&&(cy*4..cy*4+4).any(|y|(y-scene.grid.1).abs()<=super::ios_world::NEAR_RADIUS+1);
-        let key=if adjacent{format!("far:{cx}:{cy}:{mask}:{}:{}",scene.grid.0,scene.grid.1)}else{format!("far:{cx}:{cy}:{mask}")};
+        // Exact terrain membership and seam topology, not the moving region center.
+        let key=format!("far:{cx}:{cy}:{mask}:{skirts:016x}");
         scene.draws.push(Draw{stable:Some(key.clone()),dynamic:None,key:Some((key,0)),shape:Shape{mesh,texture:tex.clone(),alpha:None,look:Default::default(),motion:None},transform:Transform::IDENTITY,terrain:true});
     }
 }

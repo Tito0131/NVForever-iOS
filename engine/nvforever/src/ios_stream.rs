@@ -201,18 +201,19 @@ pub(super) fn tick(mut state:ResMut<Stream>,scan:Res<DataScan>,mut walk:ResMut<W
         let (image_limit,byte_limit,draw_limit)=if stage.initial||state.door_loading{(8,8*1024*1024,64)}else{(6,6*1024*1024,48)};
         while count<image_limit&&bytes<byte_limit&&start.elapsed()<Duration::from_millis(3){
             let Some((key,image))=stage.images.pop_front()else{break;};
-            if !state.live.images.contains_key(&key){bytes+=image.data.as_ref().map_or(0,|d|d.len());}
-            put_image(&mut stage.cache,&state.live,&mut images,key,image);count+=1;
+            if !state.live.images.contains_key(&key){bytes+=image.data.as_ref().map_or(0,|d|d.len());count+=1;}
+            put_image(&mut stage.cache,&state.live,&mut images,key,image);
         }
         if stage.images.is_empty(){
-            for _ in 0..draw_limit{
+            let mut fresh=0;
+            while fresh<draw_limit{
                 if start.elapsed()>Duration::from_millis(4){break;}
                 let Some(draw)=stage.draws.pop_front()else{break;};
                 if let Some(entity)=signature(&draw).and_then(|k|stage.reuse.remove(&k)){
                     if let Some(key)=draw.key.as_ref(){if let Some(h)=state.live.meshes.get(key){stage.cache.meshes.insert(key.clone(),h.clone());}}
                     let key=material_key(&draw);if let Some(h)=state.live.materials.get(&key){stage.cache.materials.insert(key,h.clone());}
                     stage.retained.push(entity);
-                }else{put_draw(&mut commands,stage.root,&mut stage.cache,&state.live,&mut meshes,&mut materials,draw);}
+                }else{fresh+=1;put_draw(&mut commands,stage.root,&mut stage.cache,&state.live,&mut meshes,&mut materials,draw);}
             }
         }
         if !stage.images.is_empty()||!stage.draws.is_empty()||stage.ready_frames<3{

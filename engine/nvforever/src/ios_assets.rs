@@ -215,14 +215,24 @@ struct RawShape {
     motion:Option<Motion>,
 }
 
-pub(super) fn candidate(vfs:&Vfs,schema:&Schema,path:&str,normalize:bool)->Option<Preview>{candidate_inner(vfs,schema,path,normalize,false)}
-pub(super) fn lod_candidate(vfs:&Vfs,schema:&Schema,path:&str)->Option<Preview>{candidate_inner(vfs,schema,path,false,true)}
-fn candidate_inner(vfs: &Vfs, schema: &Schema, path: &str, normalize: bool, lod:bool) -> Option<Preview> {
+pub(super) fn candidate(vfs:&Vfs,schema:&Schema,path:&str,normalize:bool)->Option<Preview>{candidate_inner(vfs,schema,path,normalize,false,&[])}
+pub(super) fn lod_candidate(vfs:&Vfs,schema:&Schema,path:&str)->Option<Preview>{candidate_inner(vfs,schema,path,false,true,&[])}
+pub(super) fn variant(vfs:&Vfs,schema:&Schema,path:&str,swaps:&[fnv_world::alt_textures::AltTexture])->Option<Preview>{candidate_inner(vfs,schema,path,false,false,swaps)}
+fn candidate_inner(vfs: &Vfs, schema: &Schema, path: &str, normalize: bool, lod:bool,swaps:&[fnv_world::alt_textures::AltTexture]) -> Option<Preview> {
     let bytes = vfs.read_at_most(path, LIMIT, LIMIT)?.ok()?;
     let file = NifFile::parse(&bytes, Some(schema)).ok()?;
     if file.blocks.len() > if lod{8192}else{4096} { return None; }
     let dec = Decoded::new(&file, &bytes, schema);
     let objects = scene_objects(&file, &dec);
+    // Match MODS/MO2S/MO4S exactly as the desktop reader: geometry index wins,
+    // falling back to case-insensitive shape name only if the index is absent.
+    let mut swap_of=HashMap::new();
+    if !swaps.is_empty(){
+        let order=fnv_nif::scene::geometry_order(&objects);
+        let shapes:Vec<_>=objects.iter().filter(|o|!o.is_node).filter_map(|o|Some((o.block,o.name.as_deref(),*order.get(&o.block)?))).collect();
+        let named:Vec<_>=shapes.iter().map(|s|(s.1,s.2)).collect();
+        for e in swaps{for i in fnv_world::alt_textures::targets(e,&named){swap_of.insert(shapes[i].0,&e.textures);}}
+    }
     let mut tracks=if !normalize&&!lod&&(path.contains("windmill")||path.contains("signgoodsprings")||path.contains("gs-saloon-sign")||path.contains("fanproxy")){nvf_assets::model::free_transform_tracks(&file,&dec)}else{Vec::new()};
     if !normalize&&!lod&&(path.contains("windmill")||path.contains("signgoodsprings")||path.contains("gs-saloon-sign")||path.contains("fanproxy")){
         // Some windmill models use manager-driven sequences rather than free controllers.
@@ -310,7 +320,7 @@ fn candidate_inner(vfs: &Vfs, schema: &Schema, path: &str, normalize: bool, lod:
         let mut missing_diffuse=None;
         let alpha = alpha_cutoff(&dec, &ancestors).or_else(||lod.then_some(0.5));
         if !uv.is_empty() {
-            if let Some(raw) = diffuse(&dec, &ancestors) {
+            if let Some(raw) = swap_of.get(&obj.block).and_then(|s|s[0].clone()).or_else(||diffuse(&dec, &ancestors)) {
                 let key = nvf_assets::texture::resolved_path(&raw, |p| vfs.exists(p));
                 if !textures.contains_key(&key) && textures.len() < if normalize { 8 } else { 24 } {
                     if let Some(Ok(bytes)) = vfs.read_at_most(&key, LIMIT, LIMIT) {
@@ -353,7 +363,7 @@ fn candidate_inner(vfs: &Vfs, schema: &Schema, path: &str, normalize: bool, lod:
             let (raw,roughness,flags)=surface(&dec,&ancestors);look.roughness=roughness;look.flags=flags;
             if texture.is_some()&&!uv.is_empty()&&flags&3==0{
                 // Prefer explicitly named normal maps, then a verified sibling _n file.
-                let raw=raw.or_else(||texture.as_deref().and_then(|p|p.strip_suffix(".dds")).map(|p|format!("{p}_n.dds")).filter(|p|vfs.exists(p)));
+                let raw=swap_of.get(&obj.block).and_then(|s|s[1].clone()).or(raw).or_else(||texture.as_deref().and_then(|p|p.strip_suffix(".dds")).map(|p|format!("{p}_n.dds")).filter(|p|vfs.exists(p)));
                 if let Some(raw)=raw{look.normal=normal_texture(vfs,&raw,&mut textures);}
             }
         }

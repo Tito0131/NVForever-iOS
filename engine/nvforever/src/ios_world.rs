@@ -189,9 +189,9 @@ thread_local! {
     static PERSISTENT:std::cell::RefCell<BTreeMap<u32,BTreeMap<(i32,i32),Vec<u32>>>>=Default::default();
     static MODELS:std::cell::RefCell<(usize,BTreeMap<String,ios_assets::Preview>,std::collections::VecDeque<String>)>=Default::default();
 }
-fn decoded(vfs:&Vfs,nif:&fnv_nif::Schema,path:&str)->Option<ios_assets::Preview>{
-    if let Some(m)=MODELS.with(|c|{let mut c=c.borrow_mut();let m=c.1.get(path).cloned()?;c.2.retain(|k|k!=path);c.2.push_back(path.into());Some(m)}){return Some(m);}
-    let m=std::panic::catch_unwind(std::panic::AssertUnwindSafe(||ios_assets::candidate(vfs,nif,path,false))).ok().flatten()?;
+fn decoded(vfs:&Vfs,nif:&fnv_nif::Schema,path:&str,key:&str,swaps:&[fnv_world::alt_textures::AltTexture])->Option<ios_assets::Preview>{
+    if let Some(m)=MODELS.with(|c|{let mut c=c.borrow_mut();let m=c.1.get(key).cloned()?;c.2.retain(|k|k!=key);c.2.push_back(key.into());Some(m)}){return Some(m);}
+    let m=std::panic::catch_unwind(std::panic::AssertUnwindSafe(||ios_assets::variant(vfs,nif,path,swaps))).ok().flatten()?;
     let bytes=m.triangles.saturating_mul(128)+m.textures.values().map(|im|im.data.as_ref().map_or(0,|d|d.len())).sum::<usize>();
     MODELS.with(|c|{
         let mut c=c.borrow_mut();
@@ -200,7 +200,7 @@ fn decoded(vfs:&Vfs,nif:&fnv_nif::Schema,path:&str)->Option<ios_assets::Preview>
                 let Some(k)=c.2.pop_front()else{break;};
                 if let Some(old)=c.1.remove(&k){c.0=c.0.saturating_sub(old.triangles.saturating_mul(128)+old.textures.values().map(|im|im.data.as_ref().map_or(0,|d|d.len())).sum::<usize>());}
             }
-            c.0+=bytes;c.1.insert(path.to_string(),m.clone());c.2.push_back(path.into());
+            c.0+=bytes;c.1.insert(key.to_string(),m.clone());c.2.push_back(key.into());
         }
     });
     Some(m)
@@ -242,7 +242,8 @@ fn populate(vfs:&Vfs,nif:&fnv_nif::Schema,lo:&LoadOrder,ix:&WorldIndex,schema:&S
             (if ring>1{100_000.0}else{0.0})+dist/(size.clamp(80.0,1200.0).sqrt()) * if p.teleport {0.05} else if architecture {0.5} else if roads {0.7} else if close_item {0.45} else {1.0}
         };
         counts[0]+=1;
-        refs.push((score,id,p,path,size));
+        let variant=if base.world_alt_textures.is_empty(){path.clone()}else{format!("{path}|base:{:08X}",base.form_id)};
+        refs.push((score,id,p,path,size,variant,base.world_alt_textures));
     }
     refs.sort_by(|a,b|a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
     let max_refs=refs.len().min(if scene.interior{1000}else{2300});
@@ -254,20 +255,21 @@ fn populate(vfs:&Vfs,nif:&fnv_nif::Schema,lo:&LoadOrder,ix:&WorldIndex,schema:&S
     let mut diffuse_omissions=BTreeSet::new();
     let mut missing_materials=BTreeSet::new();
     let mut morph_draws=0usize;
-    for (_,id,p,path,size) in refs {
+    let mut swap_refs=0usize;
+    for (_,id,p,path,size,variant,swaps) in refs {
         check_cancel()?;
         if scene.placed>=max_refs || attempts>=max_refs*3 || scene.draws.len()>=max_draws {counts[2]+=1;continue;}
-        if models.len()>=max_models && !models.contains(&path) {counts[2]+=1;continue;}
+        if models.len()>=max_models && !models.contains(&variant) {counts[2]+=1;continue;}
         attempts+=1;
         let _=progress.send(format!("Preparing Goodsprings objects: {} placed",scene.placed));
-        if model_cache.contains_key(&path){cache_hits+=1;}
+        if model_cache.contains_key(&variant){cache_hits+=1;}
         // Cache repeated decoded geometry; textures are moved to the scene once.
-        let mut model=if let Some(cached)=model_cache.get(&path){
+        let mut model=if let Some(cached)=model_cache.get(&variant){
             let Some(cached)=cached else{continue};
             cached.clone()
         }else{
-            let prepared=decoded(vfs,nif,&path);
-            let Some(model)=prepared else{counts[1]+=1;if model_cache.len()<384{model_cache.insert(path.clone(),None);}if counts[1]<=30{scene.detail.push_str(&format!("Model skipped {id:08X}: {path}\n"));}continue;};
+            let prepared=decoded(vfs,nif,&path,&variant,&swaps);
+            let Some(model)=prepared else{counts[1]+=1;if model_cache.len()<384{model_cache.insert(variant.clone(),None);}if counts[1]<=30{scene.detail.push_str(&format!("Model skipped {id:08X}: {path}\n"));}continue;};
             model
         };
                 if scene.triangles+model.triangles>max_triangles || scene.draws.len()+model.shapes.len()>max_draws {counts[2]+=1;continue;}
@@ -279,7 +281,7 @@ fn populate(vfs:&Vfs,nif:&fnv_nif::Schema,lo:&LoadOrder,ix:&WorldIndex,schema:&S
         // Share decoded geometry and original material names, not image copies.
         // The first accepted instance admits textures once for the entire scene.
         let bytes=model.triangles.saturating_mul(96);
-        if !model_cache.contains_key(&path)&&cache_bytes+bytes<96*1024*1024&&model_cache.len()<max_models{model_cache.insert(path.clone(),Some(model.clone()));cache_bytes+=bytes;}
+        if !model_cache.contains_key(&variant)&&cache_bytes+bytes<96*1024*1024&&model_cache.len()<max_models{model_cache.insert(variant.clone(),Some(model.clone()));cache_bytes+=bytes;}
         all.sort_by_key(|(key,_)|key.starts_with("normal:"));
         for (key,im) in all{
             if scene.textures.contains_key(&key){continue;}
@@ -321,10 +323,11 @@ fn populate(vfs:&Vfs,nif:&fnv_nif::Schema,lo:&LoadOrder,ix:&WorldIndex,schema:&S
             if scene.interior&&(path.contains("\\dungeons\\")||path.contains("\\architecture\\")||path.contains("\\scol\\")){
                 shape.look.flags&=!4;shape.look.normal=None;
             }
-            scene.draws.push(Draw{stable:Some(format!("ref:{id:08X}:{path}:{index}")),dynamic:dynamic.then_some(id),key:Some((path.clone(),index)),shape,transform,terrain:false});}
-        scene.placed+=1;models.insert(path.clone());
+            scene.draws.push(Draw{stable:Some(format!("ref:{id:08X}:{path}:{index}")),dynamic:dynamic.then_some(id),key:Some((variant.clone(),index)),shape,transform,terrain:false});}
+        scene.placed+=1;models.insert(variant);if !swaps.is_empty(){swap_refs+=1;}
         if scene.placed<=24{scene.detail.push_str(&format!("Placed {id:08X}: {path} at {:?}\n",p.position));}
     }
+    scene.detail.push_str(&format!("Original alternate-texture references: {swap_refs}\n"));
     scene.detail.push_str(&format!("Authored vertex morph draws: {morph_draws} | unresolved material paths: {}\n",missing_materials.len()));
     for path in missing_materials.iter().take(32){scene.detail.push_str(&format!("Unresolved material: {path}\n"));}
     scene.detail.push_str(&format!("Diffuse budget omissions: {} unique paths\n",diffuse_omissions.len()));

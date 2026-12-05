@@ -20,12 +20,14 @@ mod ios_land;
 mod ios_environment;
 #[path = "ios_actors.rs"]
 mod ios_actors;
+#[path = "ios_gameplay.rs"]
+mod ios_gameplay;
 use bevy::app::AppExit;
 use bevy::window::{MonitorSelection, WindowMode};
 use bevy::render::{RenderPlugin, settings::WgpuSettings};
 use std::{fs, io::Write, path::{Path, PathBuf}};
 
-const VERSION: &str = "0.0.20";
+const VERSION: &str = "0.0.21";
 
 fn checkpoint(path: &Path, line: &str) {
     if let Ok(mut file) = fs::OpenOptions::new().create(true).append(true).open(path) {
@@ -47,7 +49,7 @@ struct PreviewFloor;
 #[derive(Component)]
 struct ViewerCamera;
 #[derive(Resource,Default)]
-struct Walk { grid:(i32,i32), world:Option<u32>, interior:bool, doors:Vec<ios_world::Door>, interaction:String, active: bool, origin: Vec3, heights: std::collections::BTreeMap<(i32,i32),Vec<f32>>, yaw:f32, pitch:f32, physics:Option<ios_physics::Player>, velocity:f32, grounded:bool, running:bool, stick:Vec2 }
+struct Walk { loading:bool,input_blocked:bool,loading_label:String,loading_tip:String,loading_image:Option<Handle<Image>>,game:ios_gameplay::State,grid:(i32,i32), world:Option<u32>, interior:bool, doors:Vec<ios_world::Door>, interaction:String, active: bool, origin: Vec3, heights: std::collections::BTreeMap<(i32,i32),Vec<f32>>, yaw:f32, pitch:f32, physics:Option<ios_physics::Player>, velocity:f32, grounded:bool, running:bool, stick:Vec2 }
 #[derive(Component)]
 struct StatusText;
 #[derive(Resource)]
@@ -128,8 +130,10 @@ pub fn run() -> AppExit {
         .add_systems(Update,ios_actors::drive.after(ios_actors::load))
         .add_systems(Update,ios_actors::animate.after(ios_actors::drive))
         .add_systems(Update,ios_actors::contact.after(ios_actors::animate))
+        .add_systems(Update,ios_gameplay::interact.after(ios_stream::tick))
+        .add_systems(Update,ios_gameplay::animate_doors.after(ios_gameplay::interact))
         .add_systems(Startup, (scene,ios_mobile::setup))
-        .add_systems(Update, (spin, frame_checkpoint, data_scan, preview_motion, ios_mobile::walk_camera, ios_mobile::hud, ios_stream::tick.after(ios_mobile::walk_camera), ios_environment::apply.after(ios_stream::tick), ios_physics::sync_dynamic.after(ios_stream::tick), ios_assets::animate,ios_assets::animate_morphs));
+        .add_systems(Update, (spin, frame_checkpoint, data_scan, preview_motion, ios_mobile::walk_camera, ios_mobile::hud.after(ios_gameplay::interact), ios_stream::tick.after(ios_mobile::walk_camera), ios_environment::apply.after(ios_stream::tick), ios_physics::sync_dynamic.after(ios_stream::tick), ios_assets::animate,ios_assets::animate_morphs));
     checkpoint(&log, "Bevy plugins added; entering iOS window event loop");
     app.run()
 }
@@ -160,7 +164,7 @@ fn scene(
         Transform::from_xyz(4.0, 6.0, 4.0),
     ));
     commands.spawn((
-        Text::new("PROJECT MOJAVE  0.0.20\nTap header to rescan"),
+        Text::new("PROJECT MOJAVE  0.0.21\nTap header to rescan"),
         TextFont { font_size: FontSize::Px(16.0), ..default() },
         TextColor(Color::srgb(0.63, 0.95, 0.58)),
         Node { position_type: PositionType::Absolute, top: Val::Px(12.0), left: Val::Px(64.0), ..default() },
@@ -197,7 +201,7 @@ fn frame_checkpoint(mut frames: Local<u32>, log: Res<StartupLog>, mut texts: Que
         checkpoint(&log.0, "Bevy 120 Update frames: PASS (CPU schedule, not a GPU readback)");
         checkpoint(&log.0, "Check display for a rotating lit cube. Full game startup: NOT TESTED");
         for mut text in &mut texts {
-            text.0 = "PROJECT MOJAVE  0.0.20\nMetal | Tap header to rescan".into();
+            text.0 = "PROJECT MOJAVE  0.0.21\nMetal | Tap header to rescan".into();
         }
     }
 }
@@ -215,7 +219,7 @@ fn data_scan(
     let (mut walk, mut clear, mut stream) = world_state;
     let header_touch = touches.iter_just_pressed().any(|t| t.position().y < 45.0 && t.position().x < 340.0);
     let header_click = mouse.just_pressed(MouseButton::Left) && windows.iter().any(|w| w.cursor_position().is_some_and(|p| p.y < 45.0 && p.x < 340.0));
-    if !state.started || (state.pending.is_none() && !stream.loading_first() && (header_touch || header_click)) {
+    if !state.started || (state.pending.is_none() && !stream.loading_first() && (header_touch || header_click) && !walk.loading && !walk.game.panel) {
         for e in &roots { commands.entity(e).despawn(); }
         for e in &world_roots { commands.entity(e).despawn(); }
         *walk = Walk::default();

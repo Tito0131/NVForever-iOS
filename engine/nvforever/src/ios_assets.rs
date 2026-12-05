@@ -21,10 +21,11 @@ pub(super) struct Surface{
     pub normal:Option<String>,
     pub missing_diffuse:Option<String>,
     pub morph:Option<std::sync::Arc<nvf_assets::morph::ShapeMorph>>,
+    pub local_door:bool,
     pub roughness:u8,
     pub flags:u8, // bit0 decal, bit1 unlit, bit2 authored specular, bit3 blend, bit4 additive, bit5 multiply
 }
-impl Default for Surface{fn default()->Self{Self{normal:None,missing_diffuse:None,morph:None,roughness:230,flags:0}}}
+impl Default for Surface{fn default()->Self{Self{normal:None,missing_diffuse:None,morph:None,local_door:false,roughness:230,flags:0}}}
 #[derive(Clone)]
 pub(super) struct Motion{
     track:std::sync::Arc<fnv_nif::anim::TransformTrack>,
@@ -34,8 +35,9 @@ pub(super) struct Motion{
     inv:Mat4,
 }
 impl Motion{
-    fn delta(&self,clock:f32)->Option<Mat4>{
-        let t=self.cycle.time(clock);
+    fn delta(&self,clock:f32)->Option<Mat4>{self.at(self.cycle.time(clock))}
+    pub(super) fn door_delta(&self,fraction:f32)->Option<Mat4>{self.at(self.cycle.start+(self.cycle.stop-self.cycle.start)*fraction.clamp(0.0,1.0))}
+    fn at(&self,t:f32)->Option<Mat4>{
         let mut p=self.bind;
         if let Some(v)=self.track.translation.sample(t){p.translation=Vec3::from_array(v);}
         if let Some([w,x,y,z])=self.track.rotation_at(t){p.rotation=Quat::from_xyzw(x,y,z,w).normalize();}
@@ -183,7 +185,7 @@ fn normal_texture(vfs:&Vfs,raw:&str,textures:&mut BTreeMap<String,Image>)->Optio
     let path=nvf_assets::texture::resolved_path(raw,|p|vfs.exists(p));
     let key=format!("normal:{path}");
     if textures.contains_key(&key){return Some(key);}
-    if textures.len()>=48{return None;}
+    if textures.keys().filter(|k|k.starts_with("normal:")).count()>=48{return None;}
     let bytes=vfs.read_at_most(&path,LIMIT,LIMIT)?.ok()?;
     let dds=fnv_dds::Dds::parse(&bytes).ok()?;
     if dds.header.width>2048||dds.header.height>2048{return None;}
@@ -215,10 +217,10 @@ struct RawShape {
     motion:Option<Motion>,
 }
 
-pub(super) fn candidate(vfs:&Vfs,schema:&Schema,path:&str,normalize:bool)->Option<Preview>{candidate_inner(vfs,schema,path,normalize,false,&[])}
-pub(super) fn lod_candidate(vfs:&Vfs,schema:&Schema,path:&str)->Option<Preview>{candidate_inner(vfs,schema,path,false,true,&[])}
-pub(super) fn variant(vfs:&Vfs,schema:&Schema,path:&str,swaps:&[fnv_world::alt_textures::AltTexture])->Option<Preview>{candidate_inner(vfs,schema,path,false,false,swaps)}
-fn candidate_inner(vfs: &Vfs, schema: &Schema, path: &str, normalize: bool, lod:bool,swaps:&[fnv_world::alt_textures::AltTexture]) -> Option<Preview> {
+pub(super) fn candidate(vfs:&Vfs,schema:&Schema,path:&str,normalize:bool)->Option<Preview>{candidate_inner(vfs,schema,path,normalize,false,&[],false)}
+pub(super) fn lod_candidate(vfs:&Vfs,schema:&Schema,path:&str)->Option<Preview>{candidate_inner(vfs,schema,path,false,true,&[],false)}
+pub(super) fn variant(vfs:&Vfs,schema:&Schema,path:&str,swaps:&[fnv_world::alt_textures::AltTexture],local_door:bool)->Option<Preview>{candidate_inner(vfs,schema,path,false,false,swaps,local_door)}
+fn candidate_inner(vfs: &Vfs, schema: &Schema, path: &str, normalize: bool, lod:bool,swaps:&[fnv_world::alt_textures::AltTexture],local_door:bool) -> Option<Preview> {
     let bytes = vfs.read_at_most(path, LIMIT, LIMIT)?.ok()?;
     let file = NifFile::parse(&bytes, Some(schema)).ok()?;
     if file.blocks.len() > if lod{8192}else{4096} { return None; }
@@ -252,6 +254,16 @@ fn candidate_inner(vfs: &Vfs, schema: &Schema, path: &str, normalize: bool, lod:
                     tracks.extend(clip.tracks.into_iter().map(|(n,t)|(n,t,cycle)));
                 }
             }
+        }
+    }
+    if local_door{
+        // Use the authored opening sequence. Non-opening/locked/static meshes are not guessed.
+        for seq in fnv_nif::anim::sequences(&file,&dec){
+            let clip=nvf_assets::anim_play::Clip::from_sequence(&seq);
+            let name=clip.name.to_ascii_lowercase();
+            if !name.contains("open")||clip.check().is_err()||clip.stop<=clip.start{continue;}
+            let cycle=nvf_assets::anim_play::OwnCycle{start:clip.start,stop:clip.stop,frequency:clip.frequency.max(0.001),phase:0.0,cycle_type:2};
+            tracks=clip.tracks.into_iter().map(|(n,t)|(n,t,cycle)).collect();break;
         }
     }
     let morphs:HashMap<usize,_>=if !normalize&&!lod{
@@ -322,7 +334,7 @@ fn candidate_inner(vfs: &Vfs, schema: &Schema, path: &str, normalize: bool, lod:
         if !uv.is_empty() {
             if let Some(raw) = swap_of.get(&obj.block).and_then(|s|s[0].clone()).or_else(||diffuse(&dec, &ancestors)) {
                 let key = nvf_assets::texture::resolved_path(&raw, |p| vfs.exists(p));
-                if !textures.contains_key(&key) && textures.len() < if normalize { 8 } else { 24 } {
+                if !textures.contains_key(&key) && textures.keys().filter(|k:&&String|!k.starts_with("normal:")).count() < if normalize { 8 } else { 64 } {
                     if let Some(Ok(bytes)) = vfs.read_at_most(&key, LIMIT, LIMIT) {
                         // Limit decoded RGBA memory; no BC GPU capability assumed.
                         if let Ok(dds) = fnv_dds::Dds::parse(&bytes) {
@@ -340,6 +352,9 @@ fn candidate_inner(vfs: &Vfs, schema: &Schema, path: &str, normalize: bool, lod:
                 else{missing_diffuse=Some(key);}
             }
         }
+        // The flat iOS path cannot draw skinned, untextured flag helper geometry.
+        // Keep the authored textured cloth, not the opaque helper surfaces.
+        if path.contains("flag")&&shape.block_ref("skin_instance").is_some_and(|r|r>=0)&&texture.is_none(){continue;}
         let mut look=Surface::default();
         look.missing_diffuse=missing_diffuse;
         if let Some(g)=morphs.get(&obj.block).filter(|g|g.num_vertices==n){
@@ -367,6 +382,9 @@ fn candidate_inner(vfs: &Vfs, schema: &Schema, path: &str, normalize: bool, lod:
                 if let Some(raw)=raw{look.normal=normal_texture(vfs,&raw,&mut textures);}
             }
         }
+        // Light cones/glow helper geometry without a diffuse map cannot be
+        // represented as opaque StandardMaterial surfaces. The placed light remains.
+        if !normalize&&!lod&&texture.is_none()&&look.flags&2!=0&&look.flags&24!=0{continue;}
         let motion=if tracks.is_empty(){None}else{motion_for(&ancestors,file.footer.roots.first().copied(),&tracks)};
         for p in &positions {
             let p = Vec3::from_array(*p); lo = lo.min(p); hi = hi.max(p);

@@ -34,7 +34,7 @@ fn header_ok(path: &Path, name: &str) -> Result<u64, String> {
 }
 
 pub(super) fn scan(game: PathBuf, schemas: PathBuf, progress: &Sender<String>) -> Report {
-    let mut detail = String::from("Project Mojave 0.0.20 — game data preflight\nRead-only input; no network\n");
+    let mut detail = String::from("Project Mojave 0.0.21 — game data preflight\nRead-only input; no network\n");
     let mut summary = String::new();
     let _ = progress.send("Checking bundled engine schemas...".into());
     let esm_schema = fnv_esm::Schema::load_dir(schemas.join("fnv"));

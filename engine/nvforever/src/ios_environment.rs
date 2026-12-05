@@ -136,7 +136,11 @@ pub(super) fn distant(vfs:&Vfs,lo:&LoadOrder,ix:&WorldIndex,schema:&Schema,world
         for (g,id) in cells{
             let Some(h)=far_heights(lo,schema,id)else{continue;};
             mask|=1u16<<((g.0.rem_euclid(4)*4+g.1.rem_euclid(4)) as u32);
-            let step=4usize;let n=(SIDE-1)/step+1;let first=pos.len() as u32;
+            // A stable intermediate band uses 16x16 terrain squares per cell;
+            // distant chunks retain the lower detail grid. Chunk anchoring avoids
+            // changing resolution every time the player crosses a cell.
+            let mid=(cx-scene.grid.0.div_euclid(4)).abs().max((cy-scene.grid.1.div_euclid(4)).abs())<=1;
+            let step=if mid{2usize}else{4usize};let n=(SIDE-1)/step+1;let first=pos.len() as u32;
             for y in 0..n{for x in 0..n{
                 let xx=x*step;let yy=y*step;
                 let gx=g.0 as f32*CELL_SIZE+xx as f32*CELL_SIZE/(SIDE-1) as f32;
@@ -148,7 +152,8 @@ pub(super) fn distant(vfs:&Vfs,lo:&LoadOrder,ix:&WorldIndex,schema:&Schema,world
             // Seam skirts at the high-detail boundary only. Original cell heights
             // are unchanged; these close vertical cracks caused by decimation.
             for (neighbor,edge) in [((g.0-1,g.1),0),((g.0+1,g.1),1),((g.0,g.1-1),2),((g.0,g.1+1),3)]{
-                if !scene.heights.contains_key(&neighbor){continue;}
+                let near_chunk=|g:(i32,i32)|(g.0.div_euclid(4)-scene.grid.0.div_euclid(4)).abs().max((g.1.div_euclid(4)-scene.grid.1.div_euclid(4)).abs())<=1;
+                if !scene.heights.contains_key(&neighbor)&&near_chunk(neighbor)==mid{continue;}
                 let cell_bit=(g.0.rem_euclid(4)*4+g.1.rem_euclid(4)) as u32;
                 skirts|=1u64<<(cell_bit*4+edge as u32);
                 for k in 0..n-1{
@@ -166,7 +171,8 @@ pub(super) fn distant(vfs:&Vfs,lo:&LoadOrder,ix:&WorldIndex,schema:&Schema,world
         scene.triangles+=idx.len()/3;mesh.insert_indices(Indices::U32(idx));mesh.compute_normals();
         if tex.is_some(){scene.textured+=1;}
         // Exact terrain membership and seam topology, not the moving region center.
-        let key=format!("far:{cx}:{cy}:{mask}:{skirts:016x}");
+        let tier=if (cx-scene.grid.0.div_euclid(4)).abs().max((cy-scene.grid.1.div_euclid(4)).abs())<=1{2}else{4};
+        let key=format!("far:{cx}:{cy}:{mask}:{skirts:016x}:{tier}");
         scene.draws.push(Draw{stable:Some(key.clone()),dynamic:None,key:Some((key,0)),shape:Shape{mesh,texture:tex.clone(),alpha:None,look:Default::default(),motion:None},transform:Transform::IDENTITY,terrain:true});
     }
 }
@@ -194,12 +200,12 @@ pub(super) fn distant_objects(vfs:&Vfs,nif:&fnv_nif::Schema,scene:&mut Scene,wor
     blocks.sort();
     for (_,x,y) in blocks{
         if super::ios_world::cancelled(){return;}
-        if count>=24||triangles>=240_000{break;}
+        if count>=36||triangles>=360_000{break;}
         let path=format!("meshes\\landscape\\lod\\{world_name}\\blocks\\{world_name}.level4.x{x}.y{y}.nif");
         if !vfs.exists(&path){continue;}
         found+=1;
         let Some(mut m)=lod_model(vfs,nif,&path)else{failed+=1;if failed<=4{scene.detail.push_str(&format!("LOD decode skipped: {path}\n"));}continue;};
-        if triangles+m.triangles>240_000{limited+=1;continue;}
+        if triangles+m.triangles>360_000{limited+=1;continue;}
         let bits=(0..16).fold(0u16,|mask,i|if scene.heights.contains_key(&(x+i%4,y+i/4)){mask|(1u16<<i)}else{mask});
         let overlap=bits!=0;
         let mask=if overlap{format!(":{bits:04x}")}else{String::new()};

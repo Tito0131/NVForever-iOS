@@ -10,6 +10,7 @@ pub(super) struct ScenePhysics {
     pub colliders:usize,
     pub errors:usize,
     pub skipped:usize,
+    doors:std::collections::BTreeMap<u32,(fnv_world::Placement,Vec<CollisionObject>)>,
     dynamic:std::collections::BTreeMap<u32,(fnv_phys::BodyState,bool)>,
 }
 fn complexity(shape:&Shape,depth:usize)->usize{
@@ -22,7 +23,7 @@ fn complexity(shape:&Shape,depth:usize)->usize{
     }
 }
 impl ScenePhysics{
-    pub fn new()->Self{Self{world:PhysWorld::new(PhysParams::default()),refs:0,colliders:0,errors:0,skipped:0,dynamic:Default::default()}}
+    pub fn new()->Self{Self{world:PhysWorld::new(PhysParams::default()),refs:0,colliders:0,errors:0,skipped:0,doors:Default::default(),dynamic:Default::default()}}
     pub fn add(&mut self,p:&fnv_world::Placement,objects:&[CollisionObject],movable:bool,wind:bool)->bool{
         if objects.is_empty(){return false;}
         if self.colliders>=3600||objects.len()>128||objects.iter().fold(0usize,|a,o|a.saturating_add(complexity(&o.shape,0)))>120_000{self.skipped+=1;return false;}
@@ -35,6 +36,7 @@ impl ScenePhysics{
         if dynamic&&r.colliders>0{if let Some(b)=self.world.ref_bodies(p.form_id).first().copied(){self.dynamic.insert(p.form_id,(b,wind));return true;}}
         false
     }
+    pub fn register_door(&mut self,p:&fnv_world::Placement,objects:&[CollisionObject]){self.doors.insert(p.form_id,(p.clone(),objects.to_vec()));}
     pub fn dynamic_count(&self)->usize{self.dynamic.len()}
 }
 pub(super) struct Player{
@@ -46,6 +48,7 @@ pub(super) struct Player{
     safe:[f32;3],
     previous_feet:[f32;3],
     interior:bool,
+    doors:std::collections::BTreeMap<u32,(fnv_world::Placement,Vec<CollisionObject>)>,
     dynamic:std::collections::BTreeMap<u32,(fnv_phys::BodyState,bool)>,
 }
 const EYE:f32=1.65;
@@ -65,7 +68,13 @@ impl Player{
         let mut character=world.add_character(0x14,CharacterParams::default(),feet);
         let feet=world.character_spot(&character,feet).unwrap_or(feet);
         world.place_character(&mut character,feet);
-        Some(Self{world,character,origin,accumulator:0.0,jump:false,safe:feet,previous_feet:feet,interior,dynamic:scene.dynamic})
+        Some(Self{world,character,origin,accumulator:0.0,jump:false,safe:feet,previous_feet:feet,interior,doors:scene.doors,dynamic:scene.dynamic})
+    }
+    pub(super) fn remove_pickup(&mut self,id:u32){self.world.remove_ref(id);self.dynamic.remove(&id);}
+    pub(super) fn door_open(&mut self,id:u32,open:bool){
+        let Some((p,objects))=self.doors.get(&id)else{return;};
+        self.world.remove_ref(id);
+        if !open{let mut objects=objects.clone();for o in &mut objects{o.motion=Motion::Static;}self.world.add_ref(&RefPose::from_placement(p),&objects);}
     }
     pub fn advance(&mut self,dt:f32,velocity:Vec3,heading:Quat,jump:bool,heights:&std::collections::BTreeMap<(i32,i32),Vec<f32>>)->(Vec3,bool){
         self.accumulator=(self.accumulator+dt.max(0.0)).min(0.10);

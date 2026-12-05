@@ -276,7 +276,7 @@ pub(super) fn load(
     let clip=idle.as_deref().and_then(|path|ctx.clip(path));
     let spawn_started=std::time::Instant::now();
     let actor=spawn_actor(&mut commands,region.root,p.transform,&skel,&parts);
-    commands.entity(actor.root).insert(ActorRoot(p.id));
+    commands.entity(actor.root).insert((ActorRoot(p.id),super::ios_gameplay::ActorTarget{name:p.name.clone(),solid:!p.creature||(!p.skeleton.contains("raven")&&!p.skeleton.contains("blowfly")&&!p.skeleton.contains("nvvoid"))}));
     // Reuse the original skeleton, skinning, and material preparation, but use the
     // verified StandardMaterial Metal pipeline rather than enabling desktop shaders.
     for ((&entity,&pi),&si) in actor.drawn.iter().zip(&actor.part_of).zip(&actor.shape_of){
@@ -327,7 +327,8 @@ pub(super) fn load(
     checkpoint(&log.0,&format!("Actor spawn CPU: {:.2} ms",spawn_started.elapsed().as_secs_f32()*1000.0));
     state.pending=None;
 }
-pub(super) fn drive(mut commands:Commands,time:Res<Time>,log:Res<StartupLog>,mut actors:Query<(Entity,&mut Transform,&mut Behavior,&mut Playing),With<ActorRoot>>,mut bones:Query<&mut Transform,Without<ActorRoot>>){
+pub(super) fn drive(mut commands:Commands,time:Res<Time>,walk:Res<Walk>,log:Res<StartupLog>,mut actors:Query<(Entity,&mut Transform,&mut Behavior,&mut Playing),With<ActorRoot>>,mut bones:Query<&mut Transform,Without<ActorRoot>>){
+    if walk.loading||walk.game.panel{return;}
     let dt=time.delta_secs().min(0.05);
     for (entity,mut t,mut b,mut playing) in &mut actors{
         if b.settling.is_some(){
@@ -373,6 +374,7 @@ pub(super) fn contact(mut commands:Commands,log:Res<StartupLog>,mut actors:Query
         commands.entity(entity).remove::<FootContact>();
     }
 }
-pub(super) fn animate(time:Res<Time>,mut playing:Query<&mut Playing>,mut transforms:Query<&mut Transform>){
+pub(super) fn animate(time:Res<Time>,walk:Res<Walk>,mut playing:Query<&mut Playing>,mut transforms:Query<&mut Transform>){
+    if walk.loading||walk.game.panel{return;}
     for mut p in &mut playing{p.step(time.delta_secs().min(0.05),false,&mut transforms);}
 }

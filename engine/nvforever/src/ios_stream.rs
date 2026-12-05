@@ -74,8 +74,10 @@ struct RenderCache{
 }
 #[derive(Component)]
 pub(super) struct StableDraw(String);
+#[derive(Component)]
+pub(super) struct PlacedRef(pub u32);
 fn signature(d:&world::Draw)->Option<String>{
-    if d.dynamic.is_some()||d.shape.motion.is_some()||d.shape.look.morph.is_some(){return None;}
+    if d.dynamic.is_some()||d.shape.motion.is_some()||d.shape.look.morph.is_some()||d.shape.look.local_door{return None;}
     Some(format!("{}|{:?}|{:?}|{}|{:?}|{}",d.stable.as_ref()?,d.shape.texture,d.shape.look.normal,d.shape.look.roughness,d.shape.alpha,d.shape.look.flags))
 }
 struct Stage{
@@ -109,14 +111,17 @@ fn put_draw(commands:&mut Commands,root:Entity,cache:&mut RenderCache,old:&Rende
         }))
     }).clone();
     let distant=draw.stable.as_ref().is_some_and(|k|k.starts_with("far:")||k.starts_with("lod:"));
+    let reference=draw.stable.as_deref().and_then(|k|k.strip_prefix("ref:")).and_then(|k|k.split(':').next()).and_then(|id|u32::from_str_radix(id,16).ok());
+    let local_door=draw.shape.look.local_door;
     let morph=draw.shape.look.morph.clone();
     let motion=draw.shape.motion;
     let mesh=if let Some(key)=draw.key{cache.meshes.entry(key.clone()).or_insert_with(||old.meshes.get(&key).cloned().unwrap_or_else(||meshes.add(draw.shape.mesh))).clone()}else{meshes.add(draw.shape.mesh)};
     let entity=commands.spawn((Mesh3d(mesh),MeshMaterial3d(material),draw.transform)).id();
     if distant||flags&11!=0{commands.entity(entity).insert(bevy::light::NotShadowCaster);}
+    if let Some(id)=reference{commands.entity(entity).insert(PlacedRef(id));}
     if let Some(morph)=morph{commands.entity(entity).insert(super::ios_assets::MorphDraw(morph));}
     if let Some(id)=draw.dynamic{commands.entity(entity).insert(super::ios_physics::DynamicDraw{id,base:draw.transform});}
-    else if let Some(motion)=motion{commands.entity(entity).insert(super::ios_assets::AnimatedDraw{motion,base:draw.transform});}
+    else if let Some(motion)=motion{if local_door{if let Some(id)=reference{commands.entity(entity).insert(super::ios_gameplay::DoorDraw{id,motion,base:draw.transform});}}else{commands.entity(entity).insert(super::ios_assets::AnimatedDraw{motion,base:draw.transform});}}
     if let Some(key)=signature{commands.entity(entity).insert(StableDraw(key));}
     commands.entity(root).add_child(entity);
 }
@@ -147,7 +152,7 @@ fn send(state:&mut Stream,scan:&DataScan,request:Request)->bool{
     state.last=Some(Instant::now());state.door_loading=matches!(&request,Request::Door{..});
     state.requested_grid=match &request{Request::Region{grid,..}=>Some(*grid),_=>None};
     if state.tx.as_ref().is_some_and(|tx|tx.send(request).is_ok()){state.pending=true;true}
-    else{state.tx=None;state.rx=None;false}
+    else{state.tx=None;state.rx=None;state.door_loading=false;false}
 }
 
 fn send_door(state:&mut Stream,scan:&DataScan,door:world::Door)->bool{
@@ -162,16 +167,17 @@ pub(super) fn tick(mut state:ResMut<Stream>,scan:Res<DataScan>,mut walk:ResMut<W
     let Some(mut cam)=camera.iter_mut().next() else{return;};
     // Read interaction before any pending/staging early return. A door is a higher-priority request.
     let forward=cam.rotation*Vec3::NEG_Z;
-    let door=walk.doors.iter().filter_map(|d|{let offset=d.pos+Vec3::Y*0.8-cam.translation;let dist=offset.length();(dist<4.8&&forward.dot(offset.normalize_or_zero())>0.35).then_some((dist,d))}).min_by(|a,b|a.0.total_cmp(&b.0)).map(|(_,d)|d.clone());
+    let door=walk.doors.iter().filter_map(|d|super::ios_gameplay::aim(cam.translation,forward,d.pos+Vec3::Y*0.8,3.8,0.75).map(|score|(score,d))).min_by(|a,b|a.0.total_cmp(&b.0)).map(|(_,d)|d.clone()).filter(|d|d.destination_ref!=0);
     let use_pressed=windows.iter().next().is_some_and(|w|touches.iter_just_pressed().any(|t|t.position().distance(Vec2::new(w.width()-95.0,w.height()-139.0))<=39.0));
-    if walk.active&&!state.door_loading&&use_pressed{if let Some(door)=door.clone(){
+    if walk.active&&!walk.loading&&!walk.input_blocked&&!walk.game.panel&&!state.door_loading&&use_pressed{if let Some(door)=door.clone(){
         checkpoint(&log.0,&format!("Door requested {:08X} -> {:08X}",door.source,door.destination_ref));
+        walk.loading=true;walk.loading_label=format!("Loading {}",door.label);walk.stick=Vec2::ZERO;
         state.queued_door=Some(door);
         state.door_requested_at=Some(Instant::now());
         if let Some(stage)=state.staging.take(){commands.entity(stage.root).despawn();state.pending=false;}
         else if state.pending{state.cancel.store(true,Ordering::Relaxed);checkpoint(&log.0,"Door priority: cancelling exterior preparation");}
     }}
-    if !state.pending{if let Some(door)=state.queued_door.take(){send_door(&mut state,&scan,door);}}
+    if !state.pending{if let Some(door)=state.queued_door.take(){if !send_door(&mut state,&scan,door){walk.loading=false;walk.interaction="Unable to start destination load".into();}}}
     let now=Instant::now();let velocity=state.previous_camera.map(|(p,t)|{let dt=now.duration_since(t).as_secs_f32();if dt>0.0001&&dt<0.2{(cam.translation-p)/dt}else{Vec3::ZERO}}).unwrap_or(Vec3::ZERO);
     state.previous_camera=Some((cam.translation,now));
     let actual_grid=world::grid_at(walk.origin,cam.translation);
@@ -183,6 +189,8 @@ pub(super) fn tick(mut state:ResMut<Stream>,scan:Res<DataScan>,mut walk:ResMut<W
     let edge=fnv_world::CELL_SIZE;let margin=6.0/world::UNIT;
     let crossed=current_game.x<walk.grid.0 as f32*edge-margin||current_game.x>(walk.grid.0+1) as f32*edge+margin||current_game.y<walk.grid.1 as f32*edge-margin||current_game.y>(walk.grid.1+1) as f32*edge+margin;
     if let Some(mut scene)=state.initial.take(){
+        if let Some(boot)=scene.bootstrap.take(){walk.game=boot.state;walk.loading_tip=boot.tip;walk.loading_image=boot.art.map(|im|images.add(im));}
+        walk.loading=true;walk.loading_label="Loading Goodsprings".into();
         let root=commands.spawn((WorldRoot,Transform::IDENTITY,Visibility::Hidden)).id();
         let images=std::mem::take(&mut scene.textures).into_iter().collect();
         let draws=std::mem::take(&mut scene.draws).into();
@@ -209,6 +217,7 @@ pub(super) fn tick(mut state:ResMut<Stream>,scan:Res<DataScan>,mut walk:ResMut<W
             while fresh<draw_limit{
                 if start.elapsed()>Duration::from_millis(4){break;}
                 let Some(draw)=stage.draws.pop_front()else{break;};
+                if draw.stable.as_deref().and_then(|k|k.strip_prefix("ref:")).and_then(|k|k.split(':').next()).and_then(|k|u32::from_str_radix(k,16).ok()).is_some_and(|id|walk.game.collected.contains(&id)){continue;}
                 if let Some(entity)=signature(&draw).and_then(|k|stage.reuse.remove(&k)){
                     if let Some(key)=draw.key.as_ref(){if let Some(h)=state.live.meshes.get(key){stage.cache.meshes.insert(key.clone(),h.clone());}}
                     let key=material_key(&draw);if let Some(h)=state.live.materials.get(&key){stage.cache.materials.insert(key,h.clone());}
@@ -255,7 +264,13 @@ pub(super) fn tick(mut state:ResMut<Stream>,scan:Res<DataScan>,mut walk:ResMut<W
             let mut next=super::ios_physics::Player::new(scene.physics,scene.origin,cam.translation,scene.interior);
             if !scene.interior{if let Some(p)=next.as_mut(){p.restore(&state.saved,&scene.heights);if same_world&&!teleport{if let Some(old)=walk.physics.as_ref(){p.continue_character(old);}}}}
             if let Some(id)=scene.world{state.origins.insert(id,scene.origin);}
-            walk.world=scene.world;walk.origin=scene.origin;walk.grid=scene.grid;walk.heights=scene.heights;walk.physics=next;walk.doors=scene.doors;walk.interior=scene.interior;
+            walk.world=scene.world;walk.origin=scene.origin;walk.grid=scene.grid;walk.heights=scene.heights;walk.physics=next;walk.doors=scene.doors;walk.interior=scene.interior;walk.game.items=scene.items;
+            for d in &walk.doors{if d.destination_ref==0{walk.game.open.entry(d.source).or_insert(d.default_open);}}
+            let collected:Vec<_>=walk.game.collected.iter().copied().collect();
+            let open:Vec<_>=walk.doors.iter().filter(|d|d.destination_ref==0&&walk.game.open.get(&d.source)==Some(&true)).map(|d|d.source).collect();
+            if let Some(physics)=walk.physics.as_mut(){for id in collected{physics.remove_pickup(id);}for id in open{physics.door_open(id,true);}}
+            if stage.initial||teleport{walk.loading=false;walk.input_blocked=true;walk.stick=Vec2::ZERO;}
+            walk.interaction.clear();
             walk.velocity=0.0;walk.grounded=true;
             state.live=stage.cache;state.pending=false;state.door_loading=false;state.requested_grid=None;state.previous_camera=None;
             clear.0=if walk.interior{Color::srgb(0.045,0.045,0.04)}else{Color::srgb(0.53,0.62,0.70)};
@@ -273,7 +288,7 @@ pub(super) fn tick(mut state:ResMut<Stream>,scan:Res<DataScan>,mut walk:ResMut<W
     match received{
         Some(Ok(reply))=>{
             // A door selected while a region decoded is never lost behind that region.
-            if let Some(door)=state.queued_door.take(){state.pending=false;send_door(&mut state,&scan,door);return;}
+            if let Some(door)=state.queued_door.take(){state.pending=false;if !send_door(&mut state,&scan,door){walk.loading=false;walk.interaction="Unable to start destination load".into();}return;}
             match reply.result{
             Ok(mut scene)=>{
                 if matches!(&reply.request,Request::Region{..})&&grid_distance(actual_grid,scene.grid)>world::NEAR_RADIUS&&actual_grid!=walk.grid{
@@ -293,9 +308,9 @@ pub(super) fn tick(mut state:ResMut<Stream>,scan:Res<DataScan>,mut walk:ResMut<W
                 state.staging=Some(Stage{initial:false,scene,request:reply.request,root,images,draws,cache:RenderCache::default(),reuse,retained:Vec::new(),started:Instant::now(),ready_frames:0});
                 walk.interaction=if state.door_loading{"Loading door destination...".into()}else{door.as_ref().map(|d|format!("USE: {}",d.label)).unwrap_or_default()};return;
             }
-            Err(e)=>{state.pending=false;state.door_loading=false;checkpoint(&log.0,&format!("World transition FAIL: {e}"));walk.interaction=format!("Load failed: {e}");state.last=Some(Instant::now());return;}
+            Err(e)=>{state.pending=false;state.door_loading=false;walk.loading=false;walk.input_blocked=true;checkpoint(&log.0,&format!("World transition FAIL: {e}"));walk.interaction=format!("Load failed: {e}");state.last=Some(Instant::now());return;}
         }},
-        Some(Err(mpsc::TryRecvError::Disconnected))=>{state.pending=false;state.door_loading=false;state.tx=None;state.rx=None;state.last=Some(Instant::now());checkpoint(&log.0,"World worker disconnected; old scene retained");}
+        Some(Err(mpsc::TryRecvError::Disconnected))=>{state.pending=false;state.door_loading=false;walk.loading=false;walk.input_blocked=true;state.tx=None;state.rx=None;state.last=Some(Instant::now());checkpoint(&log.0,"World worker disconnected; old scene retained");}
         _=>{}
     }
     if state.pending{
@@ -303,7 +318,7 @@ pub(super) fn tick(mut state:ResMut<Stream>,scan:Res<DataScan>,mut walk:ResMut<W
         return;
     }
     walk.interaction=door.as_ref().map(|d|format!("USE: {}",d.label)).unwrap_or_default();
-    if walk.interior{return;}
+    if walk.interior||walk.loading||walk.game.panel{return;}
     let Some(world)=walk.world else{return;};
     // Predict only a neighboring cell, but use the actual cell if already across.
     // A six metre deadband avoids jitter-driven oscillation at a cell boundary.

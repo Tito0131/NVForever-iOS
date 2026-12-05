@@ -3,7 +3,7 @@
 use bevy::prelude::*;
 use bevy::app::AppExit;
 use std::{fs,path::{Path,PathBuf}};
-const VERSION: &str = "0.0.22";
+const VERSION: &str = "0.0.23";
 fn documents() -> Option<PathBuf> {
     std::env::var_os("HOME").map(PathBuf::from).or_else(std::env::home_dir).map(|p|p.join("Documents"))
 }
@@ -42,4 +42,21 @@ pub fn run() -> AppExit {
     let next=marker().and_then(|p| {let bytes=fs::read(&p).ok()?;let value=serde_json::from_slice::<Option<PathBuf>>(&bytes).ok()?;let _=fs::remove_file(p);Some(value)}).flatten();
     if let Some(save)=next {args.extend(["--load".into(),save.display().to_string()]);} else {args.push("--menu".into());}
     crate::run_with_args(args)
+}
+
+/// Real frame intervals, not simulation time. Bounded diagnostics; no per-frame I/O.
+#[derive(Default)]
+pub(crate) struct PerformanceSample { elapsed: f32, frames: u32, peak: f32, slow: u32, samples: u32 }
+pub(crate) fn sample_performance(time: Res<Time<Real>>, windows: Query<&Window, With<bevy::window::PrimaryWindow>>, mut s: Local<PerformanceSample>) {
+    let Ok(w) = windows.single() else { return; };
+    let dt = time.delta_secs();
+    if !w.focused || !dt.is_finite() || dt <= 0.0 || dt > 2.0 { s.elapsed=0.0; s.frames=0; s.peak=0.0; s.slow=0; return; }
+    if s.samples >= 720 { return; }
+    s.elapsed += dt; s.frames += 1; s.peak = s.peak.max(dt); if dt > 0.025 { s.slow += 1; }
+    if s.elapsed < 10.0 { return; }
+    extern "C" { fn os_proc_available_memory() -> usize; }
+    let available = unsafe { os_proc_available_memory() } / (1024 * 1024);
+    let line = format!("Frame sample: {:.1} FPS | peak {:.1} ms | >25ms {}/{} | {}x{} | process memory headroom {} MiB\n", s.frames as f32 / s.elapsed, s.peak * 1000.0, s.slow, s.frames, w.physical_width(), w.physical_height(), available);
+    if let Some(doc)=documents() { use std::io::Write; if let Ok(mut out)=fs::OpenOptions::new().append(true).open(doc.join("Mojave-Engine-Diagnostics.txt")) { let _=out.write_all(line.as_bytes()); } }
+    s.samples += 1; s.elapsed=0.0; s.frames=0; s.peak=0.0; s.slow=0;
 }

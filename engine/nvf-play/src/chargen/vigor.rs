@@ -45,6 +45,7 @@
 
 pub mod model;
 pub mod view;
+mod mobile;
 
 use self::model::{Action, AidOp, Outcome, Page, Vigor, STATS};
 use crate::pause::AidTime;
@@ -93,6 +94,8 @@ impl Plugin for VigorPlugin {
             )
             .add_systems(Update, draw.in_set(PlaySet::Ui).run_if(resource_exists::<GameData>))
             .add_systems(Last, report);
+        #[cfg(target_os = "ios")]
+        app.add_systems(Update, mobile::sync.after(draw).in_set(PlaySet::Ui));
     }
 }
 
@@ -251,13 +254,14 @@ fn open_close(
     // to it [design: docs/design/tweaks.md].
     let clips = menu.clips.clone().unwrap_or_default();
     let mut pose = model::ATTRACT_POSE;
-    if tweaks.is_some_and(|t| t.vigor_review_first) {
+    if cfg!(target_os = "ios") || tweaks.is_some_and(|t| t.vigor_review_first) {
         if let Some(seq) = model::sequence(Page::Stat(6), Page::Review).filter(|s| clips.contains_key(*s)) {
             vigor.page = Page::Review;
             pose = seq;
             info!("vigor tester: opens on the review page (tweak)");
         }
     }
+    if cfg!(target_os = "ios") { vigor.page = Page::Review; }
     let flip = clips.get(pose).map(|c| Playing::new(ACTIVATE, c, |n| nodes.get(n).copied()).at_phase(1.0));
     info!(
         "vigor tester: open, S.P.E.C.I.A.L. {}, {} points remaining ({} sequences, {} parts)",
@@ -401,6 +405,7 @@ fn input(
     mut stats: ResMut<VigorStats>,
     mut sounds: MessageWriter<UiSound>,
     tweaks: Option<Res<crate::tweaks::TweakSettings>>,
+    mobile_buttons: Query<(&mobile::MobileAction, &crate::ui_pointer::PointerState), Changed<crate::ui_pointer::PointerState>>,
 ) {
     let keys = keys.snapshot();
     let mouse = mouse.snapshot();
@@ -409,6 +414,11 @@ fn input(
     let clips = menu.clips.clone().unwrap_or_default();
     let Some(o) = menu.open.as_mut() else { return };
     let mut acts: Vec<(Action, &'static str)> = Vec::new();
+    if cfg!(target_os = "ios") && o.vigor.page == Page::Review {
+        if let Some((button, _)) = mobile_buttons.iter().find(|(_, state)| **state == crate::ui_pointer::PointerState::Pressed) {
+            acts.push((button.0, "mobile sheet"));
+        }
+    }
     let shift = keys.any_pressed([ShiftLeft, ShiftRight]);
     if keys.any_just_pressed([ArrowLeft, KeyA]) {
         acts.push((Action::Lower(None), "key"));
@@ -451,7 +461,7 @@ fn input(
         best.map(|(_, a)| a)
     };
     let hovered = windows.single().ok().and_then(|w| w.cursor_position()).and_then(|at| pick(at, o));
-    if mouse.just_pressed(MouseButton::Left) {
+    if mouse.just_pressed(MouseButton::Left) && !(cfg!(target_os = "ios") && o.vigor.page == Page::Review) {
         if let Some(a) = hovered {
             acts.push((a, "click"));
             stats.clicks += 1;

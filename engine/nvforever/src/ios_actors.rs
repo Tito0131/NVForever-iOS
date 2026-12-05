@@ -62,7 +62,7 @@ pub(super) fn ground_plans(plans:&mut [Plan],physics:&mut super::ios_physics::Sc
         if p.skeleton.contains("raven"){continue;}
         let pos=p.transform.translation;
         let game=origin+Vec3::new(pos.x,-pos.z,pos.y)/UNIT;
-        let hits=queries.ray_all((game+Vec3::Z*35.0).to_array(),[0.0,0.0,-1.0],125.0,&filter);
+        let hits=queries.ray_all((game+Vec3::Z*35.0).to_array(),[0.0,0.0,-1.0],if p.creature{125.0}else{210.0},&filter);
         let hit=hits.iter().filter(|h|h.normal[2]>0.55&&h.point[2].is_finite()).min_by(|a,b|(a.point[2]-game.z).abs().total_cmp(&(b.point[2]-game.z).abs()));
         if let Some(hit)=hit{
             let delta=(hit.point[2]-game.z)*UNIT;
@@ -130,18 +130,23 @@ pub(super) fn behavior_plans(vfs:&fnv_vfs::Vfs,nif:&fnv_nif::Schema,lo:&LoadOrde
                 let b=&schedule.data;
                 let hour=b[3] as i8;let duration=read_u32(b,4).unwrap_or(0) as f32;
                 if hour>=0&&(12.0-hour as f32).rem_euclid(24.0)>=duration{continue;}
-                if b[0] as i8>=0||b[1] as i8>=0||b[2] as i8>0{detail.push_str(&format!("Actor {:08X} package {id:08X}: calendar required\n",p.id));break;}
+                if b[0] as i8>=0||b[1] as i8>=0||b[2] as i8>0{detail.push_str(&format!("Actor {:08X} package {id:08X}: calendar required; deferred\n",p.id));continue;}
             }
             let name=pkg.string(b"EDID").unwrap_or_default();
             if pkg.subs.iter().take_while(|s|!matches!(&s.sig,b"POBA"|b"POEA"|b"POCA")).any(|s|&s.sig==b"CTDA"){
-                detail.push_str(&format!("Actor {:08X} package {id:08X} {name}: game conditions pending\n",p.id));break;
+                detail.push_str(&format!("Actor {:08X} package {id:08X} {name}: conditional package deferred (exploration fallback)\n",p.id));continue;
             }
             let flags=raw.data.get(8..10).and_then(|b|b.try_into().ok()).map(u16::from_le_bytes).unwrap_or(0);
             let loc=destination_ref(lo,schema,&pkg,p.id,b"PLDT",6);
             let target=destination_ref(lo,schema,&pkg,p.id,b"PTDT",3);
             let in_space=|id:u32|ix.refs.get(&id).and_then(|r|ix.cells.get(&r.cell)).is_some_and(|c|match world{Some(w)=>c.world==Some(w),None=>c.form_id==cell});
             let anchor=loc.filter(|id|in_space(*id)).and_then(|id|fnv_world::placed::placement(lo,schema,id)).map(|r|Vec3::from_array(r.position));
-            let radius=pkg.raw(b"PLDT").and_then(|r|read_u32(&r.data,8)).unwrap_or(0).min(2000) as f32;
+            let location_type=pkg.raw(b"PLDT").and_then(|r|read_u32(&r.data,0));
+            let cell_target=pkg.raw(b"PLDT").filter(|_|location_type==Some(1)).and_then(|r|fnv_world::fields::global(lo,pkg.plugin,read_u32(&r.data,4)?));
+            if let Some(target)=cell_target{if target!=cell&&!world.is_some_and(|w|ix.cells.get(&target).is_some_and(|c|c.world==Some(w))){continue;}}
+            let stored_radius=pkg.raw(b"PLDT").and_then(|r|read_u32(&r.data,8)).unwrap_or(0).min(4000) as f32;
+            // In-cell sandboxes may have zero radius: stay inside the authored cell.
+            let radius=if location_type==Some(1)&&stored_radius==0.0{1200.0}else{stored_radius};
             let mut seat=None;let mut goal=None;
             if matches!(kind,5|12)&&flags&(1<<4)==0&&radius>0.0{
                 let center=anchor.unwrap_or(from);
@@ -151,14 +156,14 @@ pub(super) fn behavior_plans(vfs:&fnv_vfs::Vfs,nif:&fnv_nif::Schema,lo:&LoadOrde
             }else if kind==8&&flags&(1<<2)!=0{
                 if let Some(r)=target.or(loc).filter(|r|in_space(*r)&&!reserved.contains(r)){if let Some(plan)=seat_plan(vfs,nif,lo,schema,p,r,from.to_array()){goal=Some(Vec3::from_array(plan.entry.pos));seat=Some((r,plan));}}
             }
-            if goal.is_none()&&matches!(kind,6|13|14){goal=anchor.or_else(||target.filter(|id|in_space(*id)).and_then(|id|fnv_world::placed::placement(lo,schema,id)).map(|r|Vec3::from_array(r.position)));}
+            if goal.is_none()&&matches!(kind,6|13|14){let target=target.or_else(||if kind==13{fields(lo,schema,p.id)?.formid(b"XLKR",lo)}else{None});goal=anchor.or_else(||target.filter(|id|in_space(*id)).and_then(|id|fnv_world::placed::placement(lo,schema,id)).map(|r|Vec3::from_array(r.position)));}
             // For sandbox/wander with no available furniture, choose a bounded point within
             // the original package radius, but only walk when the original navmesh gives a route.
             if goal.is_none()&&matches!(kind,5|12)&&flags&(1<<5)==0&&radius>40.0{
                 let center=anchor.unwrap_or(from);let angle=(p.id%360) as f32*std::f32::consts::PI/180.0;
                 goal=Some(center+Vec3::new(angle.cos(),angle.sin(),0.0)*radius.min(350.0)*0.6);
             }
-            let Some(goal)=goal.filter(|g|g.is_finite()&&g.distance(from)<=2500.0)else{detail.push_str(&format!("Actor {:08X} package {id:08X} {name}: unsupported or nonlocal goal\n",p.id));break;};
+            let Some(goal)=goal.filter(|g|g.is_finite()&&g.distance(from)<=2500.0)else{detail.push_str(&format!("Actor {:08X} package {id:08X} {name}: unsupported or nonlocal goal\n",p.id));continue;};
             let route=NAV.with(|nav|{
                 let mut nav=nav.borrow_mut();
                 if nav.is_none(){*nav=Some(fnv_nav::NavGraph::build(lo,schema,ix,&fnv_nav::NavRecords::read(lo)));}
@@ -171,8 +176,9 @@ pub(super) fn behavior_plans(vfs:&fnv_vfs::Vfs,nif:&fnv_nif::Schema,lo:&LoadOrde
                 if let Some((r,_))=seat.as_ref(){reserved.insert(*r);}
                 detail.push_str(&format!("Actor {:08X} package {id:08X} {name}: {} navmesh points | furniture {:?}\n",p.id,route.len(),seat.as_ref().map(|(r,_)|*r)));
                 p.behavior=Some(BehaviorPlan{route,seat:seat.map(|(_,s)|s)});
+                break;
             }else{detail.push_str(&format!("Actor {:08X} package {id:08X} {name}: no safe local route\n",p.id));}
-            break;
+
         }
     }
 }
@@ -181,6 +187,8 @@ fn walk_clip(p:&Plan,data:&nvf_assets::GameData)->Option<String>{
     let folder=p.skeleton.rsplit_once('\\')?.0;
     clip_candidates(folder,if p.female{Body::Female}else{Body::Male},"mt",Move::Forward).into_iter().find(|k|data.vfs.exists(k))
 }
+#[derive(Component)]
+pub(super) struct FootContact{feet:Vec<Entity>,ground:f32,frames:u8,id:u32}
 #[derive(Component)]
 pub(super) struct Behavior{
     route:Vec<Vec3>,index:usize,origin:Vec3,seat:Option<(fnv_actor::furniture::Frame,Playing)>,idle:Option<Playing>,
@@ -306,7 +314,12 @@ pub(super) fn load(
             }
         }
     }
-    if !started{if let Some(playing)=idle_play{commands.entity(actor.root).insert(playing);}}
+    if !started{if let Some(playing)=idle_play{commands.entity(actor.root).insert(playing);}
+        if !p.creature{
+            let feet:Vec<_>=skel.names.iter().enumerate().filter_map(|(i,n)|{let name=n.as_deref()?.to_ascii_lowercase();(name.contains("toe0")&&!name.contains("nub")).then(||actor.nodes[i])}).collect();
+            if !feet.is_empty(){commands.entity(actor.root).insert(FootContact{feet,ground:p.transform.translation.y,frames:0,id:p.id});}
+        }
+    }else{checkpoint(&log.0,&format!("Actor behavior started {:08X}",p.id));}
     if actor.drawn.is_empty(){commands.entity(actor.root).despawn();state.failed.insert(p.id);}else{state.live.insert(p.id,actor.root);}
     checkpoint(&log.0,&format!("Actor {:08X}: {} | {} drawn shapes | {} skeleton nodes | {} missing parts | {} bound idle tracks | {} live actors",p.id,p.name,actor.drawn.len(),skel.locals.len(),missing,bound,state.live.len()));
     checkpoint(&log.0,&format!("Actor spawn CPU: {:.2} ms",spawn_started.elapsed().as_secs_f32()*1000.0));
@@ -324,6 +337,14 @@ pub(super) fn drive(mut commands:Commands,time:Res<Time>,mut actors:Query<(Entit
         if distance<0.08{b.index+=1;continue;}
         let step=(1.35*dt).min(distance);t.translation+=delta.normalize_or_zero()*step;
         let horizontal=Vec3::new(delta.x,0.0,delta.z);if horizontal.length()>0.01{let yaw=(-horizontal.x).atan2(-horizontal.z);let basis=Quat::from_rotation_x(-std::f32::consts::FRAC_PI_2);t.rotation=t.rotation.slerp(Quat::from_rotation_y(yaw)*basis,(dt*9.0).min(1.0));}
+    }
+}
+pub(super) fn contact(mut commands:Commands,log:Res<StartupLog>,mut actors:Query<(Entity,&mut Transform,&mut FootContact)>,bones:Query<&GlobalTransform>){
+    for (entity,mut root,mut contact) in &mut actors{
+        contact.frames=contact.frames.saturating_add(1);if contact.frames<5{continue;}
+        let y=contact.feet.iter().filter_map(|e|bones.get(*e).ok().map(|b|b.translation().y)).filter(|y|y.is_finite()).min_by(f32::total_cmp);
+        if let Some(y)=y{let delta=contact.ground+0.035-y;if delta.abs()>0.06&&delta.abs()<=1.2{root.translation.y+=delta;checkpoint(&log.0,&format!("Actor visual foot contact {:08X}: {delta:+.3} m",contact.id));}}
+        commands.entity(entity).remove::<FootContact>();
     }
 }
 pub(super) fn animate(time:Res<Time>,mut playing:Query<&mut Playing>,mut transforms:Query<&mut Transform>){

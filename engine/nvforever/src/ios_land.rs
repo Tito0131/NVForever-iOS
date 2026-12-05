@@ -13,7 +13,11 @@ fn opacity(g:&[f32;289],u:f32,v:f32)->f32{
     if fx>=fy{a+(b-a)*fx+(d-b)*fy}else{a+(d-c)*fx+(c-a)*fy}
 }
 fn linear_table()->[f32;256]{std::array::from_fn(|i|{let v=i as f32/255.0;if v<=0.04045{v/12.92}else{((v+0.055)/1.055).powf(2.4)}})}
-fn srgb(v:f32)->u8{let v=v.clamp(0.0,1.0);((if v<=0.0031308{12.92*v}else{1.055*v.powf(1.0/2.4)-0.055})*255.0).round() as u8}
+fn srgb(v:f32)->u8{
+    static TABLE:std::sync::OnceLock<[u8;4097]>=std::sync::OnceLock::new();
+    let table=TABLE.get_or_init(||std::array::from_fn(|i|{let v=i as f32/4096.0;((if v<=0.0031308{12.92*v}else{1.055*v.powf(1.0/2.4)-0.055})*255.0).round() as u8}));
+    table[(v.clamp(0.0,1.0)*4096.0).round() as usize]
+}
 fn sample(im:&Image,u:f32,v:f32,lut:&[f32;256])->Option<[f32;3]>{
     if !matches!(im.texture_descriptor.format,TextureFormat::Rgba8UnormSrgb|TextureFormat::Rgba8Unorm){return None;}
     let (w,h)=(im.width() as usize,im.height() as usize);
@@ -58,8 +62,15 @@ pub(super) fn blend(vfs:&Vfs,lo:&LoadOrder,schema:&Schema,land:&Land,q:u8,world:
         data.extend([srgb(color[0]),srgb(color[1]),srgb(color[2]),255]);
     }}
     let mut image=Image::new(Extent3d{width:N as u32,height:N as u32,depth_or_array_layers:1},TextureDimension::D2,data,TextureFormat::Rgba8UnormSrgb,RenderAssetUsages::RENDER_WORLD);
+    // A baked landscape quadrant needs its own full mip chain, not just the top level.
+    let mut chain=image.data.take()?;let mut offset=0usize;let mut side=N;let mut levels=1;
+    while side>1{let next=side/2;let mut mip=Vec::with_capacity(next*next*4);
+        for y in 0..next{for x in 0..next{for ch in 0..3{let mut sum=0.0;for dy in 0..2{for dx in 0..2{sum+=lut[chain[offset+((y*2+dy)*side+x*2+dx)*4+ch] as usize];}}mip.push(srgb(sum*0.25));}mip.push(255);}}
+        offset=chain.len();chain.extend(mip);side=next;levels+=1;
+    }
+    image.data=Some(chain);image.texture_descriptor.mip_level_count=levels;
     image.sampler=nvf_assets::texture::sampler();
-    BAKED.with(|c|{let mut c=c.borrow_mut();while c.0.len()>=96{if let Some(old)=c.1.pop_front(){c.0.remove(&old);}else{break;}}c.0.insert(key.clone(),image.clone());c.1.push_back(key.clone());});
+    BAKED.with(|c|{let mut c=c.borrow_mut();while c.0.len()>=160{if let Some(old)=c.1.pop_front(){c.0.remove(&old);}else{break;}}c.0.insert(key.clone(),image.clone());c.1.push_back(key.clone());});
     textures.insert(key.clone(),image);
     Some(key)
 }

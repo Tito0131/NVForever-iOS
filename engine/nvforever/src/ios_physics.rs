@@ -25,7 +25,7 @@ impl ScenePhysics{
     pub fn new()->Self{Self{world:PhysWorld::new(PhysParams::default()),refs:0,colliders:0,errors:0,skipped:0,dynamic:Default::default()}}
     pub fn add(&mut self,p:&fnv_world::Placement,objects:&[CollisionObject],movable:bool,wind:bool)->bool{
         if objects.is_empty(){return false;}
-        if self.colliders>=1800||objects.len()>128||objects.iter().fold(0usize,|a,o|a.saturating_add(complexity(&o.shape,0)))>120_000{self.skipped+=1;return false;}
+        if self.colliders>=3600||objects.len()>128||objects.iter().fold(0usize,|a,o|a.saturating_add(complexity(&o.shape,0)))>120_000{self.skipped+=1;return false;}
         let mut objects=objects.to_vec();
         let dynamic=movable&&objects.len()==1&&objects[0].motion==Motion::Dynamic&&self.dynamic.len()<96;
         if !dynamic{for o in &mut objects{o.motion=Motion::Static;}}

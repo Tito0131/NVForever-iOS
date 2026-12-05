@@ -16,6 +16,7 @@ pub(super) struct Stream{
     queued_door:Option<world::Door>,
     door_loading:bool,
     previous_camera:Option<(Vec3,Instant)>,
+    requested_grid:Option<(i32,i32)>,
     staging:Option<Stage>,
     initial:Option<world::Scene>,
     live:RenderCache,
@@ -100,7 +101,7 @@ fn put_draw(commands:&mut Commands,root:Entity,cache:&mut RenderCache,old:&Rende
         // If texture was retained, the old material references that same handle.
         old.materials.get(&key).cloned().unwrap_or_else(||materials.add(StandardMaterial{
             base_color:if tex.is_some(){Color::WHITE}else if draw.terrain{Color::srgb(0.48,0.39,0.26)}else{Color::srgb(0.65,0.65,0.65)},
-            base_color_texture:tex,normal_map_texture:normal,flip_normal_map_y:true,perceptual_roughness:(draw.shape.look.roughness as f32/255.0).max(if draw.terrain{0.9}else{0.60}),reflectance:if flags&4!=0&&flags&3==0{0.24}else{0.0},unlit:flags&2!=0,depth_bias:if flags&1!=0{2.0}else{0.0},cull_mode:None,
+            base_color_texture:tex,normal_map_texture:normal,flip_normal_map_y:true,perceptual_roughness:(draw.shape.look.roughness as f32/255.0).max(if draw.terrain{0.9}else{0.60}),reflectance:if flags&4!=0&&flags&3==0{0.24}else{0.0},unlit:flags&2!=0,depth_bias:if flags&1!=0{nvf_assets::nif_material::DECAL_BIAS as f32}else{0.0},cull_mode:None,
             alpha_mode:if flags&16!=0{AlphaMode::Add}else if flags&32!=0{AlphaMode::Multiply}else if flags&8!=0{AlphaMode::Blend}else{draw.shape.alpha.map(AlphaMode::Mask).unwrap_or(AlphaMode::Opaque)},..default()
         }))
     }).clone();
@@ -138,6 +139,7 @@ fn send(state:&mut Stream,scan:&DataScan,request:Request)->bool{
         state.tx=Some(tx);state.rx=Some(Mutex::new(reader));
     }
     state.last=Some(Instant::now());state.door_loading=matches!(&request,Request::Door{..});
+    state.requested_grid=match &request{Request::Region{grid,..}=>Some(*grid),_=>None};
     if state.tx.as_ref().is_some_and(|tx|tx.send(request).is_ok()){state.pending=true;true}
     else{state.tx=None;state.rx=None;false}
 }
@@ -164,6 +166,10 @@ pub(super) fn tick(mut state:ResMut<Stream>,scan:Res<DataScan>,mut walk:ResMut<W
     if !state.pending{if let Some(door)=state.queued_door.take(){send_door(&mut state,&scan,door);}}
     let now=Instant::now();let velocity=state.previous_camera.map(|(p,t)|{let dt=now.duration_since(t).as_secs_f32();if dt>0.0001&&dt<0.2{(cam.translation-p)/dt}else{Vec3::ZERO}}).unwrap_or(Vec3::ZERO);
     state.previous_camera=Some((cam.translation,now));
+    let actual_grid=world::grid_at(walk.origin,cam.translation);
+    let planar=Vec3::new(velocity.x,0.0,velocity.z);
+    let predicted=world::grid_at(walk.origin,cam.translation+planar.normalize_or_zero()*(if walk.running{36.0}else{24.0}));
+    let intended=if actual_grid!=walk.grid{actual_grid}else{predicted};
     if let Some(mut scene)=state.initial.take(){
         let root=commands.spawn((WorldRoot,Transform::IDENTITY,Visibility::Hidden)).id();
         let images=std::mem::take(&mut scene.textures).into_iter().collect();
@@ -172,6 +178,15 @@ pub(super) fn tick(mut state:ResMut<Stream>,scan:Res<DataScan>,mut walk:ResMut<W
         state.staging=Some(Stage{initial:true,scene,request,root,images,draws,cache:RenderCache::default(),reuse:BTreeMap::new(),retained:Vec::new(),started:Instant::now(),ready_frames:0});
     }
     if let Some(mut stage)=state.staging.take(){
+        let ordinary=!stage.initial&&matches!(&stage.request,Request::Region{..});
+        if ordinary&&actual_grid!=stage.scene.grid&&actual_grid!=walk.grid{
+            commands.entity(stage.root).despawn();state.pending=false;state.requested_grid=None;
+            checkpoint(&log.0,&format!("Discarded obsolete staged region {:?}; actual {:?}",stage.scene.grid,actual_grid));return;
+        }
+        if ordinary&&actual_grid==walk.grid&&intended!=stage.scene.grid&&planar.length()>0.5&&stage.started.elapsed()>Duration::from_secs(1){
+            commands.entity(stage.root).despawn();state.pending=false;state.requested_grid=None;
+            checkpoint(&log.0,"Discarded reversed prediction before commit");return;
+        }
         let start=Instant::now();
         // Upload at most 8 MiB of fresh texture data or eight images per update.
         let mut bytes=0usize;let mut count=0;
@@ -196,6 +211,13 @@ pub(super) fn tick(mut state:ResMut<Stream>,scan:Res<DataScan>,mut walk:ResMut<W
             if stage.images.is_empty()&&stage.draws.is_empty(){stage.ready_frames+=1;}
             if stage.initial{for mut txt in &mut texts{txt.0=format!("Loading Goodsprings...\n{} images | {} meshes remaining",stage.images.len(),stage.draws.len());}}
             state.staging=Some(stage);walk.interaction=if state.door_loading||state.queued_door.is_some(){"Loading door destination...".into()}else{door.as_ref().map(|d|format!("USE: {}",d.label)).unwrap_or_default()};return;
+        }
+        // A ready prediction is not a world transition until its destination is current.
+        // Keep the entire old world visible (and interactive) while waiting at the boundary.
+        if ordinary&&actual_grid!=stage.scene.grid{
+            if stage.started.elapsed()>Duration::from_secs(20){commands.entity(stage.root).despawn();state.pending=false;state.requested_grid=None;}
+            else{state.staging=Some(stage);}
+            return;
         }
         let scene=stage.scene;
         let teleport=matches!(&stage.request,Request::Door{..});
@@ -226,7 +248,7 @@ pub(super) fn tick(mut state:ResMut<Stream>,scan:Res<DataScan>,mut walk:ResMut<W
             if let Some(id)=scene.world{state.origins.insert(id,scene.origin);}
             walk.world=scene.world;walk.origin=scene.origin;walk.grid=scene.grid;walk.heights=scene.heights;walk.physics=next;walk.doors=scene.doors;walk.interior=scene.interior;
             walk.velocity=0.0;walk.grounded=true;
-            state.live=stage.cache;state.pending=false;state.door_loading=false;state.previous_camera=None;
+            state.live=stage.cache;state.pending=false;state.door_loading=false;state.requested_grid=None;state.previous_camera=None;
             clear.0=if walk.interior{Color::srgb(0.045,0.045,0.04)}else{Color::srgb(0.53,0.62,0.70)};
             for mut t in &mut texts{t.0=format!("{} | {} cells | {} objects\n{} triangles | {} textured draws",scene.name,scene.cells,scene.placed,scene.triangles,scene.textured);}
             checkpoint(&log.0,&format!("World transition PASS: {} grid {:?} | {} cells | {} objects | {} triangles | interior {}",scene.name,scene.grid,scene.cells,scene.placed,scene.triangles,scene.interior));
@@ -241,6 +263,9 @@ pub(super) fn tick(mut state:ResMut<Stream>,scan:Res<DataScan>,mut walk:ResMut<W
             if let Some(door)=state.queued_door.take(){state.pending=false;send_door(&mut state,&scan,door);return;}
             match reply.result{
             Ok(mut scene)=>{
+                if matches!(&reply.request,Request::Region{..})&&actual_grid!=scene.grid&&actual_grid!=walk.grid{
+                    state.pending=false;state.requested_grid=None;checkpoint(&log.0,&format!("Discarded obsolete worker region {:?}; actual {:?}",scene.grid,actual_grid));return;
+                }
                 let same_world=!scene.interior&&!walk.interior&&scene.world==walk.world&&scene.origin==walk.origin;
                 if !same_world{state.live=RenderCache::default();}
                 let reuse=if same_world&&!state.live.images.is_empty(){stable.iter().map(|(e,k)|(k.0.clone(),e)).collect()}else{BTreeMap::new()};
@@ -262,14 +287,15 @@ pub(super) fn tick(mut state:ResMut<Stream>,scan:Res<DataScan>,mut walk:ResMut<W
     walk.interaction=door.as_ref().map(|d|format!("USE: {}",d.label)).unwrap_or_default();
     if walk.interior{return;}
     let Some(world)=walk.world else{return;};
-    // Prepare ahead of the player's boundary crossing rather than after it.
-    // Directional hysteresis prevents immediate reverse loads after an early commit.
-    let planar=Vec3::new(velocity.x,0.0,velocity.z);
-    if planar.length()<0.4||planar.length()>12.0{return;}
-    let projected=cam.translation+planar.normalize_or_zero()*(if walk.running{26.0}else{18.0});
-    let grid=world::grid_at(walk.origin,projected);
+    // Predict only a neighboring cell, but use the actual cell if already across.
+    // A six metre deadband avoids jitter-driven oscillation at a cell boundary.
+    let game=walk.origin+Vec3::new(cam.translation.x,-cam.translation.z,cam.translation.y)/world::UNIT;
+    let edge=fnv_world::CELL_SIZE;
+    let margin=6.0/world::UNIT;
+    let outside=game.x<(walk.grid.0 as f32)*edge-margin||game.x>((walk.grid.0+1) as f32)*edge+margin||game.y<(walk.grid.1 as f32)*edge-margin||game.y>((walk.grid.1+1) as f32)*edge+margin;
+    let grid=if outside{actual_grid}else if planar.length()>=0.4&&planar.length()<=12.0{predicted}else{return;};
     let delta=Vec3::new((grid.0-walk.grid.0) as f32,0.0,-(grid.1-walk.grid.1) as f32);
-    if grid!=walk.grid&&planar.dot(delta)>0.25&&state.last.is_none_or(|t|t.elapsed()>Duration::from_millis(900)){
+    if grid!=walk.grid&&(outside||planar.dot(delta)>0.25)&&state.last.is_none_or(|t|t.elapsed()>Duration::from_millis(700)){
         send(&mut state,&scan,Request::Region{world,grid,origin:walk.origin});
     }
 }

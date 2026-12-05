@@ -7,8 +7,9 @@ use std::{collections::{BTreeMap, BTreeSet}, path::PathBuf, sync::mpsc::Sender};
 use super::ios_assets::{self, Shape};
 
 pub(super) const UNIT: f32 = 0.014;
-const MAX_TEXTURES: usize = 320;
-const TEXTURE_BYTES:usize=384*1024*1024;
+const MAX_TEXTURES: usize = 480;
+const TEXTURE_BYTES:usize=512*1024*1024;
+pub(super) const NEAR_RADIUS:i32=2;
 
 pub(super) struct Draw {
     pub stable:Option<String>,
@@ -118,7 +119,7 @@ pub(super) fn region(vfs:&Vfs,nif:&fnv_nif::Schema,lo:&LoadOrder,ix:&WorldIndex,
     let mut ids=BTreeSet::new();
     let _=progress.send("Preparing original Goodsprings terrain...".into());
     let half=(SIDE-1)/2;
-    for dy in -1..=1 { for dx in -1..=1 {
+    for dy in -NEAR_RADIUS..=NEAR_RADIUS { for dx in -NEAR_RADIUS..=NEAR_RADIUS {
         let g=(grid.0+dx,grid.1+dy);
         let Some(c)=world.grid.get(&g).and_then(|id| ix.cells.get(id)) else {continue};
         let Some(land)=c.land.and_then(|id| load_land(&lo,schema,id,LandParts::ALL)) else {continue};
@@ -157,7 +158,14 @@ pub(super) fn region(vfs:&Vfs,nif:&fnv_nif::Schema,lo:&LoadOrder,ix:&WorldIndex,
         scene.heights.insert(g,h.clone());scene.cells+=1;ids.extend(c.refs.iter().copied());
     }}
     if !scene.heights.contains_key(&grid) {return Err("Center terrain not prepared".into());}
-    if let Some(p)=world.persistent_cell.and_then(|id|ix.cells.get(&id)) {ids.extend(p.refs.iter().copied());}
+    if let Some(p)=world.persistent_cell.and_then(|id|ix.cells.get(&id)){
+        // Persistent children are indexed once by their actual coordinates instead of
+        // decoding the entire worldspace persistent group every time a cell changes.
+        PERSISTENT.with(|cache|{let mut cache=cache.borrow_mut();let by_grid=cache.entry(world_id).or_insert_with(||{
+            let mut out:BTreeMap<(i32,i32),Vec<u32>>=BTreeMap::new();
+            for &id in &p.refs{if let Some(p)=placement(lo,schema,id){if p.position.iter().all(|v|v.is_finite()){out.entry(fnv_world::cell_of(p.position[0],p.position[1])).or_default().push(id);}}}out
+        });for g in scene.heights.keys(){if let Some(v)=by_grid.get(g){ids.extend(v.iter().copied());}}});
+    }
     scene.environment=super::ios_environment::outdoor(vfs,nif,lo,schema,world.climate,&mut scene.textures);
     populate(vfs,nif,lo,ix,schema,&mut scene,ids,progress)?;
     super::ios_environment::distant(vfs,lo,ix,schema,world,&mut scene);
@@ -167,6 +175,7 @@ pub(super) fn region(vfs:&Vfs,nif:&fnv_nif::Schema,lo:&LoadOrder,ix:&WorldIndex,
 }
 
 thread_local! {
+    static PERSISTENT:std::cell::RefCell<BTreeMap<u32,BTreeMap<(i32,i32),Vec<u32>>>>=Default::default();
     static MODELS:std::cell::RefCell<(usize,BTreeMap<String,ios_assets::Preview>,std::collections::VecDeque<String>)>=Default::default();
 }
 fn decoded(vfs:&Vfs,nif:&fnv_nif::Schema,path:&str)->Option<ios_assets::Preview>{
@@ -176,7 +185,7 @@ fn decoded(vfs:&Vfs,nif:&fnv_nif::Schema,path:&str)->Option<ios_assets::Preview>
     MODELS.with(|c|{
         let mut c=c.borrow_mut();
         if bytes<=12*1024*1024{
-            while c.0+bytes>192*1024*1024||c.1.len()>=384{
+            while c.0+bytes>384*1024*1024||c.1.len()>=640{
                 let Some(k)=c.2.pop_front()else{break;};
                 if let Some(old)=c.1.remove(&k){c.0=c.0.saturating_sub(old.triangles.saturating_mul(128)+old.textures.values().map(|im|im.data.as_ref().map_or(0,|d|d.len())).sum::<usize>());}
             }
@@ -188,7 +197,7 @@ fn decoded(vfs:&Vfs,nif:&fnv_nif::Schema,path:&str)->Option<ios_assets::Preview>
 fn populate(vfs:&Vfs,nif:&fnv_nif::Schema,lo:&LoadOrder,ix:&WorldIndex,schema:&Schema,scene:&mut Scene,ids:BTreeSet<u32>,progress:&Sender<String>)->Result<(),String>{
     let origin=scene.origin;
     let focus=if scene.interior{origin.truncate()}else{Vec2::new((scene.grid.0 as f32+0.5)*CELL_SIZE,(scene.grid.1 as f32+0.5)*CELL_SIZE)};
-    let (max_models,max_draws,max_triangles)=if scene.interior {(384,2100,1_000_000)}else{(384,2600,1_350_000)};
+    let (max_models,max_draws,max_triangles)=if scene.interior {(384,2100,1_000_000)}else{(512,4200,2_000_000)};
     let mut actor_refs=Vec::new();let mut furniture_refs=Vec::new();
     let mut counts=[0usize;5]; // eligible, decode failures, budget omissions, npc placements, unsupported
     let _=progress.send("Resolving nearby original static placements...".into());
@@ -207,6 +216,8 @@ fn populate(vfs:&Vfs,nif:&fnv_nif::Schema,lo:&LoadOrder,ix:&WorldIndex,schema:&S
         let Some(path)=base.world_model_path().filter(|p|p.ends_with(".nif") && !p.contains("marker") && !p.contains("collision") && !p.contains("lod") && !p.contains("\\effects\\") && !p.contains("\\fx\\") && !p.contains("fxdust") && !p.contains("fxvulture")) else {continue};
         let size=base.bounds.map(|(a,b)|(Vec3::from_array(b)-Vec3::from_array(a)).abs().max_element()*p.scale).unwrap_or(0.0);
         let dist=(Vec2::new(p.position[0],p.position[1])-focus).length();
+        let cell=fnv_world::cell_of(p.position[0],p.position[1]);
+        let ring=(cell.0-scene.grid.0).abs().max((cell.1-scene.grid.1).abs());
         // Prefer larger architecture, then nearer objects; bounded to this scene.
         let architecture=path.contains("\\architecture\\") || path.contains("scolgs") || path.contains("goodsprings") || path.contains("house");
         let roads=path.contains("\\roads\\") || path.contains("scolroad");
@@ -216,13 +227,13 @@ fn populate(vfs:&Vfs,nif:&fnv_nif::Schema,lo:&LoadOrder,ix:&WorldIndex,schema:&S
             // Load structural pieces throughout the cell before clutter.
             dist * if p.teleport{0.02}else if structural{0.10}else{1.0}
         }else{
-            dist/(size.clamp(80.0,1200.0).sqrt()) * if p.teleport {0.05} else if architecture {0.5} else if roads {0.7} else if close_item {0.45} else {1.0}
+            (if ring>1{100_000.0}else{0.0})+dist/(size.clamp(80.0,1200.0).sqrt()) * if p.teleport {0.05} else if architecture {0.5} else if roads {0.7} else if close_item {0.45} else {1.0}
         };
         counts[0]+=1;
         refs.push((score,id,p,path,size));
     }
     refs.sort_by(|a,b|a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
-    let max_refs=refs.len().min(if scene.interior{1000}else{1100});
+    let max_refs=refs.len().min(if scene.interior{1000}else{2300});
     let mut models=BTreeSet::new();let mut attempts=0;let mut target=None;
     let mut model_cache:BTreeMap<String,Option<ios_assets::Preview>>=BTreeMap::new();
     let mut cache_bytes=0usize;let mut cache_hits=0usize;
@@ -239,6 +250,8 @@ fn populate(vfs:&Vfs,nif:&fnv_nif::Schema,lo:&LoadOrder,ix:&WorldIndex,schema:&S
         }else{
             let prepared=decoded(vfs,nif,&path);
             let Some(model)=prepared else{counts[1]+=1;if model_cache.len()<384{model_cache.insert(path.clone(),None);}if counts[1]<=30{scene.detail.push_str(&format!("Model skipped {id:08X}: {path}\n"));}continue;};
+            let bytes=model.triangles.saturating_mul(96)+model.textures.values().map(|im|im.data.as_ref().map_or(0,|d|d.len())).sum::<usize>();
+            if cache_bytes+bytes<160*1024*1024&&model_cache.len()<max_models{model_cache.insert(path.clone(),Some(model.clone()));cache_bytes+=bytes;}
             model
         };
                 if scene.triangles+model.triangles>max_triangles || scene.draws.len()+model.shapes.len()>max_draws {counts[2]+=1;continue;}
@@ -272,17 +285,21 @@ fn populate(vfs:&Vfs,nif:&fnv_nif::Schema,lo:&LoadOrder,ix:&WorldIndex,schema:&S
         if target.is_none() && size>300.0 && translation.xz().length()>3.0 && translation.xz().length()<40.0 {target=Some(translation);}
         // Use original NIF collision in game coordinates, not entire-building AABBs.
         // Dynamic objects are held fixed for this exploration-only stage.
-        let movable=path.contains("tumbleweed")||p.sig==*b"REFR";
+        let cell=fnv_world::cell_of(p.position[0],p.position[1]);
+        let close=scene.interior||(cell.0-scene.grid.0).abs().max((cell.1-scene.grid.1).abs())<=1;
+        let movable=close&&(path.contains("tumbleweed")||p.sig==*b"REFR");
+        if path.contains("signgoodsprings")||path.contains("gs-saloon-sign"){
+            scene.detail.push_str(&format!("Sign collision {id:08X} {path}: {:?} | {} authored animated shapes\n",model.collision.iter().map(|c|(&c.node,c.motion)).collect::<Vec<_>>(),model.shapes.iter().filter(|s|s.motion.is_some()).count()));
+        }
         let dynamic=scene.physics.add(&p,&model.collision,movable,path.contains("tumbleweed"));
 
-        let bytes=model.triangles.saturating_mul(96);
-        if !model_cache.contains_key(&path) && cache_bytes+bytes<32*1024*1024 && model_cache.len()<max_models {
-            let textures=std::mem::take(&mut model.textures);
-            model_cache.insert(path.clone(),Some(model.clone()));model.textures=textures;cache_bytes+=bytes;
-        }
         for (key,image) in model.textures {scene.textures.entry(key).or_insert(image);}
         scene.triangles+=model.triangles;scene.textured+=model.textured;
-        for (index,shape) in model.shapes.into_iter().enumerate() {scene.draws.push(Draw{stable:Some(format!("ref:{id:08X}:{path}:{index}")),dynamic:dynamic.then_some(id),key:Some((path.clone(),index)),shape,transform,terrain:false});}
+        for (index,mut shape) in model.shapes.into_iter().enumerate() {
+            if scene.interior&&(path.contains("\\dungeons\\")||path.contains("\\architecture\\")||path.contains("\\scol\\")){
+                shape.look.flags&=!4;shape.look.normal=None;
+            }
+            scene.draws.push(Draw{stable:Some(format!("ref:{id:08X}:{path}:{index}")),dynamic:dynamic.then_some(id),key:Some((path.clone(),index)),shape,transform,terrain:false});}
         scene.placed+=1;models.insert(path.clone());
         if scene.placed<=24{scene.detail.push_str(&format!("Placed {id:08X}: {path} at {:?}\n",p.position));}
     }

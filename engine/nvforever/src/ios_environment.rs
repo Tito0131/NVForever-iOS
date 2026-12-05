@@ -163,7 +163,7 @@ pub(super) fn distant(vfs:&Vfs,lo:&LoadOrder,ix:&WorldIndex,schema:&Schema,world
         scene.triangles+=idx.len()/3;mesh.insert_indices(Indices::U32(idx));mesh.compute_normals();
         if tex.is_some(){scene.textured+=1;}
         // The near region affects skirts, so include its center only when adjacent.
-        let adjacent=(cx*4..cx*4+4).any(|x|(x-scene.grid.0).abs()<=2)&&(cy*4..cy*4+4).any(|y|(y-scene.grid.1).abs()<=2);
+        let adjacent=(cx*4..cx*4+4).any(|x|(x-scene.grid.0).abs()<=super::ios_world::NEAR_RADIUS+1)&&(cy*4..cy*4+4).any(|y|(y-scene.grid.1).abs()<=super::ios_world::NEAR_RADIUS+1);
         let key=if adjacent{format!("far:{cx}:{cy}:{mask}:{}:{}",scene.grid.0,scene.grid.1)}else{format!("far:{cx}:{cy}:{mask}")};
         scene.draws.push(Draw{stable:Some(key.clone()),dynamic:None,key:Some((key,0)),shape:Shape{mesh,texture:tex.clone(),alpha:None,look:Default::default(),motion:None},transform:Transform::IDENTITY,terrain:true});
     }
@@ -197,8 +197,8 @@ pub(super) fn distant_objects(vfs:&Vfs,nif:&fnv_nif::Schema,scene:&mut Scene,wor
         found+=1;
         let Some(mut m)=lod_model(vfs,nif,&path)else{failed+=1;if failed<=4{scene.detail.push_str(&format!("LOD decode skipped: {path}\n"));}continue;};
         if triangles+m.triangles>240_000{limited+=1;continue;}
-        let overlap=x<=gx+1&&x+3>=gx-1&&y<=gy+1&&y+3>=gy-1;
         let bits=(0..16).fold(0u16,|mask,i|if scene.heights.contains_key(&(x+i%4,y+i/4)){mask|(1u16<<i)}else{mask});
+        let overlap=bits!=0;
         let mask=if overlap{format!(":{bits:04x}")}else{String::new()};
         if overlap{
             for shape in &mut m.shapes{
@@ -219,7 +219,7 @@ pub(super) fn distant_objects(vfs:&Vfs,nif:&fnv_nif::Schema,scene:&mut Scene,wor
         let mut bytes=scene.textures.values().map(|im|im.data.as_ref().map_or(0,|d|d.len())).sum::<usize>();
         for (key,image) in std::mem::take(&mut m.textures){
             let n=image.data.as_ref().map_or(0,|d|d.len());
-            if !scene.textures.contains_key(&key)&&scene.textures.len()<344&&bytes+n<=416*1024*1024{scene.textures.insert(key,image);bytes+=n;}
+            if !scene.textures.contains_key(&key)&&scene.textures.len()<520&&bytes+n<=576*1024*1024{scene.textures.insert(key,image);bytes+=n;}
         }
         for (i,mut shape) in m.shapes.into_iter().enumerate(){
             if shape.mesh.indices().is_some_and(|i|i.len()==0){continue;}

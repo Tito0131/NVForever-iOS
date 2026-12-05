@@ -190,13 +190,13 @@ fn candidate_inner(vfs: &Vfs, schema: &Schema, path: &str, normalize: bool, lod:
     if file.blocks.len() > if lod{8192}else{4096} { return None; }
     let dec = Decoded::new(&file, &bytes, schema);
     let objects = scene_objects(&file, &dec);
-    let mut tracks=if !normalize&&!lod&&path.contains("windmill"){nvf_assets::model::free_transform_tracks(&file,&dec)}else{Vec::new()};
-    if !normalize&&!lod&&path.contains("windmill"){
+    let mut tracks=if !normalize&&!lod&&(path.contains("windmill")||path.contains("signgoodsprings")||path.contains("gs-saloon-sign")||path.contains("fanproxy")){nvf_assets::model::free_transform_tracks(&file,&dec)}else{Vec::new()};
+    if !normalize&&!lod&&(path.contains("windmill")||path.contains("signgoodsprings")||path.contains("gs-saloon-sign")||path.contains("fanproxy")){
         // Some windmill models use manager-driven sequences rather than free controllers.
         for seq in fnv_nif::anim::sequences(&file,&dec){
             let clip=nvf_assets::anim_play::Clip::from_sequence(&seq);
             let name=clip.name.to_ascii_lowercase();
-            if !(name.contains("idle")||name.contains("loop")||name.contains("spin"))||clip.check().is_err()||clip.stop<=clip.start{continue;}
+            if !(name.contains("idle")||name.contains("loop")||name.contains("spin")||name.contains("swing"))||clip.check().is_err()||clip.stop<=clip.start{continue;}
             let cycle=nvf_assets::anim_play::OwnCycle{start:clip.start,stop:clip.stop,frequency:clip.frequency.max(0.001),phase:0.0,cycle_type:0};
             for (name,track) in clip.tracks{if !tracks.iter().any(|(n,_,_)|n.eq_ignore_ascii_case(&name)){tracks.push((name,track,cycle));}}
         }

@@ -8,11 +8,13 @@ use std::collections::{BTreeMap, HashMap};
 
 const LIMIT: usize = 16 * 1024 * 1024;
 
+#[derive(Clone)]
 pub(super) struct Shape {
     pub mesh: Mesh,
     pub texture: Option<String>,
     pub alpha: Option<f32>,
 }
+#[derive(Clone)]
 pub(super) struct Preview {
     pub path: String,
     pub shapes: Vec<Shape>,

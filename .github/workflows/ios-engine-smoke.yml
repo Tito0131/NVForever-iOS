@@ -2,6 +2,11 @@ name: Project Mojave - Engine Smoke IPA
 
 on:
   workflow_dispatch:
+    inputs:
+      clean_validation:
+        description: 'Clean uncached validation build (same tested runtime optimization profile)'
+        type: boolean
+        default: false
   push:
     branches: [main]
     paths:
@@ -11,6 +16,8 @@ on:
       - 'engine/nvforever/src/ios_assets.rs'
       - 'engine/nvforever/src/ios_world.rs'
       - 'engine/nvforever/src/ios_mobile.rs'
+      - 'engine/nvforever/src/ios_stream.rs'
+      - '.github/scripts/mojave-cache.py'
       - 'engine/vendor/bevy_winit/src/winit_windows.rs'
       - 'engine/nvforever/src/bin/mojave_ios.rs'
 
@@ -22,7 +29,7 @@ jobs:
     runs-on: macos-15-intel
     timeout-minutes: 180
     env:
-      CARGO_INCREMENTAL: '1'
+      CARGO_INCREMENTAL: '0'
 
     steps:
       - name: Checkout source
@@ -38,13 +45,32 @@ jobs:
           rustup toolchain install 1.100.1 --profile minimal --target aarch64-apple-ios
           rustup default 1.100.1
 
-      - name: Cache Rust dependencies
+      - name: Restore full development artifacts
+        id: native-cache
+        if: ${{ !inputs.clean_validation }}
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            engine/target/aarch64-apple-ios/android-dev
+            engine/target/android-dev
+            engine/target/mojave-source-mtimes.json
+          key: mojave-native-v2-Darwin-x64-rust1.100.1-xcode26.3-${{ hashFiles('engine/Cargo.lock', 'Cargo.lock') }}-${{ github.sha }}
+          restore-keys: |
+            mojave-native-v2-Darwin-x64-rust1.100.1-xcode26.3-${{ hashFiles('engine/Cargo.lock', 'Cargo.lock') }}-
+
+      - name: Restore unchanged source timestamps
+        if: ${{ !inputs.clean_validation && steps.native-cache.outputs.cache-matched-key != '' }}
+        run: python3 .github/scripts/mojave-cache.py restore
+
+      - name: Restore previous dependency cache on first development build
+        if: ${{ !inputs.clean_validation && steps.native-cache.outputs.cache-matched-key == '' }}
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           workspaces: engine -> target
           cache-on-failure: true
           cache-workspace-crates: true
           shared-key: mojave-ios-dev-v1
+          save-if: false
 
       - name: Environment diagnostics
         run: |
@@ -66,6 +92,21 @@ jobs:
             --bin mojave-ios \
             --features sysinfo/unknown-ci \
             2>&1 | tee ../ios-native-build.log
+
+      - name: Record source timestamps
+        if: ${{ !inputs.clean_validation }}
+        run: python3 .github/scripts/mojave-cache.py save
+
+      - name: Save rolling native development cache
+        if: ${{ !inputs.clean_validation && steps.native-cache.outputs.cache-hit != 'true' }}
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            engine/target/aarch64-apple-ios/android-dev
+            engine/target/android-dev
+            engine/target/mojave-source-mtimes.json
+          key: mojave-native-v2-Darwin-x64-rust1.100.1-xcode26.3-${{ hashFiles('engine/Cargo.lock', 'Cargo.lock') }}-${{ github.sha }}
 
       - name: Verify native executable
         shell: bash
@@ -105,8 +146,8 @@ jobs:
             <key>CFBundleIdentifier</key><string>com.illusionz131.mojave</string>
             <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
             <key>CFBundlePackageType</key><string>APPL</string>
-            <key>CFBundleShortVersionString</key><string>0.0.9</string>
-            <key>CFBundleVersion</key><string>10</string>
+            <key>CFBundleShortVersionString</key><string>0.0.10</string>
+            <key>CFBundleVersion</key><string>11</string>
             <key>CFBundleSupportedPlatforms</key><array><string>iPhoneOS</string></array>
             <key>MinimumOSVersion</key><string>16.0</string>
             <key>LSRequiresIPhoneOS</key><true/>
@@ -131,16 +172,16 @@ jobs:
           codesign --verify --strict --verbose=2 "$APP"
           (
             cd build
-            ditto -c -k --keepParent Payload Project-Mojave-0.0.9.ipa
+            ditto -c -k --keepParent Payload Project-Mojave-0.0.10.ipa
           )
-          unzip -t build/Project-Mojave-0.0.9.ipa
+          unzip -t build/Project-Mojave-0.0.10.ipa
           python3 - <<'PY'
           import plistlib, zipfile
-          with zipfile.ZipFile('build/Project-Mojave-0.0.9.ipa') as z:
+          with zipfile.ZipFile('build/Project-Mojave-0.0.10.ipa') as z:
               prefix = 'Payload/Mojave.app/'
               p = plistlib.loads(z.read(prefix + 'Info.plist'))
-              assert p['CFBundleShortVersionString'] == '0.0.9'
-              assert p['CFBundleVersion'] == '10'
+              assert p['CFBundleShortVersionString'] == '0.0.10'
+              assert p['CFBundleVersion'] == '11'
               assert p['CFBundleIdentifier'] == 'com.illusionz131.mojave'
               assert set(p['UISupportedInterfaceOrientations']) == {'UIInterfaceOrientationLandscapeLeft','UIInterfaceOrientationLandscapeRight'}
               assert prefix + p['CFBundleExecutable'] in z.namelist()
@@ -149,20 +190,20 @@ jobs:
               assert prefix + 'schemas/fnv/common.json' in z.namelist()
               assert prefix + 'schemas/nif/core.json' in z.namelist()
           PY
-          shasum -a 256 build/Project-Mojave-0.0.9.ipa | tee build/ipa-sha256.txt
+          shasum -a 256 build/Project-Mojave-0.0.10.ipa | tee build/ipa-sha256.txt
 
       - name: Upload engine smoke IPA
         uses: actions/upload-artifact@v4
         with:
-          name: Project-Mojave-0.0.9
-          path: build/Project-Mojave-0.0.9.ipa
+          name: Project-Mojave-0.0.10
+          path: build/Project-Mojave-0.0.10.ipa
           if-no-files-found: error
 
       - name: Upload diagnostics
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: Project-Mojave-0.0.9-Build-Diagnostics
+          name: Project-Mojave-0.0.10-Build-Diagnostics
           path: |
             ios-native-build.log
             ios-binary-info.log

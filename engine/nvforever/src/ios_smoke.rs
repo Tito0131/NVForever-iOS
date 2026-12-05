@@ -10,12 +10,14 @@ mod ios_assets;
 mod ios_world;
 #[path = "ios_mobile.rs"]
 mod ios_mobile;
+#[path = "ios_stream.rs"]
+mod ios_stream;
 use bevy::app::AppExit;
 use bevy::window::{MonitorSelection, WindowMode};
 use bevy::render::{RenderPlugin, settings::WgpuSettings};
 use std::{fs, io::Write, path::{Path, PathBuf}};
 
-const VERSION: &str = "0.0.9";
+const VERSION: &str = "0.0.10";
 
 fn checkpoint(path: &Path, line: &str) {
     if let Ok(mut file) = fs::OpenOptions::new().create(true).append(true).open(path) {
@@ -37,7 +39,7 @@ struct PreviewFloor;
 #[derive(Component)]
 struct ViewerCamera;
 #[derive(Resource,Default)]
-struct Walk { active: bool, origin: Vec3, heights: std::collections::BTreeMap<(i32,i32),Vec<f32>>, yaw:f32, pitch:f32, solids:Vec<ios_world::Solid>, velocity:f32, grounded:bool, running:bool, stick:Vec2 }
+struct Walk { grid:(i32,i32), interior:bool, doors:Vec<ios_world::Door>, interaction:String, active: bool, origin: Vec3, heights: std::collections::BTreeMap<(i32,i32),Vec<f32>>, yaw:f32, pitch:f32, solids:Vec<ios_world::Solid>, velocity:f32, grounded:bool, running:bool, stick:Vec2 }
 #[derive(Component)]
 struct StatusText;
 #[derive(Resource)]
@@ -94,6 +96,7 @@ pub fn run() -> AppExit {
     app.insert_resource(DataScan { game: documents.join("Game"), schemas, report: documents.join("Mojave-Game-Diagnostics.txt"), pending: None, progress: None, started: false })
         .insert_resource(StartupLog(log.clone()))
         .init_resource::<Walk>()
+        .init_resource::<ios_stream::Stream>()
         .insert_resource(ClearColor(Color::srgb(0.025, 0.045, 0.035)))
         .add_plugins(DefaultPlugins
             .set(WindowPlugin {
@@ -109,7 +112,7 @@ pub fn run() -> AppExit {
             })
             .disable::<bevy::audio::AudioPlugin>())
         .add_systems(Startup, (scene,ios_mobile::setup))
-        .add_systems(Update, (spin, frame_checkpoint, data_scan, preview_motion, ios_mobile::walk_camera, ios_mobile::hud));
+        .add_systems(Update, (spin, frame_checkpoint, data_scan, preview_motion, ios_mobile::walk_camera, ios_mobile::hud, ios_stream::tick));
     checkpoint(&log, "Bevy plugins added; entering iOS window event loop");
     app.run()
 }
@@ -140,7 +143,7 @@ fn scene(
         Transform::from_xyz(4.0, 6.0, 4.0),
     ));
     commands.spawn((
-        Text::new("PROJECT MOJAVE  0.0.9\nTap header to rescan"),
+        Text::new("PROJECT MOJAVE  0.0.10\nTap header to rescan"),
         TextFont { font_size: FontSize::Px(16.0), ..default() },
         TextColor(Color::srgb(0.63, 0.95, 0.58)),
         Node { position_type: PositionType::Absolute, top: Val::Px(12.0), left: Val::Px(64.0), ..default() },
@@ -177,7 +180,7 @@ fn frame_checkpoint(mut frames: Local<u32>, log: Res<StartupLog>, mut texts: Que
         checkpoint(&log.0, "Bevy 120 Update frames: PASS (CPU schedule, not a GPU readback)");
         checkpoint(&log.0, "Check display for a rotating lit cube. Full game startup: NOT TESTED");
         for mut text in &mut texts {
-            text.0 = "PROJECT MOJAVE  0.0.9\nMetal | Tap header to rescan".into();
+            text.0 = "PROJECT MOJAVE  0.0.10\nMetal | Tap header to rescan".into();
         }
     }
 }
@@ -234,25 +237,10 @@ fn data_scan(
     let final_text = match result {
         Some(Ok(Ok(mut report))) => {
             if let Some(scene) = report.world.take() {
-                let root=commands.spawn((WorldRoot,Transform::IDENTITY,Visibility::Visible)).id();
-                let handles:std::collections::BTreeMap<_,_>=scene.textures.into_iter().map(|(k,im)|(k,images.add(im))).collect();
-                let mut material_cache=std::collections::BTreeMap::new();
-                for draw in scene.draws {
-                    let tex=draw.shape.texture.as_ref().and_then(|k|handles.get(k)).cloned();
-                    let key=(draw.shape.texture.clone(),draw.shape.alpha.map(|v|(v*255.0) as u8),draw.terrain);
-                    let material=material_cache.entry(key).or_insert_with(||materials.add(StandardMaterial{
-                        base_color:if tex.is_some(){Color::WHITE}else if draw.terrain{Color::srgb(0.48,0.39,0.26)}else{Color::srgb(0.65,0.65,0.65)},
-                        base_color_texture:tex, perceptual_roughness:0.9, cull_mode:None,
-                        alpha_mode:draw.shape.alpha.map(AlphaMode::Mask).unwrap_or(AlphaMode::Opaque),..default()
-                    })).clone();
-                    let entity=commands.spawn((Mesh3d(meshes.add(draw.shape.mesh)),MeshMaterial3d(material),draw.transform)).id();
-                    commands.entity(root).add_child(entity);
-                }
-                let sun=commands.spawn((DirectionalLight{illuminance:12_000.0,shadow_maps_enabled:false,..default()},Transform::from_rotation(Quat::from_euler(EulerRot::XYZ,-0.9,-0.6,0.0)))).id();
-                commands.entity(root).add_child(sun);
+                ios_stream::spawn_world(&mut commands,&mut meshes,&mut images,&mut materials,scene.draws,scene.textures,scene.interior);
                 for mut v in &mut cubes{*v=Visibility::Hidden;}
                 clear.0=Color::srgb(0.53,0.62,0.70);
-                *walk=Walk{active:true,origin:scene.origin,heights:scene.heights,yaw:scene.heading,pitch:-0.10,solids:scene.solids,grounded:true,..default()};
+                *walk=Walk{active:true,origin:scene.origin,heights:scene.heights,yaw:scene.heading,pitch:-0.10,solids:scene.solids,grid:scene.grid,doors:scene.doors,interior:scene.interior,grounded:true,..default()};
                 for mut c in &mut camera{c.translation=scene.start;c.rotation=Quat::from_euler(EulerRot::YXZ,walk.yaw,walk.pitch,0.0);}
                 checkpoint(&log.0,&format!("Goodsprings scene submitted: {:?}, {} terrain cells, {} placed static refs, {} triangles, {} textured draws. Visual check required.",scene.grid,scene.cells,scene.placed,scene.triangles,scene.textured));
                 Some(format!("GOODSPRINGS | {} cells | {} objects\n{} triangles | {} textured draws",scene.cells,scene.placed,scene.triangles,scene.textured))

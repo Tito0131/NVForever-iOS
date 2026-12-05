@@ -3,7 +3,7 @@ use bevy::{prelude::*,input::touch::Touches};
 use super::{Walk,ViewerCamera,StartupLog,checkpoint,ios_world};
 
 #[derive(Component)]
-pub(super) enum Hud { Ring, Knob, Jump, Run, Cross, Stats }
+pub(super) enum Hud { Ring, Knob, Jump, Run, Use, Prompt, Cross, Stats }
 const GREEN:Color=Color::srgb(0.68,0.95,0.59);
 const PANEL:Color=Color::srgba(0.02,0.09,0.035,0.48);
 const RADIUS:f32=49.0;
@@ -12,10 +12,11 @@ pub(super) fn setup(mut commands:Commands) {
     let ring=Node{position_type:PositionType::Absolute,width:Val::Px(98.0),height:Val::Px(98.0),left:Val::Px(64.0),bottom:Val::Px(30.0),border:UiRect::all(Val::Px(1.5)),border_radius:BorderRadius::MAX,..default()};
     commands.spawn((ring,BackgroundColor(PANEL),BorderColor::all(GREEN),Visibility::Hidden,Hud::Ring));
     commands.spawn((Node{position_type:PositionType::Absolute,width:Val::Px(38.0),height:Val::Px(38.0),left:Val::Px(94.0),bottom:Val::Px(60.0),border_radius:BorderRadius::MAX,..default()},BackgroundColor(Color::srgba(0.68,0.95,0.59,0.55)),Visibility::Hidden,Hud::Knob));
-    for (label,right,bottom,kind) in [("JUMP",64.0,34.0,Hud::Jump),("RUN",136.0,22.0,Hud::Run)] {
+    for (label,right,bottom,kind) in [("JUMP",64.0,34.0,Hud::Jump),("RUN",136.0,22.0,Hud::Run),("USE",64.0,108.0,Hud::Use)] {
         commands.spawn((Node{position_type:PositionType::Absolute,right:Val::Px(right),bottom:Val::Px(bottom),width:Val::Px(62.0),height:Val::Px(62.0),border:UiRect::all(Val::Px(1.5)),border_radius:BorderRadius::MAX,align_items:AlignItems::Center,justify_content:JustifyContent::Center,..default()},BackgroundColor(PANEL),BorderColor::all(GREEN),Visibility::Hidden,kind))
             .with_children(|p|{p.spawn((Text::new(label),TextFont{font_size:FontSize::Px(13.0),..default()},TextColor(GREEN)));});
     }
+    commands.spawn((Text::new(""),TextFont{font_size:FontSize::Px(13.0),..default()},TextColor(GREEN),BackgroundColor(PANEL),Node{position_type:PositionType::Absolute,left:Val::Percent(36.0),top:Val::Percent(56.0),padding:UiRect::all(Val::Px(5.0)),..default()},Visibility::Hidden,Hud::Prompt));
     commands.spawn((Text::new("+"),TextFont{font_size:FontSize::Px(22.0),..default()},TextColor(GREEN),Node{position_type:PositionType::Absolute,left:Val::Percent(50.0),top:Val::Percent(50.0),margin:UiRect{left:Val::Px(-7.0),top:Val::Px(-13.0),..default()},..default()},Visibility::Hidden,Hud::Cross));
     commands.spawn((Text::new(""),TextFont{font_size:FontSize::Px(13.0),..default()},TextColor(GREEN),BackgroundColor(PANEL),Node{position_type:PositionType::Absolute,right:Val::Px(64.0),top:Val::Px(12.0),padding:UiRect::all(Val::Px(5.0)),..default()},Visibility::Hidden,Hud::Stats));
 }
@@ -29,6 +30,7 @@ pub(super) fn walk_camera(time:Res<Time>,touches:Res<Touches>,windows:Query<&Win
     let stick_center=Vec2::new(113.0,height-79.0);
     let jump_center=Vec2::new(width-95.0,height-65.0);
     let run_center=Vec2::new(width-167.0,height-53.0);
+    let use_center=Vec2::new(width-95.0,height-139.0);
     let mut jump=false;
     for t in touches.iter_just_pressed() {
         if button(t.position(),jump_center){jump=true;}
@@ -37,7 +39,7 @@ pub(super) fn walk_camera(time:Res<Time>,touches:Res<Touches>,windows:Query<&Win
     let mut input=Vec2::ZERO;
     for t in touches.iter() {
         let start=t.start_position();
-        if button(start,jump_center)||button(start,run_center){continue;}
+        if button(start,jump_center)||button(start,run_center)||button(start,use_center){continue;}
         if start.distance(stick_center)<RADIUS+25.0 {
             input=((t.position()-stick_center)/RADIUS).clamp_length_max(1.0);
         } else if start.x>width*0.5 && start.y>50.0 && start.x<width-50.0 {
@@ -55,14 +57,14 @@ pub(super) fn walk_camera(time:Res<Time>,touches:Res<Touches>,windows:Query<&Win
         // Axis-separated slide; allow walking out of a bound if spawned inside.
         for axis in [Vec3::new(step.x,0.0,0.0),Vec3::new(0.0,0.0,step.z)] {
             let mut next=c.translation+axis;
-            if let Some(ground)=ios_world::ground(&walk.heights,walk.origin,next.x,next.z) {
+            if let Some(ground)=floor_at(&walk,next.x,next.z) {
                 if ground+1.8>next.y+0.65 {continue;}
                 next.y=next.y.max(ground+1.8);
                 if !walk.solids.iter().any(|s|s.contains(next)&&!s.contains(c.translation)){c.translation=next;}
             }
         }
         if jump&&walk.grounded{walk.velocity=4.5;walk.grounded=false;}
-        if let Some(ground)=ios_world::ground(&walk.heights,walk.origin,c.translation.x,c.translation.z) {
+        if let Some(ground)=floor_at(&walk,c.translation.x,c.translation.z) {
             let floor=ground+1.8;
             walk.velocity-=12.0*dt;
             let next=c.translation.y+walk.velocity*dt;
@@ -93,8 +95,17 @@ pub(super) fn hud(time:Res<Time<Real>>,walk:Res<Walk>,windows:Query<&Window>,mut
         match kind{
             Hud::Knob=>{node.left=Val::Px(94.0+walk.stick.x*30.0);node.bottom=Val::Px(60.0-walk.stick.y*30.0);}
             Hud::Run=>{if let Some(mut bg)=background{bg.0=if walk.running{Color::srgba(0.35,0.65,0.3,0.75)}else{PANEL};}}
+            Hud::Prompt=>{if let Some(mut t)=text{if t.0!=walk.interaction{t.0=walk.interaction.clone();}}if walk.interaction.is_empty(){*vis=Visibility::Hidden;}}
             Hud::Stats=>{if let Some(mut t)=text{let value=format!("{:.0} FPS | peak {:.1} ms",perf.fps,perf.ms);if t.0!=value{t.0=value;}}}
             _=>{}
         }
     }
+}
+
+
+fn floor_at(walk:&Walk,x:f32,z:f32)->Option<f32>{
+    // Interior staging uses the authored door-entry height as a temporary floor.
+    // Limit movement to a small test radius; not a substitute for collision geometry.
+    if walk.interior {return (x.abs()<=20.0&&z.abs()<=20.0).then_some(0.0);}
+    ios_world::ground(&walk.heights,walk.origin,x,z)
 }

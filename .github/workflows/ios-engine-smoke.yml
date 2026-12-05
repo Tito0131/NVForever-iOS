@@ -10,6 +10,8 @@ on:
       - 'engine/nvforever/src/ios_data.rs'
       - 'engine/nvforever/src/ios_assets.rs'
       - 'engine/nvforever/src/ios_world.rs'
+      - 'engine/nvforever/src/ios_mobile.rs'
+      - 'engine/vendor/bevy_winit/src/winit_windows.rs'
       - 'engine/nvforever/src/bin/mojave_ios.rs'
 
 permissions:
@@ -103,19 +105,20 @@ jobs:
             <key>CFBundleIdentifier</key><string>com.illusionz131.mojave</string>
             <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
             <key>CFBundlePackageType</key><string>APPL</string>
-            <key>CFBundleShortVersionString</key><string>0.0.8</string>
-            <key>CFBundleVersion</key><string>9</string>
+            <key>CFBundleShortVersionString</key><string>0.0.9</string>
+            <key>CFBundleVersion</key><string>10</string>
             <key>CFBundleSupportedPlatforms</key><array><string>iPhoneOS</string></array>
             <key>MinimumOSVersion</key><string>16.0</string>
             <key>LSRequiresIPhoneOS</key><true/>
             <key>UIDeviceFamily</key><array><integer>1</integer></array>
             <key>UIRequiredDeviceCapabilities</key><array><string>arm64</string></array>
             <key>UILaunchScreen</key><dict/>
+            <key>UIStatusBarHidden</key><true/>
+            <key>UIViewControllerBasedStatusBarAppearance</key><true/>
             <key>UISupportedInterfaceOrientations</key>
             <array>
               <string>UIInterfaceOrientationLandscapeLeft</string>
               <string>UIInterfaceOrientationLandscapeRight</string>
-              <string>UIInterfaceOrientationPortrait</string>
             </array>
             <key>UIFileSharingEnabled</key><true/>
             <key>LSSupportsOpeningDocumentsInPlace</key><true/>
@@ -128,40 +131,41 @@ jobs:
           codesign --verify --strict --verbose=2 "$APP"
           (
             cd build
-            ditto -c -k --keepParent Payload Project-Mojave-0.0.8.ipa
+            ditto -c -k --keepParent Payload Project-Mojave-0.0.9.ipa
           )
-          unzip -t build/Project-Mojave-0.0.8.ipa
+          unzip -t build/Project-Mojave-0.0.9.ipa
           python3 - <<'PY'
           import plistlib, zipfile
-          with zipfile.ZipFile('build/Project-Mojave-0.0.8.ipa') as z:
+          with zipfile.ZipFile('build/Project-Mojave-0.0.9.ipa') as z:
               prefix = 'Payload/Mojave.app/'
               p = plistlib.loads(z.read(prefix + 'Info.plist'))
-              assert p['CFBundleShortVersionString'] == '0.0.8'
-              assert p['CFBundleVersion'] == '9'
+              assert p['CFBundleShortVersionString'] == '0.0.9'
+              assert p['CFBundleVersion'] == '10'
               assert p['CFBundleIdentifier'] == 'com.illusionz131.mojave'
+              assert set(p['UISupportedInterfaceOrientations']) == {'UIInterfaceOrientationLandscapeLeft','UIInterfaceOrientationLandscapeRight'}
               assert prefix + p['CFBundleExecutable'] in z.namelist()
               assert prefix + '_CodeSignature/CodeResources' in z.namelist()
               assert prefix + 'schemas/script/functions.json' in z.namelist()
               assert prefix + 'schemas/fnv/common.json' in z.namelist()
               assert prefix + 'schemas/nif/core.json' in z.namelist()
           PY
-          shasum -a 256 build/Project-Mojave-0.0.8.ipa | tee build/ipa-sha256.txt
+          shasum -a 256 build/Project-Mojave-0.0.9.ipa | tee build/ipa-sha256.txt
 
       - name: Upload engine smoke IPA
         uses: actions/upload-artifact@v4
         with:
-          name: Project-Mojave-0.0.8
-          path: build/Project-Mojave-0.0.8.ipa
+          name: Project-Mojave-0.0.9
+          path: build/Project-Mojave-0.0.9.ipa
           if-no-files-found: error
 
       - name: Upload diagnostics
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: Project-Mojave-0.0.8-Build-Diagnostics
+          name: Project-Mojave-0.0.9-Build-Diagnostics
           path: |
             ios-native-build.log
             ios-binary-info.log
             build/ipa-sha256.txt
-            engine/target/cargo-timings/cargo-timing.html
+            engine/target/cargo-timings/cargo-timing*.html
           if-no-files-found: warn

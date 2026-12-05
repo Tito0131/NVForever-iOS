@@ -122,12 +122,13 @@ pub(super) fn candidate(vfs: &Vfs, schema: &Schema, path: &str, normalize: bool)
         if !uv.is_empty() {
             if let Some(raw) = diffuse(&dec, &ancestors) {
                 let key = nvf_assets::texture::resolved_path(&raw, |p| vfs.exists(p));
-                if !textures.contains_key(&key) && textures.len() < if normalize { 8 } else { 4 } {
+                if !textures.contains_key(&key) && textures.len() < if normalize { 8 } else { 8 } {
                     if let Some(Ok(bytes)) = vfs.read_at_most(&key, LIMIT, LIMIT) {
                         // Limit decoded RGBA memory; no BC GPU capability assumed.
                         if let Ok(dds) = fnv_dds::Dds::parse(&bytes) {
-                            if dds.header.width <= if normalize { 2048 } else { 1024 } && dds.header.height <= if normalize { 2048 } else { 1024 } {
-                                if let Ok(image) = nvf_assets::texture::dds_image_top(&bytes, true, false) {
+                            if dds.header.width <= 2048 && dds.header.height <= 2048 {
+                                if let Ok(mut image) = nvf_assets::texture::dds_image_top(&bytes, true, false) {
+                                    image.sampler = nvf_assets::texture::sampler();
                                     textures.insert(key.clone(), image);
                                 }
                             }

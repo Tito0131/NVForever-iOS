@@ -151,7 +151,10 @@ impl WinitWindows {
         #[cfg(target_os = "ios")]
         {
             use crate::converters::convert_screen_edge;
-            use winit::platform::ios::WindowAttributesExtIOS;
+            use winit::platform::ios::{WindowAttributesExtIOS, ValidOrientations};
+            if std::env::var_os("MOJAVE_LANDSCAPE").is_some() {
+                winit_window_attributes = winit_window_attributes.with_valid_orientations(ValidOrientations::Landscape);
+            }
 
             let preferred_edge =
                 convert_screen_edge(window.preferred_screen_edges_deferring_system_gestures);

@@ -7,9 +7,9 @@ use std::{collections::{BTreeMap, BTreeSet}, path::PathBuf, sync::mpsc::Sender};
 use super::ios_assets::{self, Shape};
 
 pub(super) const UNIT: f32 = 0.014;
-const MAX_REFS: usize = 36;
-const MAX_MODELS: usize = 24;
-const MAX_TEXTURES: usize = 40;
+const MAX_REFS: usize = 84;
+const MAX_MODELS: usize = 48;
+const MAX_TEXTURES: usize = 64;
 
 pub(super) struct Draw {
     pub shape: Shape,
@@ -17,6 +17,7 @@ pub(super) struct Draw {
     pub terrain: bool,
 }
 pub(super) struct Scene {
+    pub solids: Vec<Solid>,
     pub draws: Vec<Draw>,
     pub textures: BTreeMap<String, Image>,
     pub heights: BTreeMap<(i32,i32),Vec<f32>>,
@@ -94,7 +95,7 @@ pub(super) fn prepare(vfs:&Vfs, nif:&fnv_nif::Schema, paths:&BTreeMap<&str,PathB
     let center_land=load_land(&lo,schema,center_id,LandParts::HEIGHTS).and_then(|l| l.heights).ok_or("Goodsprings heightmap unavailable")?;
     if center_land.len()!=SIDE*SIDE || center_land.iter().any(|h| !h.is_finite()) {return Err("Invalid center LAND heights".into());}
     let origin=Vec3::new((grid.0 as f32+0.5)*CELL_SIZE,(grid.1 as f32+0.5)*CELL_SIZE,center_land[SIDE*SIDE/2]);
-    let mut scene=Scene { draws:Vec::new(), textures:BTreeMap::new(), heights:BTreeMap::new(), grid,origin,cells:0,placed:0,textured:0,triangles:0,start:Vec3::ZERO,heading:0.0,detail:format!("World {:08X} | cell {:08X} {:?} | grid {:?} | index errors {}\n",world.form_id,cell.form_id,cell.edid,grid,ix.errors.len()) };
+    let mut scene=Scene { solids:Vec::new(), draws:Vec::new(), textures:BTreeMap::new(), heights:BTreeMap::new(), grid,origin,cells:0,placed:0,textured:0,triangles:0,start:Vec3::ZERO,heading:0.0,detail:format!("World {:08X} | cell {:08X} {:?} | grid {:?} | index errors {}\n",world.form_id,cell.form_id,cell.edid,grid,ix.errors.len()) };
     let mut ids=BTreeSet::new();
     let _=progress.send("Preparing original Goodsprings terrain...".into());
     let half=(SIDE-1)/2;
@@ -141,23 +142,28 @@ pub(super) fn prepare(vfs:&Vfs, nif:&fnv_nif::Schema, paths:&BTreeMap<&str,PathB
         if !scene.heights.contains_key(&fnv_world::cell_of(p.position[0],p.position[1])) || !enabled(&lo,schema,&p,0){continue;}
         let Some(base)=p.base.and_then(|b|base_object(&lo,schema,b)) else {continue};
         if !matches!(&base.sig,b"STAT"|b"SCOL"|b"MSTT"|b"FURN"|b"DOOR"|b"CONT"|b"ACTI"){continue;}
-        let Some(path)=base.world_model_path().filter(|p|p.ends_with(".nif") && !p.contains("marker") && !p.contains("collision") && !p.contains("lod")) else {continue};
+        let Some(path)=base.world_model_path().filter(|p|p.ends_with(".nif") && !p.contains("marker") && !p.contains("collision") && !p.contains("lod") && !p.contains("\\effects\\") && !p.contains("\\fx\\") && !p.contains("fxdust") && !p.contains("fxvulture")) else {continue};
         let size=base.bounds.map(|(a,b)|(Vec3::from_array(b)-Vec3::from_array(a)).abs().max_element()*p.scale).unwrap_or(0.0);
         let dist=(Vec2::new(p.position[0],p.position[1])-origin.truncate()).length();
         // Prefer larger architecture, then nearer objects; bounded to this scene.
-        let score=dist/(size.clamp(80.0,1200.0).sqrt());
-        refs.push((score,id,p,path,size));
+        let architecture=path.contains("\\architecture\\") || path.contains("scolgs") || path.contains("goodsprings") || path.contains("house");
+        let roads=path.contains("\\roads\\") || path.contains("scolroad");
+        let score=dist/(size.clamp(80.0,1200.0).sqrt()) * if architecture {0.40} else if roads {1.7} else {1.0};
+        refs.push((score,id,p,path,size,base.bounds));
     }
     refs.sort_by(|a,b|a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
     let mut models=BTreeSet::new();let mut attempts=0;let mut target=None;
-    for (_,id,p,path,size) in refs {
-        if scene.placed>=MAX_REFS || attempts>=72 || scene.draws.len()>=320 {break;}
+    for (_,id,p,path,size,bounds) in refs {
+        if scene.placed>=MAX_REFS || attempts>=180 || scene.draws.len()>=540 {break;}
         if models.len()>=MAX_MODELS && !models.contains(&path) {continue;}
         attempts+=1;
         let _=progress.send(format!("Preparing Goodsprings objects: {} placed",scene.placed));
         let Ok(Some(model))=std::panic::catch_unwind(std::panic::AssertUnwindSafe(||ios_assets::candidate(vfs,nif,&path,false))) else {continue};
-        if scene.triangles+model.triangles>350_000 || scene.draws.len()+model.shapes.len()>320 {continue;}
+        if scene.triangles+model.triangles>450_000 || scene.draws.len()+model.shapes.len()>540 {continue;}
         if scene.textures.len()+model.textures.keys().filter(|k|!scene.textures.contains_key(*k)).count()>MAX_TEXTURES {continue;}
+        let texture_bytes=scene.textures.values().map(|im| im.data.as_ref().map_or(0,|d|d.len())).sum::<usize>()
+            +model.textures.iter().filter(|(k,_)|!scene.textures.contains_key(*k)).map(|(_,im)|im.data.as_ref().map_or(0,|d|d.len())).sum::<usize>();
+        if texture_bytes>192*1024*1024 {continue;}
         let m=Mat3::from_cols_array(&fnv_world::transform::ref_rotation(p.rotation)).transpose();
         let basis=Quat::from_rotation_x(-std::f32::consts::FRAC_PI_2);
         let rotation=basis*Quat::from_mat3(&m).normalize()*basis.inverse();
@@ -165,14 +171,43 @@ pub(super) fn prepare(vfs:&Vfs, nif:&fnv_nif::Schema, paths:&BTreeMap<&str,PathB
         let translation=convert(Vec3::from_array(p.position)-origin)*UNIT;
         let transform=Transform{translation,rotation,scale:Vec3::splat(p.scale*UNIT)};
         if target.is_none() && size>300.0 && translation.xz().length()>3.0 && translation.xz().length()<40.0 {target=Some(translation);}
+        // Coarse collision only for clearly solid static objects. Original base bounds
+        // are local game coordinates; use the same placement transform as the mesh.
+        let solid=path.contains("house") || path.contains("scolgs") || path.contains("\\vehicles\\") || path.contains("\\nv_rocks\\");
+        if solid {
+            if let Some((a,b))=bounds {
+                let a=convert(Vec3::from_array(a)); let b=convert(Vec3::from_array(b));
+                let lo=a.min(b); let hi=a.max(b);
+                if lo.is_finite() && hi.is_finite() && (hi-lo).min_element()>1.0 && (hi-lo).max_element()<12000.0 {
+                    scene.solids.push(Solid { translation, rotation, scale:p.scale*UNIT, lo, hi });
+                }
+            }
+        }
         scene.textures.extend(model.textures);
         scene.triangles+=model.triangles;scene.textured+=model.textured;
         for shape in model.shapes {scene.draws.push(Draw{shape,transform,terrain:false});}
         scene.placed+=1;models.insert(path.clone());
         scene.detail.push_str(&format!("Placed {id:08X}: {path} at {:?}\n",p.position));
     }
-    scene.start=Vec3::new(0.0,scene.ground(0.0,0.0).unwrap_or(0.0)+2.2,0.0);
+    scene.start=Vec3::new(0.0,scene.ground(0.0,0.0).unwrap_or(0.0)+1.8,0.0);
     if let Some(t)=target {scene.heading=(-t.x).atan2(-t.z);}
     scene.detail.push_str(&format!("Terrain cells {} | static refs {} | unique models {} | draw meshes {} | triangles {} | textured draws {} | textures {}\n",scene.cells,scene.placed,models.len(),scene.draws.len(),scene.triangles,scene.textured,scene.textures.len()));
+    scene.detail.push_str(&format!("Coarse solid bounds: {}\n",scene.solids.len()));
     Ok(scene)
+}
+
+
+/// Conservative oriented bounding volume; not the source Havok collision mesh.
+pub(super) struct Solid {
+    translation:Vec3, rotation:Quat, scale:f32, lo:Vec3, hi:Vec3,
+}
+impl Solid {
+    pub(super) fn contains(&self, eye:Vec3)->bool {
+        // Sample feet, torso and head; expand the bounds by player radius.
+        let pad=0.28/self.scale;
+        [0.2f32,0.9,1.6].iter().any(|height| {
+            let p=self.rotation.inverse()*(eye-Vec3::Y*(1.8-*height)-self.translation)/self.scale;
+            p.cmpge(self.lo-Vec3::splat(pad)).all() && p.cmple(self.hi+Vec3::splat(pad)).all()
+        })
+    }
 }

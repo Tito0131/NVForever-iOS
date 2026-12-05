@@ -589,12 +589,13 @@ struct TouchInputState<'w, 's> {
     editor_session: ResMut<'w, entrypoints::Session>,
     safe: Option<Res<'w, nvf_play::touch_safe_area::SafeInsets>>,
     creator: Option<Res<'w, nvf_play::creator::CreatorMenu>>,
+    vigor: Option<Res<'w, nvf_play::chargen::vigor::VigorMenu>>,
     paused: Option<Res<'w, nvf_play::pause::Paused>>,
     commands: Commands<'w, 's>,
 }
 #[allow(clippy::too_many_arguments)]
 fn input(
-    TouchInputState { mut state, mut held_sneak, platform, mut movement, mut editor_session, safe, creator, paused, mut commands }: TouchInputState,
+    TouchInputState { mut state, mut held_sneak, platform, mut movement, mut editor_session, safe, creator, vigor, paused, mut commands }: TouchInputState,
     mut layout: ResMut<Layout>,
     (ads, gyro_options): (Option<Res<nvf_play::aim_zoom::AimZoom>>, Res<gyro::Options>),
     mut touches: MessageReader<TouchInput>,
@@ -672,7 +673,7 @@ fn input(
     let interactive = !suspended && window.focused && !lost_focus && size.min_element() >= 64.0;
     let safe_insets = safe.as_deref().copied().unwrap_or_default();
     let toggle_rect = hide_toggle_rect(size, safe_insets);
-    let creator_open = creator.as_deref().is_some_and(|c| c.is_open()) && !paused.as_deref().is_some_and(|p| p.0);
+    let creator_open = (creator.as_deref().is_some_and(|c| c.is_open()) || (cfg!(target_os = "ios") && vigor.as_deref().and_then(|v| v.progress()).is_some_and(|v| v.page == nvf_play::chargen::vigor::model::Page::Review))) && !paused.as_deref().is_some_and(|p| p.0);
     if layout.editor.is_some() {
         state.controls_hidden = false;
     }
@@ -1156,10 +1157,9 @@ fn input(
                         motion.write(MouseMotion {
                             delta: (p - c.position)
                                 * size
-                                * layout
-                                    .config
-                                    .aiming
-                                    .look_scale(ads.as_deref().is_some_and(|a| a.aimed)),
+                                // Legacy Mojave: 0.005 rad/logical point; default mouse gain 0.002.
+                                * (if cfg!(target_os = "ios") { 2.5 } else { 1.0 })
+                                * layout.config.aiming.look_scale(ads.as_deref().is_some_and(|a| a.aimed)),
                         });
                     }
                     c.position = p;
@@ -1431,7 +1431,7 @@ fn labels(mut commands: Commands, mut images: ResMut<Assets<Image>>) {
 #[allow(clippy::type_complexity, clippy::too_many_arguments)]
 fn show_labels(
     (state, mut layout, mut hint_fade, time, practice, modal, gyro_options, gyro_state): (Res<TouchState>, ResMut<Layout>, ResMut<HintFade>, Res<Time<Real>>, Res<practice::Practice>, Res<modal::Capture>, Res<gyro::Options>, Res<gyro::State>),
-    (control, creator, paused, safe): (Option<Res<nvf_play::control::PlayerControl>>, Option<Res<nvf_play::creator::CreatorMenu>>, Option<Res<nvf_play::pause::Paused>>, Option<Res<nvf_play::touch_safe_area::SafeInsets>>),
+    (control, creator, paused, safe, vigor): (Option<Res<nvf_play::control::PlayerControl>>, Option<Res<nvf_play::creator::CreatorMenu>>, Option<Res<nvf_play::pause::Paused>>, Option<Res<nvf_play::touch_safe_area::SafeInsets>>, Option<Res<nvf_play::chargen::vigor::VigorMenu>>),
     window: Query<&Window, With<PrimaryWindow>>,
     bindings: Option<Res<Bindings>>,
     pads: Query<&Gamepad>,
@@ -1453,7 +1453,7 @@ fn show_labels(
     let size = Vec2::new(window.width().max(32.0), window.height().max(32.0));
     let safe_insets = safe.as_deref().copied().unwrap_or_default();
     let editing = layout.editor.is_some();
-    let creator_open = creator.as_deref().is_some_and(|c| c.is_open()) && !paused.as_deref().is_some_and(|p| p.0);
+    let creator_open = (creator.as_deref().is_some_and(|c| c.is_open()) || (cfg!(target_os = "ios") && vigor.as_deref().and_then(|v| v.progress()).is_some_and(|v| v.page == nvf_play::chargen::vigor::model::Page::Review))) && !paused.as_deref().is_some_and(|p| p.0);
     let controller = bindings
         .is_some_and(|b| b.device == nvf_play::bindings::InputDevice::Controller)
         && !pads.is_empty();

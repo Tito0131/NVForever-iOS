@@ -810,7 +810,7 @@ impl Layout {
     }
 }
 pub fn load(mut layout: ResMut<Layout>) {
-    if !cfg!(target_os = "android") {
+    if !cfg!(any(target_os = "android", target_os = "ios")) {
         return;
     }
     let Some(home) = std::env::var_os(fnv_install::HOME_ENV) else {

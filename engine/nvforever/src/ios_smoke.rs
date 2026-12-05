@@ -12,12 +12,16 @@ mod ios_world;
 mod ios_mobile;
 #[path = "ios_stream.rs"]
 mod ios_stream;
+#[path = "ios_physics.rs"]
+mod ios_physics;
+#[path = "ios_land.rs"]
+mod ios_land;
 use bevy::app::AppExit;
 use bevy::window::{MonitorSelection, WindowMode};
 use bevy::render::{RenderPlugin, settings::WgpuSettings};
 use std::{fs, io::Write, path::{Path, PathBuf}};
 
-const VERSION: &str = "0.0.10";
+const VERSION: &str = "0.0.11";
 
 fn checkpoint(path: &Path, line: &str) {
     if let Ok(mut file) = fs::OpenOptions::new().create(true).append(true).open(path) {
@@ -39,7 +43,7 @@ struct PreviewFloor;
 #[derive(Component)]
 struct ViewerCamera;
 #[derive(Resource,Default)]
-struct Walk { grid:(i32,i32), interior:bool, doors:Vec<ios_world::Door>, interaction:String, active: bool, origin: Vec3, heights: std::collections::BTreeMap<(i32,i32),Vec<f32>>, yaw:f32, pitch:f32, solids:Vec<ios_world::Solid>, velocity:f32, grounded:bool, running:bool, stick:Vec2 }
+struct Walk { grid:(i32,i32), interior:bool, doors:Vec<ios_world::Door>, interaction:String, active: bool, origin: Vec3, heights: std::collections::BTreeMap<(i32,i32),Vec<f32>>, yaw:f32, pitch:f32, physics:Option<ios_physics::Player>, velocity:f32, grounded:bool, running:bool, stick:Vec2 }
 #[derive(Component)]
 struct StatusText;
 #[derive(Resource)]
@@ -143,7 +147,7 @@ fn scene(
         Transform::from_xyz(4.0, 6.0, 4.0),
     ));
     commands.spawn((
-        Text::new("PROJECT MOJAVE  0.0.10\nTap header to rescan"),
+        Text::new("PROJECT MOJAVE  0.0.11\nTap header to rescan"),
         TextFont { font_size: FontSize::Px(16.0), ..default() },
         TextColor(Color::srgb(0.63, 0.95, 0.58)),
         Node { position_type: PositionType::Absolute, top: Val::Px(12.0), left: Val::Px(64.0), ..default() },
@@ -180,7 +184,7 @@ fn frame_checkpoint(mut frames: Local<u32>, log: Res<StartupLog>, mut texts: Que
         checkpoint(&log.0, "Bevy 120 Update frames: PASS (CPU schedule, not a GPU readback)");
         checkpoint(&log.0, "Check display for a rotating lit cube. Full game startup: NOT TESTED");
         for mut text in &mut texts {
-            text.0 = "PROJECT MOJAVE  0.0.10\nMetal | Tap header to rescan".into();
+            text.0 = "PROJECT MOJAVE  0.0.11\nMetal | Tap header to rescan".into();
         }
     }
 }
@@ -240,7 +244,7 @@ fn data_scan(
                 ios_stream::spawn_world(&mut commands,&mut meshes,&mut images,&mut materials,scene.draws,scene.textures,scene.interior);
                 for mut v in &mut cubes{*v=Visibility::Hidden;}
                 clear.0=Color::srgb(0.53,0.62,0.70);
-                *walk=Walk{active:true,origin:scene.origin,heights:scene.heights,yaw:scene.heading,pitch:-0.10,solids:scene.solids,grid:scene.grid,doors:scene.doors,interior:scene.interior,grounded:true,..default()};
+                *walk=Walk{active:true,origin:scene.origin,heights:scene.heights,yaw:scene.heading,pitch:-0.10,physics:ios_physics::Player::new(scene.physics,scene.origin,scene.start,scene.interior),grid:scene.grid,doors:scene.doors,interior:scene.interior,grounded:true,..default()};
                 for mut c in &mut camera{c.translation=scene.start;c.rotation=Quat::from_euler(EulerRot::YXZ,walk.yaw,walk.pitch,0.0);}
                 checkpoint(&log.0,&format!("Goodsprings scene submitted: {:?}, {} terrain cells, {} placed static refs, {} triangles, {} textured draws. Visual check required.",scene.grid,scene.cells,scene.placed,scene.triangles,scene.textured));
                 Some(format!("GOODSPRINGS | {} cells | {} objects\n{} triangles | {} textured draws",scene.cells,scene.placed,scene.triangles,scene.textured))

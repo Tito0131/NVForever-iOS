@@ -53,14 +53,22 @@ pub(super) fn walk_camera(time:Res<Time>,touches:Res<Touches>,windows:Query<&Win
     let speed=if walk.running{6.5}else{3.5};
     for mut c in &mut camera{
         c.rotation=Quat::from_euler(EulerRot::YXZ,walk.yaw,walk.pitch,0.0);
-        let step=rotation*Vec3::new(input.x,0.0,input.y)*speed*dt;
+        let velocity=rotation*Vec3::new(input.x,0.0,input.y)*speed;
+        let walk=&mut *walk;
+        if let Some(physics)=walk.physics.as_mut(){
+            let (eye,grounded)=physics.advance(dt,velocity,rotation,jump,&walk.heights);
+            c.translation=eye;walk.grounded=grounded;
+            continue;
+        }
+        // Emergency preview fallback if an interior has no decoded solid shapes.
+        let step=velocity*dt;
         // Axis-separated slide; allow walking out of a bound if spawned inside.
         for axis in [Vec3::new(step.x,0.0,0.0),Vec3::new(0.0,0.0,step.z)] {
             let mut next=c.translation+axis;
             if let Some(ground)=floor_at(&walk,next.x,next.z) {
                 if ground+1.8>next.y+0.65 {continue;}
                 next.y=next.y.max(ground+1.8);
-                if !walk.solids.iter().any(|s|s.contains(next)&&!s.contains(c.translation)){c.translation=next;}
+                c.translation=next;
             }
         }
         if jump&&walk.grounded{walk.velocity=4.5;walk.grounded=false;}

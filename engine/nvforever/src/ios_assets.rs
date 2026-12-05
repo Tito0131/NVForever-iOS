@@ -21,6 +21,7 @@ pub(super) struct Preview {
     pub textures: BTreeMap<String, Image>,
     pub triangles: usize,
     pub textured: usize,
+    pub collision: Vec<fnv_collide::CollisionObject>,
 }
 
 fn chain<'a>(obj: &'a SceneObject, objects: &HashMap<usize, &'a SceneObject>) -> Option<Vec<&'a SceneObject>> {
@@ -67,7 +68,7 @@ struct RawShape {
 pub(super) fn candidate(vfs: &Vfs, schema: &Schema, path: &str, normalize: bool) -> Option<Preview> {
     let bytes = vfs.read_at_most(path, LIMIT, LIMIT)?.ok()?;
     let file = NifFile::parse(&bytes, Some(schema)).ok()?;
-    if file.blocks.len() > 1024 { return None; }
+    if file.blocks.len() > 4096 { return None; }
     let dec = Decoded::new(&file, &bytes, schema);
     let objects = scene_objects(&file, &dec);
     let by_block: HashMap<_,_> = objects.iter().map(|o| (o.block,o)).collect();
@@ -79,7 +80,7 @@ pub(super) fn candidate(vfs: &Vfs, schema: &Schema, path: &str, normalize: bool)
     let mut triangles = 0usize;
     let mut textured = 0usize;
     for obj in objects.iter().filter(|o| !o.is_node) {
-        if shapes.len() >= 64 { return None; }
+        if shapes.len() >= 192 { return None; }
         let Some(ancestors) = chain(obj, &by_block) else { continue };
         if ancestors.iter().any(|o| {
             dec.blocks[o.block].as_ref().ok().and_then(|s| s.int("flags")).unwrap_or(0) & 1 != 0 ||
@@ -104,6 +105,8 @@ pub(super) fn candidate(vfs: &Vfs, schema: &Schema, path: &str, normalize: bool)
             let mut p = Vec3::from_array(*p);
             let mut normal = if have_normals { Vec3::from_array(md.normals[i]) } else { Vec3::ZERO };
             for a in &ancestors {
+                // The placed reference replaces the first NIF root's own pose.
+                if !normalize && file.footer.roots.first().copied()==Some(a.block as i32) {continue;}
                 let t = &a.transform;
                 let m = Mat3::from_cols_array(&t.rotation).transpose();
                 p = m * (p * t.scale) + Vec3::from_array(t.translation);
@@ -124,7 +127,7 @@ pub(super) fn candidate(vfs: &Vfs, schema: &Schema, path: &str, normalize: bool)
         if !uv.is_empty() {
             if let Some(raw) = diffuse(&dec, &ancestors) {
                 let key = nvf_assets::texture::resolved_path(&raw, |p| vfs.exists(p));
-                if !textures.contains_key(&key) && textures.len() < if normalize { 8 } else { 8 } {
+                if !textures.contains_key(&key) && textures.len() < if normalize { 8 } else { 24 } {
                     if let Some(Ok(bytes)) = vfs.read_at_most(&key, LIMIT, LIMIT) {
                         // Limit decoded RGBA memory; no BC GPU capability assumed.
                         if let Ok(dds) = fnv_dds::Dds::parse(&bytes) {
@@ -147,7 +150,7 @@ pub(super) fn candidate(vfs: &Vfs, schema: &Schema, path: &str, normalize: bool)
         triangles += indices.len()/3;
         shapes.push(RawShape { positions, normals, uv, indices, texture, alpha });
     }
-    if (normalize && textured == 0) || triangles < 4 || shapes.is_empty() { return None; }
+    if (normalize && textured == 0) || triangles == 0 || shapes.is_empty() { return None; }
     let extent = (hi-lo).max_element();
     if !extent.is_finite() || extent < 0.001 { return None; }
     let center = (hi+lo)*0.5;
@@ -163,7 +166,12 @@ pub(super) fn candidate(vfs: &Vfs, schema: &Schema, path: &str, normalize: bool)
         if !has_normals { mesh.compute_normals(); }
         Shape { mesh, texture:s.texture, alpha:s.alpha }
     }).collect();
-    Some(Preview { path:path.into(), shapes, textures, triangles, textured })
+    let collision=if normalize {Vec::new()} else {
+        // Original Havok shape trees are decoded by the shared engine. A model with
+        // malformed collision must not prevent its valid render geometry appearing.
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(||fnv_collide::nif::collision_objects(&file,&dec).0)).unwrap_or_default()
+    };
+    Some(Preview { path:path.into(), shapes, textures, triangles, textured, collision })
 }
 
 pub(super) fn prepare(vfs: &Vfs, schema: &Schema) -> Result<Preview,String> {

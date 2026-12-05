@@ -107,7 +107,7 @@ pub(super) fn tick(mut state:ResMut<Stream>,scan:Res<DataScan>,mut walk:ResMut<W
                         spawn_world(&mut commands,&mut meshes,&mut images,&mut materials,scene.draws,scene.textures,scene.interior);
                         if entering{cam.translation=scene.start;walk.yaw=scene.heading;walk.pitch=0.0;}
                         if returning{if let Some((_,saved,_,yaw,pitch))=state.exterior.take(){*cam=saved;walk.yaw=yaw;walk.pitch=pitch;}}
-                        walk.origin=scene.origin;walk.grid=scene.grid;walk.heights=scene.heights;walk.solids=scene.solids;walk.doors=scene.doors;walk.interior=scene.interior;
+                        walk.origin=scene.origin;walk.grid=scene.grid;walk.heights=scene.heights;walk.physics=super::ios_physics::Player::new(scene.physics,scene.origin,cam.translation,scene.interior);walk.doors=scene.doors;walk.interior=scene.interior;
                         walk.velocity=0.0;walk.grounded=true;
                         clear.0=if walk.interior{Color::srgb(0.045,0.045,0.04)}else{Color::srgb(0.53,0.62,0.70)};
                         for mut t in &mut texts{t.0=format!("{} | {} cells | {} objects\n{} triangles | {} textured draws",scene.name,scene.cells,scene.placed,scene.triangles,scene.textured);}
@@ -132,7 +132,7 @@ pub(super) fn tick(mut state:ResMut<Stream>,scan:Res<DataScan>,mut walk:ResMut<W
     let forward=cam.rotation*Vec3::NEG_Z;
     let door=walk.doors.iter().filter_map(|d|{
         let offset=d.pos+Vec3::Y*0.8-cam.translation;let dist=offset.length();
-        (dist<4.0 && forward.dot(offset.normalize_or_zero())>0.45).then_some((dist,d))
+        (dist<4.8 && forward.dot(offset.normalize_or_zero())>0.35).then_some((dist,d))
     }).min_by(|a,b|a.0.total_cmp(&b.0)).map(|(_,d)|d.clone());
     walk.interaction=door.as_ref().map(|d|format!("USE: {}",d.label)).unwrap_or_default();
     if use_pressed{if let Some(door)=door{

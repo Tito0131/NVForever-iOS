@@ -1061,6 +1061,8 @@ pub fn drive(
     mut transforms: Query<&mut Transform>,
     mut cost: ResMut<ActorAnimCost>,
 ) {
+    #[cfg(target_os="ios")]
+    let _profile=crate::ios_platform::profiler::span(crate::ios_platform::profiler::NPC_ANIMATION);
     let t0 = std::time::Instant::now();
     let (dt, now) = (time.delta_secs(), time.elapsed_secs());
     let mut items: Vec<_> = actors.iter_mut().collect();

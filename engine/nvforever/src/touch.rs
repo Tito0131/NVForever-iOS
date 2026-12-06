@@ -221,7 +221,7 @@ const POV_BUTTON: usize = 20;
 const LIGHT_BUTTON: usize = 21;
 fn ios_button_allowed(i:usize)->bool { !cfg!(target_os="ios") || BUTTONS[i].playing && i!=5 }
 fn ads_fire(i: usize) -> bool { cfg!(target_os = "ios") && i == ADS_FIRE_BUTTON }
-fn fire_drag_button(i: usize) -> bool { if cfg!(target_os = "ios") { ads_fire(i) } else { BUTTONS[i].control == Some(Control::Use) } }
+fn fire_drag_button(i: usize) -> bool { if cfg!(target_os = "ios") { ads_fire(i) || BUTTONS[i].control == Some(Control::Block) } else { BUTTONS[i].control == Some(Control::Use) } }
 
 fn button_active(i: usize, playing: bool, paused_now: bool) -> bool {
     if cfg!(target_os = "ios") && (paused_now || !playing || !ios_button_allowed(i)) { return false; }
@@ -1337,7 +1337,22 @@ fn labels(mut commands: Commands, mut images: ResMut<Assets<Image>>) {
             ))
             .with_children(|p| {
                 let semantic = if i == gyro::BUTTON { icons::semantic_index("gyro") } else if ads_fire(i) { icons::semantic_index("aim") } else if cfg!(target_os = "ios") && (i == POV_BUTTON || i == LIGHT_BUTTON) { None } else { Some(i) };
-                if let Some(index) = semantic {
+                let mobile_art = if cfg!(target_os = "ios") {
+                    let kind = if ads_fire(i) {"ads-fire"} else if i == LIGHT_BUTTON {"light"} else {
+                        match b.control {
+                            Some(Control::Use) => "fire",
+                            Some(Control::Jump) => "jump",
+                            Some(Control::CrouchSneak) => "sneak",
+                            _ => "",
+                        }
+                    };
+                    icons::mobile_icon(kind)
+                } else { None };
+                if let Some(art) = mobile_art {
+                    p.spawn((ImageNode::new(images.add(art)), TouchVisual::Glyph,
+                        Node { width: percent(66.0), height: percent(66.0), ..default() },
+                        Pickable::IGNORE));
+                } else if let Some(index) = semantic {
                     p.spawn((
                         ImageNode::default(), icons::TouchIcon(index), TouchVisual::Glyph,
                         Node { width: percent(66.0), height: percent(66.0), ..default() },
@@ -1348,7 +1363,7 @@ fn labels(mut commands: Commands, mut images: ResMut<Assets<Image>>) {
                     p.spawn((ImageNode::new(images.add(Image::transparent())), TouchVisual::Glyph,
                         Node { align_items: AlignItems::Center, justify_content: JustifyContent::Center, ..default() },
                         Pickable::IGNORE)).with_children(|glyph| {
-                            glyph.spawn((Text::new(if i == gyro::BUTTON { "GYR" } else if cfg!(target_os="ios") && i==LIGHT_BUTTON {"☀"} else { b.text }), TextFont { font_size: FontSize::Px(14.0), ..default() },
+                            glyph.spawn((Text::new(if i == gyro::BUTTON { "GYR" } else { b.text }), TextFont { font_size: FontSize::Px(14.0), ..default() },
                                 TextColor(if cfg!(target_os="ios"){nvf_play::interface::amber(255.0)}else{Color::WHITE}), gyro::Fallback, Pickable::IGNORE));
                         });
                 }
@@ -1905,18 +1920,28 @@ fn show_labels(
 #[derive(Component)]
 struct MobileBack;
 #[cfg(target_os = "ios")]
-fn mobile_back_setup(mut commands: Commands) {
-    commands.spawn((MobileBack, Text::new("‹ Back"), TextFont {font_size: FontSize::Px(17.0), ..default()},
-        TextColor(Color::srgb(1.0,0.82,0.42)), BackgroundColor(Color::srgba(0.03,0.04,0.03,0.90)),
+fn mobile_back_setup(mut commands: Commands, mut images: ResMut<Assets<Image>>) {
+    commands.spawn((MobileBack, BackgroundColor(Color::srgba(0.03,0.04,0.03,0.90)),
         Node {position_type:PositionType::Absolute, width:Val::Px(82.0), height:Val::Px(44.0),
             align_items:AlignItems::Center, justify_content:JustifyContent::Center, padding:UiRect::all(Val::Px(8.0)), ..default()},
-        GlobalZIndex(2800), Visibility::Hidden, Pickable::IGNORE));
+        GlobalZIndex(2800), Visibility::Hidden, Pickable::IGNORE)).with_children(|p| {
+            if let Some(art) = icons::mobile_icon("back") {
+                p.spawn((MobileBackGlyph, ImageNode {color:nvf_play::interface::amber(255.0), ..ImageNode::new(images.add(art))},
+                    Node {width:Val::Px(28.0),height:Val::Px(28.0),..default()},Pickable::IGNORE));
+            } else {
+                p.spawn((Text::new("Back"), TextFont {font_size:FontSize::Px(17.0),..default()}, Pickable::IGNORE));
+            }
+        });
 }
+#[cfg(target_os = "ios")]
+#[derive(Component)]
+struct MobileBackGlyph;
 #[cfg(target_os = "ios")]
 fn mobile_back(
     state: Res<TouchState>, layout: Res<Layout>, touches: Res<bevy::input::touch::Touches>,
     window: Query<&Window, With<PrimaryWindow>>, safe: Option<Res<nvf_play::touch_safe_area::SafeInsets>>,
     mut button: Query<(&mut Node,&mut Visibility),With<MobileBack>>,
+    mut glyph: Query<&mut ImageNode,With<MobileBackGlyph>>,
     mut close: MessageWriter<nvf_play::menu::MenuInput>,
 ) {
     let (Ok(w),Ok((mut node,mut visible)))=(window.single(),button.single_mut()) else {return;};
@@ -1924,6 +1949,7 @@ fn mobile_back(
     let right=safe.right.max(12.0)+8.0; let top=safe.top.max(8.0)+4.0;
     let bounds=Rect::from_corners(Vec2::new(w.width()-right-82.0,top),Vec2::new(w.width()-right,top+44.0));
     node.right=Val::Px(right); node.top=Val::Px(top);
+    if let Ok(mut icon)=glyph.single_mut() { let tint=nvf_play::interface::amber(255.0); if icon.color!=tint {icon.color=tint;} }
     let show=state.mobile_item_menu && !state.suspended && w.focused && layout.editor.is_none();
     *visible=if show {Visibility::Inherited} else {Visibility::Hidden};
     if show && touches.iter_just_released().any(|t| bounds.contains(t.start_position()) && bounds.contains(t.position()) && t.position().distance(t.start_position())<18.0) {

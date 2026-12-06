@@ -1453,12 +1453,6 @@ pub fn load_live(world: &mut World, path: PathBuf) -> Result<(), String> {
     if !place.feet.iter().all(|v| v.is_finite()) || !place.heading_deg.is_finite() || !place.pitch_deg.is_finite() {
         return Err("The saved player position is invalid".into());
     }
-    // The existing Travel API uses the remembered world for interior arrivals.
-    // Do not commit an unsupported cross-world interior until its transition can
-    // be rebuilt and tested without losing the previous active world.
-    if place.interior.is_some() && place.world.is_some_and(|w| w != world.resource::<Location>().world) {
-        return Err("Cross-world interior restore needs a cold load".into());
-    }
     let travel = crate::Travel { world: place.world, interior: place.interior, feet: place.feet, heading_deg: place.heading_deg, pitch_deg: Some(place.pitch_deg) };
     let now = world.resource::<Time<Real>>().elapsed_secs_f64();
     // Runtime::restore_save validates the entire replacement before swapping either
@@ -1467,6 +1461,8 @@ pub fn load_live(world: &mut World, path: PathBuf) -> Result<(), String> {
         let mut st = world.resource_mut::<ScriptState>();
         st.rt.as_mut().expect("runtime preflight").restore_live(&mut sim, body.game, path.clone())
     })?;
+    if let Some(mut control) = world.get_resource_mut::<crate::control::PlayerControl>() { *control = Default::default(); }
+    if let Some(mut combat) = world.get_resource_mut::<crate::combat::Combat>() { combat.reset_for_live_load(); }
     world.insert_resource(PendingEngine(body.engine, path.clone(), order));
     world.resource_mut::<SaveQueue>().0.clear();
     world.resource_mut::<FastTravelLanding>().0 = false;

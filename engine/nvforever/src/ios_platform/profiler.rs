@@ -1,0 +1,191 @@
+//! Bounded iOS performance telemetry. Main and render frame IDs are carried through
+//! extraction; measurements are wall times, not exclusive CPU or inferred GPU time.
+use bevy::prelude::*;
+use bevy::render::{Extract, ExtractSchedule, Render, RenderApp, RenderSystems};
+use std::sync::{Mutex, atomic::{AtomicU64, Ordering::Relaxed}};
+use std::time::Instant;
+use std::fmt::Write as _;
+
+const LIMITS: [u64; 23] = [500,1000,2000,3000,4000,5000,6000,8000,10000,12000,14000,16000,16667,20000,25000,33333,50000,66667,100000,150000,250000,500000,1000000];
+const NAMES: [&str; 26] = [
+    "frame_interval", "main_schedule", "extract_handoff_including_wait", "limiter_actual_sleep",
+    "input_segment", "physics_segment", "activation_segment", "scripts_segment", "ui_segment", "sync_segment",
+    "render_schedule", "render_extract_commands", "render_assets_meshes", "render_views",
+    "render_queue_sort", "render_prepare_resources", "render_submit_present", "render_cleanup",
+    "world_stream", "waiting_actor_spawn", "npc_ai_drive", "npc_animation", "player_rig", "particle_geometry",
+    "diagnostics_collect", "render_window_prepare",
+];
+const N: usize = NAMES.len();
+#[derive(Clone, Copy)]
+struct Histogram { count:u64, sum:u64, max:u64, bins:[u64;24] }
+impl Histogram {
+    const fn new()->Self { Self { count:0,sum:0,max:0,bins:[0;24] } }
+    fn add(&mut self, us:u64) {
+        self.count+=1; self.sum=self.sum.saturating_add(us); self.max=self.max.max(us);
+        let i=LIMITS.partition_point(|&limit| limit<us); self.bins[i]+=1;
+    }
+    fn percentile_bound(&self, numerator:u64)->u64 {
+        let rank=self.count.saturating_mul(numerator).div_ceil(100).max(1);
+        let mut n=0;
+        for (i,b) in self.bins.iter().enumerate() { n+=*b; if n>=rank { return LIMITS.get(i).copied().unwrap_or(self.max).min(self.max); } }
+        0
+    }
+}
+#[derive(Clone,Copy)]
+struct MainSpike { id:u64, interval:u64, main:Option<u64>, handoff:u64, limiter:u64, phases:[u64;6], state:Option<nvf_play::PlayState> }
+#[derive(Clone,Copy)]
+struct RenderSpike { id:u64, total:u64, phases:[u64;7], window:u64, acquire:u64, present:u64 }
+struct Window { metrics:[Histogram;N], main:[Option<MainSpike>;8], render:[Option<RenderSpike>;8] }
+impl Window { const fn new()->Self { Self {metrics:[Histogram::new();N],main:[None;8],render:[None;8]} } }
+static DATA:Mutex<Window>=Mutex::new(Window::new());
+static MISSED:AtomicU64=AtomicU64::new(0);
+static HANDOFF:AtomicU64=AtomicU64::new(0);
+static LIMITER:AtomicU64=AtomicU64::new(0);
+static DEVICE_FEATURES:AtomicU64=AtomicU64::new(0);
+static DEVICE_SEEN:AtomicU64=AtomicU64::new(0);
+pub(crate) const WORLD_STREAM:usize=18;
+pub(crate) const WAITING_ACTORS:usize=19;
+pub(crate) const NPC_AI:usize=20;
+pub(crate) const NPC_ANIMATION:usize=21;
+pub(crate) const PLAYER_RIG:usize=22;
+pub(crate) const PARTICLES:usize=23;
+fn micros(d:std::time::Duration)->u64 { d.as_micros().min(u128::from(u64::MAX)) as u64 }
+pub(crate) fn record(index:usize,us:u64) {
+    if let Ok(mut d)=DATA.try_lock() { d.metrics[index].add(us); }
+    else { MISSED.fetch_add(1,Relaxed); }
+}
+pub(crate) struct Span { index:usize, at:Instant }
+pub(crate) fn span(index:usize)->Span { Span {index,at:Instant::now()} }
+impl Drop for Span { fn drop(&mut self) { record(self.index,micros(self.at.elapsed())); } }
+pub(crate) fn handoff(at:Instant) {let us=micros(at.elapsed()); HANDOFF.store(us,Relaxed); record(2,us);}
+pub(crate) fn limiter(at:Instant) {let us=micros(at.elapsed()); LIMITER.store(us,Relaxed); record(3,us);}
+pub(crate) fn phase(index:usize,us:u64) {record(4+index,us);}
+fn keep_peak<T:Copy>(slots:&mut [Option<T>;8], item:T, score:impl Fn(T)->u64) {
+    if let Some(slot)=slots.iter_mut().find(|s|s.is_none()) { *slot=Some(item); return; }
+    if let Some(slot)=slots.iter_mut().min_by_key(|s|s.map(&score).unwrap_or(0)) {
+        if slot.is_none_or(|old| score(item)>score(old)) { *slot=Some(item); }
+    }
+}
+#[derive(Resource,Default)]
+struct MainTrace {id:u64,start:Option<Instant>,wall:Option<u64>,phases:[u64;6],state:Option<nvf_play::PlayState>}
+fn main_begin(mut trace:ResMut<MainTrace>) {
+    let now=Instant::now();
+    let handoff=HANDOFF.swap(0,Relaxed);
+    let limiter=LIMITER.swap(0,Relaxed);
+    if let Some(at)=trace.start {
+        let interval=micros(now.saturating_duration_since(at));
+        if interval<=3_000_000 {
+            record(0,interval);
+            if interval>25_000 {
+                let spike=MainSpike{id:trace.id,interval,main:trace.wall,handoff,limiter,phases:trace.phases,state:trace.state};
+                if let Ok(mut w)=DATA.try_lock(){keep_peak(&mut w.main,spike,|s|s.interval);}
+                else {MISSED.fetch_add(1,Relaxed);}
+            }
+        }
+    }
+    trace.id=trace.id.wrapping_add(1);trace.start=Some(now);trace.wall=None;trace.phases=[0;6];trace.state=None;
+}
+fn main_end(mut trace:ResMut<MainTrace>, phases:Res<super::PhaseMeter>, state:Option<Res<State<nvf_play::PlayState>>>) {
+    trace.wall=trace.start.map(|t|micros(t.elapsed()));
+    trace.phases=phases.frame_us;trace.state=state.as_deref().map(|s|*s.get());
+    if let Some(us)=trace.wall {record(1,us);}
+}
+#[derive(Resource,Clone,Copy,Default)]
+struct FrameTag(u64);
+fn tag_frame(mut commands:Commands, main:Extract<Res<MainTrace>>) {commands.insert_resource(FrameTag(main.id));}
+
+#[derive(Resource,Default)]
+struct RenderTrace {
+    start:Option<Instant>, last:Option<Instant>, phases:[u64;7],
+    window_start:Option<Instant>, window_us:u64, swap_before:(u64,u64,u64,u64),
+}
+fn render_begin(mut trace:ResMut<RenderTrace>) {
+    let now=Instant::now();*trace=RenderTrace{start:Some(now),last:Some(now),swap_before:bevy::render::view::SWAPCHAIN_WAITS.totals(),..default()};
+}
+fn render_phase<const I:usize>(mut trace:ResMut<RenderTrace>) {
+    let now=Instant::now();
+    if let Some(at)=trace.last.replace(now) {let us=micros(now.saturating_duration_since(at));trace.phases[I]=us;record(11+I,us);}
+}
+fn window_begin(mut trace:ResMut<RenderTrace>){trace.window_start=Some(Instant::now());}
+fn window_end(mut trace:ResMut<RenderTrace>){if let Some(at)=trace.window_start.take(){trace.window_us=micros(at.elapsed());record(25,trace.window_us);}}
+fn render_end(mut trace:ResMut<RenderTrace>, tag:Option<Res<FrameTag>>, device:Option<Res<bevy::render::renderer::RenderDevice>>) {
+    let now=Instant::now();
+    if let Some(at)=trace.last.take(){trace.phases[6]=micros(now.saturating_duration_since(at));record(17,trace.phases[6]);}
+    if let Some(at)=trace.start.take(){
+        let total=micros(now.saturating_duration_since(at));record(10,total);
+        if total>20_000 {
+            let after=bevy::render::view::SWAPCHAIN_WAITS.totals();
+            let spike=RenderSpike{id:tag.as_ref().map_or(0,|v|v.0),total,phases:trace.phases,window:trace.window_us,
+                acquire:after.2.saturating_sub(trace.swap_before.2)/1000,present:after.0.saturating_sub(trace.swap_before.0)/1000};
+            if let Ok(mut w)=DATA.try_lock(){keep_peak(&mut w.render,spike,|s|s.total);}
+            else {MISSED.fetch_add(1,Relaxed);}
+        }
+    }
+    if let Some(device)=device {
+        let f=device.features();
+        let bits=u64::from(f.contains(wgpu::Features::TIMESTAMP_QUERY))
+            | (u64::from(f.contains(wgpu::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS))<<1)
+            | (u64::from(f.contains(wgpu::Features::TIMESTAMP_QUERY_INSIDE_PASSES))<<2)
+            | (u64::from(f.contains(wgpu::Features::PIPELINE_STATISTICS_QUERY))<<3);
+        DEVICE_FEATURES.store(bits,Relaxed);DEVICE_SEEN.store(1,Relaxed);
+    }
+}
+pub(super) fn install(app:&mut App) {
+    app.init_resource::<MainTrace>()
+        .add_systems(First,main_begin.before(bevy::time::TimeSystems))
+        .add_systems(Last,main_end.after(super::sample_performance).before(crate::frame_pace::cap_rate));
+    if let Some(render)=app.get_sub_app_mut(RenderApp) {
+        render.init_resource::<RenderTrace>().add_systems(ExtractSchedule,tag_frame)
+            .add_systems(Render,(
+                render_begin.before(RenderSystems::ExtractCommands),
+                render_phase::<0>.after(RenderSystems::ExtractCommands).before(RenderSystems::PrepareAssets),
+                render_phase::<1>.after(RenderSystems::PrepareMeshes).before(RenderSystems::CreateViews),
+                render_phase::<2>.after(RenderSystems::PrepareViews).before(RenderSystems::Queue),
+                render_phase::<3>.after(RenderSystems::PhaseSort).before(RenderSystems::Prepare),
+                render_phase::<4>.after(RenderSystems::Prepare).before(RenderSystems::Render),
+                render_phase::<5>.after(RenderSystems::Render).before(RenderSystems::Cleanup),
+                render_end.after(RenderSystems::PostCleanup),
+            ).chain())
+            .add_systems(Render,(window_begin.before(bevy::render::view::prepare_windows),window_end.after(bevy::render::view::prepare_windows)).in_set(RenderSystems::PrepareViews));
+    }
+}
+pub(super) fn report(line:&mut String, previous_swap:&mut Option<(u64,u64,u64,u64)>) {
+    let Ok(mut w)=DATA.try_lock() else {let _=writeln!(line,"profile_window unavailable=contended");return;};
+    let mut snapshot=std::mem::replace(&mut *w,Window::new());
+    drop(w);
+    let w=&mut snapshot;
+    // Release the lock before formatting so render and worker systems never wait on report construction.
+    let missed=MISSED.swap(0,Relaxed);
+    let _=writeln!(line,"profile_schema=3 units=us percentile=histogram_upper_bound missed_records={missed} wall_spans_overlap=true");
+    let _=writeln!(line,"gpu_timestamp_features device_seen={} query={} encoder={} pass={} pipeline_statistics={}",
+        DEVICE_SEEN.load(Relaxed),DEVICE_FEATURES.load(Relaxed)&1!=0,DEVICE_FEATURES.load(Relaxed)&2!=0,DEVICE_FEATURES.load(Relaxed)&4!=0,DEVICE_FEATURES.load(Relaxed)&8!=0);
+    for (name,h) in NAMES.iter().zip(w.metrics.iter().copied()) {
+        if h.count==0 {continue;}
+        let _=writeln!(line,"profile_span {name} count={} mean_us={} p50_bound_us={} p95_bound_us={} p99_bound_us={} max_us={}",h.count,h.sum/h.count,h.percentile_bound(50),h.percentile_bound(95),h.percentile_bound(99),h.max);
+    }
+    w.main.sort_unstable_by_key(|s|std::cmp::Reverse(s.map_or(0,|x|x.interval)));
+    for x in w.main.iter().copied().flatten(){
+        let residual=x.main.map(|m|x.interval.saturating_sub(m.saturating_add(x.handoff).saturating_add(x.limiter)));
+        let _=writeln!(line,"main_stall id={} state={:?} interval_us={} main_us={:?} handoff_us={} cap_sleep_us={} residual_unattributed_us={:?} update_us={:?}",x.id,x.state,x.interval,x.main,x.handoff,x.limiter,residual,x.phases);
+    }
+    w.render.sort_unstable_by_key(|s|std::cmp::Reverse(s.map_or(0,|x|x.total)));
+    for x in w.render.iter().copied().flatten(){
+        let _=writeln!(line,"render_stall main_id={} render_us={} stage_us={:?} window_prepare_us={} acquire_call_us={} present_call_us={}",x.id,x.total,x.phases,x.window,x.acquire,x.present);
+    }
+    let now=bevy::render::view::SWAPCHAIN_WAITS.totals();
+    if let Some(before)=previous_swap.replace(now){
+        let p=now.1.saturating_sub(before.1);let a=now.3.saturating_sub(before.3);
+        let _=writeln!(line,"drawable_calls present_count={p} present_mean_us={:?} acquire_count={a} acquire_mean_us={:?}",(p>0).then(||now.0.saturating_sub(before.0)/p/1000),(a>0).then(||now.2.saturating_sub(before.2)/a/1000));
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test] fn histogram_and_peaks_are_bounded() {
+        let mut h=Histogram::new();for n in 1..=100 {h.add(n*1000);}
+        assert_eq!(h.count,100);assert_eq!(h.max,100_000);
+        assert!(h.percentile_bound(95)>=95_000);assert_eq!(h.percentile_bound(99),100_000);
+        let mut top=[None;8];for n in 0..100 {keep_peak(&mut top,n,|x|x);}
+        assert_eq!(top.into_iter().flatten().min(),Some(92));
+    }
+}

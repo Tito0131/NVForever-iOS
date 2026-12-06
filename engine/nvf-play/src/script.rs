@@ -2377,6 +2377,8 @@ pub(crate) fn run_scripts(
     paused: Res<crate::pause::Paused>,
     (mut screen, bindings, tiles, page, mut mods_ticks, menu_to_open): ScreenAndMenus,
 ) {
+    #[cfg(target_os="ios")]
+    let _ios_profile=crate::ios_diagnostics::span(11);
     // Items the player used up in the inventory menu (the menu already removed them),
     // kept until the runtime runs.
     let st = &mut *script;

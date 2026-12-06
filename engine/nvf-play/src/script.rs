@@ -254,6 +254,8 @@ pub struct ScriptState {
     pub query_job: Option<crate::query_job::QueryJob>,
     /// A save to restore when the runtime is made (`crate::save`, nvforever `--load`).
     pending_game: Option<PendingGame>,
+    live_title_loading: bool,
+    pub(crate) live_title_error: Option<String>,
     /// The runtime is not made (nor the save put back) while this is set: a load while
     /// playing holds it until the old run has ended (nvforever `handoff`; owner
     /// 2026-11-01, #1357, #1651).
@@ -273,9 +275,17 @@ impl ScriptState {
         self.rt.is_none() && self.off.is_none()
     }
 
+    pub(crate) fn start_title_load(&mut self, pending: PendingGame) {
+        self.pending_game=Some(pending);
+        self.live_title_loading=true;
+        self.live_title_error=None;
+        self.held=false;
+    }
+    pub(crate) fn finish_title_load(&mut self) { self.live_title_loading=false; self.live_title_error=None; }
+
     /// A save is waiting to be restored into the runtime.
     pub fn pending_game_waiting(&self) -> bool {
-        self.pending_game.is_some() || self.rt.as_ref().is_some_and(|rt| rt.live_restore_tiles)
+        self.pending_game.is_some() || self.live_title_error.is_some() || self.rt.as_ref().is_some_and(|rt| rt.live_restore_tiles)
     }
 }
 
@@ -418,7 +428,7 @@ impl ScriptState {
         let write = (!unattended || own_home).then(|| fnv_install::EngineHome::default_root().map(|r| fnv_install::EngineHome::new(r).mods())).flatten();
         fnv_game::mod_files::update_roots(|r| r.write = write);
         let loader = off.is_none().then(|| Mutex::new(start_loading(d, refs)));
-        ScriptState { loader, rt: None, off, trace, aids, aids_started: false, gates: HashMap::new(), auto_close, no_messages, on_screen: None, walks: Vec::new(), new_game, start: GameStart::default(), used: Vec::new(), console: Vec::new(), console_out: Vec::new(), query_job: crate::query_job::QueryJob::from_env(), pending_game: None, held: false, mod_log: None }
+        ScriptState { loader, rt: None, off, trace, aids, aids_started: false, gates: HashMap::new(), auto_close, no_messages, on_screen: None, walks: Vec::new(), new_game, start: GameStart::default(), used: Vec::new(), console: Vec::new(), console_out: Vec::new(), query_job: crate::query_job::QueryJob::from_env(), pending_game: None, live_title_loading:false, live_title_error:None, held: false, mod_log: None }
     }
 
     /// The player answers the script's open menu: `Some(b)` picks button b (0 = first) of
@@ -2459,6 +2469,11 @@ pub(crate) fn run_scripts(
                             // screen stays up until the next run has the main menu.
                             let why = format!("{}: {e}", path.display());
                             warn!("load: {why}; starting again on the main menu");
+                            if st.live_title_loading {
+                                st.live_title_error=Some(why);
+                                st.rt=Some(rt);
+                                return;
+                            }
                             refused.write(crate::save::LoadRefused(why));
                             return;
                         }
@@ -3283,7 +3298,7 @@ impl ScriptState {
             choices_passed: None,
             activate_pick: None,
         };
-        ScriptState { loader: None, rt: Some(rt), off: None, trace: None, aids: Vec::new(), aids_started: false, gates: HashMap::new(), auto_close: None, no_messages: false, on_screen: None, walks: Vec::new(), new_game: false, start: GameStart::default(), used: Vec::new(), console: Vec::new(), console_out: Vec::new(), query_job: None, pending_game: None, held: false, mod_log: None }
+        ScriptState { loader: None, rt: Some(rt), off: None, trace: None, aids: Vec::new(), aids_started: false, gates: HashMap::new(), auto_close: None, no_messages: false, on_screen: None, walks: Vec::new(), new_game: false, start: GameStart::default(), used: Vec::new(), console: Vec::new(), console_out: Vec::new(), query_job: None, pending_game: None, live_title_loading:false, live_title_error:None, held: false, mod_log: None }
     }
 
     /// The player answered the open menu: it closes after this frame's scripts.

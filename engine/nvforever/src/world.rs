@@ -408,8 +408,8 @@ pub fn stream(
     (actor_world, sim, mut ahead, pace): StreamActors,
     mut actor_parts: ResMut<ActorParts>,
     loading: Option<Res<nvf_play::loading::Loading>>,
-    children: Query<&Children>,
-    mut scratch:Local<StreamScratch>,
+    // Group the query and persistent scratch storage to stay within Bevy's 16 system parameters.
+    (children, mut scratch): (Query<&Children>, Local<StreamScratch>),
 ) {
     // A handoff's new run loads nothing while the old run still holds its game.
     if !crate::handoff::old_run_gone() {

@@ -275,7 +275,7 @@ impl ScriptState {
 
     /// A save is waiting to be restored into the runtime.
     pub fn pending_game_waiting(&self) -> bool {
-        self.pending_game.is_some()
+        self.pending_game.is_some() || self.rt.as_ref().is_some_and(|rt| rt.live_restore_tiles)
     }
 }
 

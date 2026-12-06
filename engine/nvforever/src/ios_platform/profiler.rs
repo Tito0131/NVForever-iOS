@@ -295,6 +295,11 @@ pub(super) fn report(line:&mut String, previous_swap:&mut Option<(u64,u64,u64,u6
         DEVICE_SEEN.load(Relaxed),DEVICE_FEATURES.load(Relaxed)&1!=0,DEVICE_FEATURES.load(Relaxed)&2!=0,DEVICE_FEATURES.load(Relaxed)&4!=0,DEVICE_FEATURES.load(Relaxed)&8!=0);
     let _=writeln!(line,"gpu_queue_probe pending={} issued_main_id={} completed_main_id={} meaning=callback_delay_not_gpu_execution",QUEUE_PENDING.load(Relaxed),QUEUE_ISSUED_FRAME.load(Relaxed),QUEUE_COMPLETED_FRAME.load(Relaxed));
     let _=writeln!(line,"gpu_bracket last_main_id={} valid_total={} invalid_total={} pending={} meaning=gpu_timeline_elapsed_including_gaps",GPU_BRACKET_FRAME.load(Relaxed),GPU_BRACKET_VALID.load(Relaxed),GPU_BRACKET_INVALID.load(Relaxed),GPU_BRACKET_PENDING.load(Relaxed));
+    let native=wgpu::hal::metal::platinum_gpu_totals();
+    for (name,row) in ["render_graph","late_copy"].into_iter().zip(native) {
+        let _=writeln!(line,"native_metal_gpu kind={name} tagged_submits={} sampled_submits={} valid_cb={} invalid_cb={} sum_us={} max_us={} skipped_cb={} pending_cb={} mean_us={:?} meaning=command_buffer_execution_not_frame_gpu_time",
+            row[0],row[1],row[2],row[3],row[4],row[5],row[6],row[7],row[4].checked_div(row[2]));
+    }
     let (late_copies,late_misses)=bevy::render::view::mojave_late_present_totals();
     let _=writeln!(line,"late_present copied_total={late_copies} acquire_or_size_misses_total={late_misses} gpu_bracket_disabled={}",GPU_BRACKET_DISABLED.load(Relaxed));
     let _=writeln!(line,"pipeline_cache sample_main_id={} total={} waiting={}",PIPELINE_FRAME.load(Relaxed),PIPELINE_TOTAL.load(Relaxed),PIPELINE_WAITING.load(Relaxed));

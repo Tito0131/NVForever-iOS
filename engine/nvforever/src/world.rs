@@ -388,7 +388,7 @@ type StreamActors<'w> = (Option<Res<'w, crate::actors::ActorWorld>>, Option<Res<
 
 #[allow(clippy::too_many_arguments)]
 #[derive(Default)]
-struct StreamScratch {
+pub(crate) struct StreamScratch {
     want:HashSet<(i32,i32)>,
     cells:Vec<(i32,i32)>,
 }
@@ -505,7 +505,7 @@ pub fn stream(
     let deadline = frame_start + if budgeted { pace.time(SPAWN_BUDGET) } else { LOADING_SCREEN_FRAME };
     // Cells under way first, nearest first.
     cells.extend(streamer.spawning.keys().copied());
-    cells.sort_unstable_by_key(|c| steps(c) * 1000 + (c.0 - centre.0).abs() + (c.1 - centre.1).abs());
+    cells.sort_by_key(|c| steps(c) * 1000 + (c.0 - centre.0).abs() + (c.1 - centre.1).abs());
     for c in cells.drain(..) {
         if budgeted && std::time::Instant::now() >= deadline {
             break;
@@ -534,7 +534,7 @@ pub fn stream(
     }
 
     cells.extend(want.iter().filter(|c|!streamer.loaded.contains_key(c)&&!streamer.spawning.contains_key(c)).copied());
-    cells.sort_unstable_by_key(|c| steps(c) * 1000 + (c.0 - centre.0).abs() + (c.1 - centre.1).abs());
+    cells.sort_by_key(|c| steps(c) * 1000 + (c.0 - centre.0).abs() + (c.1 - centre.1).abs());
     for (started,c) in cells.drain(..).enumerate() {
         // Behind a loading screen: as many cells as fit in the frame's loading time.
         if !budgeted && started >= streamer.per_frame && !(behind_screen && frame_start.elapsed() < LOADING_SCREEN_FRAME) {

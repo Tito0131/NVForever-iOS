@@ -700,9 +700,9 @@ mod platinum_gpu {
     static SAMPLES: Mutex<[[u64; 2]; 4]> = Mutex::new([[0; 2]; 4]);
     // Original encoder roles: graph, copy, finalization, other/unknown.
     // [valid, invalid, sum us, max us, pending]. No inferred GPU utilization.
-    static ROLES: Mutex<[[u64; 5]; 4]> = Mutex::new([[0; 5]; 4]);
+    static ROLES: Mutex<[[[u64; 5]; 4]; 4]> = Mutex::new([[[0; 5]; 4]; 4]);
 
-    pub(super) fn snapshot() -> ([[u64; 3]; 4], [[u64; 5]; 4]) {
+    pub(super) fn snapshot() -> ([[u64; 3]; 4], [[[u64; 5]; 4]; 4]) {
         let samples = *SAMPLES.lock();
         let mut submits = [[0; 3]; 4];
         for i in 0..4 {
@@ -717,7 +717,7 @@ mod platinum_gpu {
         // Include untagged submissions; the old explicit hook was never hit.
         if SUBMITS[group].fetch_add(1, Relaxed) % 60 != 0 { return; }
         let mut roles = ROLES.lock();
-        let pending: u64 = roles.iter().map(|r| r[4]).sum();
+        let pending: u64 = roles.iter().flatten().map(|r| r[4]).sum();
         let count = buffers.len().min(16).min(64u64.saturating_sub(pending) as usize);
         {
             let mut samples = SAMPLES.lock();
@@ -736,14 +736,14 @@ mod platinum_gpu {
                 Some("platinum frame finalization") => 2,
                 _ => 3,
             };
-            roles[role][4] += 1;
+            roles[group][role][4] += 1;
             let block = block2::RcBlock::new(move |ptr: NonNull<ProtocolObject<dyn MTLCommandBuffer>>| {
                 let raw = unsafe { ptr.as_ref() };
                 let start: f64 = unsafe { objc2::msg_send![raw, GPUStartTime] };
                 let end: f64 = unsafe { objc2::msg_send![raw, GPUEndTime] };
                 let delta = end - start;
                 let mut roles = ROLES.lock();
-                let row = &mut roles[role];
+                let row = &mut roles[group][role];
                 row[4] = row[4].saturating_sub(1);
                 if raw.status() == MTLCommandBufferStatus::Completed && start.is_finite()
                     && end.is_finite() && start > 0.0 && delta > 0.0 && delta <= 10.0 {
@@ -769,7 +769,7 @@ pub fn platinum_profile_submit<T>(kind: u8, f: impl FnOnce() -> T) -> T {
 
 /// Submission counters by scope and native timing counters by original encoder role.
 #[cfg(target_os = "ios")]
-pub fn platinum_gpu_totals() -> ([[u64; 3]; 4], [[u64; 5]; 4]) {
+pub fn platinum_gpu_totals() -> ([[u64; 3]; 4], [[[u64; 5]; 4]; 4]) {
     platinum_gpu::snapshot()
 }
 

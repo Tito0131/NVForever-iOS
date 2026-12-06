@@ -964,7 +964,7 @@ const FAINT: f32 = 0.12;
 const SHADE: Color = Color::srgba(0.0, 0.0, 0.0, 0.93);
 
 /// The box, in the screenshot's pixels.
-const BOX: Vec2 = Vec2::new(643.0, 300.0);
+const BOX: Vec2 = Vec2::new(643.0, if cfg!(target_os = "ios") { 360.0 } else { 300.0 });
 /// The slider: its marks start here and are this far apart; marks 1 to 24 are the hours,
 /// 0 and 25 the end marks.
 const MARK_X0: f32 = 80.0;
@@ -1070,9 +1070,18 @@ fn spawn_menu(commands: &mut Commands) {
             });
             // What takes the mouse: the slider's length, from above the marker to under
             // the line.
-            b.spawn((SliderTrack, Button, RelativeCursorPosition::default(), at(MARK_X0, LINE_Y - 34.0, MARK_STEP * (MAX_HOURS + 1) as f32, 46.0)));
+            b.spawn((SliderTrack, Button, RelativeCursorPosition::default(), at(MARK_X0, LINE_Y - 48.0, MARK_STEP * (MAX_HOURS + 1) as f32, if cfg!(target_os = "ios") { 68.0 } else { 60.0 })));
             b.spawn((HoursText, Glyphs::new(HOURS_FONT, false), line(168.0)));
-            b.spawn((DateText, Glyphs::new(TIME_FONT, false), line(243.0)));
+            b.spawn((DateText, Glyphs::new(TIME_FONT, false), line(if cfg!(target_os = "ios") { 218.0 } else { 243.0 })));
+            if cfg!(target_os = "ios") {
+                for (x, cmd) in [(28.0, Command::Step(-1)), (BOX.x - 96.0, Command::Step(1))] {
+                    b.spawn((Button, WaitButton(cmd), Node { border: UiRect::all(u(1.5)), justify_content: JustifyContent::Center, align_items: AlignItems::Center, ..at(x, 164.0, 68.0, 54.0) }, BackgroundColor(shade(0.10)), BorderColor::all(shade(0.75)), Glyphs::new(BUTTON_FONT, false)));
+                }
+                for (x, cmd) in [(32.0, Command::Cancel), (BOX.x - 292.0, Command::Accept)] {
+                    b.spawn((Button, WaitButton(cmd), Node { border: UiRect::all(u(1.5)), justify_content: JustifyContent::Center, align_items: AlignItems::Center, ..at(x, 264.0, 260.0, 72.0) }, BackgroundColor(shade(0.12)), BorderColor::all(shade(0.8)), Glyphs::new(BUTTON_FONT, false)));
+                }
+                return;
+            }
             // The two buttons, their right ends a little outside the box's.
             for (y, cmd) in [(205.0, Command::Accept), (243.0, Command::Cancel)] {
                 let node = Node { position_type: PositionType::Absolute, right: u(-5.0), top: u(y - 15.0), width: u(BUTTON_WIDTH), height: u(30.0), ..default() };
@@ -1138,9 +1147,10 @@ fn draw(
         }
     }
     for (mut g, b, interaction) in &mut texts.p3() {
-        let (label, live) = match b.0 {
-            Command::Accept => (&view.accept, view.can_accept),
-            _ => (&view.cancel, true),
+        let (label, live): (&str, bool) = match b.0 {
+            Command::Accept => (if cfg!(target_os = "ios") { &view.action } else { &view.accept }, view.can_accept),
+            Command::Step(n) => (if n < 0 { "-" } else { "+" }, view.can_accept),
+            _ => (if cfg!(target_os = "ios") { &words.cancel } else { &view.cancel }, true),
         };
         set(&mut g, label);
         let part = match (live, interaction) {

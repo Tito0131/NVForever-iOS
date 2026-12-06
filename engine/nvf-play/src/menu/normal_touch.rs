@@ -86,11 +86,12 @@ struct MeterContact { shape:MeterShape, repaint:bool }
 struct MeterRequest { origin:Vec2, shape:MeterShape, pulse:bool }
 struct MeterReceipt { token:u64,epoch:u64,window:Entity,id:u64,guard:Guard,amount:i32 }
 struct Contact { window:Entity,id:u64,stamp:Stamp,origin:Vec2,previous:Vec2,
-    hit:Hit,guard:Guard,dragged:bool,vertical:bool,remainder:f64,meter:Option<MeterContact> }
+    hit:Hit,guard:Guard,dragged:bool,vertical:bool,remainder:f64,meter:Option<MeterContact>,motion:crate::mobile_scroll::Motion }
 struct Tap { frame:Frame,id:u64,origin:Vec2,point:Vec2,source:Source,target:Target,swipe:bool,
     guard:Guard,commands:[Option<Command>;2],meter:Option<MeterRequest> }
 struct Scroll { frame:Frame,id:u64,mode:Mode,category:[Category;2],side:Side,
     pixels:f64,rows:i64,native:bool }
+struct Momentum {id:u64,mode:Mode,category:[Category;2],side:Side,native:bool,step:f64,remainder:f64,fling:crate::mobile_scroll::Fling}
 struct Armed { token:u64,epoch:u64,tap:Tap }
 #[derive(Clone,Copy)]
 pub(crate) struct NativeTap {
@@ -100,7 +101,7 @@ pub(crate) struct NativeTap {
 #[derive(Resource,Default)]
 pub struct NormalBarter {
     frame:Option<Frame>,return_frame:Option<Frame>,stamp:Option<Stamp>,mode:Option<Mode>,epoch:u64,
-    contact:Option<Contact>,pending:Option<Tap>,scroll:Option<Scroll>,armed:Option<Armed>,
+    contact:Option<Contact>,pending:Option<Tap>,scroll:Option<Scroll>,armed:Option<Armed>,momentum:Option<Momentum>,
     native:Option<NativeTap>,
     retired:Vec<(Entity,u64)>,overflow:Option<Entity>,hidden:bool,barrier:bool,draining:Option<Entity>,
     secondary:bool,next:u64,
@@ -136,6 +137,7 @@ impl NormalBarter {
         }
     }
     pub fn cancel(&mut self) {
+        self.momentum=None;
         if let Some(w)=self.contact.as_ref().map(|c|c.window)
             .or_else(||self.pending.as_ref().map(|t|t.frame.window))
             .or_else(||self.armed.as_ref().map(|a|a.tap.frame.window)) {self.draining=Some(w);}
@@ -328,6 +330,17 @@ impl Bridge<'_,'_> {
             && self.options.as_ref().is_none_or(|o|o.enabled)).map(|_|f);
         self.state.frame=mode.filter(|_|f.admitted && !f.fresh
             && self.options.as_ref().is_none_or(|o|o.enabled)).map(|_|f);
+        if cfg!(target_os="ios") && f.neutral && !self.state.hidden && self.state.frame.is_some() {
+            if let Some(mut momentum)=self.state.momentum.take() {
+                if active_m.is_some_and(|m|m.mode==momentum.mode && m.category==momentum.category && m.quantity.is_none()) {
+                    let delta=f64::from(momentum.fling.tick())+momentum.remainder;
+                    let (pixels,rows)=if momentum.native {(delta,0)}else{(0.0,(delta/momentum.step).trunc() as i64)};
+                    momentum.remainder=if momentum.native{0.0}else{delta%momentum.step};
+                    if pixels!=0.0||rows!=0 {self.state.scroll=Some(Scroll{frame:f,id:momentum.id,mode:momentum.mode,category:momentum.category,side:momentum.side,pixels,rows,native:momentum.native});}
+                    if momentum.fling.active(){self.state.momentum=Some(momentum);}
+                }
+            }
+        }
         if let Some(mut c)=self.state.contact.take() {
             let valid=c.meter.is_none() || self.state.frame.is_some()
                 && self.active.as_ref().and_then(|a|a.0.as_ref()).is_some_and(|m|{
@@ -353,6 +366,7 @@ impl Bridge<'_,'_> {
             return true
         }
         if e.phase==TouchPhase::Started {
+            self.state.momentum=None;self.state.scroll=None;
             if self.state.contact.is_some() {
                 if self.state.contact.as_ref().is_some_and(|c|c.window==e.window && c.id==e.id) {self.state.cancel();}
                 else {self.state.secondary=true;}
@@ -369,7 +383,7 @@ impl Bridge<'_,'_> {
                 } else {None};
                 let c=Contact {window:e.window,id:e.id,stamp:Stamp::of(f,self.geometry.text_size_for(Some(m))),
                     origin:e.position,previous:e.position,hit,guard:Guard::of(m,hit.target),
-                    dragged:false,vertical:false,remainder:0.0,meter};
+                    dragged:false,vertical:false,remainder:0.0,meter,motion:Default::default()};
                 if c.meter.is_some(){self.state.meter(f,&c,e.position,hit,false);}
                 self.state.contact=Some(c);
             } else {self.state.retire(e.window,e.id);}
@@ -404,7 +418,9 @@ impl Bridge<'_,'_> {
             let d=e.position-c.origin;c.vertical|=d.y.abs()>=d.x.abs();
         }
         if let Some(side)=c.hit.pane.filter(|_|c.vertical) {
-            c.remainder+=f64::from(c.previous.y)-f64::from(e.position.y);
+            let delta=c.previous.y-e.position.y;
+            if e.phase==TouchPhase::Moved{c.motion.sample(delta);}
+            c.remainder+=f64::from(delta);
             let native=matches!(c.hit.source,Source::Tile(..));
             let (pixels,rows)=if native {
                 let pixels=c.remainder;c.remainder=0.0;(pixels,0)
@@ -428,6 +444,12 @@ impl Bridge<'_,'_> {
         }
         c.previous=e.position;
         if e.phase==TouchPhase::Ended {
+            if cfg!(target_os="ios") && c.vertical && !self.state.secondary && m.quantity.is_none() {
+                if let Some(side)=c.hit.pane {
+                    let fling=c.motion.release();let native=matches!(c.hit.source,Source::Tile(..));
+                    if fling.active(){self.state.momentum=Some(Momentum{id:e.id,mode:m.mode,category:m.category,side,native,step:f64::from(c.hit.row_step).max(1.0),remainder:c.remainder,fling});}
+                }
+            }
             if let Target::CategoryHeader(side) = c.hit.target {
                 let d = e.position - c.origin;
                 if c.guard.matches(m) && d.x.abs() >= HEADER_SWIPE && d.x.abs() >= d.y.abs() {

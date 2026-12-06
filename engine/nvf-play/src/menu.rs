@@ -426,6 +426,8 @@ pub(crate) fn open_menus(
     (after, tweaks, mut corner): CombatGate,
     mut live: Option<ResMut<LiveMenu>>,
 ) {
+    #[cfg(target_os="ios")]
+    let _ios_profile=crate::ios_diagnostics::span(0);
     let mut script = script.map(|s| s.into_inner());
     let steal = steals.read().last().copied();
     let container = containers.read().last().copied().or(steal.map(|s| OpenContainer { container: s.victim }));
@@ -1048,6 +1050,8 @@ pub(crate) fn sync_refresh_items_list(
     script: Option<ResMut<crate::script::ScriptState>>,
     mut sim: ResMut<SimState>,
 ) {
+    #[cfg(target_os="ios")]
+    let _ios_profile=crate::ios_diagnostics::span(1);
     let Some(rt) = script.and_then(|s| s.into_inner().rt.as_mut()) else { return };
     if !rt.game.take_refresh_items_list() {
         return;
@@ -1186,6 +1190,8 @@ fn apply_input(
     (mut mobile_barter, mut normal_barter): (barter_touch::Commits, normal_touch::Commits),
     mut physical_meter:Query<&mut PhysicalMeterPaint>,
 ) {
+    #[cfg(target_os="ios")]
+    let _ios_profile=crate::ios_diagnostics::span(2);
     let mut script = script.map(|s| s.into_inner());
     let fighting = after.is_some_and(|a| a.fighting);
     // The commands left of a guard that failed ([`Command::Expect`]).
@@ -1453,6 +1459,8 @@ fn draw(
     (readability,mut last_text_size):(Option<Res<crate::menu_readability::MenuReadability>>,Local<f32>),
     (mut physical_meter,environment,mut repaint_input):(PhysicalMeterNodes,PhysicalMeterEnvironment,MessageReader<MenuInput>),
 ) {
+    #[cfg(target_os="ios")]
+    let _ios_profile=crate::ios_diagnostics::span(3);
     // Drain even on unchanged/absent-menu early returns; queued input is not proof
     // of consumption. The leaf receipt below is produced only by apply_input.
     let mut requested=None;let mut amount_only=true;

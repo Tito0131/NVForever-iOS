@@ -695,19 +695,25 @@ mod platinum_gpu {
     // [tagged submissions, sampled submissions, valid CBs, invalid CBs,
     //  sum GPU us, max GPU us, skipped CBs, pending sampled CBs].
     static STATS: Mutex<[[u64; 8]; 2]> = Mutex::new([[0; 8]; 2]);
-    pub(super) fn snapshot() -> [[u64; 8]; 2] { *STATS.lock() }
+    static TAGGED: [atomic::AtomicU64; 2] = [const { atomic::AtomicU64::new(0) }; 2];
+    pub(super) fn snapshot() -> [[u64; 8]; 2] {
+        let mut result = *STATS.lock();
+        for (i, row) in result.iter_mut().enumerate() {
+            row[0] = TAGGED[i].load(atomic::Ordering::Relaxed);
+        }
+        result
+    }
 
     pub(super) fn sample(buffers: &[&CommandBuffer]) {
         if buffers.is_empty() { return; }
         let Some(group) = KIND.with(|k| match k.get() { 1 => Some(0), 2 => Some(1), _ => None }) else { return; };
+        // A relaxed increment is the only shared operation on ordinary tagged submits.
+        // Separate cadence avoids systematically missing a submission category.
+        if TAGGED[group].fetch_add(1, atomic::Ordering::Relaxed) % 60 != 0 { return; }
         let count = {
             let mut stats = STATS.lock();
             let pending = stats[0][7].saturating_add(stats[1][7]);
             let row = &mut stats[group];
-            row[0] = row[0].saturating_add(1);
-            // Separate cadence for graph and copy so a fixed submission
-            // pattern cannot cause one of the two to be systematically missed.
-            if (row[0] - 1) % 60 != 0 { return; }
             row[1] = row[1].saturating_add(1);
             let count = buffers.len().min(16).min(64u64.saturating_sub(pending) as usize);
             row[6] = row[6].saturating_add((buffers.len() - count) as u64);

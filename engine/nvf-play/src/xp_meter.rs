@@ -646,8 +646,9 @@ fn spawn(commands: &mut Commands, kit: &Kit) {
     let colour = amber(255.0).with_alpha(0.0);
     let piece = Node {
         position_type: PositionType::Absolute,
-        right: u(MARGIN_X),
-        bottom: u(BOTTOM),
+        right: if cfg!(target_os="ios"){Val::Percent(9.0)}else{u(MARGIN_X)},
+        top: if cfg!(target_os="ios"){Val::Percent(12.0)}else{Val::Auto},
+        bottom: if cfg!(target_os="ios"){Val::Auto}else{u(BOTTOM)},
         width: u(PIECE.x),
         height: u(PIECE.y),
         ..default()

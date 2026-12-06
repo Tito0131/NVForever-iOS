@@ -10,6 +10,7 @@ pub struct SettingsTouch {
     frame: Option<Frame>,
     edges: Vec<TouchInput>,
     contact: Option<Contact>,
+    momentum:Option<(ScrollContext,crate::mobile_scroll::Fling,f32)>,
 }
 
 impl Default for SettingsTouch {
@@ -19,7 +20,7 @@ impl Default for SettingsTouch {
 }
 
 impl SettingsTouch {
-    fn for_platform(enabled: bool) -> Self { Self { enabled, frame: None, edges: Vec::new(), contact: None } }
+    fn for_platform(enabled: bool) -> Self { Self { enabled, frame: None, edges: Vec::new(), contact: None,momentum:None } }
 
     pub fn enabled(&self) -> bool { self.enabled }
 
@@ -33,6 +34,7 @@ impl SettingsTouch {
             std::mem::swap(&mut self.edges, edges);
         } else {
             self.contact = None;
+            self.momentum=None;
         }
     }
 }
@@ -54,12 +56,15 @@ struct Hit {
     track: Option<(f32, f32)>,
 }
 
+#[derive(Clone,Copy,PartialEq)]
+struct ScrollContext {scope:SettingsScope,modal:Modal,size:Vec2,scale:f32,camera:Entity,density:f32,ui_scale:f32}
 struct Contact {
     id: u64,
     origin: Vec2,
     last_y: f32,
     hit: Hit,
     intent: Intent,
+    motion:crate::mobile_scroll::Motion,
     first: f32,
     scope: SettingsScope,
     modal: Modal,
@@ -109,6 +114,7 @@ impl Input<'_, '_> {
             d.view_w == expected_w
         }) else {
             state.contact = None;
+            state.momentum=None;
             state.edges.clear();
             return result;
         };
@@ -132,6 +138,17 @@ impl Input<'_, '_> {
         {
             state.contact = None;
         }
+        let context=ScrollContext{scope:view.scope,modal,size:frame.size,scale:settings_scale,camera:frame.camera,density:frame.density,ui_scale:frame.ui_scale};
+        if cfg!(target_os="ios") && state.edges.is_empty() && state.contact.is_none() {
+            if let Some((old,mut fling,mut current))=state.momentum.take() {
+                if old==context {
+                    current=(current+fling.tick()/step_px).clamp(0.0,last as f32);
+                    let next=current.round() as usize;
+                    result.first=(next!=first).then_some(next);
+                    if fling.active() && current>0.0 && current<last as f32 {state.momentum=Some((old,fling,current));}
+                }
+            }
+        } else if !state.edges.is_empty() {state.momentum=None;}
         for e in state.edges.drain(..) {
             if e.window != frame.window { continue; }
             if e.phase == TouchPhase::Started {
@@ -139,7 +156,7 @@ impl Input<'_, '_> {
                     let hit = self.geometry.hit(frame, e.position, modal);
                     state.contact = Some(Contact {
                         id: e.id, origin: e.position, last_y: e.position.y, hit,
-                        intent: Intent::Pending, first: first.min(last) as f32,
+                        intent: Intent::Pending,motion:Default::default(), first: first.min(last) as f32,
                         scope: view.scope, modal, size: frame.size, scale: settings_scale,
                         camera: frame.camera, density: frame.density, ui_scale: frame.ui_scale,
                     });
@@ -164,7 +181,9 @@ impl Input<'_, '_> {
                     }
                 }
             } else if c.intent == Intent::Scroll && c.hit.in_rows {
-                c.first = (c.first + (c.last_y - e.position.y) / step_px).clamp(0.0, last as f32);
+                let delta=c.last_y-e.position.y;
+                if !ended {c.motion.sample(delta);}
+                c.first = (c.first + delta / step_px).clamp(0.0, last as f32);
                 c.last_y = e.position.y;
                 let next = c.first.round() as usize;
                 result.first = (next != first).then_some(next);
@@ -185,6 +204,9 @@ impl Input<'_, '_> {
                 }
             }
             if ended {
+                if cfg!(target_os="ios") && c.intent==Intent::Scroll && c.hit.in_rows && c.hit.target!=Target::Button(PauseButton::ScrollTrack) {
+                    let fling=c.motion.release();if fling.active(){state.momentum=Some((context,fling,c.first));}
+                }
                 state.contact = None;
                 // A later Start in this batch has no new painted targets yet.
                 break;

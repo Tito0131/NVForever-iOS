@@ -1115,6 +1115,8 @@ fn tell_counts(p: &ItemsPage<'_, '_>, before: Option<((u64, u64), std::time::Ins
 
 /// Before the scripts, after the tile input: this frame's model in the tree, and the scroll.
 pub(crate) fn write(mut p: ItemsPage) {
+    #[cfg(target_os="ios")]
+    let _ios_profile=crate::ios_diagnostics::span(5);
     let before = counts_before(&p);
     // A failure here is told by `settle`, which decides.
     let up = matches!(pass(&mut p, false), Some(Ok(_)));
@@ -1124,6 +1126,8 @@ pub(crate) fn write(mut p: ItemsPage) {
 /// Before the drawing, after the model's keys and commands: what they changed, the tree worked
 /// out, and the one decision every reader of this frame shares.
 pub(crate) fn settle(mut p: ItemsPage) {
+    #[cfg(target_os="ios")]
+    let _ios_profile=crate::ios_diagnostics::span(6);
     if p.tiles.cut_until.is_some_and(|until| p.time.elapsed_secs() >= until) {
         info!("test aid: {CUT_AID} over");
         p.tiles.cut = None;

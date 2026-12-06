@@ -351,6 +351,8 @@ pub fn leave(
     #[cfg(not(target_os = "android"))]
     mut winit: ResMut<WinitSettings>,
     _main_thread: NonSendMarker,
+    #[cfg(target_os = "ios")] mut commands: Commands,
+    #[cfg(target_os = "ios")] main_menu: Option<Res<nvf_play::main_menu::MainMenu>>,
 ) {
     let handoff = &mut *handoff;
     let why = refused.read().last().map(|r| r.0.clone());
@@ -395,6 +397,22 @@ pub fn leave(
             }
             #[cfg(target_os = "ios")]
             {
+                if let Some(request) = r.as_ref().filter(|_| !main_menu.as_ref().is_some_and(|m| m.open)) {
+                    let path = request.path.clone();
+                    commands.queue(move |world: &mut World| {
+                        match nvf_play::save::load_live(world, path.clone()) {
+                            Ok(()) => info!("iOS: in-process restoration started"),
+                            Err(e) => {
+                                warn!("iOS: save not restored: {e}");
+                                crate::ios_platform::notice(format!("Unable to load this save: {e}. The current game was kept."));
+                                world.write_message(Uncover);
+                            }
+                        }
+                    });
+                    return;
+                }
+                // Returning to the title screen or loading before a runtime exists
+                // still uses the cold-start mechanism until its lifecycle is rebuilt.
                 match crate::ios_platform::queue_restart(r.as_ref().map(|v| v.path.as_path())) {
                     Ok(()) => {
                         warn!("iOS: load/menu request saved. Close and reopen Mojave to apply it.");

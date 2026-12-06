@@ -76,6 +76,17 @@ pub enum RenderGraphSystems {
     Finish,
 }
 
+#[cfg(target_os = "ios")]
+static PLATINUM_EMPTY_FINALIZATIONS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+#[cfg(target_os = "ios")]
+static PLATINUM_FULL_FINALIZATIONS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+/// Counts empty queue flushes that avoided a dummy encoder, and finalizations with work.
+#[cfg(target_os = "ios")]
+pub fn platinum_finalization_totals() -> (u64, u64) {
+    use core::sync::atomic::Ordering::Relaxed;
+    (PLATINUM_EMPTY_FINALIZATIONS.load(Relaxed), PLATINUM_FULL_FINALIZATIONS.load(Relaxed))
+}
+
 /// The main render system that drives the rendering process. This system runs the [`RenderGraph`]
 /// schedule, runs any finalization commands like screenshot captures and GPU readbacks, and
 /// calls present on swap chains that need to be presented.
@@ -101,13 +112,37 @@ pub fn render_system(
         let render_device = world.resource::<RenderDevice>();
         let render_queue = world.resource::<RenderQueue>();
 
-        let mut encoder =
-            render_device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
-
-        crate::view::screenshot::submit_screenshot_commands(world, screenshot_state, &mut encoder);
-        crate::gpu_readback::submit_readback_commands(world, &mut encoder);
-
-        render_queue.submit([encoder.finish()]);
+        #[cfg(target_os = "ios")]
+        {
+            // Retain the queue flush (pending uploads, callbacks and fence order)
+            // even if no screenshot/readback is requested. Skip only the dummy
+            // user command encoder, not the queue synchronization contract.
+            wgpu::hal::metal::platinum_profile_submit(3, || {
+                if !crate::view::screenshot::has_pending_screenshots(world)
+                    && !crate::gpu_readback::has_pending_readbacks(world) {
+                    PLATINUM_EMPTY_FINALIZATIONS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+                    render_queue.submit(core::iter::empty::<wgpu::CommandBuffer>());
+                } else {
+                    PLATINUM_FULL_FINALIZATIONS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+                    let mut encoder = render_device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                        label: Some("platinum frame finalization"),
+                    });
+                    crate::view::screenshot::submit_screenshot_commands(world, screenshot_state, &mut encoder);
+                    crate::gpu_readback::submit_readback_commands(world, &mut encoder);
+                    render_queue.submit([encoder.finish()]);
+                }
+            });
+        }
+        #[cfg(not(target_os = "ios"))]
+        {
+            let mut encoder =
+                render_device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+    
+            crate::view::screenshot::submit_screenshot_commands(world, screenshot_state, &mut encoder);
+            crate::gpu_readback::submit_readback_commands(world, &mut encoder);
+    
+            render_queue.submit([encoder.finish()]);
+        }
     }
 
     {

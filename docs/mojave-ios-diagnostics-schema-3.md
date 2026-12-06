@@ -21,3 +21,20 @@ Development follow-up to build 40 (0.0.29). No simulation, rendering quality, ti
 5. If GPU timing is unavailable, use drawable waits, render wall timing, queue notification delay and controlled rendering-quality comparisons to narrow the bottleneck; native Metal command-buffer instrumentation would require additional backend work and validation.
 
 Source integration and histogram/peak unit-test definitions are not native compilation or device validation. Preserve prior build artifacts and save compatibility.
+
+## 0.0.30 — controlled rendering investigation
+
+- Retain build 41 as the successful runtime baseline. 0.0.30 packages a run/attempt-specific IPA and verifies the compiled source identity before packaging.
+- The main CPU sample runs on the main thread, uses named Darwin clocks, and rejects impossible deltas. Report the actual wall-clock window. Add 8.33 and 11.11 ms frame-budget thresholds.
+- Separate render-world return (including executor work), ECS extraction, and channel send; do not treat the first as pure idle CPU time.
+- A sampled GPU bracket uses timestamp-only compute pass descriptors around the graph's submissions, only with device-enabled TIMESTAMP_QUERY. One asynchronous readback slot, no forced GPU polling. The measured GPU timeline span includes gaps, is not GPU busy utilization, and may be unavailable. Pass-level timing is not promised.
+- The normal game still uses the previously validated rendering and thermal policy; no unconditional swapchain latency change.
+
+### Benchmark procedure
+Optionally place Mojave-Benchmark.json in the app's Documents directory (beside Mojave-Engine-Diagnostics.txt). Restart the app to apply or remove it. Example:
+```json
+{"drawable_latency":2,"fixed_resolution":true,"frame_cap":60}
+```
+Select native rendering in the existing graphics settings before a run. This file does not persistently change graphics or cap settings; fixed_resolution keeps the selected rendering mode rather than forcing native. Thermal cap protection remains active when the normal thermal option is enabled. Only latency 1 or 2 and requested cap 30, 60, 90 or 120 are accepted. Compare 2 versus 1 at the same save, camera direction, temperature and settings; change only one variable. Do not screen-record the benchmark; repeat the test after cooling to nominal thermal state. A 120 Hz display mode is not proof of 120 presented FPS. Report measured frame intervals, drawable waits, main schedule, render schedule, GPU bracket availability and latency; compare p50/p95/p99 and worst-frame evidence.
+
+Source integration is not native compilation or on-device validation. No claim of FPS improvement is made. More aggressive presentation changes must be justified by controlled results.

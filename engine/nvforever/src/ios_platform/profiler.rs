@@ -79,8 +79,8 @@ pub(crate) fn limiter(at:Instant) {let us=micros(at.elapsed()); LIMITER.store(us
 pub(crate) fn phase(index:usize,us:u64) {record(4+index,us);}
 fn keep_peak<T:Copy>(slots:&mut [Option<T>;8], item:T, score:impl Fn(T)->u64) {
     if let Some(slot)=slots.iter_mut().find(|s|s.is_none()) { *slot=Some(item); return; }
-    if let Some(slot)=slots.iter_mut().min_by_key(|s|s.map(&score).unwrap_or(0)) {
-        if slot.is_none_or(|old| score(item)>score(old)) { *slot=Some(item); }
+    if let Some(slot)=slots.iter_mut().min_by_key(|s|s.as_ref().map_or(0,|old|score(*old))) {
+        if slot.as_ref().is_none_or(|old| score(item)>score(*old)) { *slot=Some(item); }
     }
 }
 #[derive(Resource,Default)]
@@ -124,7 +124,7 @@ fn main_end(mut trace:ResMut<MainTrace>, phases:Res<super::PhaseMeter>, state:Op
 }
 #[derive(Resource,Clone,Copy,Default)]
 struct FrameTag(u64);
-fn tag_frame(mut commands:Commands, main:Extract<Res<MainTrace>>) {commands.insert_resource(FrameTag(main.id));}
+fn tag_frame(mut tag:ResMut<FrameTag>, main:Extract<Res<MainTrace>>) {tag.0=main.id;}
 
 #[derive(Resource,Default)]
 struct RenderTrace {
@@ -186,7 +186,7 @@ pub(super) fn install(app:&mut App) {
         .add_systems(First,main_begin.before(bevy::time::TimeSystems))
         .add_systems(Last,main_end.after(super::sample_performance).before(crate::frame_pace::cap_rate));
     if let Some(render)=app.get_sub_app_mut(RenderApp) {
-        render.init_resource::<RenderTrace>().add_systems(ExtractSchedule,tag_frame)
+        render.init_resource::<RenderTrace>().init_resource::<FrameTag>().add_systems(ExtractSchedule,tag_frame)
             .add_systems(Render,(
                 render_begin.before(RenderSystems::ExtractCommands),
                 render_phase::<0>.after(RenderSystems::ExtractCommands).before(RenderSystems::PrepareAssets),

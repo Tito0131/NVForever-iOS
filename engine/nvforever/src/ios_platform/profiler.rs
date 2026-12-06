@@ -2,12 +2,12 @@
 //! extraction; measurements are wall times, not exclusive CPU or inferred GPU time.
 use bevy::prelude::*;
 use bevy::render::{Extract, ExtractSchedule, Render, RenderApp, RenderSystems};
-use std::sync::{Mutex, atomic::{AtomicU64, Ordering::Relaxed}};
+use std::sync::{Mutex, atomic::{AtomicBool, AtomicU64, Ordering::Relaxed}};
 use std::time::Instant;
 use std::fmt::Write as _;
 
 const LIMITS: [u64; 23] = [500,1000,2000,3000,4000,5000,6000,8000,10000,12000,14000,16000,16667,20000,25000,33333,50000,66667,100000,150000,250000,500000,1000000];
-const NAMES: [&str; 38] = [
+const NAMES: [&str; 39] = [
     "frame_interval", "main_schedule", "extract_handoff_including_wait", "limiter_actual_sleep",
     "input_segment", "physics_segment", "activation_segment", "scripts_segment", "ui_segment", "sync_segment",
     "render_schedule", "render_extract_commands", "render_assets_meshes", "render_views",
@@ -17,6 +17,7 @@ const NAMES: [&str; 38] = [
     "menu_open", "menu_model_refresh", "menu_commands", "menu_draw", "pipboy_items_draw",
     "inventory_tiles_early", "inventory_tiles_late", "legacy_tile_input", "ui_pointer_focus",
     "physics_stream", "player_physics", "script_runtime",
+    "gpu_queue_completion_notification_delay",
 ];
 const N: usize = NAMES.len();
 const ENGINE_BASE:usize=18;
@@ -49,6 +50,9 @@ static HANDOFF:AtomicU64=AtomicU64::new(0);
 static LIMITER:AtomicU64=AtomicU64::new(0);
 static DEVICE_FEATURES:AtomicU64=AtomicU64::new(0);
 static DEVICE_SEEN:AtomicU64=AtomicU64::new(0);
+static QUEUE_PENDING:AtomicBool=AtomicBool::new(false);
+static QUEUE_ISSUED_FRAME:AtomicU64=AtomicU64::new(0);
+static QUEUE_COMPLETED_FRAME:AtomicU64=AtomicU64::new(0);
 pub(crate) const WORLD_STREAM:usize=18;
 pub(crate) const WAITING_ACTORS:usize=19;
 pub(crate) const NPC_AI:usize=20;
@@ -123,7 +127,7 @@ fn render_phase<const I:usize>(mut trace:ResMut<RenderTrace>) {
 }
 fn window_begin(mut trace:ResMut<RenderTrace>){trace.window_start=Some(Instant::now());}
 fn window_end(mut trace:ResMut<RenderTrace>){if let Some(at)=trace.window_start.take(){trace.window_us=micros(at.elapsed());record(25,trace.window_us);}}
-fn render_end(mut trace:ResMut<RenderTrace>, tag:Option<Res<FrameTag>>, device:Option<Res<bevy::render::renderer::RenderDevice>>) {
+fn render_end(mut trace:ResMut<RenderTrace>, tag:Option<Res<FrameTag>>, device:Option<Res<bevy::render::renderer::RenderDevice>>, queue:Option<Res<bevy::render::renderer::RenderQueue>>) {
     let now=Instant::now();
     if let Some(at)=trace.last.take(){trace.phases[6]=micros(now.saturating_duration_since(at));record(17,trace.phases[6]);}
     if let Some(at)=trace.start.take(){
@@ -134,6 +138,18 @@ fn render_end(mut trace:ResMut<RenderTrace>, tag:Option<Res<FrameTag>>, device:O
                 acquire:after.2.saturating_sub(trace.swap_before.2)/1000,present:after.0.saturating_sub(trace.swap_before.0)/1000};
             if let Ok(mut w)=DATA.try_lock(){keep_peak(&mut w.render,spike,|s|s.total);}
             else {MISSED.fetch_add(1,Relaxed);}
+        }
+    }
+    // Sample a single outstanding queue completion notification every 30 frames.
+    // Do not poll, block, flush or wait for the GPU. This is a notification-delay
+    // observation, NOT a GPU execution timestamp; driver callback delivery may be late.
+    if let (Some(tag),Some(queue))=(tag,queue) {
+        let id=tag.0;
+        if id>0 && id%30==0 && !QUEUE_PENDING.swap(true,Relaxed) {
+            let started=Instant::now();QUEUE_ISSUED_FRAME.store(id,Relaxed);
+            queue.on_submitted_work_done(move || {
+                record(38,micros(started.elapsed()));QUEUE_COMPLETED_FRAME.store(id,Relaxed);QUEUE_PENDING.store(false,Relaxed);
+            });
         }
     }
     if let Some(device)=device {
@@ -174,6 +190,8 @@ pub(super) fn report(line:&mut String, previous_swap:&mut Option<(u64,u64,u64,u6
     let _=writeln!(line,"profile_schema=3 units=us percentile=histogram_upper_bound missed_records={missed} wall_spans_overlap=true");
     let _=writeln!(line,"gpu_timestamp_features device_seen={} query={} encoder={} pass={} pipeline_statistics={}",
         DEVICE_SEEN.load(Relaxed),DEVICE_FEATURES.load(Relaxed)&1!=0,DEVICE_FEATURES.load(Relaxed)&2!=0,DEVICE_FEATURES.load(Relaxed)&4!=0,DEVICE_FEATURES.load(Relaxed)&8!=0);
+    let _=writeln!(line,"gpu_queue_probe pending={} issued_main_id={} completed_main_id={} meaning=callback_delay_not_gpu_execution",QUEUE_PENDING.load(Relaxed),QUEUE_ISSUED_FRAME.load(Relaxed),QUEUE_COMPLETED_FRAME.load(Relaxed));
+    let _=writeln!(line,"render_stall_stage_order={:?}",&NAMES[11..18]);
     for (name,h) in NAMES.iter().zip(w.metrics.iter().copied()) {
         if h.count==0 {continue;}
         let _=writeln!(line,"profile_span {name} count={} mean_us={} p50_bound_us={} p95_bound_us={} p99_bound_us={} max_us={}",h.count,h.sum/h.count,h.percentile_bound(50),h.percentile_bound(95),h.percentile_bound(99),h.max);

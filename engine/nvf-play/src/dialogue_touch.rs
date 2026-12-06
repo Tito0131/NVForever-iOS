@@ -273,6 +273,7 @@ struct Gesture {
     last: Vec2,
     target: Option<Kind>,
     scrolling: bool,
+    motion:crate::mobile_scroll::Motion,
     viewport: Option<Entity>,
     selection: usize,
 }
@@ -280,6 +281,7 @@ struct Gesture {
 struct Gestures {
     guard: Option<Guard>,
     gesture: Option<Gesture>,
+    momentum:Option<(Entity,crate::mobile_scroll::Fling)>,
     contacts: HashSet<u64>,
     armed: Option<usize>,
     focused: bool,
@@ -290,6 +292,7 @@ impl Default for Gestures {
         Self {
             guard: None,
             gesture: None,
+            momentum:None,
             contacts: HashSet::new(),
             armed: None,
             focused: true,
@@ -389,6 +392,7 @@ fn read(
 ) {
     *frame = TouchFrame::default();
     let Ok((window_id, window)) = windows.single() else {
+        gestures.momentum=None;
         gestures.gesture = None;
         gestures.armed = None;
         gestures.contacts.clear();
@@ -458,6 +462,7 @@ fn read(
     gestures.guard = Some(guard);
     let retiring = retirements.as_ref().is_some_and(|r| r.barrier(crate::touch_ui_options::Feature::Dialogue));
     if retiring {
+        gestures.momentum=None;
         gestures.gesture = None;
         gestures.contacts.clear();
         gestures.armed = None;
@@ -488,6 +493,7 @@ fn read(
         || fresh
         || input_blocked
     {
+        gestures.momentum=None;
         gestures.gesture = None;
         gestures.armed = None;
         if interrupted || !window.focused || !gestures.focused || !gestures.running || input_blocked
@@ -544,6 +550,16 @@ fn read(
     // A discarded raw touch must not re-enter via its aggregate UiPointer press.
     // With no admitted raw touch, the independent physical pointer path remains.
     let mut touched = retired_raw;
+    if !events.is_empty() {gestures.momentum=None;}
+    if cfg!(target_os="ios") && gestures.contacts.is_empty() && events.is_empty() && device!=crate::bindings::InputDevice::Controller {
+        if let Some((owner,mut fling))=gestures.momentum.take() {
+            if let Ok((_,node,_,mut position,_))=viewport.get_mut(owner) {
+                let delta=fling.tick();let before=position.y;
+                position.y+=delta;clamp_scroll(node,&mut position);
+                if fling.active() && (position.y!=before || delta==0.0){gestures.momentum=Some((owner,fling));}
+            }
+        }
+    }
     let mut drop_tail = false;
     for event in &events {
         touched = true;
@@ -583,6 +599,7 @@ fn read(
                     last: event.position,
                     target: target_at(event.position),
                     scrolling: false,
+                    motion:Default::default(),
                     viewport: scroll_owner,
                     selection: menu.selected,
                 });
@@ -599,7 +616,9 @@ fn read(
                     if let Some((_,node,_,mut position,camera)) = g.viewport.and_then(|owner|viewport.get_mut(owner).ok()) {
                         if let Some((previous, current)) = projected_point(g.last, camera)
                             .zip(projected_point(event.position, camera)) {
-                            position.y += (previous.y - current.y) * node.inverse_scale_factor();
+                            let delta=(previous.y-current.y)*node.inverse_scale_factor();
+                            position.y+=delta;
+                            g.motion.sample(delta);
                         }
                         clamp_scroll(node, &mut position);
                     }
@@ -620,6 +639,7 @@ fn read(
                     continue;
                 };
                 if g.scrolling {
+                    if cfg!(target_os="ios") {gestures.momentum=g.viewport.map(|owner|(owner,g.motion.release())).filter(|(_,f)|f.active());}
                     // Computed row transforms still describe the pre-scroll layout.
                     // All raw messages were collected above, so dropping this tail
                     // cannot replay a queued tap on the following frame.

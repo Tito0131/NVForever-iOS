@@ -1512,9 +1512,10 @@ fn draw(
     kit.set_text_size(text_size);
     // The lists' scroll positions follow the rows drawn (`MenuModel::pointer_pick`).
     if m.mode != Mode::Inventory && !item_tiled {
-        let first = [Side::Container, Side::Player].map(|s| look::drawn_first(m, s, kit));
+        let positions = [Side::Container, Side::Player].map(|s| look::drawn_position(m,s,kit));
         if let Some(m) = active.bypass_change_detection().0.as_mut() {
-            m.scroll = first;
+            m.scroll = positions.map(|p|p.0);
+            if cfg!(target_os="ios") {m.scroll_pixels=positions.map(|p|Some(p.1));}
         }
     }
     let Some(m) = active.0.as_ref() else { return };

@@ -33,6 +33,13 @@ pub fn holds_view(menu: Option<&nvf_play::main_menu::MainMenu>) -> bool {
     menu.is_some_and(|m| m.open)
 }
 
+/// Only the opaque hacking presentation can safely replace every 3D camera.
+/// Normal terminal pages still show the modeled monitor and keep their original path.
+pub(crate) fn flat_hacking(settings:Option<&nvf_play::terminal::touch::Settings>,screen:Option<&nvf_play::terminal::TerminalScreen>)->bool {
+    cfg!(target_os="ios") && settings.is_some_and(|s|s.enabled)
+        && screen.and_then(|s|s.0.as_ref()).is_some_and(|s|matches!(&s.page,nvf_play::terminal::Page::Hacking(_)))
+}
+
 /// The 3D cameras of the window (not the menu's interface camera).
 type WorldCameras<'w, 's> = Query<'w, 's, (Entity, &'static mut Camera, Has<MenuHeld>), (With<Camera3d>, Without<MenuUiCamera>)>;
 /// The 3D cameras the menu switched off.
@@ -42,10 +49,12 @@ type HeldCameras<'w, 's> = Query<'w, 's, (Entity, &'static mut Camera), (With<Me
 fn hold(
     mut commands: Commands,
     menu: Option<Res<nvf_play::main_menu::MainMenu>>,
+    terminal:Option<Res<nvf_play::terminal::TerminalScreen>>,
+    terminal_settings:Option<Res<nvf_play::terminal::touch::Settings>>,
     mut cameras: WorldCameras,
     ui: Query<(), With<MenuUiCamera>>,
 ) {
-    if !holds_view(menu.as_deref()) {
+    if !holds_view(menu.as_deref()) && !flat_hacking(terminal_settings.as_deref(),terminal.as_deref()) {
         return;
     }
     if ui.is_empty() {
@@ -74,10 +83,12 @@ fn hold(
 fn release(
     mut commands: Commands,
     menu: Option<Res<nvf_play::main_menu::MainMenu>>,
+    terminal:Option<Res<nvf_play::terminal::TerminalScreen>>,
+    terminal_settings:Option<Res<nvf_play::terminal::touch::Settings>>,
     mut cameras: HeldCameras,
     ui: Query<Entity, With<MenuUiCamera>>,
 ) {
-    if holds_view(menu.as_deref()) || ui.is_empty() {
+    if holds_view(menu.as_deref()) || flat_hacking(terminal_settings.as_deref(),terminal.as_deref()) || ui.is_empty() {
         return;
     }
     for e in &ui {

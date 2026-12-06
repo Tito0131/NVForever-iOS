@@ -145,6 +145,7 @@ fn set_enabled(world: &mut World, enabled: bool) {
     let (window, ids) = if let Some(mut state) = world.get_resource_mut::<TouchState>() {
         let owned = (state.viewport.map(|v| v.0), state.contacts.iter().copied().take(33).collect::<Vec<_>>());
         state.gesture = None;
+        state.momentum=None;
         state.contacts.clear();
         state.close_options();
         owned
@@ -166,12 +167,16 @@ struct Gesture {
     row: usize,
     pan: f32,
     dragged: bool,
+    last:Vec2,
+    motion:crate::mobile_scroll::Motion,
 }
 type SessionKey = (FormId, (u8, u32, Option<FormId>));
 #[derive(Resource, Default)]
 pub(super) struct TouchState {
     session: Option<SessionKey>,
     gesture: Option<Gesture>,
+    momentum:Option<crate::mobile_scroll::Fling>,
+    momentum_row:f32,
     contacts: std::collections::HashSet<u64>,
     suspended: bool,
     focused: Option<bool>,
@@ -432,6 +437,7 @@ pub(super) fn input(
     if state.session != session || interrupted {
         state.session = session;
         state.gesture = None;
+        state.momentum=None;
         state.contacts.clear();
         state.first_row = 0;
         state.column = 0;
@@ -444,6 +450,7 @@ pub(super) fn input(
     let Ok((window_id, window)) = windows.single() else {
         state.viewport = None;
         state.gesture = None;
+        state.momentum=None;
         state.contacts.clear();
         touches.clear();
         return;
@@ -452,12 +459,14 @@ pub(super) fn input(
     if state.viewport != Some(viewport) {
         state.viewport = Some(viewport);
         state.gesture = None;
+        state.momentum=None;
         state.contacts.clear();
         touches.clear();
         return;
     }
     if retirements.as_ref().is_some_and(|r| r.barrier(crate::touch_ui_options::Feature::Terminal)) {
         state.gesture = None;
+        state.momentum=None;
         state.contacts.clear();
         state.options = false;
         // This reader owns no keyboard/controller state. Root handles persistent
@@ -477,6 +486,7 @@ pub(super) fn input(
         || platform.as_ref().is_some_and(|gate| !gate.allows_actions())
     {
         state.gesture = None;
+        state.momentum=None;
         state.contacts.clear();
         touches.clear();
         return;
@@ -497,6 +507,7 @@ pub(super) fn input(
         .is_some_and(|rt| rt.game.menu != Some(expected_menu))
     {
         state.gesture = None;
+        state.momentum=None;
         state.contacts.clear();
         touches.clear();
         return;
@@ -514,6 +525,16 @@ pub(super) fn input(
         .for_column(state.column)
         .for_pan(state.pan_x);
     state.first_row = state.first_row.min(ROWS.saturating_sub(geometry.visible));
+    // The terminal uses complete rows rather than a fractional text layout.
+    // Accumulate sub-row momentum, never synthesize a word selection.
+    if cfg!(target_os="ios") && state.contacts.is_empty() && !state.options && touches.is_empty() {
+        if let Some(mut fling)=state.momentum.take() {
+            let max=ROWS.saturating_sub(geometry.visible) as f32;
+            state.momentum_row=(state.momentum_row+fling.tick()).clamp(0.0,max);
+            state.first_row=state.momentum_row.round() as usize;
+            if fling.active() && state.momentum_row>0.0 && state.momentum_row<max {state.momentum=Some(fling);}
+        }
+    }
     let mut drop_tail = false;
     for touch in touches.read().filter(|e| e.window == window_id
         && ui_capture.as_ref().is_none_or(|capture| capture.allows(e.id))
@@ -525,6 +546,7 @@ pub(super) fn input(
         }
         match touch.phase {
             TouchPhase::Started => {
+                state.momentum=None;
                 if !state.contacts.insert(touch.id) || state.contacts.len() != 1 {
                     state.gesture = None;
                     continue;
@@ -541,6 +563,7 @@ pub(super) fn input(
                     row: state.first_row,
                     pan: state.pan_x,
                     dragged: false,
+                    last:touch.position,motion:Default::default(),
                 });
             }
             TouchPhase::Moved => {
@@ -549,6 +572,10 @@ pub(super) fn input(
                     if delta.length() > 10.0 {
                         g.dragged = true;
                     }
+                    if matches!(g.hit,Hit::Cell(_)|Hit::Pan) && g.dragged {
+                        g.motion.sample((g.last.y-touch.position.y)/geometry.row);
+                    }
+                    g.last=touch.position;
                     let pan = (matches!(g.hit, Hit::Cell(_) | Hit::Pan) && g.dragged)
                         .then_some((g.row as f32 - delta.y / geometry.row).round());
                     let horizontal =
@@ -563,6 +590,7 @@ pub(super) fn input(
                 }
             }
             TouchPhase::Canceled => {
+                state.momentum=None;
                 // A pan changed the displayed viewport; queued gestures still refer
                 // to the previous layout and must wait for its next rendered frame.
                 drop_tail = state.gesture.as_ref().is_some_and(|g| g.dragged);
@@ -575,6 +603,11 @@ pub(super) fn input(
                     continue;
                 };
                 if g.dragged || touch.position.distance(g.origin) > 10.0 {
+                    if cfg!(target_os="ios") && g.dragged && matches!(g.hit,Hit::Cell(_)|Hit::Pan) {
+                        let fling=g.motion.release();
+                        state.momentum_row=state.first_row as f32;
+                        state.momentum=fling.active().then_some(fling);
+                    }
                     drop_tail = true;
                     break;
                 }
@@ -692,6 +725,7 @@ pub(super) fn input(
     }
     if drop_tail {
         state.gesture = None;
+        state.momentum=None;
         state.contacts.clear();
         touches.clear();
     }

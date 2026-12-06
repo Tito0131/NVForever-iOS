@@ -7,15 +7,21 @@ use std::time::Instant;
 use std::fmt::Write as _;
 
 const LIMITS: [u64; 23] = [500,1000,2000,3000,4000,5000,6000,8000,10000,12000,14000,16000,16667,20000,25000,33333,50000,66667,100000,150000,250000,500000,1000000];
-const NAMES: [&str; 26] = [
+const NAMES: [&str; 38] = [
     "frame_interval", "main_schedule", "extract_handoff_including_wait", "limiter_actual_sleep",
     "input_segment", "physics_segment", "activation_segment", "scripts_segment", "ui_segment", "sync_segment",
     "render_schedule", "render_extract_commands", "render_assets_meshes", "render_views",
     "render_queue_sort", "render_prepare_resources", "render_submit_present", "render_cleanup",
     "world_stream", "waiting_actor_spawn", "npc_ai_drive", "npc_animation", "player_rig", "particle_geometry",
     "diagnostics_collect", "render_window_prepare",
+    "menu_open", "menu_model_refresh", "menu_commands", "menu_draw", "pipboy_items_draw",
+    "inventory_tiles_early", "inventory_tiles_late", "legacy_tile_input", "ui_pointer_focus",
+    "physics_stream", "player_physics", "script_runtime",
 ];
 const N: usize = NAMES.len();
+const ENGINE_BASE:usize=18;
+const PLAY_BASE:usize=26;
+static ENGINE_WORK:[AtomicU64;6]=[const {AtomicU64::new(0)};6];
 #[derive(Clone, Copy)]
 struct Histogram { count:u64, sum:u64, max:u64, bins:[u64;24] }
 impl Histogram {
@@ -32,7 +38,7 @@ impl Histogram {
     }
 }
 #[derive(Clone,Copy)]
-struct MainSpike { id:u64, interval:u64, main:Option<u64>, handoff:u64, limiter:u64, phases:[u64;6], state:Option<nvf_play::PlayState> }
+struct MainSpike { id:u64, interval:u64, main:Option<u64>, handoff:u64, limiter:u64, phases:[u64;6], systems:[u64;18], state:Option<nvf_play::PlayState> }
 #[derive(Clone,Copy)]
 struct RenderSpike { id:u64, total:u64, phases:[u64;7], window:u64, acquire:u64, present:u64 }
 struct Window { metrics:[Histogram;N], main:[Option<MainSpike>;8], render:[Option<RenderSpike>;8] }
@@ -56,7 +62,11 @@ pub(crate) fn record(index:usize,us:u64) {
 }
 pub(crate) struct Span { index:usize, at:Instant }
 pub(crate) fn span(index:usize)->Span { Span {index,at:Instant::now()} }
-impl Drop for Span { fn drop(&mut self) { record(self.index,micros(self.at.elapsed())); } }
+impl Drop for Span { fn drop(&mut self) {
+    let us=micros(self.at.elapsed());
+    if (ENGINE_BASE..ENGINE_BASE+ENGINE_WORK.len()).contains(&self.index) { ENGINE_WORK[self.index-ENGINE_BASE].fetch_add(us,Relaxed); }
+    record(self.index,us);
+} }
 pub(crate) fn handoff(at:Instant) {let us=micros(at.elapsed()); HANDOFF.store(us,Relaxed); record(2,us);}
 pub(crate) fn limiter(at:Instant) {let us=micros(at.elapsed()); LIMITER.store(us,Relaxed); record(3,us);}
 pub(crate) fn phase(index:usize,us:u64) {record(4+index,us);}
@@ -72,15 +82,20 @@ fn main_begin(mut trace:ResMut<MainTrace>) {
     let now=Instant::now();
     let handoff=HANDOFF.swap(0,Relaxed);
     let limiter=LIMITER.swap(0,Relaxed);
+    let engine:[u64;6]=std::array::from_fn(|i|ENGINE_WORK[i].swap(0,Relaxed));
+    let gameplay=nvf_play::ios_diagnostics::take_frame();
+    let systems=std::array::from_fn(|i|if i<engine.len(){engine[i]}else{gameplay[i-engine.len()].0});
     if let Some(at)=trace.start {
         let interval=micros(now.saturating_duration_since(at));
         if interval<=3_000_000 {
-            record(0,interval);
-            if interval>25_000 {
-                let spike=MainSpike{id:trace.id,interval,main:trace.wall,handoff,limiter,phases:trace.phases,state:trace.state};
-                if let Ok(mut w)=DATA.try_lock(){keep_peak(&mut w.main,spike,|s|s.interval);}
-                else {MISSED.fetch_add(1,Relaxed);}
-            }
+            if let Ok(mut w)=DATA.try_lock(){
+                w.metrics[0].add(interval);
+                for (i,(us,calls)) in gameplay.into_iter().enumerate(){if calls>0 {w.metrics[PLAY_BASE+i].add(us);}}
+                if interval>25_000 {
+                    let spike=MainSpike{id:trace.id,interval,main:trace.wall,handoff,limiter,phases:trace.phases,systems,state:trace.state};
+                    keep_peak(&mut w.main,spike,|s|s.interval);
+                }
+            } else {MISSED.fetch_add(1,Relaxed);}
         }
     }
     trace.id=trace.id.wrapping_add(1);trace.start=Some(now);trace.wall=None;trace.phases=[0;6];trace.state=None;
@@ -164,9 +179,10 @@ pub(super) fn report(line:&mut String, previous_swap:&mut Option<(u64,u64,u64,u6
         let _=writeln!(line,"profile_span {name} count={} mean_us={} p50_bound_us={} p95_bound_us={} p99_bound_us={} max_us={}",h.count,h.sum/h.count,h.percentile_bound(50),h.percentile_bound(95),h.percentile_bound(99),h.max);
     }
     w.main.sort_unstable_by_key(|s|std::cmp::Reverse(s.map_or(0,|x|x.interval)));
+    let _=writeln!(line,"main_stall_system_order={:?} + {:?}",&NAMES[ENGINE_BASE..ENGINE_BASE+6],nvf_play::ios_diagnostics::NAMES);
     for x in w.main.iter().copied().flatten(){
         let residual=x.main.map(|m|x.interval.saturating_sub(m.saturating_add(x.handoff).saturating_add(x.limiter)));
-        let _=writeln!(line,"main_stall id={} state={:?} interval_us={} main_us={:?} handoff_us={} cap_sleep_us={} residual_unattributed_us={:?} update_us={:?}",x.id,x.state,x.interval,x.main,x.handoff,x.limiter,residual,x.phases);
+        let _=writeln!(line,"main_stall id={} state={:?} interval_us={} main_us={:?} handoff_us={} cap_sleep_us={} residual_unattributed_us={:?} update_us={:?} system_us={:?}",x.id,x.state,x.interval,x.main,x.handoff,x.limiter,residual,x.phases,x.systems);
     }
     w.render.sort_unstable_by_key(|s|std::cmp::Reverse(s.map_or(0,|x|x.total)));
     for x in w.render.iter().copied().flatten(){

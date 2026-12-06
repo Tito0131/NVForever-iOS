@@ -410,12 +410,18 @@ impl Default for ThermalRuntime {
     }
 }
 impl ThermalRuntime {
-    pub(crate) fn effective_cap(&self,requested:u32)->u32 {self.policy.cap(requested)}
+    pub(crate) fn effective_cap(&self,requested:u32)->u32 {
+        #[cfg(target_os="ios")]
+        let requested=crate::ios_platform::benchmark_cap(requested);
+        self.policy.cap(requested)
+    }
     pub(crate) fn render_request(
         &self,
         requested: UpscalerChoice,
         supported: bool,
     ) -> UpscalerChoice {
+        #[cfg(target_os="ios")]
+        if crate::ios_platform::benchmark_fixed_resolution() {return requested;}
         // On iOS the opt-in automatic policy may temporarily upscale a native request
         // when measured gameplay misses its frame target. Persisted graphics remain untouched.
         if cfg!(target_os = "ios") && supported && requested == UpscalerChoice::Off && self.fps_rank > 0 {
@@ -450,6 +456,8 @@ impl ThermalRuntime {
 /// The actual limiter uses this without changing the requested/persisted FramePace.
 /// Absent on desktop: the original cap is returned exactly.
 pub(crate) fn runtime_cap(world: &World, requested: u32) -> u32 {
+    #[cfg(target_os="ios")]
+    let requested=crate::ios_platform::benchmark_cap(requested);
     world
         .get_resource::<ThermalRuntime>()
         .map_or(requested, |r| r.policy.cap(requested))
@@ -507,8 +515,9 @@ fn thermal_update(
     #[cfg(target_os = "ios")]
     {
         let playing=play.as_deref().is_some_and(|s| *s.get()==nvf_play::PlayState::Playing);
-        if !settings.automatic { runtime.fps_rank=0;runtime.good_windows=0; }
-        if settings.automatic && !runtime.suspended && playing && time.delta_secs()>0.0 && time.delta_secs()<0.25 {
+        let fixed=crate::ios_platform::benchmark_fixed_resolution();
+        if !settings.automatic || fixed { runtime.fps_rank=0;runtime.good_windows=0; }
+        if settings.automatic && !fixed && !runtime.suspended && playing && time.delta_secs()>0.0 && time.delta_secs()<0.25 {
             runtime.fps_seconds+=time.delta_secs();runtime.fps_frames+=1;
             if runtime.fps_seconds>=10.0 {
                 let fps=runtime.fps_frames as f32/runtime.fps_seconds;

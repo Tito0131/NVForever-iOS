@@ -2519,6 +2519,8 @@ pub(crate) fn run_with_args(line: Vec<String>) -> AppExit {
     .add_systems(Startup, (crash::report_start, report_archives))
     .add_systems(Startup, move || cpu_placed.report())
     .add_plugins(start_times::StartTimesPlugin);
+    #[cfg(target_os = "ios")]
+    ios_platform::install_profiler(&mut app);
     // Android keeps local crash logs but exposes neither player-report collection nor its form.
     if !cfg!(any(target_os = "android", target_os = "ios")) {
         app.add_plugins(reports::ReportsPlugin { plugins: args.plugins.clone(), data: args.data().to_path_buf(), mo2: fnv_install::mo2::usvfs_loaded(), mo2_folders: report_mo2_folders(&args), handoff: args.handoff.is_some(), start_kind: if args.load.is_some() { "save_load" } else { "new_game" } });

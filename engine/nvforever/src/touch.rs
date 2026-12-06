@@ -82,7 +82,7 @@ impl Plugin for TouchControlsPlugin {
             .add_systems(Startup, (layout::load, labels).chain())
             .add_systems(Update, show_labels);
         #[cfg(target_os = "ios")]
-        app.add_systems(Startup, mobile_back_setup).add_systems(Update, mobile_back);
+        app.add_systems(Startup, (mobile_back_setup,mobile_prompt_setup)).add_systems(Update, (mobile_back,mobile_prompt_draw));
     }
 }
 const HINT_AUTO_HIDE_SECS: f32 = 15.0;
@@ -170,7 +170,7 @@ struct TouchState {
     aim_latched: bool,
     ads_ready: bool,
     mobile_item_menu: bool,
-    prompt_contact: Option<(u64,u32,Vec2)>,
+    prompt_contact: Option<(u64,u32,Vec2,bool)>,
     scratch_keys: HashSet<KeyCode>,
     scratch_mouse: HashSet<MouseButton>,
     scratch_controls: Vec<Control>,
@@ -1010,29 +1010,30 @@ fn input(
         if arm.captures(){vats.cancel();arm.event(t,size);continue;}
         if !t.position.is_finite() { vats.cancel(); world_touch.cancel(); map.cancel(); state.cancel_touch(); sync_touch(&mut state, bindings.as_deref(), false); continue; }
         let p = t.position / size;
-        // The authored prompt sits below the crosshair. Its own contact never
+        // The authored prompt is in the right-side mobile HUD. Its own contact never
         // becomes a look gesture or another virtual button. Only a matching
         // visible target on release generates the existing Activate control.
         if cfg!(target_os = "ios") && playing && interactive && !controller && layout.editor.is_none() && !state.ui_capture && !map.captures() && !bar.captures_actions() {
             let target = prompt_target.as_deref().and_then(|v| v.0);
-            let inside = (0.30..=0.70).contains(&p.x) && (0.79..=0.98).contains(&p.y);
-            if let Some((id, expected, origin)) = state.prompt_contact.filter(|c| c.0 == t.id) {
+            let inside = nvf_play::reticle::mobile_prompt_rect(size).contains(t.position);
+            if let Some((id, expected, origin, valid)) = state.prompt_contact.filter(|c| c.0 == t.id) {
                 let _ = id;
                 if matches!(t.phase, TouchPhase::Ended | TouchPhase::Canceled) {
                     state.prompt_contact = None;
-                    if t.phase == TouchPhase::Ended && inside && target == Some(expected) && t.position.distance(origin) <= 18.0 {
+                    if valid && t.phase == TouchPhase::Ended && inside && target == Some(expected) && t.position.distance(origin) <= 18.0 {
                         state.pulses.push(Control::Activate);
                         sync_touch(&mut state, bindings.as_deref(), pause);
                     }
-                } else if t.position.distance(origin) > 18.0 || target != Some(expected) {
-                    state.prompt_contact = None;
+                } else if !inside || t.position.distance(origin) > 18.0 || target != Some(expected) {
+                    // Retain ownership of a cancelled tap until its own release.
+                    state.prompt_contact = Some((id,expected,origin,false));
                 }
                 continue;
             }
             if t.phase == TouchPhase::Started && inside && state.prompt_contact.is_none()
                 && layout.config.hit_filtered(t.position,size,playing,false,|i|i!=gyro::BUTTON||gyro_options.enabled).is_none() && !bar.blocks(Rect::from_center_size(t.position,Vec2::splat(1.0))) {
                 if let Some(target) = target {
-                    state.prompt_contact = Some((t.id,target,t.position));
+                    state.prompt_contact = Some((t.id,target,t.position,true));
                     world_touch.cancel();map.cancel();state.taps.clear();
                     continue;
                 }
@@ -1922,6 +1923,65 @@ fn show_labels(
             }
         }
     }
+}
+
+#[cfg(target_os = "ios")]
+#[derive(Component)]
+struct MobilePromptPanel;
+#[cfg(target_os = "ios")]
+#[derive(Component)]
+struct MobilePromptLabel;
+#[cfg(target_os = "ios")]
+fn mobile_prompt_setup(mut commands: Commands) {
+    commands.spawn((MobilePromptPanel, Node {position_type:PositionType::Absolute,
+        justify_content:JustifyContent::Center, align_items:AlignItems::Center,
+        padding:UiRect::all(Val::Px(4.0)), ..default()},
+        UiTransform::IDENTITY, BackgroundColor(Color::NONE), Visibility::Hidden,
+        GlobalZIndex(2450),Pickable::IGNORE)).with_children(|p| {
+            p.spawn((MobilePromptLabel,Text::new(""),TextFont{font_size:FontSize::Px(16.0),..default()},
+                TextLayout::new_with_justify(Justify::Center),TextColor(nvf_play::interface::amber(255.0)),
+                Node{width:Val::Percent(100.0),..default()},Pickable::IGNORE));
+        });
+}
+#[cfg(target_os = "ios")]
+fn mobile_prompt_draw(
+    state: Res<TouchState>, display: Option<Res<nvf_play::reticle::MobilePromptDisplay>>,
+    target: Option<Res<nvf_play::activate::MobilePromptTarget>>,
+    layout:Res<Layout>, windows:Query<&Window,With<PrimaryWindow>>,
+    mut panel:Query<(&mut Node,&mut Visibility,&mut UiTransform,&mut BackgroundColor),With<MobilePromptPanel>>,
+    mut label:Query<(&mut Text,&mut TextFont,&mut TextColor),With<MobilePromptLabel>>,
+    mut last:Local<Option<nvf_play::reticle::Prompt>>,
+) {
+    let (Ok(w),Ok((mut node,mut visible,mut transform,mut bg)),Ok((mut text,mut font,mut tint)))=
+        (windows.single(),panel.single_mut(),label.single_mut()) else {return;};
+    let prompt=display.as_ref().and_then(|d|d.0.as_ref())
+        .filter(|_|state.playing && !state.suspended && !state.ui_capture && w.focused && layout.editor.is_none());
+    visible.set_if_neq(if prompt.is_some(){Visibility::Inherited}else{Visibility::Hidden});
+    let Some(prompt)=prompt else {return;};
+    let bounds=nvf_play::reticle::mobile_prompt_rect(Vec2::new(w.width(),w.height()));
+    if node.left!=Val::Px(bounds.min.x) {node.left=Val::Px(bounds.min.x);}
+    if node.top!=Val::Px(bounds.min.y) {node.top=Val::Px(bounds.min.y);}
+    if node.width!=Val::Px(bounds.width()) {node.width=Val::Px(bounds.width());}
+    if node.height!=Val::Px(bounds.height()) {node.height=Val::Px(bounds.height());}
+    if last.as_ref()!=Some(prompt) {
+        let mut lines=Vec::with_capacity(4);
+        if !prompt.action.is_empty(){lines.push(prompt.action.clone());}
+        if !prompt.name.is_empty(){lines.push(prompt.name.clone());}
+        if let Some(note)=&prompt.note{lines.push(note.clone());}
+        if let Some([weight,value])=&prompt.figures{lines.push(format!("Wg {weight}  |  Value {value}"));}
+        if let Some((_,second))=&prompt.second{lines.push(second.clone());}
+        text.0=lines.join("\n");
+        *last=Some(prompt.clone());
+    }
+    let rows=text.0.lines().count().max(1) as f32;
+    let longest=text.0.lines().map(|s|s.chars().count()).max().unwrap_or(1).max(1) as f32;
+    let px=16.0_f32.min((bounds.width()-8.0)/(0.74*longest)).min((bounds.height()-8.0)/(1.30*rows)).max(6.0);
+    if font.font_size!=FontSize::Px(px){font.font_size=FontSize::Px(px);}
+    let pressed=state.prompt_contact.is_some_and(|(_,id,_,valid)|valid && target.as_ref().is_some_and(|t|t.0==Some(id)));
+    transform.set_if_neq(UiTransform{scale:Vec2::splat(if pressed{0.96}else{1.0}),..UiTransform::IDENTITY});
+    bg.set_if_neq(BackgroundColor(if pressed{Color::srgba(0.05,0.05,0.05,0.50)}else{Color::NONE}));
+    let color=if prompt.crime {nvf_play::reticle::crime_colour()} else {nvf_play::interface::amber(255.0)};
+    tint.set_if_neq(TextColor(color.with_alpha(if prompt.grey{0.45}else if pressed{0.80}else{1.0})));
 }
 
 #[cfg(target_os = "ios")]

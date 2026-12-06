@@ -150,6 +150,16 @@ pub struct Prompt {
     pub second: Option<(String, String)>,
 }
 
+/// Read-only presentation of the same verified activation target used by the HUD.
+/// The mobile overlay consumes this instead of re-running target acquisition.
+#[derive(Resource, Default)]
+pub struct MobilePromptDisplay(pub Option<Prompt>);
+
+/// Shared normalized bounds used for both mobile layout and touch ownership.
+pub fn mobile_prompt_rect(size: Vec2) -> Rect {
+    Rect::from_corners(size * Vec2::new(0.57,0.27), size * Vec2::new(0.91,0.49))
+}
+
 /// Under the name of an empty container or body [owner 2026-10-27].
 const EMPTY: &str = "[Empty]";
 /// Under the name of a downed co-op player one has nothing to revive with [design].
@@ -446,7 +456,7 @@ pub struct ReticlePlugin;
 
 impl Plugin for ReticlePlugin {
     fn build(&self, app: &mut App) {
-        app.init_resource::<DynamicCrosshair>().init_resource::<CrosshairStyle>().add_systems(Update, draw.in_set(PlaySet::Ui).in_set(crate::test_aid::activation_sweep::Draw));
+        app.init_resource::<DynamicCrosshair>().init_resource::<CrosshairStyle>().init_resource::<MobilePromptDisplay>().add_systems(Update, draw.in_set(PlaySet::Ui).in_set(crate::test_aid::activation_sweep::Draw));
         crate::settings::add_setting(
             app,
             crate::settings::Setting {
@@ -658,7 +668,7 @@ fn draw(
         Query<(&Cross, &mut Visibility, &mut Node, Option<&mut ImageNode>), Without<Root>>,
         Query<(&Bar, &mut Visibility, &mut Node, &mut ImageNode), (Without<Root>, Without<Cross>)>,
     ),
-    (texts, (roots, mut rebuild), glance, mut mobile_prompt): (Query<Entity, With<Texts>>, (Query<Entity, With<Root>>, crate::interface::HudRebuild), Option<Res<crate::pipboy::glance::Glance>>, Option<ResMut<crate::activate::MobilePromptTarget>>),
+    (texts, (roots, mut rebuild), glance, mut mobile_prompt, mut mobile_display): (Query<Entity, With<Texts>>, (Query<Entity, With<Root>>, crate::interface::HudRebuild), Option<Res<crate::pipboy::glance::Glance>>, Option<ResMut<crate::activate::MobilePromptTarget>>, Option<ResMut<MobilePromptDisplay>>),
 ) {
     if let Some(ref mut mobile) = mobile_prompt { mobile.0 = None; }
     // Record only what this drawing pass shows, including early hidden returns
@@ -676,6 +686,7 @@ fn draw(
         }
         *kit = None;
         *shown = None;
+        if let Some(display)=mobile_display.as_deref_mut() { if display.0.is_some() {display.0=None;} }
         return;
     }
     // Not over the character creator, whatever state the opening leaves the game in
@@ -701,6 +712,7 @@ fn draw(
         logged.3 = kept;
     }
     let Some(kit) = kit.as_ref() else {
+        if let Some(display)=mobile_display.as_deref_mut() { if display.0.is_some() {display.0=None;} }
         if playing {
             let loaded = Kit::load(data.as_deref(), &mut images, bc_supported(formats.as_deref()));
             spawn(&mut commands, &loaded);
@@ -729,6 +741,7 @@ fn draw(
         v.set_if_neq(show(playing && !sights && !tweaks.as_ref().is_some_and(|t| t.crosshair_hidden)));
     }
     if !playing || sights {
+        if let Some(display)=mobile_display.as_deref_mut() { if display.0.is_some() {display.0=None;} }
         return;
     }
     // The glance up while still playing: no crosshair; the prompt stays (the player
@@ -817,12 +830,20 @@ fn draw(
     if let Some(ref mut mobile) = mobile_prompt {
         if want.as_ref().is_some_and(|p| !p.grey && !p.action.is_empty()) { mobile.0 = target.0.as_ref().map(|t| t.form_id); }
     }
+    if cfg!(target_os="ios") {
+        let hidden=tweaks.as_ref().is_some_and(|t|t.crosshair_hidden);
+        if let Some(display)=mobile_display.as_deref_mut() {
+            let value=if hidden {None} else {want.as_ref()};
+            if display.0.as_ref()!=value {display.0=value.cloned();}
+        }
+        if hidden {if let Some(mobile)=mobile_prompt.as_deref_mut(){mobile.0=None;}}
+    }
     if *shown != want {
         let Ok(e) = texts.single() else { return };
         commands.entity(e).despawn_related::<Children>().with_children(|p| {
-            if let Some(prompt) = &want {
+            if !cfg!(target_os="ios") {if let Some(prompt) = &want {
                 spawn_texts(p, kit, prompt);
-            }
+            }}
         });
         // What the prompt says, once per change (docs/spec-notes/cells-refs.md §3).
         if let Some(p) = &want {

@@ -214,6 +214,18 @@ impl Plugin for PipelinedRenderingPlugin {
     }
 }
 
+// iOS diagnostics: latest receive, extraction and channel send wall durations.
+// Receiving pumps main-thread tasks, so this is not an exclusive idle measurement.
+#[cfg(target_os="ios")]
+static HANDOFF_PHASE_US:[core::sync::atomic::AtomicU64;3]=[const{core::sync::atomic::AtomicU64::new(0)};3];
+#[cfg(target_os="ios")]
+pub fn mojave_handoff_phases_us()->[u64;3] {
+    core::array::from_fn(|i|HANDOFF_PHASE_US[i].swap(0,core::sync::atomic::Ordering::Relaxed))
+}
+#[cfg(target_os="ios")]
+fn handoff_phase(i:usize,at:std::time::Instant){
+    HANDOFF_PHASE_US[i].store(at.elapsed().as_micros() as u64,core::sync::atomic::Ordering::Relaxed);
+}
 // This function waits for the rendering world to be received,
 // runs extract, and then sends the rendering world back to the render thread.
 fn renderer_extract(app_world: &mut World, _world: &mut World) {
@@ -221,6 +233,8 @@ fn renderer_extract(app_world: &mut World, _world: &mut World) {
         world.resource_scope(|world, mut render_channels: Mut<RenderAppChannels>| {
             // we use a scope here to run any main thread tasks that the render world still needs to run
             // while we wait for the render world to be received.
+            #[cfg(target_os="ios")]
+            let receive_at=std::time::Instant::now();
             if let Some(mut render_app) = ComputeTaskPool::get()
                 .scope_with_executor(true, Some(&*main_thread_executor.0), |s| {
                     s.spawn(async { render_channels.recv().await });
@@ -228,9 +242,18 @@ fn renderer_extract(app_world: &mut World, _world: &mut World) {
                 .pop()
                 .unwrap()
             {
+                #[cfg(target_os="ios")]
+                handoff_phase(0,receive_at);
+                #[cfg(target_os="ios")]
+                let extract_at=std::time::Instant::now();
                 render_app.extract(world);
-
+                #[cfg(target_os="ios")]
+                handoff_phase(1,extract_at);
+                #[cfg(target_os="ios")]
+                let send_at=std::time::Instant::now();
                 render_channels.send_blocking(render_app);
+                #[cfg(target_os="ios")]
+                handoff_phase(2,send_at);
             } else {
                 // Renderer thread panicked
                 world.write_message(AppExit::error());

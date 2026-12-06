@@ -1743,6 +1743,22 @@ impl Combat {
         self.fists
     }
 
+    /// Drop transient effects of the previous timeline; retain authored forms and settings.
+    pub(crate) fn reset_for_live_load(&mut self) {
+        self.weapon=None; self.equipped=None; self.ammo=None; self.mods=0;
+        self.cycle=None; self.load_magazine=None; self.load_ammo=None;
+        self.flying.clear(); self.pending.clear(); self.boom.clear(); self.ghosts.clear();
+        self.meltdowns.clear(); self.debris.clear(); self.dropped_live.clear();
+        self.settled.clear(); self.landed.clear(); self.fire_landed.clear(); self.splashes.clear();
+        self.script_shots.clear(); self.guarding.clear(); self.blocked_blows.clear(); self.marks.clear();
+        self.looping=None; self.vats_throw=None; self.guard_down_until=0.0;
+        self.grenade_hold=0.0; self.grenade_held=false; self.player_blocked_at=None;
+        self.special_swing=None; self.flinch_until=0.0; self.flinch_end=None;
+        self.kick_left=[0.0;2]; self.kick_back_goal=[0.0;2];
+        self.crosshair_cone=None; self.player_spread=None; self.vats_cone=None;
+        self.fresh_reload=false;
+    }
+
     /// The weapon in hand and the rounds in its magazine, for a save.
     pub fn magazine_for_save(&self) -> Option<(u32, u32)> {
         let cy = self.cycle.as_ref().filter(|c| !c.no_ammo)?;

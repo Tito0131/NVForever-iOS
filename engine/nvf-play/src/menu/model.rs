@@ -915,6 +915,8 @@ pub struct MenuModel {
     pub selected: [usize; 2],
     /// First visible row per column.
     pub scroll: [usize; 2],
+    /// Mobile presentation offset in original interface units, separate from selection.
+    pub(crate) scroll_pixels: [Option<f32>;2],
     /// The selection was last moved by the pointer coming onto a row: the lists stay
     /// where they are (only the wheel and the keys scroll them; owner's playtest list 7,
     /// item 11). The menu keeps `scroll` at the rows it draws (`look::drawn_first`).
@@ -1370,6 +1372,7 @@ impl MenuModel {
             focus: Side::Player,
             selected: [0; 2],
             scroll: [0; 2],
+            scroll_pixels: [None;2],
             pointer_pick: false,
             navigated: 0,
             filtered: [0; 2],
@@ -1436,7 +1439,7 @@ impl MenuModel {
     pub fn page(&self) -> usize {
         match self.mode {
             Mode::Inventory => VISIBLE_ROWS,
-            _ => LIST_ROWS,
+            _ => if cfg!(target_os="ios") {5} else {LIST_ROWS},
         }
     }
 
@@ -2096,6 +2099,7 @@ impl MenuModel {
         let i = Side::Player as usize;
         self.selected[i] = 0;
         self.scroll[i] = 0;
+        self.scroll_pixels[i]=None;
         self.refresh(world)?;
         if let (None, Some(f)) = (folder, from) {
             if let Some(at) = self.lists[i].rows.iter().position(|r| r.folder == Some(FolderRow::Open(f))) {
@@ -2122,6 +2126,7 @@ impl MenuModel {
     fn ensure_visible(&mut self, side: Side) {
         let page = self.page();
         let i = side as usize;
+        if !self.pointer_pick { self.scroll_pixels[i]=None; }
         let n = self.lists[i].rows.len();
         let (sel, s) = (self.selected[i], &mut self.scroll[i]);
         if sel < *s {
@@ -2156,7 +2161,8 @@ impl MenuModel {
         match cmd {
             Command::Hover(..) => self.pointer_pick = true,
             Command::Up | Command::Down | Command::PageUp | Command::PageDown | Command::Scroll(_) | Command::Select(..) | Command::SetCategory(..) => {
-                self.pointer_pick = false
+                self.pointer_pick = false;
+                self.scroll_pixels=[None;2];
             }
             _ => {}
         }
@@ -2195,11 +2201,13 @@ impl MenuModel {
                 self.last_exited_folder = None;
                 self.selected[i] = 0;
                 self.scroll[i] = 0;
+        self.scroll_pixels[i]=None;
                 if self.sync_categories {
                     let o = 1 - i;
                     self.category[o] = cat;
                     self.selected[o] = 0;
                     self.scroll[o] = 0;
+                    self.scroll_pixels[o]=None;
                 }
                 if let Err(e) = self.refresh(world) {
                     self.status = Some(format!("Cannot list the inventories: {e}"));
@@ -2212,6 +2220,7 @@ impl MenuModel {
                 self.sort = sort;
                 self.selected[Side::Player as usize] = 0;
                 self.scroll[Side::Player as usize] = 0;
+                self.scroll_pixels[Side::Player as usize]=None;
                 if let Err(e) = self.refresh(world) {
                     self.status = Some(format!("Cannot list the inventories: {e}"));
                 }
@@ -2224,12 +2233,14 @@ impl MenuModel {
                 self.category[i] = self.category[i].step(by);
                 self.selected[i] = 0;
                 self.scroll[i] = 0;
+        self.scroll_pixels[i]=None;
                 // The player's tweak keeps the other side on the same category [design: docs/design/tweaks.md].
                 if self.sync_categories {
                     let o = 1 - i;
                     self.category[o] = self.category[i];
                     self.selected[o] = 0;
                     self.scroll[o] = 0;
+                    self.scroll_pixels[o]=None;
                 }
                 if let Err(e) = self.refresh(world) {
                     self.status = Some(format!("Cannot list the inventories: {e}"));
@@ -2287,6 +2298,7 @@ impl MenuModel {
                             self.category = [Category::All; 2];
                             self.selected = [0; 2];
                             self.scroll = [0; 2];
+                            self.scroll_pixels=[None;2];
                             if let Err(e) = self.refresh(world) {
                                 self.status = Some(format!("Cannot list the inventories: {e}"));
                             }

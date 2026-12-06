@@ -96,6 +96,11 @@ pub struct ExtractedWindow {
     /// On Wayland, windows must present at least once before they are shown.
     /// See <https://wayland.app/protocols/xdg-shell#xdg_surface>
     pub needs_initial_present: bool,
+    // iOS opt-in: a single native-size target, reused in queue order.
+    #[cfg(target_os = "ios")]
+    late_target: Option<StandIn>,
+    #[cfg(target_os = "ios")]
+    late_fresh: bool,
 }
 
 /// NVForever (2026-11-13): while `true`, no window's surface is reconfigured: a size or
@@ -288,7 +293,70 @@ impl SurfaceGuard<'_> {
     }
 }
 
+// Requested at launch, not while a surface is live. Normal rendering is unchanged.
+#[cfg(target_os = "ios")]
+fn late_drawable_requested() -> bool {
+    static ENABLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLE.get_or_init(|| std::env::var("NVF_IOS_LATE_DRAWABLE").is_ok_and(|v| v == "1"))
+}
+#[cfg(target_os = "ios")]
+static LATE_COPIES: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+#[cfg(target_os = "ios")]
+static LATE_MISSES: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+#[cfg(target_os = "ios")]
+pub fn mojave_late_present_totals() -> (u64,u64) {
+    use core::sync::atomic::Ordering::Relaxed;
+    (LATE_COPIES.load(Relaxed), LATE_MISSES.load(Relaxed))
+}
+
 impl ExtractedWindow {
+    #[cfg(target_os = "ios")]
+    fn prepare_late(&mut self, device: &RenderDevice, config: &SurfaceConfiguration) {
+        let (width,height,format) = (config.width,config.height,config.format);
+        if self.late_target.as_ref().is_none_or(|s| s.width != width || s.height != height || s.format != format) {
+            let view_format = format.add_srgb_suffix();
+            let texture = device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("mojave_native_late_target"),
+                size: wgpu::Extent3d {width,height,depth_or_array_layers:1},
+                mip_level_count:1, sample_count:1, dimension:wgpu::TextureDimension::D2,
+                format, usage:TextureUsages::RENDER_ATTACHMENT | TextureUsages::COPY_SRC,
+                view_formats: if format == view_format { &[] } else { &[view_format] },
+            });
+            let view = texture.create_view(&TextureViewDescriptor{format:Some(view_format),..default()});
+            self.late_target = Some(StandIn{texture,view,width,height,format});
+        }
+        self.swap_chain_texture_view = self.late_target.as_ref().map(|s|s.view.clone());
+        self.swap_chain_texture_view_format = Some(format.add_srgb_suffix());
+        self.swap_chain_texture_format = Some(format);
+        self.late_fresh = true;
+    }
+    // Call after the graph and screenshot/readback commands have been submitted.
+    // The queue orders the copy after all writes and before next frame's writes.
+    // No CPU wait for GPU completion, no unbounded frame queue, no generated frames.
+    #[cfg(target_os = "ios")]
+    pub(crate) fn present_late(&mut self, surface: &SurfaceData, device: &RenderDevice, queue: &RenderQueue) -> bool {
+        use core::sync::atomic::Ordering::Relaxed;
+        if !core::mem::take(&mut self.late_fresh) {return false;}
+        let Some(target) = self.late_target.as_ref() else {return false;};
+        let shared = surface.shared();
+        let guard = shared.lock();
+        let Some(frame) = guard.acquire() else {
+            LATE_MISSES.fetch_add(1,Relaxed);
+            return true;
+        };
+        // Reconfiguration or lifecycle changes must never copy mismatched textures.
+        if frame.texture.width()!=target.width || frame.texture.height()!=target.height || frame.texture.format()!=target.format {
+            LATE_MISSES.fetch_add(1,Relaxed);
+            surface.hold_back();
+            return true;
+        }
+        let mut encoder=device.create_command_encoder(&wgpu::CommandEncoderDescriptor{label:Some("mojave late present copy")});
+        encoder.copy_texture_to_texture(target.texture.as_image_copy(),frame.texture.as_image_copy(),wgpu::Extent3d{width:target.width,height:target.height,depth_or_array_layers:1});
+        queue.submit([encoder.finish()]);
+        guard.present(queue,frame);
+        LATE_COPIES.fetch_add(1,Relaxed);
+        true
+    }
     fn set_swapchain_texture(&mut self, frame: wgpu::SurfaceTexture) {
         self.swap_chain_texture_view_format = Some(frame.texture.format().add_srgb_suffix());
         let texture_view_descriptor = TextureViewDescriptor {
@@ -354,12 +422,18 @@ pub fn extract_windows(
                     present_mode_changed: false,
                     alpha_mode: window.composite_alpha_mode,
                     needs_initial_present: true,
+                    #[cfg(target_os = "ios")]
+                    late_target: None,
+                    #[cfg(target_os = "ios")]
+                    late_fresh: false,
                 },
                 handle.clone(),
             ));
             continue;
         };
 
+        #[cfg(target_os = "ios")]
+        { extracted_window.late_fresh = false; }
         if extracted_window.swap_chain_texture.is_none() {
             // If we called present on the previous swap-chain texture last update,
             // then drop the swap chain frame here, otherwise we can keep it for the
@@ -549,6 +623,13 @@ pub fn prepare_windows(
             continue;
         }
 
+        #[cfg(target_os = "ios")]
+        if late_drawable_requested() && surface_data.configuration.usage.contains(TextureUsages::COPY_DST)
+            && !surface_data.outdated() && window.swap_chain_texture.is_none() {
+            window.prepare_late(&render_device,&surface_data.configuration);
+            continue;
+        }
+
         // We didn't present the previous frame, so we can keep using our existing swapchain texture.
         if window.has_swapchain_texture() && !window.size_changed && !window.present_mode_changed {
             continue;
@@ -599,7 +680,7 @@ pub fn prepare_windows(
             }
             wgpu::CurrentSurfaceTexture::Outdated => {
                 render_device.configure_surface(surface, &surface_data.configuration);
-                let frame = match surface.get_current_texture() {
+                let frame = match timed_get_current_texture(surface) {
                     wgpu::CurrentSurfaceTexture::Success(surface_texture)
                     | wgpu::CurrentSurfaceTexture::Suboptimal(surface_texture) => surface_texture,
                     variant => {
@@ -679,6 +760,17 @@ pub fn create_surfaces(
             if nvf_hdr {
                 info!("hdr: surface offers {:?}", caps.format_capabilities);
             }
+            #[allow(unused_mut)]
+            let mut surface_usage = TextureUsages::RENDER_ATTACHMENT;
+            #[cfg(target_os = "ios")]
+            if late_drawable_requested() {
+                if caps.usages.contains(TextureUsages::COPY_DST) {
+                    surface_usage |= TextureUsages::COPY_DST;
+                    info!("mojave late drawable: enabled native-resolution copy path");
+                } else {
+                    warn!("mojave late drawable: COPY_DST unsupported, retaining direct presentation");
+                }
+            }
             let formats = caps.formats;
             // For future HDR output support, we'll need to request a format that supports HDR,
             // but as of wgpu 0.15 that is not yet supported.
@@ -718,7 +810,7 @@ pub fn create_surfaces(
                 format,
                 width: window.physical_width,
                 height: window.physical_height,
-                usage: TextureUsages::RENDER_ATTACHMENT,
+                usage: surface_usage,
                 present_mode,
                 desired_maximum_frame_latency: window
                     .desired_maximum_frame_latency
@@ -780,6 +872,13 @@ pub fn create_surfaces(
             data.configuration.height = window.physical_height;
             let caps = data.surface.get_capabilities(&render_adapter);
             data.configuration.present_mode = present_mode(&window, &caps);
+            #[cfg(target_os = "ios")]
+            {
+                data.configuration.usage = TextureUsages::RENDER_ATTACHMENT;
+                if late_drawable_requested() && caps.usages.contains(TextureUsages::COPY_DST) {
+                    data.configuration.usage |= TextureUsages::COPY_DST;
+                }
+            }
             // NVForever HDR output: the HDR row changed: the surface takes fp16 scRGB or its SDR
             // format again, with no restart (nvforever hdr.rs).
             if nvf_hdr_changed {

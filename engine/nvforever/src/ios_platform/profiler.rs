@@ -39,7 +39,7 @@ impl Histogram {
     }
 }
 #[derive(Clone,Copy)]
-struct MainSpike { id:u64, interval:u64, main:Option<u64>, handoff:u64, limiter:u64, phases:[u64;6], systems:[u64;18], state:Option<nvf_play::PlayState> }
+struct MainSpike { id:u64, interval:u64, main:Option<u64>, handoff:u64, limiter:u64, phases:[u64;6], systems:[u64;18], state:Option<nvf_play::PlayState>, menu:&'static str, pip_tab:Option<usize> }
 #[derive(Clone,Copy)]
 struct RenderSpike { id:u64, total:u64, phases:[u64;7], window:u64, acquire:u64, present:u64 }
 struct Window { metrics:[Histogram;N], main:[Option<MainSpike>;8], render:[Option<RenderSpike>;8] }
@@ -53,6 +53,9 @@ static DEVICE_SEEN:AtomicU64=AtomicU64::new(0);
 static QUEUE_PENDING:AtomicBool=AtomicBool::new(false);
 static QUEUE_ISSUED_FRAME:AtomicU64=AtomicU64::new(0);
 static QUEUE_COMPLETED_FRAME:AtomicU64=AtomicU64::new(0);
+static PIPELINE_TOTAL:AtomicU64=AtomicU64::new(0);
+static PIPELINE_WAITING:AtomicU64=AtomicU64::new(0);
+static PIPELINE_FRAME:AtomicU64=AtomicU64::new(0);
 pub(crate) const WORLD_STREAM:usize=18;
 pub(crate) const WAITING_ACTORS:usize=19;
 pub(crate) const NPC_AI:usize=20;
@@ -81,7 +84,7 @@ fn keep_peak<T:Copy>(slots:&mut [Option<T>;8], item:T, score:impl Fn(T)->u64) {
     }
 }
 #[derive(Resource,Default)]
-struct MainTrace {id:u64,start:Option<Instant>,wall:Option<u64>,phases:[u64;6],state:Option<nvf_play::PlayState>}
+struct MainTrace {id:u64,start:Option<Instant>,wall:Option<u64>,phases:[u64;6],state:Option<nvf_play::PlayState>,menu:&'static str,pip_tab:Option<usize>}
 fn main_begin(mut trace:ResMut<MainTrace>) {
     let now=Instant::now();
     let handoff=HANDOFF.swap(0,Relaxed);
@@ -96,17 +99,27 @@ fn main_begin(mut trace:ResMut<MainTrace>) {
                 w.metrics[0].add(interval);
                 for (i,(us,calls)) in gameplay.into_iter().enumerate(){if calls>0 {w.metrics[PLAY_BASE+i].add(us);}}
                 if interval>25_000 {
-                    let spike=MainSpike{id:trace.id,interval,main:trace.wall,handoff,limiter,phases:trace.phases,systems,state:trace.state};
+                    let spike=MainSpike{id:trace.id,interval,main:trace.wall,handoff,limiter,phases:trace.phases,systems,state:trace.state,menu:trace.menu,pip_tab:trace.pip_tab};
                     keep_peak(&mut w.main,spike,|s|s.interval);
                 }
             } else {MISSED.fetch_add(1,Relaxed);}
         }
     }
-    trace.id=trace.id.wrapping_add(1);trace.start=Some(now);trace.wall=None;trace.phases=[0;6];trace.state=None;
+    trace.id=trace.id.wrapping_add(1);trace.start=Some(now);trace.wall=None;trace.phases=[0;6];trace.state=None;trace.menu="none";trace.pip_tab=None;
 }
-fn main_end(mut trace:ResMut<MainTrace>, phases:Res<super::PhaseMeter>, state:Option<Res<State<nvf_play::PlayState>>>) {
+fn main_end(mut trace:ResMut<MainTrace>, phases:Res<super::PhaseMeter>, state:Option<Res<State<nvf_play::PlayState>>>,
+    (active,pip,wait,terminal,pause):(Option<Res<nvf_play::menu::ActiveMenu>>,Option<Res<nvf_play::pipboy::PipBoy>>,Option<Res<nvf_play::wait::WaitMenu>>,Option<Res<nvf_play::terminal::TerminalScreen>>,Option<Res<nvf_play::pause::Paused>>)) {
     trace.wall=trace.start.map(|t|micros(t.elapsed()));
     trace.phases=phases.frame_us;trace.state=state.as_deref().map(|s|*s.get());
+    trace.menu=if pause.as_ref().is_some_and(|p|p.0){"pause"}
+        else if wait.as_ref().is_some_and(|w|w.is_open()){"wait_sleep"}
+        else if terminal.as_ref().is_some_and(|t|t.0.is_some()){"terminal"}
+        else if let Some(p)=pip.as_ref().filter(|p|p.phase==nvf_play::pipboy::Phase::Up) {
+            trace.pip_tab=Some(p.tab());
+            match p.page {nvf_play::pipboy::Page::Items=>"pipboy_items",nvf_play::pipboy::Page::Stats=>"pipboy_stats",nvf_play::pipboy::Page::Data=>"pipboy_data"}
+        } else if let Some(m)=active.as_ref().and_then(|a|a.0.as_ref()) {
+            match m.mode {nvf_play::menu::model::Mode::Inventory=>"inventory",nvf_play::menu::model::Mode::Container(_)=>"container",nvf_play::menu::model::Mode::Barter(_)=>"barter"}
+        } else {"other_or_none"};
     if let Some(us)=trace.wall {record(1,us);}
 }
 #[derive(Resource,Clone,Copy,Default)]
@@ -127,7 +140,7 @@ fn render_phase<const I:usize>(mut trace:ResMut<RenderTrace>) {
 }
 fn window_begin(mut trace:ResMut<RenderTrace>){trace.window_start=Some(Instant::now());}
 fn window_end(mut trace:ResMut<RenderTrace>){if let Some(at)=trace.window_start.take(){trace.window_us=micros(at.elapsed());record(25,trace.window_us);}}
-fn render_end(mut trace:ResMut<RenderTrace>, tag:Option<Res<FrameTag>>, device:Option<Res<bevy::render::renderer::RenderDevice>>, queue:Option<Res<bevy::render::renderer::RenderQueue>>) {
+fn render_end(mut trace:ResMut<RenderTrace>, tag:Option<Res<FrameTag>>, device:Option<Res<bevy::render::renderer::RenderDevice>>, queue:Option<Res<bevy::render::renderer::RenderQueue>>, cache:Option<Res<bevy::render::render_resource::PipelineCache>>) {
     let now=Instant::now();
     if let Some(at)=trace.last.take(){trace.phases[6]=micros(now.saturating_duration_since(at));record(17,trace.phases[6]);}
     if let Some(at)=trace.start.take(){
@@ -138,6 +151,13 @@ fn render_end(mut trace:ResMut<RenderTrace>, tag:Option<Res<FrameTag>>, device:O
                 acquire:after.2.saturating_sub(trace.swap_before.2)/1000,present:after.0.saturating_sub(trace.swap_before.0)/1000};
             if let Ok(mut w)=DATA.try_lock(){keep_peak(&mut w.render,spike,|s|s.total);}
             else {MISSED.fetch_add(1,Relaxed);}
+        }
+    }
+    if let (Some(tag),Some(cache))=(tag.as_ref(),cache) {
+        if tag.0%30==0 || PIPELINE_FRAME.load(Relaxed)==0 {
+            PIPELINE_TOTAL.store(cache.pipelines().count() as u64,Relaxed);
+            PIPELINE_WAITING.store(cache.waiting_pipelines().count() as u64,Relaxed);
+            PIPELINE_FRAME.store(tag.0,Relaxed);
         }
     }
     // Sample a single outstanding queue completion notification every 30 frames.
@@ -191,6 +211,7 @@ pub(super) fn report(line:&mut String, previous_swap:&mut Option<(u64,u64,u64,u6
     let _=writeln!(line,"gpu_timestamp_features device_seen={} query={} encoder={} pass={} pipeline_statistics={}",
         DEVICE_SEEN.load(Relaxed),DEVICE_FEATURES.load(Relaxed)&1!=0,DEVICE_FEATURES.load(Relaxed)&2!=0,DEVICE_FEATURES.load(Relaxed)&4!=0,DEVICE_FEATURES.load(Relaxed)&8!=0);
     let _=writeln!(line,"gpu_queue_probe pending={} issued_main_id={} completed_main_id={} meaning=callback_delay_not_gpu_execution",QUEUE_PENDING.load(Relaxed),QUEUE_ISSUED_FRAME.load(Relaxed),QUEUE_COMPLETED_FRAME.load(Relaxed));
+    let _=writeln!(line,"pipeline_cache sample_main_id={} total={} waiting={}",PIPELINE_FRAME.load(Relaxed),PIPELINE_TOTAL.load(Relaxed),PIPELINE_WAITING.load(Relaxed));
     let _=writeln!(line,"render_stall_stage_order={:?}",&NAMES[11..18]);
     for (name,h) in NAMES.iter().zip(w.metrics.iter().copied()) {
         if h.count==0 {continue;}
@@ -200,7 +221,7 @@ pub(super) fn report(line:&mut String, previous_swap:&mut Option<(u64,u64,u64,u6
     let _=writeln!(line,"main_stall_system_order={:?} + {:?}",&NAMES[ENGINE_BASE..ENGINE_BASE+6],nvf_play::ios_diagnostics::NAMES);
     for x in w.main.iter().copied().flatten(){
         let residual=x.main.map(|m|x.interval.saturating_sub(m.saturating_add(x.handoff).saturating_add(x.limiter)));
-        let _=writeln!(line,"main_stall id={} state={:?} interval_us={} main_us={:?} handoff_us={} cap_sleep_us={} residual_unattributed_us={:?} update_us={:?} system_us={:?}",x.id,x.state,x.interval,x.main,x.handoff,x.limiter,residual,x.phases,x.systems);
+        let _=writeln!(line,"main_stall id={} state={:?} menu={} pip_tab={:?} interval_us={} main_us={:?} handoff_us={} cap_sleep_us={} residual_unattributed_us={:?} update_us={:?} system_us={:?}",x.id,x.state,x.menu,x.pip_tab,x.interval,x.main,x.handoff,x.limiter,residual,x.phases,x.systems);
     }
     w.render.sort_unstable_by_key(|s|std::cmp::Reverse(s.map_or(0,|x|x.total)));
     for x in w.render.iter().copied().flatten(){

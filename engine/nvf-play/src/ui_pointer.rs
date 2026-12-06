@@ -185,6 +185,8 @@ fn update_pointer_state(
     (pad_pointer, platform): (Option<Res<crate::pad::pointer::PadPointer>>, Option<Res<crate::pad::PlatformInputGate>>),
     touch_owner: Option<Res<TouchUiCapture>>,
 ) {
+    #[cfg(target_os="ios")]
+    let _ios_profile=crate::ios_diagnostics::span(8);
     if platform.as_ref().is_some_and(|g| !g.allows_actions()) {
         to_reset.clear(); places.clear();
         for (_, mut state) in &mut states { state.set_if_neq(PointerState::None); }

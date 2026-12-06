@@ -82,7 +82,7 @@ impl Plugin for TouchControlsPlugin {
             .add_systems(Startup, (layout::load, labels).chain())
             .add_systems(Update, show_labels);
         #[cfg(target_os = "ios")]
-        app.add_systems(Startup, (mobile_back_setup,mobile_prompt_setup)).add_systems(Update, (mobile_back,mobile_prompt_draw));
+        app.add_systems(Startup, (mobile_back_setup,mobile_prompt_setup)).add_systems(Update, (mobile_back,mobile_prompt_draw,perspective_caption));
     }
 }
 const HINT_AUTO_HIDE_SECS: f32 = 15.0;
@@ -1321,6 +1321,15 @@ pub(super) enum TouchVisual {
     EditorMessage,
     AimingValue(bool),
 }
+#[derive(Component)]
+struct PerspectiveCaption(usize);
+
+fn perspective_caption(control:Option<Res<nvf_play::control::PlayerControl>>,mut labels:Query<(&PerspectiveCaption,&mut Text)>) {
+    let Some(control)=control else{return;};
+    let want=if control.pov==nvf_play::control::Pov::Third {"1P"}else{"3P"};
+    for (index,mut label) in &mut labels {if index.0==POV_BUTTON && label.0!=want {label.0=want.into();}}
+}
+
 fn labels(mut commands: Commands, mut images: ResMut<Assets<Image>>) {
     commands.spawn((Node {position_type:PositionType::Absolute,width:percent(100.0),height:percent(100.0),..default()},GlobalZIndex(2000),TouchVisual::EditorShield));
     for (i, b) in BUTTONS.iter().enumerate() {
@@ -1368,7 +1377,7 @@ fn labels(mut commands: Commands, mut images: ResMut<Assets<Image>>) {
                         Node { align_items: AlignItems::Center, justify_content: JustifyContent::Center, ..default() },
                         Pickable::IGNORE)).with_children(|glyph| {
                             glyph.spawn((Text::new(if i == gyro::BUTTON { "GYR" } else { b.text }), TextFont { font_size: FontSize::Px(14.0), ..default() },
-                                TextColor(if cfg!(target_os="ios"){nvf_play::interface::amber(255.0)}else{Color::WHITE}), gyro::Fallback, Pickable::IGNORE));
+                                TextColor(if cfg!(target_os="ios"){nvf_play::interface::amber(255.0)}else{Color::WHITE}), gyro::Fallback, PerspectiveCaption(i), Pickable::IGNORE));
                         });
                 }
 
@@ -1385,6 +1394,7 @@ fn labels(mut commands: Commands, mut images: ResMut<Assets<Image>>) {
                         ..default()
                     },
                     TouchVisual::Caption,
+                    PerspectiveCaption(i),
                     Pickable::IGNORE,
                 ));
             });
@@ -1949,7 +1959,7 @@ struct MobilePromptLabel;
 struct MobilePromptGlyph;
 #[cfg(target_os = "ios")]
 fn mobile_prompt_setup(mut commands: Commands,mut images:ResMut<Assets<Image>>) {
-    let art:HashMap<_,_>=["take","search","hack","access","pick","unlock","inaccessible","broken","talk","pickpocket","disarm","interact"]
+    let art:HashMap<_,_>=["take","search","hack","access","pick","unlock","inaccessible","broken","talk","pickpocket","disarm","interact","open","close"]
         .into_iter().filter_map(|kind|icons::mobile_icon(kind).map(|image|(kind,images.add(image)))).collect();
     commands.insert_resource(MobileActionArt(art));
     commands.spawn((MobilePromptPanel, Node {position_type:PositionType::Absolute,

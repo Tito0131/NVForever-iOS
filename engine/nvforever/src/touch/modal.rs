@@ -26,7 +26,7 @@ impl Capture {
     }
 
     pub(super) fn hides_overlay(&self) -> bool {
-        self.blocking() && !self.dialogue_only()
+        self.blocking() && (cfg!(target_os = "ios") || !self.dialogue_only())
     }
 
     fn dialogue_only(&self) -> bool {

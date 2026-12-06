@@ -624,7 +624,7 @@ fn buttons(p: &mut ChildSpawnerCommands, c: &mut Ctx, m: &MenuModel) {
         let color = amber(255.0).with_alpha(if on { 1.0 } else { DIM });
         let y = BUTTONS_Y + i as f32*h - 2.0*(h-(31.0+BUTTON_PAD));
         let w = c.text(p, false, label, BUTTONS_RIGHT, y + BUTTON_PAD, Align::Right, color);
-        c.text(p, false, &hint, BUTTONS_RIGHT + HINT_GAP, y + BUTTON_PAD, Align::Left, color);
+        if !cfg!(target_os = "ios") { c.text(p, false, &hint, BUTTONS_RIGHT + HINT_GAP, y + BUTTON_PAD, Align::Left, color); }
         p.spawn((Button, CmdButton(cmd), at(BUTTONS_RIGHT - w - 10.0, y, w + 20.0 + HINT_GAP + 30.0, h)));
     }
 }

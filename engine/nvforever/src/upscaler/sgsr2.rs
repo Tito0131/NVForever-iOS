@@ -116,7 +116,7 @@ pub(crate) fn policy(
     {
         return None;
     }
-    let render_size = quality.render_size(output);
+    let render_size = if cfg!(target_os = "ios") && quality == UpscaleQuality::Balanced { (output.as_vec2() * 0.60).round().as_uvec2().max(UVec2::ONE) } else { quality.render_size(output) };
     Some(Policy {
         render_size,
         jitter_phases: wgpu_ffx::get_jitter_phase_count(render_size.x as i32, output.x as i32),

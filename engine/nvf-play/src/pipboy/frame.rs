@@ -83,7 +83,7 @@ impl Hint {
 
     /// As drawn: "Repair [R]"; the word alone when it has no key (a button only clicked).
     pub fn text(&self) -> String {
-        if self.key.is_empty() {
+        if cfg!(target_os = "ios") || self.key.is_empty() {
             return self.word.to_string();
         }
         format!("{} {}", self.word, self.key)

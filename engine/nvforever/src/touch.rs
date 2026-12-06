@@ -170,6 +170,10 @@ struct TouchState {
     aim_latched: bool,
     ads_ready: bool,
     mobile_item_menu: bool,
+    prompt_contact: Option<(u64,u32,Vec2)>,
+    scratch_keys: HashSet<KeyCode>,
+    scratch_mouse: HashSet<MouseButton>,
+    scratch_controls: Vec<Control>,
     toggle_aim: bool,
     hold_sneak: bool,
     movement_options: movement::Options,
@@ -189,6 +193,7 @@ struct TouchState {
 impl TouchState {
     fn cancel_touch(&mut self) {
         self.contacts.clear();
+        self.prompt_contact = None;
         self.aim_latched = false;
         self.look_owner = None;
         self.taps.clear();
@@ -506,12 +511,15 @@ fn merge_sources(
 /// Update virtual ownership after each touch event, preserving quick taps even if
 /// both edges arrive in one frame. Hardware events are applied first, then touches.
 fn sync_touch(state: &mut TouchState, bindings: Option<&Bindings>, pause: bool) {
-    let mut wanted_keys = HashSet::new();
+    let mut wanted_keys = std::mem::take(&mut state.scratch_keys);
+    wanted_keys.clear();
     if pause {
         wanted_keys.insert(KeyCode::Escape);
     }
-    let mut wanted_mouse = HashSet::new();
-    let mut controls = Vec::new();
+    let mut wanted_mouse = std::mem::take(&mut state.scratch_mouse);
+    wanted_mouse.clear();
+    let mut controls = std::mem::take(&mut state.scratch_controls);
+    controls.clear();
     for c in state.contacts.values() {
         match c.role {
             Role::Move if state.playing && !state.movement_options.analog => {
@@ -564,7 +572,7 @@ fn sync_touch(state: &mut TouchState, bindings: Option<&Bindings>, pause: bool) 
         controls.push(Control::Block);
     }
     if let Some(bindings) = bindings {
-        for control in controls {
+        for control in controls.iter().copied() {
             let b = bindings.get(control);
             if let Some(k) = b.key {
                 wanted_keys.insert(k);
@@ -589,8 +597,9 @@ fn sync_touch(state: &mut TouchState, bindings: Option<&Bindings>, pause: bool) 
     }
     state.managed_keys.extend(wanted_keys.iter().copied());
     state.managed_mouse.extend(wanted_mouse.iter().copied());
-    state.keys = wanted_keys;
-    state.mouse = wanted_mouse;
+    state.scratch_keys = std::mem::replace(&mut state.keys, wanted_keys);
+    state.scratch_mouse = std::mem::replace(&mut state.mouse, wanted_mouse);
+    state.scratch_controls = controls;
 }
 
 #[derive(bevy::ecs::system::SystemParam)]
@@ -611,11 +620,12 @@ struct TouchInputState<'w, 's> {
     vigor: Option<Res<'w, nvf_play::chargen::vigor::VigorMenu>>,
     paused: Option<Res<'w, nvf_play::pause::Paused>>,
     active_menu: Option<Res<'w, nvf_play::menu::ActiveMenu>>,
+    prompt_target: Option<Res<'w, nvf_play::activate::MobilePromptTarget>>,
     commands: Commands<'w, 's>,
 }
 #[allow(clippy::too_many_arguments)]
 fn input(
-    TouchInputState { mut state, mut held_sneak, platform, mut movement, mut editor_session, safe, creator, vigor, paused, active_menu, mut commands }: TouchInputState,
+    TouchInputState { mut state, mut held_sneak, platform, mut movement, mut editor_session, safe, creator, vigor, paused, active_menu, prompt_target, mut commands }: TouchInputState,
     mut layout: ResMut<Layout>,
     (ads, gyro_options): (Option<Res<nvf_play::aim_zoom::AimZoom>>, Res<gyro::Options>),
     mut touches: MessageReader<TouchInput>,
@@ -878,7 +888,7 @@ fn input(
         arm.cancel();
         bar.cancel();
         drawer.drawer.cancel();
-        if modal.dialogue_only() && !controller && layout.editor.is_none() {
+        if !cfg!(target_os = "ios") && modal.dialogue_only() && !controller && layout.editor.is_none() {
             state.contacts.retain(|_, c| matches!(c.role, Role::DialogueOverlay(_)));
             state.aim_latched = false;
             state.look_owner = None;
@@ -995,6 +1005,34 @@ fn input(
         if arm.captures(){vats.cancel();arm.event(t,size);continue;}
         if !t.position.is_finite() { vats.cancel(); world_touch.cancel(); map.cancel(); state.cancel_touch(); sync_touch(&mut state, bindings.as_deref(), false); continue; }
         let p = t.position / size;
+        // The authored prompt sits below the crosshair. Its own contact never
+        // becomes a look gesture or another virtual button. Only a matching
+        // visible target on release generates the existing Activate control.
+        if cfg!(target_os = "ios") && playing && interactive && !controller && layout.editor.is_none() {
+            let target = prompt_target.as_deref().and_then(|v| v.0);
+            let inside = (0.30..=0.70).contains(&p.x) && (0.79..=0.98).contains(&p.y);
+            if let Some((id, expected, origin)) = state.prompt_contact.filter(|c| c.0 == t.id) {
+                let _ = id;
+                if matches!(t.phase, TouchPhase::Ended | TouchPhase::Canceled) {
+                    state.prompt_contact = None;
+                    if t.phase == TouchPhase::Ended && inside && target == Some(expected) && t.position.distance(origin) <= 18.0 {
+                        state.pulses.push(Control::Activate);
+                        sync_touch(&mut state, bindings.as_deref(), pause);
+                    }
+                } else if t.position.distance(origin) > 18.0 || target != Some(expected) {
+                    state.prompt_contact = None;
+                }
+                continue;
+            }
+            if t.phase == TouchPhase::Started && inside && state.prompt_contact.is_none()
+                && layout.config.hit_filtered(t.position,size,playing,false,|i|i!=gyro::BUTTON||gyro_options.enabled).is_none() {
+                if let Some(target) = target {
+                    state.prompt_contact = Some((t.id,target,t.position));
+                    state.taps.clear();
+                    continue;
+                }
+            }
+        }
         let map_unclaimed=layout.config.hit_filtered(t.position,size,playing,false,|i|i!=gyro::BUTTON||gyro_options.enabled).is_none()
             && !bar.blocks(Rect::from_center_size(t.position,Vec2::splat(1.0)));
         if map.captures() {
@@ -1527,7 +1565,8 @@ fn show_labels(
                     layout.config.center(target, size),
                     Vec2::new(geometry.width,geometry.height),
                 ));
-                node.border_radius = BorderRadius::all(px(geometry.radius));
+                let radius = BorderRadius::all(px(geometry.radius));
+                if node.border_radius != radius { node.border_radius = radius; }
                 let pressed = state
                     .contacts
                     .values()
@@ -1612,6 +1651,7 @@ fn show_labels(
                 ));
                 !state.controls_hidden && playing && !aiming_page
             }
+            TouchVisual::Instructions if cfg!(target_os = "ios") => false,
             TouchVisual::Instructions => {
                 if let Some(mut text) = text {
                     text.0=format!("{} thumb: {}. {} thumb: swipe empty space to look.\n{}{}{SETTINGS_BREADCRUMB}: Customize layout or Controls help / gesture practice.",
@@ -1813,18 +1853,14 @@ fn show_labels(
             let alpha = layout.config.opacity
                 * if matches!(visual, TouchVisual::Caption) && !cfg!(target_os = "ios") { hint_alpha } else { 1.0 };
             if let Some(mut image) = image {
-                image.color = color(palette.foreground, alpha);
+                let next = color(palette.foreground, alpha);
+                if image.color != next { image.color = next; }
             }
             if let Some(mut border) = border {
-                *border = BorderColor::all(color(palette.border, alpha));
+                border.set_if_neq(BorderColor::all(color(palette.border, alpha)));
             }
             if let Some(mut color) = text_color {
-                color.0 = Color::srgba(
-                    palette.foreground[0],
-                    palette.foreground[1],
-                    palette.foreground[2],
-                    alpha,
-                );
+                color.set_if_neq(TextColor(Color::srgba(palette.foreground[0],palette.foreground[1],palette.foreground[2],alpha)));
             }
             if matches!(visual, TouchVisual::Stick | TouchVisual::Knob) {
                 if let Some(bg) = background.as_deref_mut() {
@@ -1840,17 +1876,15 @@ fn show_labels(
                 }
             }
         }
-        *visibility =
-            if visible && !creator_open && !state.ui_capture && !practice.blocking() && !modal.hides_overlay() && (!controller || editing) {
+        let next_visibility = if visible && !creator_open && !state.ui_capture && !practice.blocking() && !modal.hides_overlay() && (!controller || editing) {
                 Visibility::Inherited
-            } else {
-                Visibility::Hidden
-            };
+            } else { Visibility::Hidden };
+        visibility.set_if_neq(next_visibility);
         if let Some(rect) = rect {
-            node.left = px(rect.min.x);
-            node.top = px(rect.min.y);
-            node.width = px(rect.width());
-            node.height = px(rect.height());
+            let (left, top, width, height) = (px(rect.min.x), px(rect.min.y), px(rect.width()), px(rect.height()));
+            if node.left != left || node.top != top || node.width != width || node.height != height {
+                node.left = left; node.top = top; node.width = width; node.height = height;
+            }
         }
     }
 }

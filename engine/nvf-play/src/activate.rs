@@ -54,6 +54,7 @@ impl Plugin for ActivatePlugin {
     fn build(&self, app: &mut App) {
         crate::visual_root_cache::install(app);
         app.init_resource::<Target>()
+            .init_resource::<MobilePromptTarget>()
             .init_resource::<touch::TouchActivation>()
             .init_resource::<HudMessage>()
             .init_resource::<ActivateNext>()
@@ -66,6 +67,10 @@ impl Plugin for ActivatePlugin {
 /// The reference under the crosshair, if it can be activated.
 #[derive(Resource, Default, Debug)]
 pub struct Target(pub Option<Targeted>);
+
+/// The target whose actual interaction indicator is visible on the mobile HUD.
+#[derive(Resource, Default)]
+pub struct MobilePromptTarget(pub Option<u32>);
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Targeted {

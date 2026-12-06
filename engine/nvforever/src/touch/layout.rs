@@ -57,19 +57,23 @@ impl Default for Config {
             extra: json!({}),
         };
         if cfg!(target_os = "ios") {
-            config.buttons[7].center = Vec2::new(0.13, 0.39);
-            config.buttons[6].center = Vec2::new(0.78, 0.37);
-            config.buttons[0].center = Vec2::new(0.50, 0.19);
-            config.buttons[1].center = Vec2::new(0.65, 0.25);
-            config.buttons[2].center = Vec2::new(0.66, 0.42);
-            config.buttons[3].center = Vec2::new(0.78, 0.65);
-            config.buttons[4].center = Vec2::new(0.92, 0.80);
-            config.buttons[5].center = Vec2::new(0.63, 0.77);
-            config.buttons[8].center = Vec2::new(0.78, 0.85);
-            config.buttons[super::ADS_FIRE_BUTTON].center = Vec2::new(0.92, 0.51);
+            // Normalized centers measured from the owner's 1112×512 recording.
+            config.buttons[0].center = Vec2::new(0.968, 0.223);
+            config.buttons[1].center = Vec2::new(0.088, 0.375);
+            config.buttons[2].center = Vec2::new(0.968, 0.386);
+            config.buttons[3].center = Vec2::new(0.786, 0.873);
+            config.buttons[4].center = Vec2::new(0.872, 0.578);
+            config.buttons[5].center = Vec2::new(0.715, 0.070);
+            config.buttons[6].center = Vec2::new(0.961, 0.560);
+            config.buttons[7].center = Vec2::new(0.090, 0.560);
+            config.buttons[8].center = Vec2::new(0.805, 0.701);
+            config.buttons[super::ADS_FIRE_BUTTON].center = Vec2::new(0.910, 0.812);
+            config.buttons[super::ADS_FIRE_BUTTON].scale = 1.5;
+            config.buttons[super::POV_BUTTON].center = Vec2::new(0.320, 0.879);
+            config.stick.center = Vec2::new(0.133, 0.838);
+            config.opacity = 0.35;
             config.aiming.toggle_aim = true;
             config.hints = false;
-            config.buttons[super::POV_BUTTON].center = Vec2::new(0.38, 0.18);
         }
         config
     }

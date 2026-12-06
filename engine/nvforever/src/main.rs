@@ -2098,6 +2098,7 @@ pub(crate) fn run_with_args(line: Vec<String>) -> AppExit {
     {
         app.insert_resource(bevy::winit::WinitSettings::mobile());
         app.add_plugins(touch::TouchControlsPlugin);
+        app.init_resource::<nvf_play::phys_load::PhysLoad>();
         app.add_systems(Last, (ios_platform::sample_performance, ios_platform::show_restart_notice));
     }
     // NVF_FIXED_FRAME_TIME_MS=<ms>: every frame moves the clocks on by that much, whatever the

@@ -520,11 +520,12 @@ fn wait_for_cap(world: &mut World) {
     }
     clock.0 = Some(next);
     let Some(left) = start.checked_duration_since(now).filter(|d| !d.is_zero()) else { return };
-    if let Some(sleep) = left.checked_sub(Duration::from_millis(1)) {
-        std::thread::sleep(sleep);
-    }
-    while Instant::now() < start {
-        std::hint::spin_loop();
+    if cfg!(target_os = "ios") {
+        // No desktop busy-spin tail on battery-powered hardware.
+        std::thread::sleep(left);
+    } else {
+        if let Some(sleep) = left.checked_sub(Duration::from_millis(1)) { std::thread::sleep(sleep); }
+        while Instant::now() < start { std::hint::spin_loop(); }
     }
     if let Some(mut log) = world.get_resource_mut::<PaceLog>() {
         log.waited += left;

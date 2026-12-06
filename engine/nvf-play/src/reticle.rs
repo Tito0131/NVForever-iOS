@@ -178,7 +178,7 @@ pub fn activation_prompt(sim: &SimState, form_id: u32) -> Option<String> {
 impl Prompt {
     /// The drawn key, including its fallback [design: shared with the tile tree].
     pub(crate) fn key_text(&self) -> &str {
-        if self.key.is_empty() { KEY } else { &self.key }
+        if cfg!(target_os = "ios") { "" } else if self.key.is_empty() { KEY } else { &self.key }
     }
 
     /// Bind the same prompt for drawing and tile writes [design].
@@ -192,7 +192,7 @@ impl Prompt {
     pub(crate) fn with_second(mut self, t: &Targeted, campfires: Option<&crate::campfire::Campfires>, bindings: Option<&crate::bindings::Bindings>) -> Prompt {
         if let Some((action, second)) = crate::campfire::prompt_actions(campfires, t.form_id, bindings) {
             self.action = action.into();
-            self.second = Some(second);
+            self.second = Some(if cfg!(target_os = "ios") { (String::new(), second.1) } else { second });
         }
         self
     }
@@ -658,8 +658,9 @@ fn draw(
         Query<(&Cross, &mut Visibility, &mut Node, Option<&mut ImageNode>), Without<Root>>,
         Query<(&Bar, &mut Visibility, &mut Node, &mut ImageNode), (Without<Root>, Without<Cross>)>,
     ),
-    (texts, (roots, mut rebuild), glance): (Query<Entity, With<Texts>>, (Query<Entity, With<Root>>, crate::interface::HudRebuild), Option<Res<crate::pipboy::glance::Glance>>),
+    (texts, (roots, mut rebuild), glance, mut mobile_prompt): (Query<Entity, With<Texts>>, (Query<Entity, With<Root>>, crate::interface::HudRebuild), Option<Res<crate::pipboy::glance::Glance>>, Option<ResMut<crate::activate::MobilePromptTarget>>),
 ) {
+    if let Some(ref mut mobile) = mobile_prompt { mobile.0 = None; }
     // Record only what this drawing pass shows, including early hidden returns
     // [design: #2528, test_aid/activation_sweep.rs].
     if let Some(s) = sweep.as_deref_mut() {
@@ -813,6 +814,9 @@ fn draw(
     let barred = |t: &Targeted| bar.as_ref().and_then(|b| b.0.as_ref()).is_some_and(|b| under_bar(t, b.form_id));
     // Quick Loot's list stands for the prompt while it shows (`crate::quick_loot`).
     let want = target.0.as_ref().filter(|t| !locks.rollover && t.prompted() && !barred(t) && !crate::quick_loot::holds_input()).map(|t| Prompt::bound(t, &sim, bindings.as_deref()).with_second(t, campfires.as_deref(), bindings.as_deref()));
+    if let Some(ref mut mobile) = mobile_prompt {
+        if want.as_ref().is_some_and(|p| !p.grey && !p.action.is_empty()) { mobile.0 = target.0.as_ref().map(|t| t.form_id); }
+    }
     if *shown != want {
         let Ok(e) = texts.single() else { return };
         commands.entity(e).despawn_related::<Children>().with_children(|p| {

@@ -16,7 +16,7 @@ const CUSTOM: &str = "Custom";
 /// Desktop smoke runs opt in only to the shared settings routes, not Android runtime.
 pub(crate) const TEST_ENV: &str = "NVF_PLAY_TEST_ANDROID_PERFORMANCE";
 pub fn enabled() -> bool {
-    cfg!(target_os = "android") || std::env::var(TEST_ENV).is_ok_and(|v| v == "1")
+    cfg!(any(target_os = "android", target_os = "ios")) || std::env::var(TEST_ENV).is_ok_and(|v| v == "1")
 }
 
 const FSR_UNAVAILABLE: &str =
@@ -37,6 +37,7 @@ impl Rendering {
         Self::Performance,
     ];
     fn name(self) -> &'static str {
+        if cfg!(target_os = "ios") { return match self { Self::Native => "Native (100%)", Self::Quality => "67% (SGSR 2)", Self::Balanced => "60% (SGSR 2)", Self::Performance => "50% (SGSR 2)" }; }
         match self {
             Self::Native => "Native (100%)",
             Self::Quality => "67% (FSR)",
@@ -50,6 +51,7 @@ impl Rendering {
             .find(|r| r.name().eq_ignore_ascii_case(name.trim()))
     }
     fn request(self) -> UpscalerChoice {
+        if cfg!(target_os = "ios") { return match self { Self::Native => UpscalerChoice::Off, Self::Quality => UpscalerChoice::Sgsr2(UpscaleQuality::Quality), Self::Balanced => UpscalerChoice::Sgsr2(UpscaleQuality::Balanced), Self::Performance => UpscalerChoice::Sgsr2(UpscaleQuality::Performance) }; }
         match self {
             Self::Native => UpscalerChoice::Off,
             Self::Quality => UpscalerChoice::Fsr(UpscaleQuality::Quality),
@@ -61,6 +63,7 @@ impl Rendering {
         Self::ALL.into_iter().find(|r| r.request() == request)
     }
     fn unavailable(self, world: &World) -> Option<String> {
+        if cfg!(target_os = "ios") { return (self != Self::Native && !world.get_resource::<crate::upscaler::sgsr2::Support>().is_some_and(|s| s.0)).then(|| "SGSR 2 unavailable on this renderer; native rendering remains available.".into()); }
         (self != Self::Native
             && !world
                 .get_resource::<crate::fsr::FsrSupport>()
@@ -94,7 +97,7 @@ impl Preset {
     fn rendering(self) -> Rendering {
         match self {
             Self::Battery => Rendering::Performance,
-            Self::Balanced => Rendering::Quality,
+            Self::Balanced => if cfg!(target_os = "ios") { Rendering::Balanced } else { Rendering::Quality },
             Self::Quality => Rendering::Native,
         }
     }
@@ -169,7 +172,7 @@ fn pick_rendering(world: &mut World, name: &str) -> bool {
     }
     let backend = if rendering == Rendering::Native {
         "Off"
-    } else {
+    } else if cfg!(target_os = "ios") { "SGSR 2" } else {
         "FSR 3.1"
     };
     if settings
@@ -179,7 +182,7 @@ fn pick_rendering(world: &mut World, name: &str) -> bool {
         return false;
     }
     settings::pick(world, upscaler, backend);
-    if let UpscalerChoice::Fsr(q) = rendering.request() {
+    if let UpscalerChoice::Fsr(q) | UpscalerChoice::Sgsr2(q) = rendering.request() {
         settings::pick(world, quality, q.name());
     }
     world.resource::<Graphics>().upscaler == rendering.request()
@@ -282,7 +285,7 @@ pub fn register(app: &mut App) {
         setting(
             PRESET_KEY,
             "Mobile preset",
-            "Battery: 30 FPS/50% world; Balanced: 60 FPS/67%; Quality: 60 FPS/native. Reduced resolutions need FSR; menus stay sharp and other graphics choices stay unchanged.",
+            if cfg!(target_os = "ios") { "Battery: 30 FPS/50%; Balanced: 60 FPS/60%; Quality: 60 FPS/native. Menus stay sharp." } else { "Battery: 30 FPS/50% world; Balanced: 60 FPS/67%; Quality: 60 FPS/native. Reduced resolutions need a supported upscaler; menus stay sharp and other graphics choices stay unchanged." },
         ),
         ChoiceList {
             names: |w| {
@@ -306,7 +309,7 @@ pub fn register(app: &mut App) {
         setting(
             RESOLUTION_KEY,
             "Mobile world resolution",
-            "World width and height as a percentage of the display. Smaller choices use FSR and need renderer support. Native uses full resolution. Menus keep the display's resolution.",
+            "World width and height as a percentage of the display. Smaller choices use the platform upscaler and need renderer support. Native uses full resolution. Menus keep the display's resolution.",
         ),
         ChoiceList {
             names: |w| {
@@ -349,7 +352,7 @@ pub fn register(app: &mut App) {
             key: "mobile-thermal-auto",
             group: "Display",
             label: "Automatic thermal adjustment",
-            note: "While hot, temporarily lower the frame limit and FSR quality, then recover when cool. Saved choices stay.",
+            note: "While hot, temporarily lower the frame limit and upscaling quality, then recover when cool. Saved choices stay.",
             switches: "",
             get: |w| w.resource::<ThermalSettings>().automatic,
             set: |w, automatic| w.resource_mut::<ThermalSettings>().automatic = automatic,
@@ -361,7 +364,7 @@ pub fn register(app: &mut App) {
         setting(
             "mobile-thermal-status",
             "Thermal adjustment status",
-            "Shows the temporary limit. Native rendering stays native; automatic resolution changes apply only to FSR. Phone thermal reports may be incomplete.",
+            "Shows the temporary limit. Native rendering stays native; automatic resolution changes apply to supported upscalers. Phone thermal reports may be incomplete.",
         ),
         ChoiceList {
             names: |w| vec![thermal_status(w)],
@@ -374,16 +377,15 @@ pub fn register(app: &mut App) {
     );
 }
 
-#[derive(Resource, Default)]
-struct ThermalSettings {
-    automatic: bool,
-}
+#[derive(Resource)]
+struct ThermalSettings { automatic: bool }
+impl Default for ThermalSettings { fn default() -> Self { Self { automatic: cfg!(target_os = "ios") } } }
 
 #[derive(Resource)]
 pub(crate) struct ThermalRuntime {
     policy: Policy,
     sample: Option<Sample>,
-    #[cfg(target_os = "android")]
+    #[cfg(any(target_os = "android", target_os = "ios"))]
     last_poll: Option<std::time::Duration>,
     suspended: bool,
     running: bool,
@@ -394,7 +396,7 @@ impl Default for ThermalRuntime {
         Self {
             policy: Policy::default(),
             sample: None,
-            #[cfg(target_os = "android")]
+            #[cfg(any(target_os = "android", target_os = "ios"))]
             last_poll: None,
             suspended: false,
             running: true,
@@ -408,9 +410,7 @@ impl ThermalRuntime {
         requested: UpscalerChoice,
         supported: bool,
     ) -> UpscalerChoice {
-        let UpscalerChoice::Fsr(quality) = requested else {
-            return requested;
-        };
+        let quality = match requested { UpscalerChoice::Fsr(q) | UpscalerChoice::Sgsr2(q) => q, _ => return requested };
         if !supported {
             return requested;
         }
@@ -428,7 +428,7 @@ impl ThermalRuntime {
             3 => UpscaleQuality::Performance,
             _ => UpscaleQuality::UltraPerformance,
         };
-        UpscalerChoice::Fsr(quality)
+        if matches!(requested, UpscalerChoice::Sgsr2(_)) { UpscalerChoice::Sgsr2(quality) } else { UpscalerChoice::Fsr(quality) }
     }
 }
 
@@ -464,7 +464,7 @@ fn thermal_update(
     if boundary {
         runtime.policy = Policy::default();
         runtime.sample = None;
-        #[cfg(target_os = "android")]
+        #[cfg(any(target_os = "android", target_os = "ios"))]
         {
             runtime.last_poll = None;
         }
@@ -479,6 +479,11 @@ fn thermal_update(
         runtime.sample = crate::android::activity_string("performanceState", None)
             .ok()
             .and_then(|s| Sample::parse(&s));
+        runtime.last_poll = Some(elapsed);
+    }
+    #[cfg(target_os = "ios")]
+    if !runtime.suspended && runtime.last_poll.is_none_or(|last| elapsed.saturating_sub(last).as_secs() >= 2) {
+        runtime.sample = crate::ios_platform::thermal_state().map(|state| Sample { active: true, status: match state { 0=>0,1=>2,2=>3,_=>6 }, headroom_milli: -1, age_ms: 0 });
         runtime.last_poll = Some(elapsed);
     }
     let sample = if runtime.suspended {

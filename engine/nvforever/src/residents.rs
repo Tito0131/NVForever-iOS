@@ -3589,6 +3589,8 @@ pub fn drive(
     (seated, hours, flinches, fighters, idle_holds, mut refusals, stances): Held,
     (mut door_fades, mut door_sounds, mut travel, mut knocks, trips, mut screen, asked): Moves,
 ) {
+    #[cfg(target_os="ios")]
+    let _profile=crate::ios_platform::profiler::span(crate::ios_platform::profiler::NPC_AI);
     // Hours passed in the Wait menu since the last frame (`--play` only: without it
     // there is no menu and no such message).
     let waited = hours.map_or(0, |mut h| h.read().count() as u32);

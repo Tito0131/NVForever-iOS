@@ -675,12 +675,14 @@ impl core::borrow::Borrow<dyn crate::DynTexture> for SurfaceTexture {
 unsafe impl Send for SurfaceTexture {}
 unsafe impl Sync for SurfaceTexture {}
 
-// Platinum Engine: sample real Metal command-buffer execution without issuing
-// probe commands or waiting for the GPU. Only explicitly tagged submits count.
+// Platinum Engine: sample real Metal command buffers, including submissions
+// outside the explicit Bevy flush hook. Classify original encoder labels before
+// the HAL changes the last buffer's label to "(wgpu internal) Signal".
 #[cfg(target_os = "ios")]
 mod platinum_gpu {
     use super::*;
     use core::cell::Cell;
+    use atomic::Ordering::Relaxed;
     std::thread_local! {
         static KIND: Cell<u8> = const { Cell::new(0) };
     }
@@ -689,74 +691,85 @@ mod platinum_gpu {
         fn drop(&mut self) { KIND.with(|k| k.set(self.0)); }
     }
     pub(super) fn tagged<T>(kind: u8, f: impl FnOnce() -> T) -> T {
-        let _reset = Reset(KIND.with(|k| k.replace(kind)));
+        let _reset = Reset(KIND.with(|k| k.replace(kind.min(3))));
         f()
     }
-    // [tagged submissions, sampled submissions, valid CBs, invalid CBs,
-    //  sum GPU us, max GPU us, skipped CBs, pending sampled CBs].
-    static STATS: Mutex<[[u64; 8]; 2]> = Mutex::new([[0; 8]; 2]);
-    static TAGGED: [atomic::AtomicU64; 2] = [const { atomic::AtomicU64::new(0) }; 2];
-    pub(super) fn snapshot() -> [[u64; 8]; 2] {
-        let mut result = *STATS.lock();
-        for (i, row) in result.iter_mut().enumerate() {
-            row[0] = TAGGED[i].load(atomic::Ordering::Relaxed);
+    // Submission groups: untagged, graph scope, late copy, finalization.
+    // [nonempty submits, sampled submits, sampled CBs skipped].
+    static SUBMITS: [atomic::AtomicU64; 4] = [const { atomic::AtomicU64::new(0) }; 4];
+    static SAMPLES: Mutex<[[u64; 2]; 4]> = Mutex::new([[0; 2]; 4]);
+    // Original encoder roles: graph, copy, finalization, other/unknown.
+    // [valid, invalid, sum us, max us, pending]. No inferred GPU utilization.
+    static ROLES: Mutex<[[u64; 5]; 4]> = Mutex::new([[0; 5]; 4]);
+
+    pub(super) fn snapshot() -> ([[u64; 3]; 4], [[u64; 5]; 4]) {
+        let samples = *SAMPLES.lock();
+        let mut submits = [[0; 3]; 4];
+        for i in 0..4 {
+            submits[i] = [SUBMITS[i].load(Relaxed), samples[i][0], samples[i][1]];
         }
-        result
+        (submits, *ROLES.lock())
     }
 
     pub(super) fn sample(buffers: &[&CommandBuffer]) {
         if buffers.is_empty() { return; }
-        let Some(group) = KIND.with(|k| match k.get() { 1 => Some(0), 2 => Some(1), _ => None }) else { return; };
-        // A relaxed increment is the only shared operation on ordinary tagged submits.
-        // Separate cadence avoids systematically missing a submission category.
-        if TAGGED[group].fetch_add(1, atomic::Ordering::Relaxed) % 60 != 0 { return; }
-        let count = {
-            let mut stats = STATS.lock();
-            let pending = stats[0][7].saturating_add(stats[1][7]);
-            let row = &mut stats[group];
-            row[1] = row[1].saturating_add(1);
-            let count = buffers.len().min(16).min(64u64.saturating_sub(pending) as usize);
-            row[6] = row[6].saturating_add((buffers.len() - count) as u64);
-            row[7] += count as u64;
-            count
-        };
-        for buffer in buffers.iter().take(count) {
+        let group = KIND.with(|k| usize::from(k.get()));
+        // Include untagged submissions; the old explicit hook was never hit.
+        if SUBMITS[group].fetch_add(1, Relaxed) % 60 != 0 { return; }
+        let mut roles = ROLES.lock();
+        let pending: u64 = roles.iter().map(|r| r[4]).sum();
+        let count = buffers.len().min(16).min(64u64.saturating_sub(pending) as usize);
+        {
+            let mut samples = SAMPLES.lock();
+            samples[group][0] = samples[group][0].saturating_add(1);
+            samples[group][1] = samples[group][1].saturating_add((buffers.len() - count) as u64);
+        }
+        // Evenly sample large submissions, including their last CB. No label
+        // string conversion or mutex on unsampled submits.
+        for i in 0..count {
+            let index = if count == 1 { buffers.len() - 1 } else { i * (buffers.len() - 1) / (count - 1) };
+            let buffer = buffers[index];
+            let label = buffer.raw.label().map(|s| s.to_string());
+            let role = match label.as_deref() {
+                Some("platinum render graph") => 0,
+                Some("mojave late present copy") => 1,
+                Some("platinum frame finalization") => 2,
+                _ => 3,
+            };
+            roles[role][4] += 1;
             let block = block2::RcBlock::new(move |ptr: NonNull<ProtocolObject<dyn MTLCommandBuffer>>| {
-                // Metal passes a live command buffer to its completion handler.
                 let raw = unsafe { ptr.as_ref() };
                 let start: f64 = unsafe { objc2::msg_send![raw, GPUStartTime] };
                 let end: f64 = unsafe { objc2::msg_send![raw, GPUEndTime] };
                 let delta = end - start;
-                let mut stats = STATS.lock();
-                let row = &mut stats[group];
-                row[7] = row[7].saturating_sub(1);
+                let mut roles = ROLES.lock();
+                let row = &mut roles[role];
+                row[4] = row[4].saturating_sub(1);
                 if raw.status() == MTLCommandBufferStatus::Completed && start.is_finite()
                     && end.is_finite() && start > 0.0 && delta > 0.0 && delta <= 10.0 {
                     let us = (delta * 1_000_000.0).round() as u64;
-                    row[2] = row[2].saturating_add(1);
-                    row[4] = row[4].saturating_add(us);
-                    row[5] = row[5].max(us);
+                    row[0] = row[0].saturating_add(1);
+                    row[2] = row[2].saturating_add(us);
+                    row[3] = row[3].max(us);
                 } else {
-                    row[3] = row[3].saturating_add(1);
+                    row[1] = row[1].saturating_add(1);
                 }
             });
+            // Uncommitted buffers cannot complete while this lock is held.
             unsafe { buffer.raw.addCompletedHandler(block2::RcBlock::as_ptr(&block)) };
         }
     }
 }
 
-/// Tag one synchronous wgpu queue submission for sparse iOS GPU timing.
-/// Kind 1: render graph flush, kind 2: late drawable copy. Other kinds ignored.
+/// Tag a synchronous queue submission; the native fallback also samples untagged work.
 #[cfg(target_os = "ios")]
 pub fn platinum_profile_submit<T>(kind: u8, f: impl FnOnce() -> T) -> T {
     platinum_gpu::tagged(kind, f)
 }
 
-/// Cumulative native Metal sample counters, graph and copy respectively.
-/// Rows: tagged submits, sampled submits, valid, invalid, sum us, max us,
-/// skipped command buffers, pending command buffers. Not whole-frame timings.
+/// Submission counters by scope and native timing counters by original encoder role.
 #[cfg(target_os = "ios")]
-pub fn platinum_gpu_totals() -> [[u64; 8]; 2] {
+pub fn platinum_gpu_totals() -> ([[u64; 3]; 4], [[u64; 5]; 4]) {
     platinum_gpu::snapshot()
 }
 
@@ -819,6 +832,9 @@ impl crate::Queue for Queue {
                 }
             }
 
+            #[cfg(target_os = "ios")]
+            platinum_gpu::sample(command_buffers);
+
             let extra_command_buffer = {
                 let fence_sync = Arc::clone(&signal_fence.sync);
                 let block = block2::RcBlock::new(move |_cmd_buf| {
@@ -865,9 +881,6 @@ impl crate::Queue for Queue {
                     None => Some(raw),
                 }
             };
-
-            #[cfg(target_os = "ios")]
-            platinum_gpu::sample(command_buffers);
 
             for cmd_buffer in command_buffers {
                 cmd_buffer.raw.commit();

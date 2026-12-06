@@ -183,6 +183,8 @@ fn mobile_action(t:&Targeted,p:&Prompt,sim:&SimState,game:Option<&fnv_game::Game
     let (kind,label)=if broken {("broken","Broken")} else {match &t.action {
         Action::Take{..}=>("take","Take"),
         Action::Open if container=>("search","Search"),
+        Action::Open | Action::Travel { .. } => ("open","Open"),
+        Action::Close => ("close","Close"),
         Action::Search=>("search","Search"),
         Action::Locked{level} if *level>=outcome::KEY_ONLY_LEVEL=>("unlock","Unlock"),
         Action::Locked{..} if terminal=>("hack","Hack"),

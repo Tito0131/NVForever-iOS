@@ -164,7 +164,7 @@ struct Gesture {
     id: u64,
     origin: Vec2,
     hit: Hit,
-    row: usize,
+    row: f32,
     pan: f32,
     dragged: bool,
     last:Vec2,
@@ -211,6 +211,7 @@ struct Geometry {
     toolbar: f32,
     grid_top: f32,
     pan: f32,
+    offset: f32,
 }
 impl Geometry {
     fn new(size: Vec2, zoom: u8) -> Self {
@@ -238,6 +239,7 @@ impl Geometry {
             toolbar,
             grid_top,
             pan: 0.0,
+            offset:0.0,
             visible: ((size.y - toolbar - grid_top - 4.0).max(row) / row).floor() as usize,
         }
     }
@@ -245,6 +247,7 @@ impl Geometry {
         self.column = column.min(1);
         self
     }
+    fn for_offset(mut self,offset:f32)->Self {self.offset=if cfg!(target_os="ios") {offset.clamp(0.0,0.9999)} else {0.0};self}
     fn max_pan(&self) -> f32 {
         (ROW_CHARS as f32 * self.cell - (self.size.x - 32.0)).max(0.0)
     }
@@ -262,7 +265,7 @@ impl Geometry {
         let column = index / (ROWS * ROW_CHARS);
         let row = (index / ROW_CHARS) % ROWS;
         if row < first
-            || row >= first + self.visible
+            || row >= first + self.visible + usize::from(self.offset>0.0)
             || (self.columns == 1 && column != self.column)
         {
             return None;
@@ -273,7 +276,7 @@ impl Geometry {
         let x = ((self.size.x - grid_width) / 2.0).max(16.0) - self.pan
             + display_column as f32 * (ROW_CHARS as f32 * self.cell + 24.0)
             + (index % ROW_CHARS) as f32 * self.cell;
-        let y = self.grid_top + (row - first) as f32 * self.row;
+        let y = self.grid_top + ((row - first) as f32-self.offset) * self.row;
         Some(Rect::from_corners(
             Vec2::new(x, y),
             Vec2::new(x + self.cell, y + self.row),
@@ -523,15 +526,17 @@ pub(super) fn input(
     }
     let geometry = Geometry::new(Vec2::new(window.width(), window.height()), settings.zoom)
         .for_column(state.column)
-        .for_pan(state.pan_x);
+        .for_pan(state.pan_x)
+        .for_offset(state.momentum_row.fract());
     state.first_row = state.first_row.min(ROWS.saturating_sub(geometry.visible));
+    if cfg!(target_os="ios") {state.momentum_row=state.momentum_row.clamp(0.0,ROWS.saturating_sub(geometry.visible) as f32);}
     // The terminal uses complete rows rather than a fractional text layout.
     // Accumulate sub-row momentum, never synthesize a word selection.
     if cfg!(target_os="ios") && state.contacts.is_empty() && !state.options && touches.is_empty() {
         if let Some(mut fling)=state.momentum.take() {
             let max=ROWS.saturating_sub(geometry.visible) as f32;
             state.momentum_row=(state.momentum_row+fling.tick()).clamp(0.0,max);
-            state.first_row=state.momentum_row.round() as usize;
+            state.first_row=state.momentum_row.floor() as usize;
             if fling.active() && state.momentum_row>0.0 && state.momentum_row<max {state.momentum=Some(fling);}
         }
     }
@@ -560,7 +565,7 @@ pub(super) fn input(
                     id: touch.id,
                     origin: touch.position,
                     hit,
-                    row: state.first_row,
+                    row: if cfg!(target_os="ios") {state.momentum_row}else{state.first_row as f32},
                     pan: state.pan_x,
                     dragged: false,
                     last:touch.position,motion:Default::default(),
@@ -577,15 +582,16 @@ pub(super) fn input(
                     }
                     g.last=touch.position;
                     let pan = (matches!(g.hit, Hit::Cell(_) | Hit::Pan) && g.dragged)
-                        .then_some((g.row as f32 - delta.y / geometry.row).round());
+                        .then_some(g.row - delta.y / geometry.row);
                     let horizontal =
                         matches!(g.hit, Hit::Cell(_) | Hit::Pan).then_some(g.pan - delta.x);
                     if let Some(horizontal) = horizontal {
                         state.pan_x = horizontal.clamp(0.0, geometry.max_pan());
                     }
                     if let Some(row) = pan {
-                        state.first_row =
-                            row.clamp(0.0, ROWS.saturating_sub(geometry.visible) as f32) as usize;
+                        let row=row.clamp(0.0,ROWS.saturating_sub(geometry.visible) as f32);
+                        state.momentum_row=row;
+                        state.first_row=if cfg!(target_os="ios"){row.floor() as usize}else{row.round() as usize};
                     }
                 }
             }
@@ -605,7 +611,6 @@ pub(super) fn input(
                 if g.dragged || touch.position.distance(g.origin) > 10.0 {
                     if cfg!(target_os="ios") && g.dragged && matches!(g.hit,Hit::Cell(_)|Hit::Pan) {
                         let fling=g.motion.release();
-                        state.momentum_row=state.first_row as f32;
                         state.momentum=fling.active().then_some(fling);
                     }
                     drop_tail = true;
@@ -765,7 +770,7 @@ pub(super) fn draw(
         session.map(super::view_key),
         window.width(),
         window.height(),
-        (state.first_row, state.column, state.pan_x),
+        (state.first_row, state.column, state.pan_x,state.momentum_row),
         state.options,
         settings,
         state.message
@@ -780,7 +785,8 @@ pub(super) fn draw(
     let Some(session) = session else { return };
     let g = Geometry::new(Vec2::new(window.width(), window.height()), settings.zoom)
         .for_column(state.column)
-        .for_pan(state.pan_x);
+        .for_pan(state.pan_x)
+        .for_offset(state.momentum_row.fract());
     let color = Color::srgb(0.4, 1.0, 0.65);
     let Page::Hacking(h) = &session.page else {
         commands
@@ -852,11 +858,11 @@ pub(super) fn draw(
                 &token,
                 Rect::new(
                     16.0,
-                    if g.grid_top >= 104.0 { 40.0 } else { 8.0 },
+                    if g.grid_top >= 76.0 { 36.0 } else { 8.0 },
                     g.size.x - if g.columns == 1 { 128.0 } else { 16.0 },
                     g.grid_top - 8.0,
                 ),
-                32.0,
+                if cfg!(target_os="ios") {24.0}else{32.0},
                 color,
             );
             if !state.options {
@@ -907,7 +913,17 @@ pub(super) fn draw(
             } else {
                 let selected = (!h.hidden).then(|| h.puzzle.span(h.puzzle.target(h.cursor)));
                 let tokens = g.tokens(&h.puzzle, state.first_row);
+                if cfg!(target_os="ios") && ROWS>g.visible {
+                    let height=(g.size.y-g.toolbar-g.grid_top-4.0).max(1.0);
+                    let thumb=height*g.visible as f32/ROWS as f32;
+                    let top=g.grid_top+(height-thumb)*state.momentum_row/ROWS.saturating_sub(g.visible).max(1) as f32;
+                    root.spawn((Node{position_type:PositionType::Absolute,left:Val::Px(g.size.x-10.0),top:Val::Px(g.grid_top),width:Val::Px(3.0),height:Val::Px(height),..default()},BackgroundColor(color.with_alpha(0.18))));
+                    root.spawn((Node{position_type:PositionType::Absolute,left:Val::Px(g.size.x-10.0),top:Val::Px(top),width:Val::Px(3.0),height:Val::Px(thumb),..default()},BackgroundColor(color)));
+                }
+                // A dedicated clipped viewport keeps moving rows out of headers and controls.
+                root.spawn(Node{position_type:PositionType::Absolute,left:Val::Px(0.0),top:Val::Px(g.grid_top),width:Val::Px(g.size.x),height:Val::Px((g.size.y-g.toolbar-g.grid_top-4.0).max(1.0)),overflow:Overflow::clip(),..default()}).with_children(|root| {
                 for (at, rect) in &tokens {
+                    let rect=Rect::from_corners(rect.min-Vec2::Y*g.grid_top,rect.max-Vec2::Y*g.grid_top);
                     let lit = selected.as_ref().is_some_and(|span| span.contains(at));
                     root.spawn((
                         Node {
@@ -927,6 +943,7 @@ pub(super) fn draw(
                 }
                 for (index, character) in h.puzzle.chars.iter().enumerate() {
                     if let Some(rect) = g.cell_rect(index, state.first_row) {
+                        let rect=Rect::from_corners(rect.min-Vec2::Y*g.grid_top,rect.max-Vec2::Y*g.grid_top);
                         let lit = selected.as_ref().is_some_and(|span| span.contains(&index));
                         if lit {
                             root.spawn((
@@ -950,6 +967,7 @@ pub(super) fn draw(
                         );
                     }
                 }
+                });
             }
             let labels = if state.options {
                 [

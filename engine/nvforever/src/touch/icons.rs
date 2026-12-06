@@ -363,6 +363,7 @@ fn rasterize(key: RasterKey) -> Option<Image> {
 // Rasterize once at startup, not on each frame; use the normal white alpha-mask tint.
 pub(super) fn mobile_icon(kind: &str) -> Option<Image> {
     let primitives: &[Primitive] = match kind {
+        "back" => &[Primitive {geometry:Geometry::Path(&[Verb::M(18.0,5.0),Verb::L(7.0,16.0),Verb::L(18.0,27.0),Verb::M(7.0,16.0),Verb::L(29.0,16.0)]),fill:false,stroke:true}],
         "fire" => &[Primitive {geometry:Geometry::Path(&[Verb::M(12.00,28.00),Verb::L(12.00,13.00),Verb::Q(12.00,9.00,16.00,4.00),Verb::Q(20.00,9.00,20.00,13.00),Verb::L(20.00,28.00),Verb::Z,Verb::M(12.00,24.00),Verb::L(20.00,24.00)]),fill:false,stroke:true}],
         "ads-fire" => &[Primitive {geometry:Geometry::Circle(16.00,16.00,9.00),fill:false,stroke:true},
             Primitive {geometry:Geometry::Path(&[Verb::M(16.00,2.00),Verb::L(16.00,8.00),Verb::M(16.00,24.00),Verb::L(16.00,30.00),Verb::M(2.00,16.00),Verb::L(8.00,16.00),Verb::M(24.00,16.00),Verb::L(30.00,16.00)]),fill:false,stroke:true},

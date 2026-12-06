@@ -402,13 +402,11 @@ pub(crate) fn submit_readback_commands(world: &World, command_encoder: &mut Comm
 }
 
 /// Move requested readbacks to mapped readbacks after commands have been submitted in render system
-#[expect(
-    clippy::drain_collect,
-    reason = "draining preserves the capacity of `requested`, which is refilled every frame"
-)]
 fn map_buffers(mut readbacks: ResMut<GpuReadbacks>) {
-    let requested = readbacks.requested.drain(..).collect::<Vec<GpuReadback>>();
-    for readback in requested {
+    // Borrow disjoint vectors: drain in place and keep the requested allocation.
+    // Avoid allocating a second Vec on every frame with pending GPU readbacks.
+    let GpuReadbacks {requested, mapped} = &mut *readbacks;
+    for readback in requested.drain(..) {
         let slice = readback.buffer.slice(..);
         let buffer = readback.buffer.clone();
         let tx = readback.tx.clone();
@@ -423,7 +421,7 @@ fn map_buffers(mut readbacks: ResMut<GpuReadbacks>) {
                 Some(result)
             });
         });
-        readbacks.mapped.push(readback);
+        mapped.push(readback);
     }
 }
 

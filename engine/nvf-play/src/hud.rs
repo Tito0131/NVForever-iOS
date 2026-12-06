@@ -1081,7 +1081,9 @@ fn spawn_hud(commands: &mut Commands, art: &mut Art, images: &mut Assets<Image>,
         });
         // The compass is a sibling so changing health size cannot resize its marks.
         root.spawn((screen.clone(), Pickable::IGNORE, crate::hud_readability::HudSize(crate::hud_readability::Part::Compass))).with_children(|wrapper| {
-          wrapper.spawn((HpPiece, piece, DrawnByTiles)).with_children(|p| {
+          let mut compass = piece;
+          if cfg!(target_os="ios") { compass.left=Val::Percent(51.0); }
+          wrapper.spawn((HpPiece, compass, DrawnByTiles)).with_children(|p| {
             let mut marks = at(COMPASS_AT.x, COMPASS_AT.y, COMPASS.x, COMPASS.y);
             marks.overflow = Overflow::clip_x();
             p.spawn((CompassTicks, marks.clone()));

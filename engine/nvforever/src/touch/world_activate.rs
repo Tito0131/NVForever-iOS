@@ -282,9 +282,10 @@ fn show(
     }
     let color=if cfg!(target_os="ios"){nvf_play::interface::amber(255.0)}else{Color::WHITE};
     for (mut text,mut tint) in &mut labels {
+        let action=target.action.label();
         let mut lines=text.0.lines();
-        if lines.next()!=Some(target.name.as_str()) || lines.next()!=Some(target.action.label()) {
-            text.0 = format!("{}\n{}", target.name, target.action.label());
+        if lines.next()!=Some(target.name.as_str()) || lines.next()!=Some(action.as_str()) {
+            text.0 = format!("{}\n{}", target.name, action);
         }
         tint.set_if_neq(TextColor(color));
     }

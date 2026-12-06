@@ -347,6 +347,8 @@ impl RenderContextState {
             .clone()
             .expect("RenderDevice must be set before accessing command_encoder");
 
+        #[cfg(target_os = "ios")]
+        let label = { let _ = label; "platinum render graph" };
         self.0.command_encoder.get_or_insert_with(|| {
             render_device
                 .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some(label) })
@@ -371,31 +373,55 @@ impl SystemBuffer for RenderContextState {
             }
         }
 
-        // NVForever early finish (#1427): the system is done recording, so its encoders
-        // can be finished now, on the compute threads.
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            inner.commands = inner
-                .commands
-                .drain(..)
-                .map(|command| match command {
-                    PendingCommandBuffer::Encoder {
-                        encoder,
-                        #[cfg(feature = "trace")]
-                        name,
-                    } => PendingCommandBuffer::Early(early::EarlyFinish::start(
-                        encoder,
-                        #[cfg(feature = "trace")]
-                        name,
-                    )),
-                    other => other,
-                })
-                .collect();
-        }
-
+        // On iOS move finished slots directly into the shared pending vector.
+        // This preserves the original command order and early-finish tasks,
+        // while avoiding a temporary collected Vec for each rendering system.
+        #[cfg(target_os = "ios")]
         if !inner.commands.is_empty() {
             let mut pending = world.resource_mut::<PendingCommandBuffers>();
-            pending.append(&mut inner.commands);
+            pending.0.commands.extend(inner.commands.drain(..).map(|command| match command {
+                PendingCommandBuffer::Encoder {
+                    encoder,
+                    #[cfg(feature = "trace")]
+                    name,
+                } => PendingCommandBuffer::Early(early::EarlyFinish::start(
+                    encoder,
+                    #[cfg(feature = "trace")]
+                    name,
+                )),
+                other => other,
+            }));
+        }
+
+        #[cfg(not(target_os = "ios"))]
+        {
+            // NVForever early finish (#1427): the system is done recording, so its encoders
+            // can be finished now, on the compute threads.
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                inner.commands = inner
+                    .commands
+                    .drain(..)
+                    .map(|command| match command {
+                        PendingCommandBuffer::Encoder {
+                            encoder,
+                            #[cfg(feature = "trace")]
+                            name,
+                        } => PendingCommandBuffer::Early(early::EarlyFinish::start(
+                            encoder,
+                            #[cfg(feature = "trace")]
+                            name,
+                        )),
+                        other => other,
+                    })
+                    .collect();
+            }
+    
+            if !inner.commands.is_empty() {
+                let mut pending = world.resource_mut::<PendingCommandBuffers>();
+                pending.append(&mut inner.commands);
+            }
+    
         }
 
         inner.render_device = None;
@@ -497,6 +523,9 @@ impl<'w, 's> RenderContext<'w, 's> {
         let command_encoder = self.state.0.command_encoder.get_or_insert_with(|| {
             self.render_device
                 .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    #[cfg(target_os = "ios")]
+                    label: Some("platinum render graph"),
+                    #[cfg(not(target_os = "ios"))]
                     label: Some(self.system_name.as_str()),
                 })
         });

@@ -1069,7 +1069,7 @@ fn spawn_hud(commands: &mut Commands, art: &mut Art, images: &mut Assets<Image>,
     let screen = Node { position_type: PositionType::Absolute, width: Val::Percent(100.0), height: Val::Percent(100.0), ..default() };
     commands.spawn((HudRoot, screen.clone(), Visibility::Hidden, Pickable::IGNORE)).with_children(|root| {
         // Health and compass, bottom left.
-        let piece = Node { position_type: PositionType::Absolute, left: u(MARGIN_X), bottom: u(MARGIN_Y), width: u(HP_PANEL.x), height: u(HP_PANEL.y), ..default() };
+        let piece = Node { position_type: PositionType::Absolute, left: u(MARGIN_X), top: if cfg!(target_os = "ios") { u(MARGIN_Y) } else { Val::Auto }, bottom: if cfg!(target_os = "ios") { Val::Auto } else { u(MARGIN_Y) }, width: u(HP_PANEL.x), height: u(HP_PANEL.y), ..default() };
         root.spawn((screen.clone(), Pickable::IGNORE, crate::hud_readability::HudSize(crate::hud_readability::Part::Health))).with_children(|wrapper| {
           wrapper.spawn((HpPiece, piece.clone(), DrawnByTiles)).with_children(|p| {
             spawn_bracket(p, &art.left_bracket, 0.0, &[LEFT_UPRIGHT], color);
@@ -1122,7 +1122,7 @@ fn spawn_hud(commands: &mut Commands, art: &mut Art, images: &mut Assets<Image>,
           });
         });
         // Action points, condition and ammo, bottom right.
-        let piece = Node { position_type: PositionType::Absolute, right: u(MARGIN_X), bottom: u(MARGIN_Y), width: u(AP_PANEL.x), height: u(AP_PANEL.y), ..default() };
+        let piece = Node { position_type: PositionType::Absolute, right: u(MARGIN_X), top: if cfg!(target_os = "ios") { u(MARGIN_Y) } else { Val::Auto }, bottom: if cfg!(target_os = "ios") { Val::Auto } else { u(MARGIN_Y) }, width: u(AP_PANEL.x), height: u(AP_PANEL.y), ..default() };
         root.spawn((screen.clone(), Pickable::IGNORE, crate::hud_readability::HudSize(crate::hud_readability::Part::ActionPoints))).with_children(|wrapper| {
           wrapper.spawn((ApPiece, piece, DrawnByTiles)).with_children(|p| {
             spawn_bracket(p, &art.right_bracket, RIGHT_BRACKET_X, &[RIGHT_UPRIGHT, DIVIDER], color);

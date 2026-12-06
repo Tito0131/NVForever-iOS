@@ -185,7 +185,9 @@ impl TileMenus {
 pub(crate) fn setup(app: &mut App) {
     let unattended = crate::test_aid::Unattended::from_env().0;
     let list = TileMenus::list_for_run(std::env::var(AID).ok(), &SettingsFile::for_run(unattended));
-    let (menus, other) = TileMenus::for_run(list.as_ref().map(|(l, _)| l.as_str()));
+    let (mut menus, other) = TileMenus::for_run(list.as_ref().map(|(l, _)| l.as_str()));
+    // Mojave uses the engine's hand-built mobile HUD so health/ammo move above controls.
+    if cfg!(target_os = "ios") { menus.hud = false; }
     app.insert_resource(menus);
     app.add_systems(Startup, move || {
         let (list, from) = list.as_ref().map(|(l, f)| (l.as_str(), f.as_str()))

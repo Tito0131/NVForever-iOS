@@ -76,7 +76,11 @@ struct TouchLayout {
     confirm_text: f32,
 }
 impl Default for TouchLayout {
-    fn default() -> Self { Self::for_platform(cfg!(any(target_os = "android", target_os = "ios"))) }
+    fn default() -> Self {
+        let mut layout = Self::for_platform(cfg!(any(target_os = "android", target_os = "ios")));
+        if cfg!(target_os = "ios") { layout.height = 30.0; }
+        layout
+    }
 }
 impl TouchLayout {
     fn for_platform(android: bool) -> Self {

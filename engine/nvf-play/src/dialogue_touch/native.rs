@@ -68,7 +68,8 @@ fn layout(view: &crate::dialogue_menu::MenuView, kit: &Kit, width: f32, row_min:
     }).collect();
     let total: f32 = rows.iter().map(|(_,height)|*height).sum();
     let footer = if confirm {row_min+20.0}else{0.0};
-    let height = total.min(610.0-footer).max(row_min.min(610.0-footer));
+    let limit = if cfg!(target_os = "ios") { 285.0_f32 } else { 610.0_f32 };
+    let height = total.min(limit-footer).max(row_min.min(limit-footer));
     let top = 885.0 - height - footer;
     let mut y = top;
     let choices = rows.into_iter().enumerate().map(|(index,(lines,height))| {

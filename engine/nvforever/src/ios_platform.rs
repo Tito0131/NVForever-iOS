@@ -3,7 +3,17 @@
 use bevy::prelude::*;
 use bevy::app::AppExit;
 use std::{fs,path::{Path,PathBuf}};
-const VERSION: &str = "0.0.23";
+const VERSION: &str = "0.0.24";
+static RESTART_NOTICE: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+pub(crate) fn notice(message: String) { if let Ok(mut n) = RESTART_NOTICE.lock() { *n = Some(message); } }
+#[derive(Component)]
+pub(crate) struct RestartNotice;
+pub(crate) fn show_restart_notice(mut commands: Commands, old: Query<Entity, With<RestartNotice>>) {
+    let message = RESTART_NOTICE.lock().ok().and_then(|mut n| n.take());
+    let Some(message) = message else { return; };
+    for e in &old { commands.entity(e).despawn(); }
+    commands.spawn((RestartNotice, Text::new(message), TextFont { font_size: FontSize::Px(17.0), ..default() }, TextColor(Color::WHITE), BackgroundColor(Color::srgba(0.02,0.08,0.03,0.96)), Node { position_type: PositionType::Absolute, left: Val::Percent(16.0), right: Val::Percent(16.0), top: Val::Percent(15.0), padding: UiRect::all(Val::Px(12.0)), ..default() }, GlobalZIndex(5000), Pickable::IGNORE));
+}
 fn documents() -> Option<PathBuf> {
     std::env::var_os("HOME").map(PathBuf::from).or_else(std::env::home_dir).map(|p|p.join("Documents"))
 }
@@ -11,6 +21,8 @@ fn marker() -> Option<PathBuf> { documents().map(|p|p.join("NVForever").join("mo
 /// The original save system writes saves normally; iOS cannot launch a successor process.
 pub(crate) fn queue_restart(save: Option<&Path>) -> Result<(),String> {
     let p=marker().ok_or("sandbox unavailable")?;
+    if let Some(save) = save { if !save.is_file() { return Err(format!("Save not found: {}", save.display())); } }
+    if let Some(parent) = p.parent() { fs::create_dir_all(parent).map_err(|e| e.to_string())?; }
     let bytes=serde_json::to_vec(&save).map_err(|e|e.to_string())?;
     let temp=p.with_extension("tmp");
     fs::write(&temp,bytes).map_err(|e|e.to_string())?;

@@ -166,6 +166,7 @@ struct TouchState {
     saved_volume: Option<f32>,
     move_deadzone: Vec2,
     aim_latched: bool,
+    ads_ready: bool,
     toggle_aim: bool,
     hold_sneak: bool,
     movement_options: movement::Options,
@@ -206,6 +207,10 @@ const SETTINGS_BREADCRUMB: &str = if cfg!(target_os = "android") {
 } else { "Pause > Settings > Controls > Touch" };
 const PAUSE_BUTTON: usize = 0;
 const TAB_BUTTON: usize = 15;
+// Keep existing action indices stable; iOS adds one extra action at the end.
+const ADS_FIRE_BUTTON: usize = 19;
+fn ads_fire(i: usize) -> bool { cfg!(target_os = "ios") && i == ADS_FIRE_BUTTON }
+fn fire_drag_button(i: usize) -> bool { if cfg!(target_os = "ios") { ads_fire(i) } else { BUTTONS[i].control == Some(Control::Use) } }
 
 fn button_active(i: usize, playing: bool, paused_now: bool) -> bool {
     if paused_now {
@@ -372,6 +377,8 @@ const BUTTONS: &[ButtonSpec] = &[
         key: None,
         playing: true,
     },
+    #[cfg(target_os = "ios")]
+    ButtonSpec { text: "ADS + Fire", x: 0.88, y: 0.42, control: Some(Control::Use), key: None, playing: true },
 ];
 /// Record only real hardware events, before Bevy consumes them. Touch never injects
 /// fake release messages into this stream; raw typing and rebinding stay physical.
@@ -522,6 +529,11 @@ fn sync_touch(state: &mut TouchState, bindings: Option<&Bindings>, pause: bool) 
                 }
                 if let Some(key) = b.key {
                     wanted_keys.insert(key);
+                }
+                if ads_fire(i) {
+                    controls.push(Control::Block);
+                    if state.ads_ready { controls.push(Control::Use); }
+                    continue;
                 }
                 if let Some(control) = b.control {
                     if (control == Control::Block && state.toggle_aim)
@@ -702,6 +714,7 @@ fn input(
         world_touch.cancel(); map.cancel(); state.cancel_touch();
     }
     state.toggle_aim = layout.config.aiming.toggle_aim;
+    state.ads_ready = ads.as_deref().is_some_and(|a| a.aimed && a.blend >= 0.999);
     state.hold_sneak = layout.config.aiming.hold_sneak;
     state.move_deadzone = Vec2::splat(
         layout.config.diameter(Target::Stick, size) * 0.5 * layout.config.aiming.dead_zone,
@@ -1120,7 +1133,7 @@ fn input(
                     let multiple = !state.contacts.is_empty();
                     if !matches!(role, Role::Look) || multiple { state.taps.clear(); }
                     if multiple { for c in state.contacts.values_mut() { if matches!(c.role, Role::Look) { c.dragged = true; } } }
-                    if (matches!(role, Role::Look) || (options.fire_drag && matches!(role, Role::Button(i) if BUTTONS[i].control == Some(Control::Use))))
+                    if (matches!(role, Role::Look) || ((options.fire_drag || cfg!(target_os = "ios")) && matches!(role, Role::Button(i) if fire_drag_button(i))))
                         && state.look_owner.is_none() {
                         state.look_owner = Some(t.id);
                     }
@@ -1268,7 +1281,7 @@ fn labels(mut commands: Commands, mut images: ResMut<Assets<Image>>) {
                 TouchVisual::Button(i),
             ))
             .with_children(|p| {
-                let semantic = if i == gyro::BUTTON { icons::semantic_index("gyro") } else { Some(i) };
+                let semantic = if i == gyro::BUTTON { icons::semantic_index("gyro") } else if ads_fire(i) { icons::semantic_index("fire") } else { Some(i) };
                 if let Some(index) = semantic {
                     p.spawn((
                         ImageNode::default(), icons::TouchIcon(index), TouchVisual::Glyph,

@@ -29,7 +29,7 @@ pub struct Config {
 }
 impl Default for Config {
     fn default() -> Self {
-        Self {
+        let mut config = Self {
             buttons: BUTTONS
                 .iter()
                 .map(|b| Placement {
@@ -55,7 +55,21 @@ impl Default for Config {
             appearance: super::profiles::Appearance::default(),
             preset_name: "classic".into(),
             extra: json!({}),
+        };
+        if cfg!(target_os = "ios") {
+            config.buttons[7].center = Vec2::new(0.13, 0.39);
+            config.buttons[6].center = Vec2::new(0.78, 0.37);
+            config.buttons[0].center = Vec2::new(0.50, 0.19);
+            config.buttons[1].center = Vec2::new(0.65, 0.25);
+            config.buttons[2].center = Vec2::new(0.66, 0.42);
+            config.buttons[3].center = Vec2::new(0.78, 0.65);
+            config.buttons[4].center = Vec2::new(0.92, 0.80);
+            config.buttons[5].center = Vec2::new(0.63, 0.77);
+            config.buttons[8].center = Vec2::new(0.78, 0.85);
+            config.buttons[super::ADS_FIRE_BUTTON].center = Vec2::new(0.92, 0.51);
+            config.aiming.toggle_aim = true;
         }
+        config
     }
 }
 impl PartialEq for Config {
@@ -387,6 +401,11 @@ impl Config {
             }
         }
         c.aiming = super::aiming::Aiming::decode(&v["aiming"]);
+        // Migrate pre-combined-fire iOS layouts once, preserving other saved settings.
+        if cfg!(target_os = "ios") && v["buttons"].get("ADS + Fire").is_none() {
+            c.buttons[7].center = Vec2::new(0.13, 0.39);
+            c.aiming.toggle_aim = true;
+        }
         if let Some(b) = v["floating"].as_bool() {
             c.floating = b;
         }

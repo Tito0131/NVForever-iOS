@@ -323,6 +323,8 @@ fn tell_player(why: &str) {
             rfd::MessageDialog::new().set_title("NVForever").set_level(rfd::MessageLevel::Warning).set_description(text).show();
         });
     }
+    #[cfg(target_os = "ios")]
+    crate::ios_platform::notice(format!("Unable to restore save: {why}. Choose another save from the main menu."));
     #[cfg(not(windows))]
     let _ = why;
 }
@@ -394,8 +396,14 @@ pub fn leave(
             #[cfg(target_os = "ios")]
             {
                 match crate::ios_platform::queue_restart(r.as_ref().map(|v| v.path.as_path())) {
-                    Ok(()) => warn!("iOS: load/menu request saved. Close and reopen Mojave to apply it."),
-                    Err(e) => warn!("iOS: could not queue load/menu request: {e}"),
+                    Ok(()) => {
+                        warn!("iOS: load/menu request saved. Close and reopen Mojave to apply it.");
+                        crate::ios_platform::notice("Save/load request queued. Close Mojave from the app switcher, then reopen it to continue.".into());
+                    }
+                    Err(e) => {
+                        warn!("iOS: could not queue load/menu request: {e}");
+                        crate::ios_platform::notice(format!("Unable to queue load: {e}. Choose another save."));
+                    }
                 }
                 uncover.write(Uncover);
                 return;

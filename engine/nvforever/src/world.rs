@@ -411,6 +411,8 @@ pub fn stream(
     // Group the query and persistent scratch storage to stay within Bevy's 16 system parameters.
     (children, mut scratch): (Query<&Children>, Local<StreamScratch>),
 ) {
+    #[cfg(target_os="ios")]
+    let _profile=crate::ios_platform::profiler::span(crate::ios_platform::profiler::WORLD_STREAM);
     // A handoff's new run loads nothing while the old run still holds its game.
     if !crate::handoff::old_run_gone() {
         return;
@@ -2469,6 +2471,8 @@ pub fn draw_waiting_actors(
     mut parts: ResMut<ActorParts>,
     mut models: ModelCtx,
 ) {
+    #[cfg(target_os="ios")]
+    let _profile=crate::ios_platform::profiler::span(crate::ios_platform::profiler::WAITING_ACTORS);
     if streamer.waiting.is_empty() {
         return;
     }

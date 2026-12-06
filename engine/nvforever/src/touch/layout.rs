@@ -70,7 +70,7 @@ impl Default for Config {
             config.buttons[super::ADS_FIRE_BUTTON].center = Vec2::new(0.910, 0.812);
             config.buttons[super::ADS_FIRE_BUTTON].scale = 1.5;
             config.buttons[super::POV_BUTTON].center = Vec2::new(0.320, 0.879);
-            config.buttons[super::LIGHT_BUTTON].center=Vec2::new(0.172,0.468);
+            config.buttons[super::LIGHT_BUTTON].center=Vec2::new(0.172,0.375);
             config.buttons[5].visible=false;
             config.stick.center = Vec2::new(0.133, 0.838);
             config.opacity = 0.35;
@@ -413,6 +413,10 @@ impl Config {
         if cfg!(target_os = "ios") && v["buttons"].get("ADS + Fire").is_none() {
             c.buttons[7].center = Vec2::new(0.13, 0.39);
             c.aiming.toggle_aim = true;
+        }
+        // Move the previous stock flashlight placement into the approved row; keep custom layouts.
+        if cfg!(target_os="ios") && c.buttons[super::LIGHT_BUTTON].center.distance(Vec2::new(0.172,0.468))<0.012 {
+            c.buttons[super::LIGHT_BUTTON].center.y=c.buttons[1].center.y;
         }
         if let Some(b) = v["floating"].as_bool() {
             c.floating = b;

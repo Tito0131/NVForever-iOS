@@ -181,7 +181,7 @@ struct Admission<'w,'s> {
 }
 impl Admission<'_,'_> {
     fn allows(&self,f:Frame,id:u64,m:&MenuModel)->bool {
-        (matches!(m.mode,Mode::Barter(_)) || m.quantity.is_some()) && self.live.allows(f,id)
+        (matches!(m.mode,Mode::Barter(_)) || (cfg!(target_os="ios") && matches!(m.mode,Mode::Container(_))) || m.quantity.is_some()) && self.live.allows(f,id)
             && super::barter_touch::menu_allows(self.script.as_deref(),self.creator.as_deref(),m)
     }
 }
@@ -313,7 +313,7 @@ impl Bridge<'_,'_> {
         self.state.pending=None;self.state.scroll=None;self.state.armed=None;self.state.native=None;
         self.state.observe_neutral(f.neutral);self.state.barrier=false;
         let active_m = self.active.as_ref().and_then(|a|a.0.as_ref());
-        let mode=active_m.filter(|m|matches!(m.mode,Mode::Barter(_)) || m.quantity.is_some()).map(|m|m.mode);
+        let mode=active_m.filter(|m|matches!(m.mode,Mode::Barter(_)) || (cfg!(target_os="ios") && matches!(m.mode,Mode::Container(_))) || m.quantity.is_some()).map(|m|m.mode);
         let stamp=Stamp::of(f,self.geometry.text_size_for(active_m));
         if self.state.stamp!=Some(stamp) || self.state.mode!=mode || !f.admitted || f.fresh
             || self.options.as_ref().is_some_and(|o|!o.enabled) {
@@ -334,8 +334,8 @@ impl Bridge<'_,'_> {
             if let Some(mut momentum)=self.state.momentum.take() {
                 if active_m.is_some_and(|m|m.mode==momentum.mode && m.category==momentum.category && m.quantity.is_none()) {
                     let delta=f64::from(momentum.fling.tick())+momentum.remainder;
-                    let (pixels,rows)=if momentum.native {(delta,0)}else{(0.0,(delta/momentum.step).trunc() as i64)};
-                    momentum.remainder=if momentum.native{0.0}else{delta%momentum.step};
+                    let (pixels,rows)=if momentum.native || cfg!(target_os="ios") {(delta,0)}else{(0.0,(delta/momentum.step).trunc() as i64)};
+                    momentum.remainder=if momentum.native || cfg!(target_os="ios"){0.0}else{delta%momentum.step};
                     if pixels!=0.0||rows!=0 {self.state.scroll=Some(Scroll{frame:f,id:momentum.id,mode:momentum.mode,category:momentum.category,side:momentum.side,pixels,rows,native:momentum.native});}
                     if momentum.fling.active(){self.state.momentum=Some(momentum);}
                 }
@@ -422,7 +422,7 @@ impl Bridge<'_,'_> {
             if e.phase==TouchPhase::Moved{c.motion.sample(delta);}
             c.remainder+=f64::from(delta);
             let native=matches!(c.hit.source,Source::Tile(..));
-            let (pixels,rows)=if native {
+            let (pixels,rows)=if native || cfg!(target_os="ios") {
                 let pixels=c.remainder;c.remainder=0.0;(pixels,0)
             } else {
                 // Ordinary hand-built lists draw whole rows. Quantize from this
@@ -518,7 +518,7 @@ impl Bridge<'_,'_> {
     pub fn consume_touch_return(&mut self,e:&TouchInput)->bool {
         let Some(f)=self.state.return_frame.filter(|f|f.window==e.window) else{return false};
         let Some(m)=self.active.as_ref().and_then(|a|a.0.as_ref()) else{return false};
-        if e.phase!=TouchPhase::Started || (!matches!(m.mode,Mode::Barter(_)) && m.quantity.is_none())
+        if e.phase!=TouchPhase::Started || (!matches!(m.mode,Mode::Barter(_)) && !(cfg!(target_os="ios") && matches!(m.mode,Mode::Container(_))) && m.quantity.is_none())
             || !self.admission.live.allows_consumed_return(f,e.id)
             || !super::barter_touch::menu_allows(self.admission.script.as_deref(),
                 self.admission.creator.as_deref(),m) {return false}
@@ -562,8 +562,14 @@ fn dispatch(mut state:ResMut<NormalBarter>,mut active:ResMut<ActiveMenu>,
                 }
             } else {
                 let i=s.side as usize;
-                m.scroll[i]=(m.scroll[i] as i64).saturating_add(s.rows)
-                    .clamp(0,m.list(s.side).rows.len().saturating_sub(1) as i64) as usize;
+                if cfg!(target_os="ios") {
+                    let scale=(s.frame.size.y*crate::interface::unit_scale()*s.frame.ui_scale/960.0).max(0.001);
+                    let pos=m.scroll_pixels[i].unwrap_or(0.0);
+                    m.scroll_pixels[i]=Some((pos+(s.pixels as f32)/scale).max(0.0));
+                } else {
+                    m.scroll[i]=(m.scroll[i] as i64).saturating_add(s.rows)
+                        .clamp(0,m.list(s.side).rows.len().saturating_sub(1) as i64) as usize;
+                }
             }
             m.pointer_pick=true;
         }
@@ -595,7 +601,7 @@ impl NativeAdmission<'_,'_> {
         let expected_size = if matches!(m.mode,Mode::Barter(_)) {
             super::readability::size(self.readability.as_deref(),crate::menu_readability::MenuKind::Barter)
         } else {1.0};
-        (matches!(m.mode,Mode::Barter(_)) || m.quantity.is_some()) && self.options.as_ref().is_none_or(|o|o.enabled)
+        (matches!(m.mode,Mode::Barter(_)) || (cfg!(target_os="ios") && matches!(m.mode,Mode::Container(_))) || m.quantity.is_some()) && self.options.as_ref().is_none_or(|o|o.enabled)
             && n.text_size==expected_size
             && self.live.allows(n.frame,n.id)
             && super::barter_touch::game_allows(Some(game),self.creator.as_deref(),m)

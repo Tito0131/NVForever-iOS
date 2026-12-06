@@ -337,6 +337,8 @@ pub struct Runtime {
     /// A save restored before the start menu's frames: its LoadGame and PostLoadGame
     /// events, and the Script Runner's load files, wait for the end of those frames.
     loaded_pending: Option<std::path::PathBuf>,
+    // Reattach UI data to a restored runtime before its first script frame.
+    live_restore_tiles: bool,
     pub triggers: crate::script_trigger::Triggers,
     /// Enable parent → references that follow it.
     children: HashMap<FormId, Vec<FormId>>,
@@ -757,6 +759,7 @@ impl Runtime {
             came_through: false,
             start_frames_before_load: false,
             loaded_pending: None,
+            live_restore_tiles: false,
             triggers: Default::default(),
             children,
             started: Instant::now(),
@@ -833,6 +836,35 @@ impl Runtime {
             rt.snapshot_inventory();
         });
         Ok(changed)
+    }
+
+    /// Restore a running solo session. Reuse the transactional snapshot decoder,
+    /// then discard transient script/activation bookkeeping from the old world.
+    pub(crate) fn restore_live(&mut self, sim: &mut SimState, snapshot: fnv_game::game::GameSnapshot, path: PathBuf) -> Result<Vec<FormId>, String> {
+        let mut redraw: BTreeSet<FormId> = sim.world.snapshot().refs.keys().copied().collect();
+        let restored = self.restore_save(sim, snapshot)?;
+        redraw.extend(restored);
+        self.created_seen = None;
+        self.marked.clear();
+        self.skip.clear();
+        self.closing = None;
+        self.wake_talk = None;
+        self.activate_again = None;
+        self.choices_passed = None;
+        self.activate_pick = None;
+        self.triggers = Default::default();
+        self.location = None;
+        self.frozen_frames = 2;
+        self.new_game_files_waited = 0;
+        self.came_through = false;
+        self.start_frames_before_load = true;
+        self.ticked = false;
+        self.live_restore_tiles = true;
+        let name = path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+        let bytes = std::fs::metadata(&path).map_or(0, |m| m.len());
+        self.game.save_files.loaded = Some(fnv_game::nvse_sup4::SaveFile { name, bytes });
+        self.loaded_pending = Some(path);
+        Ok(redraw.into_iter().collect())
     }
 
     /// The New Game menu starts the character-generation quest, VCG00 unless the INI's
@@ -2481,6 +2513,25 @@ pub(crate) fn run_scripts(
             }
         }
     }
+    // A live restore replaces the runtime without starting a new OS process.
+    // Attach the same tile files and marker state used by a cold load.
+    if let Some(rt) = st.rt.as_mut().filter(|rt| rt.live_restore_tiles) {
+        rt.live_restore_tiles = false;
+        st.used.clear();
+        st.walks.clear();
+        st.console.clear();
+        st.console_out.clear();
+        st.on_screen = None;
+        if let Some(tweaks) = tweak_settings.as_deref() {
+            rt.game.bind_stewie_stat_settings(&tweaks.game);
+        }
+        if let Some(doors) = doors.as_deref_mut() {
+            doors.rest_as_restored(&sim);
+        }
+        tiles.install_measure(&mut rt.game);
+        tiles.load(&mut rt.game, &sim.world);
+        crate::pipboy::data::restore_custom_marker(&mut rt.game, pending_engine.as_deref());
+    }
     // Activation, menu keys or a new runtime may have opened a menu since tiles' first
     // write. Build it before this tick's MenuMode blocks [design: ui-tile-tree.md §4.1].
     if let Some(rt) = st.rt.as_mut() {
@@ -3221,6 +3272,7 @@ impl ScriptState {
             came_through: false,
             start_frames_before_load: false,
             loaded_pending: None,
+            live_restore_tiles: false,
             triggers: Default::default(),
             children: HashMap::new(),
             started: Instant::now(),

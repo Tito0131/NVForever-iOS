@@ -7,7 +7,7 @@ use std::time::Instant;
 use std::fmt::Write as _;
 
 const LIMITS: [u64; 23] = [500,1000,2000,3000,4000,5000,6000,8000,10000,12000,14000,16000,16667,20000,25000,33333,50000,66667,100000,150000,250000,500000,1000000];
-const NAMES: [&str; 39] = [
+const NAMES: [&str; 40] = [
     "frame_interval", "main_schedule", "extract_handoff_including_wait", "limiter_actual_sleep",
     "input_segment", "physics_segment", "activation_segment", "scripts_segment", "ui_segment", "sync_segment",
     "render_schedule", "render_extract_commands", "render_assets_meshes", "render_views",
@@ -17,7 +17,7 @@ const NAMES: [&str; 39] = [
     "menu_open", "menu_model_refresh", "menu_commands", "menu_draw", "pipboy_items_draw",
     "inventory_tiles_early", "inventory_tiles_late", "legacy_tile_input", "ui_pointer_focus",
     "physics_stream", "player_physics", "script_runtime",
-    "gpu_queue_completion_notification_delay",
+    "gpu_queue_completion_notification_delay", "gpu_render_bracket",
 ];
 const N: usize = NAMES.len();
 const ENGINE_BASE:usize=18;
@@ -181,12 +181,80 @@ fn render_end(mut trace:ResMut<RenderTrace>, tag:Option<Res<FrameTag>>, device:O
         DEVICE_FEATURES.store(bits,Relaxed);DEVICE_SEEN.store(1,Relaxed);
     }
 }
+// TIMESTAMP_QUERY permits pass-descriptor writes even without the optional
+// encoder/inside-pass features. Bracket the graph's GPU submissions on the
+// same queue, once per 60 frames, with two timestamp-only compute passes.
+// This measures GPU timeline elapsed (including gaps), NOT GPU busy utilization.
+// One reusable readback slot; never force a poll, wait, or allocate per frame.
+static GPU_BRACKET_FRAME:AtomicU64=AtomicU64::new(0);
+static GPU_BRACKET_VALID:AtomicU64=AtomicU64::new(0);
+static GPU_BRACKET_INVALID:AtomicU64=AtomicU64::new(0);
+static GPU_BRACKET_PENDING:AtomicBool=AtomicBool::new(false);
+struct GpuSlot {
+    queries:wgpu::QuerySet, resolve:wgpu::Buffer, read:wgpu::Buffer,
+    status:std::sync::Arc<std::sync::atomic::AtomicU8>,
+    id:u64, period:f32,
+}
+#[derive(Resource,Default)]
+struct GpuBracket {slot:Option<GpuSlot>,active:bool,disabled:bool}
+fn gpu_bracket_begin(mut p:ResMut<GpuBracket>, tag:Res<FrameTag>,
+    device:Res<bevy::render::renderer::RenderDevice>,queue:Res<bevy::render::renderer::RenderQueue>) {
+    p.active=false;
+    if p.disabled || !device.features().contains(wgpu::Features::TIMESTAMP_QUERY){return;}
+    if let Some(slot)=p.slot.as_ref() {
+        let status=slot.status.load(std::sync::atomic::Ordering::Acquire);
+        if status==1 {return;}
+        if status==2 {
+            let interval=slot.read.get_mapped_range(..).ok().and_then(|data|{
+                let a=u64::from_le_bytes(data.get(0..8)?.try_into().ok()?);
+                let b=u64::from_le_bytes(data.get(8..16)?.try_into().ok()?);
+                let ticks=b.checked_sub(a)?;
+                let us=ticks as f64*f64::from(slot.period)/1000.0;
+                (a>0 && ticks>0 && us.is_finite() && us<=3_000_000.0).then_some(us as u64)
+            });
+            slot.read.unmap();
+            if let Some(us)=interval {record(39,us);GPU_BRACKET_VALID.fetch_add(1,Relaxed);GPU_BRACKET_FRAME.store(slot.id,Relaxed);}
+            else {GPU_BRACKET_INVALID.fetch_add(1,Relaxed);}
+            slot.status.store(0,Relaxed);GPU_BRACKET_PENDING.store(false,Relaxed);
+        } else if status==3 {
+            GPU_BRACKET_INVALID.fetch_add(1,Relaxed);GPU_BRACKET_PENDING.store(false,Relaxed);
+            p.disabled=true;return;
+        }
+    }
+    if tag.0==0 || tag.0%60!=0 {return;}
+    let raw=device.wgpu_device();
+    let slot=p.slot.get_or_insert_with(||GpuSlot {
+        queries:raw.create_query_set(&wgpu::QuerySetDescriptor{label:Some("mojave GPU bracket"),ty:wgpu::QueryType::Timestamp,count:2}),
+        resolve:raw.create_buffer(&wgpu::BufferDescriptor{label:Some("mojave timestamp resolve"),size:16,usage:wgpu::BufferUsages::QUERY_RESOLVE|wgpu::BufferUsages::COPY_SRC,mapped_at_creation:false}),
+        read:raw.create_buffer(&wgpu::BufferDescriptor{label:Some("mojave timestamp read"),size:16,usage:wgpu::BufferUsages::COPY_DST|wgpu::BufferUsages::MAP_READ,mapped_at_creation:false}),
+        status:std::sync::Arc::new(std::sync::atomic::AtomicU8::new(0)),id:0,period:queue.get_timestamp_period(),
+    });
+    slot.id=tag.0;
+    let mut encoder=raw.create_command_encoder(&wgpu::CommandEncoderDescriptor{label:Some("mojave GPU bracket start")});
+    {let _pass=encoder.begin_compute_pass(&wgpu::ComputePassDescriptor{label:Some("mojave GPU start"),timestamp_writes:Some(wgpu::ComputePassTimestampWrites{query_set:&slot.queries,beginning_of_pass_write_index:Some(0),end_of_pass_write_index:None}),..Default::default()});}
+    queue.submit([encoder.finish()]);
+    p.active=true;
+}
+fn gpu_bracket_end(mut p:ResMut<GpuBracket>,
+    device:Res<bevy::render::renderer::RenderDevice>,queue:Res<bevy::render::renderer::RenderQueue>) {
+    if !std::mem::take(&mut p.active){return;}
+    let Some(slot)=p.slot.as_ref() else{return;};
+    let mut encoder=device.wgpu_device().create_command_encoder(&wgpu::CommandEncoderDescriptor{label:Some("mojave GPU bracket end")});
+    {let _pass=encoder.begin_compute_pass(&wgpu::ComputePassDescriptor{label:Some("mojave GPU end"),timestamp_writes:Some(wgpu::ComputePassTimestampWrites{query_set:&slot.queries,beginning_of_pass_write_index:None,end_of_pass_write_index:Some(1)}),..Default::default()});}
+    encoder.resolve_query_set(&slot.queries,0..2,&slot.resolve,0);
+    encoder.copy_buffer_to_buffer(&slot.resolve,0,&slot.read,0,16);
+    queue.submit([encoder.finish()]);
+    slot.status.store(1,Relaxed);GPU_BRACKET_PENDING.store(true,Relaxed);
+    let status=slot.status.clone();
+    slot.read.slice(..).map_async(wgpu::MapMode::Read,move|result|status.store(if result.is_ok(){2}else{3},std::sync::atomic::Ordering::Release));
+}
 pub(super) fn install(app:&mut App) {
     app.init_resource::<MainTrace>()
         .add_systems(First,main_begin.before(bevy::time::TimeSystems))
         .add_systems(Last,main_end.after(super::sample_performance).before(crate::frame_pace::cap_rate));
     if let Some(render)=app.get_sub_app_mut(RenderApp) {
-        render.init_resource::<RenderTrace>().init_resource::<FrameTag>().add_systems(ExtractSchedule,tag_frame)
+        render.init_resource::<RenderTrace>().init_resource::<FrameTag>().init_resource::<GpuBracket>().add_systems(ExtractSchedule,tag_frame)
+            .add_systems(Render,(gpu_bracket_begin.before(bevy::render::renderer::render_system),gpu_bracket_end.after(bevy::render::renderer::render_system)).in_set(RenderSystems::Render))
             .add_systems(Render,(
                 render_begin.before(RenderSystems::ExtractCommands),
                 render_phase::<0>.after(RenderSystems::ExtractCommands).before(RenderSystems::PrepareAssets),
@@ -211,6 +279,7 @@ pub(super) fn report(line:&mut String, previous_swap:&mut Option<(u64,u64,u64,u6
     let _=writeln!(line,"gpu_timestamp_features device_seen={} query={} encoder={} pass={} pipeline_statistics={}",
         DEVICE_SEEN.load(Relaxed),DEVICE_FEATURES.load(Relaxed)&1!=0,DEVICE_FEATURES.load(Relaxed)&2!=0,DEVICE_FEATURES.load(Relaxed)&4!=0,DEVICE_FEATURES.load(Relaxed)&8!=0);
     let _=writeln!(line,"gpu_queue_probe pending={} issued_main_id={} completed_main_id={} meaning=callback_delay_not_gpu_execution",QUEUE_PENDING.load(Relaxed),QUEUE_ISSUED_FRAME.load(Relaxed),QUEUE_COMPLETED_FRAME.load(Relaxed));
+    let _=writeln!(line,"gpu_bracket last_main_id={} valid_total={} invalid_total={} pending={} meaning=gpu_timeline_elapsed_including_gaps",GPU_BRACKET_FRAME.load(Relaxed),GPU_BRACKET_VALID.load(Relaxed),GPU_BRACKET_INVALID.load(Relaxed),GPU_BRACKET_PENDING.load(Relaxed));
     let _=writeln!(line,"pipeline_cache sample_main_id={} total={} waiting={}",PIPELINE_FRAME.load(Relaxed),PIPELINE_TOTAL.load(Relaxed),PIPELINE_WAITING.load(Relaxed));
     let _=writeln!(line,"render_stall_stage_order={:?}",&NAMES[11..18]);
     for (name,h) in NAMES.iter().zip(w.metrics.iter().copied()) {

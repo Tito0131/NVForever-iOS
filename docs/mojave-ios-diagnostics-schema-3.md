@@ -38,3 +38,20 @@ Optionally place Mojave-Benchmark.json in the app's Documents directory (beside 
 Select native rendering in the existing graphics settings before a run. This file does not persistently change graphics or cap settings; fixed_resolution keeps the selected rendering mode rather than forcing native. Thermal cap protection remains active when the normal thermal option is enabled. Only latency 1 or 2 and requested cap 30, 60, 90 or 120 are accepted. Compare 2 versus 1 at the same save, camera direction, temperature and settings; change only one variable. Do not screen-record the benchmark; repeat the test after cooling to nominal thermal state. A 120 Hz display mode is not proof of 120 presented FPS. Report measured frame intervals, drawable waits, main schedule, render schedule, GPU bracket availability and latency; compare p50/p95/p99 and worst-frame evidence.
 
 Source integration is not native compilation or on-device validation. No claim of FPS improvement is made. More aggressive presentation changes must be justified by controlled results.
+
+
+## 0.0.31: late drawable experiment and safe overhead reductions
+
+Test A (requested latency 2) had 30.68 outdoor FPS; Test B (requested latency 1) 14.45 outdoor FPS. Test B started warm (effective cap 45), so this is directional evidence, not a controlled estimate of buffering's isolated impact. Retain latency 2.
+
+The default presentation path remains unchanged. For an opt-in late-acquisition test, use:
+```json
+{"drawable_latency":2,"fixed_resolution":true,"frame_cap":60,"late_drawable":true}
+```
+Restart and select native resolution. The surface must support COPY_DST. When supported, render the normal graph at native size into one reusable texture with the surface's exact format and sRGB view; after screenshot/readback commands, acquire a drawable, submit a full-size texture copy on the same queue, then present. No frame generation, rescaling, or CPU GPU-completion wait is added. A stale/lost surface is marked for the normal reconfiguration path; a mismatched size or format is never copied. No extra asynchronous presentation queue is introduced. Unsupported COPY_DST retains direct rendering. The experiment moves the blocking call; it does not necessarily reduce its cost or unblock the game thread. One additional native-sized surface-format texture and GPU copy can increase bandwidth, memory and heat. Check screenshots, saves, resume and orientation/lifecycle behavior on device before enabling by default.
+
+Compare with the same config minus late_drawable (or false), identical save/camera, nominal thermal state, same scene, thermal protection enabled, no recording. The report's late_present copied_total confirms actual use; acquire_or_size_misses_total reports failed acquisitions and mismatches. Zero copies may mean unsupported surface capability or no successful presentation. The existing render_submit_present span includes the late acquisition/copy in this mode, so compare total schedule and frame time, not just the earlier render_views span. Retry acquisition after a surface reconfiguration now contributes to the drawable counters.
+
+The GPU timestamp bracket logs raw sample values and stops after three invalid results with no successful measurement (or a map failure), rather than repeatedly submitting known-unproductive probe work. This is a safety/overhead fix, not successful native Metal GPU timing. The map_buffers drain now moves directly into the existing mapped vector without collecting a temporary vector, retaining requested capacity. Pipeline disk saves were already performed on a dedicated worker; do not duplicate that subsystem.
+
+Native GPU pass measurements, asynchronous presentation, ProMotion pacing changes and larger world-streaming changes remain pending. Source-only inspection is not native compilation or device validation. No FPS gain has been established.

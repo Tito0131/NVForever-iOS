@@ -833,7 +833,7 @@ pub(super) fn spawn_quantity_reusing(root:&mut ChildSpawnerCommands,q:&Quantity,
             let h = (31.0 + BUTTON_PAD)*c.kit.text_size;
             // The prompt's own keys over any menu: A (Enter) and B (Esc) on a controller.
             let any = crate::pad::MenuAt::default();
-            let (ok, cancel) = (crate::pad::hint(&[KeyCode::KeyA, KeyCode::Enter], any), crate::pad::hint(&[KeyCode::KeyE, KeyCode::Escape], any));
+            let (ok, cancel) = if cfg!(target_os="ios") {(None,None)} else {(crate::pad::hint(&[KeyCode::KeyA, KeyCode::Enter], any), crate::pad::hint(&[KeyCode::KeyE, KeyCode::Escape], any))};
             for (i,((label,hint,cmd),old_y)) in [(words[0].as_str(),ok,Command::AmountOk),(words[1].as_str(),cancel,Command::AmountCancel)].into_iter().zip(Q_BUTTONS_Y).enumerate() {
                 let y=old_y - (2-i) as f32*(h-(31.0+BUTTON_PAD));
                 let w = c.text(p, false, label, Q_BUTTONS_RIGHT, y + BUTTON_PAD, Align::Right, bright);

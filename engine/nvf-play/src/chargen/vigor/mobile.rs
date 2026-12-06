@@ -16,10 +16,10 @@ pub(super) struct Sheet;
 #[derive(Component)]
 pub(super) enum Value { Stat(usize), Remaining, Done }
 #[cfg(target_os = "ios")]
-const GREEN: Color = Color::srgb(0.72, 0.95, 0.64);
+fn ink()->Color {crate::interface::amber(255.0)}
 #[cfg(target_os = "ios")]
 fn label(s: impl Into<String>, size: f32) -> impl Bundle {
-    (Text::new(s.into()), TextFont { font_size: FontSize::Px(size), ..default() }, TextColor(GREEN), FocusPolicy::Pass)
+    (Text::new(s.into()), TextFont { font_size: FontSize::Px(size), ..default() }, TextColor(ink()), FocusPolicy::Pass)
 }
 #[cfg(target_os = "ios")]
 pub(super) fn sync(mut commands: Commands, menu: Res<VigorMenu>, roots: Query<Entity, With<Sheet>>, mut values: Query<(&Value, &mut Text)>) {
@@ -29,7 +29,7 @@ pub(super) fn sync(mut commands: Commands, menu: Res<VigorMenu>, roots: Query<En
     };
     let remaining=v.sheet.remaining();
     if roots.is_empty() {
-        commands.spawn((Sheet, GlobalZIndex(3200), BackgroundColor(Color::srgba(0.015,0.035,0.02,0.96)), Node {
+        commands.spawn((Sheet, GlobalZIndex(3200), BackgroundColor(Color::srgba(0.02,0.02,0.02,0.96)), Node {
             position_type: PositionType::Absolute, right: Val::Percent(8.0), top: Val::Percent(4.0), bottom: Val::Percent(4.0), width: Val::Percent(43.0),
             padding: UiRect::all(Val::Px(8.0)), flex_direction: FlexDirection::Column, row_gap: Val::Px(3.0), ..default()
         })).with_children(|p| {
@@ -42,11 +42,11 @@ pub(super) fn sync(mut commands: Commands, menu: Res<VigorMenu>, roots: Query<En
                         if matches!(action, Action::Raise(_)) {
                             r.spawn((label(v.sheet.values[i].to_string(),18.0),Value::Stat(i),Node { width:Val::Px(26.0),justify_content:JustifyContent::Center,..default() }));
                         }
-                        r.spawn((Button, MobileAction(action), BackgroundColor(Color::srgb(0.12,0.24,0.14)), Node { width:Val::Px(42.0), height:Val::Percent(100.0), align_items:AlignItems::Center, justify_content:JustifyContent::Center,..default() })).with_children(|b| {b.spawn(label(text,22.0));});
+                        r.spawn((Button, MobileAction(action), BackgroundColor(Color::srgb(0.13,0.13,0.13)), Node { width:Val::Px(42.0), height:Val::Percent(100.0), align_items:AlignItems::Center, justify_content:JustifyContent::Center,..default() })).with_children(|b| {b.spawn(label(text,22.0));});
                     }
                 });
             }
-            p.spawn((Button,MobileAction(Action::Done),BackgroundColor(Color::srgb(0.12,0.24,0.14)), Node {height:Val::Px(38.0),align_items:AlignItems::Center,justify_content:JustifyContent::Center,..default()})).with_children(|b| {
+            p.spawn((Button,MobileAction(Action::Done),BackgroundColor(Color::srgb(0.13,0.13,0.13)), Node {height:Val::Px(38.0),align_items:AlignItems::Center,justify_content:JustifyContent::Center,..default()})).with_children(|b| {
                 b.spawn((label(if remaining==0 {"DONE"} else {"Allocate all points"},16.0),Value::Done));
             });
         });

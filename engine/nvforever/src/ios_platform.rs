@@ -3,7 +3,7 @@
 use bevy::prelude::*;
 use bevy::app::AppExit;
 use std::{fs,path::{Path,PathBuf}};
-const VERSION: &str = "0.0.26";
+const VERSION: &str = "0.0.27";
 static RESTART_NOTICE: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
 pub(crate) fn notice(message: String) { if let Ok(mut n) = RESTART_NOTICE.lock() { *n = Some(message); } }
 #[derive(Component)]
@@ -113,7 +113,7 @@ pub(crate) fn sample_performance(
     use std::fmt::Write as _;
     let Ok(w)=windows.single() else {return;};
     let dt=time.delta_secs();
-    if !w.focused || !dt.is_finite() || dt<=0.0 {
+    if !w.focused || !dt.is_finite() || dt<=0.0 || dt>3.0 {
         s.elapsed=0.0;s.frames=0;s.peak=0.0;s.slow=0;s.durations.clear();s.cpu_at=None;s.thread_at=None;phases.sums=[0.0;6];phases.frames=0;let _=crate::crash::alloc_snapshot();return;
     }
     let now_state=play.as_deref().map(|v|*v.get());
@@ -126,7 +126,7 @@ pub(crate) fn sample_performance(
     s.elapsed+=dt;s.frames+=1;s.peak=s.peak.max(dt);
     if dt>0.025 {s.slow+=1;}
     if s.durations.len()<2048 { s.durations.push(dt); }
-    if s.elapsed>=4.0 {crate::crash::alloc_sample(true);}
+    if s.samples%6==0 && s.elapsed>=4.0 {crate::crash::alloc_sample(true);}
     if s.elapsed<5.0 {return;}
     extern "C" {fn os_proc_available_memory()->usize;}
     let available=unsafe{os_proc_available_memory()}/(1024*1024);
@@ -151,7 +151,7 @@ pub(crate) fn sample_performance(
     let _=writeln!(line,"Update schedule wall segments (include concurrent work, not exclusive CPU): {:?} ms/frame [input,physics,activation,scripts,UI,sync]",phases.sums.map(|v|v*1000.0/n));
     phases.sums=[0.0;6];phases.frames=0;
     let (allocs,bytes,frees)=crate::crash::alloc_snapshot();
-    let _=writeln!(line,"Allocator activity (final ~1s; requested bytes, not resident memory): {} alloc/realloc calls, {} bytes, {} frees",allocs,bytes,frees);
+    if s.samples%6==0 {let _=writeln!(line,"Allocator activity (final ~1s every 30s; requested bytes, not resident memory): {} alloc/realloc calls, {} bytes, {} frees",allocs,bytes,frees);}
     let _=writeln!(line,"renderer requested={:?} effective={:?} render_world={:?}",graphics.as_deref().map(|g|g.upscaler),status.as_deref().map(|v|v.effective()),drawn.as_deref().and_then(|v|v.get()));
     if let (Some(g),Some(v))=(graphics.as_deref(),status.as_deref()) {let _=writeln!(line,"upscaler_status={}",v.describe(g.upscaler));}
     if let Some(store)=store {

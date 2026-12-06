@@ -70,6 +70,8 @@ impl Default for Config {
             config.buttons[super::ADS_FIRE_BUTTON].center = Vec2::new(0.910, 0.812);
             config.buttons[super::ADS_FIRE_BUTTON].scale = 1.5;
             config.buttons[super::POV_BUTTON].center = Vec2::new(0.320, 0.879);
+            config.buttons[super::LIGHT_BUTTON].center=Vec2::new(0.172,0.468);
+            config.buttons[5].visible=false;
             config.stick.center = Vec2::new(0.133, 0.838);
             config.opacity = 0.35;
             config.aiming.toggle_aim = true;
@@ -152,7 +154,7 @@ impl Config {
     }
     /// Whether `point` falls inside button `i`'s visual/hit geometry.
     pub fn button_hit(&self, point: Vec2, size: Vec2, i: usize, editing: bool) -> bool {
-        if !editing && !self.buttons[i].visible {
+        if !super::ios_button_allowed(i) || (!editing && !self.buttons[i].visible) {
             return false;
         }
         let t = Target::Button(i);
@@ -173,7 +175,7 @@ impl Config {
         let mut distance = f32::MAX;
         for (i, b) in BUTTONS.iter().enumerate() {
             let t = Target::Button(i);
-            if b.playing != playing || (!editing && !self.buttons[i].visible) || !enabled(i) {
+            if !super::ios_button_allowed(i) || b.playing != playing || (!editing && !self.buttons[i].visible) || !enabled(i) {
                 continue;
             }
             let d = point.distance(self.center(t, size));

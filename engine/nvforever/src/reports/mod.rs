@@ -408,7 +408,11 @@ pub fn folders() -> Option<(PathBuf, PathBuf)> {
 /// they replace it, the code does not].
 pub fn log_filter() -> String {
     let ini = EngineHome::user().and_then(|h| std::fs::read_to_string(h.config_file()).ok()).unwrap_or_default();
-    let extra = log_directives(&ini);
+    let mut extra = log_directives(&ini);
+    if cfg!(target_os="ios") {
+        if !extra.is_empty(){extra.push(',');}
+        extra.push_str("winit::platform_impl::ios::app_state=error");
+    }
     if extra.is_empty() {
         return bevy::log::DEFAULT_FILTER.to_string();
     }

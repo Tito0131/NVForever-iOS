@@ -99,6 +99,9 @@ pub struct TouchItems {
     cancel_pointer: bool,
     projected_scroll: Option<(Vec2, f32)>,
     scroll_remainder: f32,
+    momentum:Option<(Vec2,crate::mobile_scroll::Fling,bool)>,
+    motion:crate::mobile_scroll::Motion,
+    fling_remainder:f32,
     frame: PointerFrame,
     native_owner: Option<bool>,
     native_target: Option<super::touch_scroll::NativeTarget>,
@@ -137,6 +140,7 @@ impl TouchItems {
     }
     /// Called only by a painted scrollbar marker's native classifier or press observer.
     pub fn claim_control(&mut self) {
+        self.stop_momentum();
         if let Some(contact) = self.contact.as_mut() { contact.intent = Intent::Control; }
         for point in &mut self.points { point.scrolling = false; }
         self.projected_scroll = None;
@@ -156,6 +160,31 @@ impl TouchItems {
     pub fn take_scroll(&mut self) -> Option<(Vec2, f32)> {
         self.projected_scroll.take()
     }
+    /// A projected body scroll uses the original painted menu and anchor. No
+    /// synthetic press/release is produced by momentum.
+    pub(crate) fn observe_scroll(&mut self,p:&Point,anchor:Vec2,pixels:f32) {
+        if !cfg!(target_os="ios") {return;}
+        if p.phase==TouchPhase::Moved && pixels!=0.0 {self.motion.sample(pixels);}
+        if p.phase==TouchPhase::Ended {
+            let f=self.motion.release();
+            if f.active(){self.momentum=Some((anchor,f,self.native_owner.unwrap_or(false)));}
+            self.motion=Default::default();
+            self.fling_remainder=self.scroll_remainder;
+        }
+    }
+    pub(crate) fn fling_scroll(&mut self)->Option<(Vec2,f32)> {
+        if !cfg!(target_os="ios") || self.pending_contact(){return None;}
+        let (anchor,mut fling,native)=self.momentum.take()?;
+        let total=fling.tick()+self.fling_remainder;
+        let pixels=(total/20.0).trunc().clamp(-12.0,12.0)*20.0;
+        self.fling_remainder=total-pixels;
+        if fling.active(){self.momentum=Some((anchor,fling,native));}
+        if pixels==0.0{return None;}
+        self.frame=PointerFrame{at:Some(anchor),scrolling:true,native,..Default::default()};
+        Some((anchor,pixels))
+    }
+    fn stop_momentum(&mut self) {self.momentum=None;self.motion=Default::default();self.fling_remainder=0.0;}
+
     pub fn session(&mut self, pip: &super::PipBoy, screen: &super::PipBoyScreen) {
         let next = Session {
             page: pip.page,
@@ -194,6 +223,7 @@ impl TouchItems {
         self.contact.map(|c| c.at)
     }
     pub fn cancel(&mut self) {
+        self.stop_momentum();
         self.binding = binding::Binding::default();
         self.cancel_pointer |= self.contact.is_some();
         self.contact = None;
@@ -210,6 +240,7 @@ impl TouchItems {
     }
     pub fn event(&mut self, event: &TouchInput, now: u64) -> bool {
         if event.phase == TouchPhase::Started {
+            self.stop_momentum();
             if self.busy() || !event.position.is_finite() {
                 return false;
             }
@@ -311,6 +342,7 @@ impl TouchItems {
     }
     /// Retire only this contact's virtual actions after a navigation axis wins.
     pub fn suppress_navigation(&mut self) {
+        self.stop_momentum();
         self.suppress=true;
         self.frame=PointerFrame::default();
         self.projected_scroll=None;

@@ -1008,7 +1008,7 @@ fn input(
         // The authored prompt sits below the crosshair. Its own contact never
         // becomes a look gesture or another virtual button. Only a matching
         // visible target on release generates the existing Activate control.
-        if cfg!(target_os = "ios") && playing && interactive && !controller && layout.editor.is_none() {
+        if cfg!(target_os = "ios") && playing && interactive && !controller && layout.editor.is_none() && !state.ui_capture && !map.captures() && !bar.captures_actions() {
             let target = prompt_target.as_deref().and_then(|v| v.0);
             let inside = (0.30..=0.70).contains(&p.x) && (0.79..=0.98).contains(&p.y);
             if let Some((id, expected, origin)) = state.prompt_contact.filter(|c| c.0 == t.id) {
@@ -1025,10 +1025,10 @@ fn input(
                 continue;
             }
             if t.phase == TouchPhase::Started && inside && state.prompt_contact.is_none()
-                && layout.config.hit_filtered(t.position,size,playing,false,|i|i!=gyro::BUTTON||gyro_options.enabled).is_none() {
+                && layout.config.hit_filtered(t.position,size,playing,false,|i|i!=gyro::BUTTON||gyro_options.enabled).is_none() && !bar.blocks(Rect::from_center_size(t.position,Vec2::splat(1.0))) {
                 if let Some(target) = target {
                     state.prompt_contact = Some((t.id,target,t.position));
-                    state.taps.clear();
+                    world_touch.cancel();map.cancel();state.taps.clear();
                     continue;
                 }
             }

@@ -78,17 +78,26 @@ pub(crate) fn thermal_state() -> Option<usize> {
 fn unix_ms() -> u128 { std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0,|d|d.as_millis()) }
 #[repr(C)]
 struct Timespec { seconds: i64, nanos: i64 }
-fn process_cpu_seconds() -> Option<f64> {
+fn cpu_seconds(clock:i32) -> Option<f64> {
     extern "C" { fn clock_gettime(clock: i32, ts: *mut Timespec) -> i32; }
     let mut t=Timespec{seconds:0,nanos:0};
     // Darwin CLOCK_PROCESS_CPUTIME_ID (12).
-    (unsafe { clock_gettime(12,&mut t) }==0).then(|| t.seconds as f64+t.nanos as f64/1e9)
+    (unsafe { clock_gettime(clock,&mut t) }==0).then(|| t.seconds as f64+t.nanos as f64/1e9)
 }
 #[derive(Default)]
 pub(crate) struct PerformanceSample {
     elapsed: f32, frames: u32, peak: f32, slow: u32, samples: u32,
-    durations: Vec<f32>, cpu_at: Option<f64>, events: String,
+    durations: Vec<f32>, cpu_at: Option<f64>, thread_at: Option<f64>, events: String,
+    log_offset:u64,
     state: Option<nvf_play::PlayState>, thermal: Option<usize>,
+}
+#[derive(Resource,Default)]
+pub(crate) struct PhaseMeter { last:Option<std::time::Instant>, sums:[f64;6], frames:u32 }
+pub(crate) fn phase<const N:usize>(mut m:ResMut<PhaseMeter>) {
+    let now=std::time::Instant::now();
+    if let Some(i)=N.checked_sub(1) {if let Some(last)=m.last {m.sums[i]+=now.duration_since(last).as_secs_f64();}}
+    if N==6 {m.frames+=1;}
+    m.last=Some(now);
 }
 fn append_diagnostics(line: &str) {
     if let Some(doc)=documents() { use std::io::Write; if let Ok(mut out)=fs::OpenOptions::new().append(true).open(doc.join("Mojave-Engine-Diagnostics.txt")) { let _=out.write_all(line.as_bytes()); } }
@@ -99,13 +108,13 @@ pub(crate) fn sample_performance(
     (play, drawn, status, graphics, pace): (Option<Res<State<nvf_play::PlayState>>>, Option<Res<crate::upscaler::UpscaleDrawn>>, Option<Res<crate::upscaler::UpscalerStatus>>, Option<Res<crate::graphics::Graphics>>, Option<Res<crate::frame_pace::FramePace>>),
     store: Option<Res<bevy::diagnostic::DiagnosticsStore>>,
     mut physics: Option<ResMut<nvf_play::phys_load::PhysLoad>>,
-    refs: Query<&nvf_play::RefVisual>,
+    refs: Query<&nvf_play::RefVisual>, mut phases:ResMut<PhaseMeter>,
 ) {
     use std::fmt::Write as _;
     let Ok(w)=windows.single() else {return;};
     let dt=time.delta_secs();
     if !w.focused || !dt.is_finite() || dt<=0.0 {
-        s.elapsed=0.0;s.frames=0;s.peak=0.0;s.slow=0;s.durations.clear();s.cpu_at=None;return;
+        s.elapsed=0.0;s.frames=0;s.peak=0.0;s.slow=0;s.durations.clear();s.cpu_at=None;s.thread_at=None;phases.sums=[0.0;6];phases.frames=0;let _=crate::crash::alloc_snapshot();return;
     }
     let now_state=play.as_deref().map(|v|*v.get());
     if now_state!=s.state {
@@ -113,16 +122,22 @@ pub(crate) fn sample_performance(
         let _=writeln!(s.events,"unix_ms={} event=play_state value={:?}",unix_ms(),now_state);
     }
     if dt>0.1 && s.events.len()<16384 { let _=writeln!(s.events,"unix_ms={} event=frame_stall ms={:.1} state={:?}",unix_ms(),dt*1000.0,now_state); }
-    if s.cpu_at.is_none() { s.cpu_at=process_cpu_seconds(); }
+    if s.cpu_at.is_none() { s.cpu_at=cpu_seconds(12);s.thread_at=cpu_seconds(16); }
     s.elapsed+=dt;s.frames+=1;s.peak=s.peak.max(dt);
     if dt>0.025 {s.slow+=1;}
     if s.durations.len()<2048 { s.durations.push(dt); }
+    if s.elapsed>=4.0 {crate::crash::alloc_sample(true);}
     if s.elapsed<5.0 {return;}
     extern "C" {fn os_proc_available_memory()->usize;}
     let available=unsafe{os_proc_available_memory()}/(1024*1024);
     let thermal=thermal_state();
     if thermal!=s.thermal {s.thermal=thermal;let _=writeln!(s.events,"unix_ms={} event=thermal state={:?}",unix_ms(),thermal);}
-    let cpu_now=process_cpu_seconds();
+    let cpu_now=cpu_seconds(12);
+    let thread_now=cpu_seconds(16);
+    let thread_ms=s.thread_at.zip(thread_now).map(|(a,b)|(b-a).max(0.0)*1000.0/f64::from(s.frames.max(1)));
+    s.thread_at=thread_now;
+    let mut usage:libc::rusage=unsafe{std::mem::zeroed()};
+    let peak_rss=(unsafe{libc::getrusage(libc::RUSAGE_SELF,&mut usage)}==0).then(||usage.ru_maxrss as u64/(1024*1024));
     let cpu=s.cpu_at.zip(cpu_now).map(|(a,b)|(b-a).max(0.0)*1000.0/f64::from(s.frames.max(1)));
     s.cpu_at=cpu_now;
     s.durations.sort_unstable_by(f32::total_cmp);
@@ -131,6 +146,12 @@ pub(crate) fn sample_performance(
     let p50=percentile(0.5);let p95=percentile(0.95);let p99=percentile(0.99);
     let mut line=format!("unix_ms={} elapsed_s={:.2} state={:?} FPS={:.2} frames={} p50_ms={:.2} p95_ms={:.2} p99_ms={:.2} peak_ms={:.2} >25ms={}/{} display={}x{} headroom_MiB={} process_cpu_ms_per_frame={:?} thermal={:?} visual_refs={} cap={:?}\n",
         unix_ms(),time.elapsed_secs_f64(),now_state,s.frames as f32/s.elapsed,s.frames,p50,p95,p99,s.peak*1000.0,s.slow,s.frames,w.physical_width(),w.physical_height(),available,cpu,thermal,refs.iter().count(),pace.as_deref().map(|p|p.cap));
+    let _=writeln!(line,"main_thread_cpu_ms_per_frame={:?} avg_occupied_cpu_cores={:?} peak_rss_MiB={:?}",thread_ms,cpu.map(|ms|ms*f64::from(s.frames)/1000.0/f64::from(s.elapsed)),peak_rss);
+    let n=phases.frames.max(1) as f64;
+    let _=writeln!(line,"Update schedule wall segments (include concurrent work, not exclusive CPU): {:?} ms/frame [input,physics,activation,scripts,UI,sync]",phases.sums.map(|v|v*1000.0/n));
+    phases.sums=[0.0;6];phases.frames=0;
+    let (allocs,bytes,frees)=crate::crash::alloc_snapshot();
+    let _=writeln!(line,"Allocator activity (final ~1s; requested bytes, not resident memory): {} alloc/realloc calls, {} bytes, {} frees",allocs,bytes,frees);
     let _=writeln!(line,"renderer requested={:?} effective={:?} render_world={:?}",graphics.as_deref().map(|g|g.upscaler),status.as_deref().map(|v|v.effective()),drawn.as_deref().and_then(|v|v.get()));
     if let (Some(g),Some(v))=(graphics.as_deref(),status.as_deref()) {let _=writeln!(line,"upscaler_status={}",v.describe(g.upscaler));}
     if let Some(store)=store {
@@ -141,6 +162,22 @@ pub(crate) fn sample_performance(
     } else {line.push_str("render_pass_timings=unavailable\n");}
     if let Some(ref mut phys)=physics {if let Some(physical)=phys.take_line(){let _=writeln!(line,"{physical}");}}
     if !s.events.is_empty(){line.push_str(&s.events);s.events.clear();}
+    if let Some(path)=crate::crash::run_log_path(){
+        use std::io::{Read,Seek,SeekFrom};
+        if let Ok(mut f)=fs::File::open(path) {
+            let end=f.metadata().map_or(s.log_offset,|m|m.len());
+            let start=s.log_offset.min(end).max(end.saturating_sub(32768));
+            if start>s.log_offset {line.push_str("Engine log: older bytes omitted to cap diagnostic size\n");}
+            if f.seek(SeekFrom::Start(start)).is_ok(){
+                let mut bytes=Vec::new();
+                if (&mut f).take(end.saturating_sub(start).min(32768)).read_to_end(&mut bytes).is_ok()&&!bytes.is_empty(){
+                    line.push_str("Engine events (existing runtime log):\n");
+                    line.push_str(&String::from_utf8_lossy(&bytes));line.push('\n');
+                }
+                s.log_offset=end;
+            }
+        }
+    }
     append_diagnostics(&line);
     s.samples+=1;s.elapsed=0.0;s.frames=0;s.peak=0.0;s.slow=0;s.durations.clear();
 }

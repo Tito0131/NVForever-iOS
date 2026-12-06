@@ -390,6 +390,10 @@ pub(crate) struct ThermalRuntime {
     suspended: bool,
     running: bool,
     focused: bool,
+    fps_seconds:f32,
+    fps_frames:u32,
+    fps_rank:u8,
+    good_windows:u8,
 }
 impl Default for ThermalRuntime {
     fn default() -> Self {
@@ -401,6 +405,7 @@ impl Default for ThermalRuntime {
             suspended: false,
             running: true,
             focused: true,
+            fps_seconds:0.0,fps_frames:0,fps_rank:0,good_windows:0,
         }
     }
 }
@@ -421,7 +426,7 @@ impl ThermalRuntime {
             UpscaleQuality::Performance => 3,
             UpscaleQuality::UltraPerformance => 4,
         };
-        let quality = match self.policy.fsr_rank(rank) {
+        let quality = match self.policy.fsr_rank(rank).max(self.fps_rank) {
             0 => UpscaleQuality::NativeAa,
             1 => UpscaleQuality::Quality,
             2 => UpscaleQuality::Balanced,
@@ -446,6 +451,8 @@ fn thermal_update(
     mut runtime: ResMut<ThermalRuntime>,
     mut lifecycle: MessageReader<bevy::window::AppLifecycle>,
     mut focus: MessageReader<bevy::window::WindowFocused>,
+    pace: Option<Res<FramePace>>,
+    play: Option<Res<State<nvf_play::PlayState>>>,
 ) {
     let mut boundary = false;
     for event in lifecycle.read() {
@@ -464,6 +471,7 @@ fn thermal_update(
     if boundary {
         runtime.policy = Policy::default();
         runtime.sample = None;
+        runtime.fps_seconds=0.0;runtime.fps_frames=0;runtime.good_windows=0;runtime.fps_rank=0;
         #[cfg(any(target_os = "android", target_os = "ios"))]
         {
             runtime.last_poll = None;
@@ -485,6 +493,24 @@ fn thermal_update(
     if !runtime.suspended && runtime.last_poll.is_none_or(|last| elapsed.saturating_sub(last).as_secs() >= 2) {
         runtime.sample = crate::ios_platform::thermal_state().map(|state| Sample { active: true, status: match state { 0=>0,1=>2,2=>3,_=>6 }, headroom_milli: -1, age_ms: 0 });
         runtime.last_poll = Some(elapsed);
+    }
+    #[cfg(target_os = "ios")]
+    {
+        let playing=play.as_deref().is_some_and(|s| *s.get()==nvf_play::PlayState::Playing);
+        if !settings.automatic { runtime.fps_rank=0;runtime.good_windows=0; }
+        if settings.automatic && !runtime.suspended && playing && time.delta_secs()>0.0 && time.delta_secs()<0.25 {
+            runtime.fps_seconds+=time.delta_secs();runtime.fps_frames+=1;
+            if runtime.fps_seconds>=10.0 {
+                let fps=runtime.fps_frames as f32/runtime.fps_seconds;
+                let cap=runtime.policy.cap(pace.as_deref().map_or(60,|p|p.cap)).clamp(30,60) as f32;
+                let before=runtime.fps_rank;
+                if fps<cap*0.80 {runtime.fps_rank=3;runtime.good_windows=0;}
+                else if fps>=cap*0.97 {runtime.good_windows=runtime.good_windows.saturating_add(1);if runtime.good_windows>=6 {runtime.fps_rank=0;runtime.good_windows=0;}}
+                else {runtime.good_windows=0;}
+                if before!=runtime.fps_rank {info!("mobile adaptive resolution: rank {} -> {} at {:.1} FPS",before,runtime.fps_rank,fps);}
+                runtime.fps_seconds=0.0;runtime.fps_frames=0;
+            }
+        } else {runtime.fps_seconds=0.0;runtime.fps_frames=0;}
     }
     let sample = if runtime.suspended {
         None

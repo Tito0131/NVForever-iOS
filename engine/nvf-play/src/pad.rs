@@ -1447,7 +1447,7 @@ pub fn hint(keys: &[KeyCode], at: MenuAt) -> String {
 /// [`hint`] with the labels `l` (a view that keeps the labels it was made with, so a
 /// change of device draws it again).
 pub fn hint_as(keys: &[KeyCode], at: MenuAt, l: Labels) -> String {
-    format!("[{}]", hint_name_as(keys, at, l))
+    if cfg!(target_os = "ios") { String::new() } else { format!("[{}]", hint_name_as(keys, at, l)) }
 }
 
 /// [`hint`]: the help box's and the tiled menus' `_PCButtonText` shape ("[E]", with a

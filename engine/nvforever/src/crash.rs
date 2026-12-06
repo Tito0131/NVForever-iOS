@@ -345,11 +345,30 @@ static ALLOC_FAILS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32:
 /// fail-fast, which no exception filter sees (native_crash.rs), so the run log just stopped.
 /// Rust's own "memory allocation of N bytes failed" goes to the console only.
 pub struct SaysWhenEmpty;
+#[cfg(target_os="ios")]
+mod mobile_alloc {
+    use std::sync::atomic::{AtomicBool,AtomicU64,Ordering::Relaxed};
+    pub static ACTIVE:AtomicBool=AtomicBool::new(false);
+    pub static CALLS:AtomicU64=AtomicU64::new(0);
+    pub static BYTES:AtomicU64=AtomicU64::new(0);
+    pub static FREES:AtomicU64=AtomicU64::new(0);
+    pub fn allocation(bytes:usize){if ACTIVE.load(Relaxed){CALLS.fetch_add(1,Relaxed);BYTES.fetch_add(bytes as u64,Relaxed);}}
+    pub fn release(){if ACTIVE.load(Relaxed){FREES.fetch_add(1,Relaxed);}}
+}
+#[cfg(target_os="ios")]
+pub(crate) fn alloc_sample(active:bool){use std::sync::atomic::Ordering::Relaxed;mobile_alloc::ACTIVE.store(active,Relaxed);}
+#[cfg(target_os="ios")]
+pub(crate) fn alloc_snapshot()->(u64,u64,u64){
+    use std::sync::atomic::Ordering::Relaxed;
+    alloc_sample(false);
+    (mobile_alloc::CALLS.swap(0,Relaxed),mobile_alloc::BYTES.swap(0,Relaxed),mobile_alloc::FREES.swap(0,Relaxed))
+}
 
 // SAFETY: every call goes to the system allocator unchanged; a null answer is only noted.
 unsafe impl std::alloc::GlobalAlloc for SaysWhenEmpty {
     unsafe fn alloc(&self, layout: std::alloc::Layout) -> *mut u8 {
         // SAFETY: the caller's contract is System's.
+        #[cfg(target_os="ios")] mobile_alloc::allocation(layout.size());
         let p = unsafe { std::alloc::System.alloc(layout) };
         if p.is_null() {
             alloc_failed(layout.size());
@@ -359,11 +378,13 @@ unsafe impl std::alloc::GlobalAlloc for SaysWhenEmpty {
 
     unsafe fn dealloc(&self, ptr: *mut u8, layout: std::alloc::Layout) {
         // SAFETY: the caller's contract is System's.
+        #[cfg(target_os="ios")] mobile_alloc::release();
         unsafe { std::alloc::System.dealloc(ptr, layout) }
     }
 
     unsafe fn alloc_zeroed(&self, layout: std::alloc::Layout) -> *mut u8 {
         // SAFETY: the caller's contract is System's.
+        #[cfg(target_os="ios")] mobile_alloc::allocation(layout.size());
         let p = unsafe { std::alloc::System.alloc_zeroed(layout) };
         if p.is_null() {
             alloc_failed(layout.size());
@@ -373,6 +394,7 @@ unsafe impl std::alloc::GlobalAlloc for SaysWhenEmpty {
 
     unsafe fn realloc(&self, ptr: *mut u8, layout: std::alloc::Layout, new_size: usize) -> *mut u8 {
         // SAFETY: the caller's contract is System's.
+        #[cfg(target_os="ios")] mobile_alloc::allocation(new_size);
         let p = unsafe { std::alloc::System.realloc(ptr, layout, new_size) };
         if p.is_null() {
             alloc_failed(new_size);

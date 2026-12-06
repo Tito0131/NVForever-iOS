@@ -122,7 +122,7 @@ impl Policy {
     pub fn cap(&self, requested: u32) -> u32 {
         let temporary = match self.level {
             Level::Manual => return requested,
-            Level::Warm => 45,
+            Level::Warm => if cfg!(target_os="ios") {60} else {45},
             Level::Hot => 30,
         };
         if requested == 0 {

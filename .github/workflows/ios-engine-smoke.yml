@@ -27,7 +27,7 @@ on:
       - 'engine/nvforever/src/ios_environment.rs'
       - 'engine/nvforever/src/ios_actors.rs'
       - '.github/scripts/mojave-cache.py'
-      - 'engine/vendor/bevy_winit/src/winit_windows.rs'
+      - 'engine/vendor/**'
       - 'engine/nvforever/src/bin/mojave_ios.rs'
       - 'engine/mojave-ios/**'
       - 'engine/Cargo.toml'

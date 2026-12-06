@@ -849,7 +849,7 @@ fn follow_menu(active: Res<ActiveMenu>, mut pip: ResMut<PipBoy>, mut control: Re
                 pip.page = page;
                 pip.tabs[page.index()] = tab;
             }
-            pip.frame = frame_for(!use_pipboy.on || (cfg!(target_os="ios") && !pip.live), sim.as_deref().is_some_and(wears_pipboy));
+            pip.frame = frame_for(!use_pipboy.on || cfg!(target_os="ios"), sim.as_deref().is_some_and(wears_pipboy));
             info!("pipboy: frame {:?}", pip.frame);
             if pip.frame == Frame::Device && !keeps_view(&pip, &control) {
                 pip.saved_pov = Some(control.pov);
@@ -887,7 +887,7 @@ fn follow_frame(mut pip: ResMut<PipBoy>, mut control: ResMut<PlayerControl>, use
     if pip.phase != Phase::Up {
         return;
     }
-    let want = frame_for(!use_pipboy.on || (cfg!(target_os="ios") && !pip.live), sim.as_deref().is_some_and(wears_pipboy));
+    let want = frame_for(!use_pipboy.on || cfg!(target_os="ios"), sim.as_deref().is_some_and(wears_pipboy));
     if want == pip.frame {
         return;
     }

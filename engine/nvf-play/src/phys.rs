@@ -2407,6 +2407,8 @@ fn stream(
     loading: Option<Res<crate::loading::Loading>>,
     mut phys: ResMut<PhysState>,
 ) {
+    #[cfg(target_os="ios")]
+    let _ios_profile=crate::ios_diagnostics::span(9);
     let t0 = Instant::now();
     let playing = phys.player.is_some();
     let feet = phys.player.as_ref().map_or(player.feet, |c| c.feet);

@@ -83,8 +83,9 @@ pub fn render_system(
     world: &mut World,
     present_state: &mut SystemState<(
         Query<(&ViewTarget, &ExtractedCamera)>,
-        Query<(MainEntity, &mut ExtractedWindow)>,
+        Query<(MainEntity, &mut ExtractedWindow, Option<&crate::view::SurfaceData>)>,
         Res<RenderQueue>,
+        Res<RenderDevice>,
     )>,
     screenshot_state: &mut SystemState<SubmitScreenshotCommandsState>,
 ) {
@@ -110,8 +111,8 @@ pub fn render_system(
         #[cfg(feature = "trace")]
         let _span = info_span!("present_frames").entered();
 
-        if let Ok((views, mut windows, render_queue)) = present_state.get_mut(world) {
-            for (window_entity, mut window) in &mut windows {
+        if let Ok((views, mut windows, render_queue, _render_device)) = present_state.get_mut(world) {
+            for (window_entity, mut window, _surface) in &mut windows {
                 let view_needs_present = views.iter().any(|(view_target, camera)| {
                     matches!(
                         camera.target,
@@ -120,6 +121,13 @@ pub fn render_system(
                 });
 
                 if view_needs_present || window.needs_initial_present {
+                    #[cfg(target_os = "ios")]
+                    if let Some(surface) = _surface {
+                        if window.present_late(surface,&_render_device,&render_queue) {
+                            window.needs_initial_present = false;
+                            continue;
+                        }
+                    }
                     window.present(&render_queue);
                     window.needs_initial_present = false;
                 }

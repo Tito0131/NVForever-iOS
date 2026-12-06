@@ -157,6 +157,8 @@ pub struct Loading {
     plain_once: bool,
     waiting_click: bool,
     trip: Option<Trip>,
+    // A restore is a rebuild, not a door journey: never overwrite the rolling autosave.
+    restored_trip: bool,
     /// The start of the run, held until the world can be played ([`StartCover`]).
     start: Option<StartHold>,
     /// Actors around the player whose parts are still being read, so they are not drawn
@@ -331,6 +333,25 @@ impl Loading {
     /// Whether a loading screen is up for travel (not for a [`CoverRequest`]).
     pub fn travelling(&self) -> bool {
         self.trip.is_some()
+    }
+
+    pub(crate) fn can_restore_covered(&self) -> bool {
+        self.cover && self.trip.is_none() && self.start.is_none()
+    }
+
+    pub(crate) fn restoring_save(&self) -> bool {
+        self.restored_trip && self.trip.is_some()
+    }
+
+    /// Reuse the existing loading screen and its physics/render readiness gates.
+    /// The caller must have validated and committed the snapshot under this cover.
+    pub(crate) fn restore_covered(&mut self, travel: Travel, now: f64) {
+        debug_assert!(self.can_restore_covered());
+        self.cover = false;
+        self.cover_from = None;
+        self.arriving = false;
+        self.restored_trip = true;
+        self.trip = Some(Trip { travel, sent: false, frames: SHOW_FRAMES, started: now, ready: None });
     }
 
     /// Whether the start's or the travel's screen has everything in and only waits out
@@ -567,6 +588,7 @@ fn begin(
     spawn_screen(&mut commands, &mut loading, &mut art, to.as_ref());
     clock.pause();
     next.set(PlayState::Loading);
+    loading.restored_trip = false;
     loading.trip = Some(Trip { travel, sent: false, frames: 0, started: real.elapsed_secs_f64(), ready: None });
 }
 
@@ -910,6 +932,7 @@ fn finish(
             return;
         }
         loading.trip = None;
+        loading.restored_trip = false;
         if starting {
             // A travel under the start's screen: the start goes on waiting under it.
             return;

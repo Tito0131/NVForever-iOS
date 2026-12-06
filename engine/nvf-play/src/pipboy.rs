@@ -1383,6 +1383,7 @@ pub(crate) fn drive_pointer(
             moved.set_if_neq(PointerMoved(true));
             out.write(PointerInput::new(touch_items::POINTER,Location{target:target.clone(),position},PointerAction::Move{delta:Vec2::ZERO}));
             if let Some((anchor,pixels))=scroll.filter(|_|pip.page!=Page::Data || pip.tab()>data::WORLD) {
+                touch.observe_scroll(&point,anchor,pixels);
                 if let Some(wheel)=touch_wheel.as_deref_mut() {wheel.set(&pip,anchor,pixels);}
                 out.write(PointerInput::new(touch_items::POINTER,Location{target:target.clone(),position:anchor},PointerAction::Scroll {
                     unit:bevy::input::mouse::MouseScrollUnit::Pixel,x:0.0,y:pixels,phase:point.phase,
@@ -1397,6 +1398,13 @@ pub(crate) fn drive_pointer(
                 bevy::input::touch::TouchPhase::Canceled=>Some(PointerAction::Cancel),_=>None,
             };
             if let Some(action)=action {out.write(PointerInput::new(touch_items::POINTER,Location{target:target.clone(),position},action));}
+            }
+        } else if pip.page!=Page::Data || pip.tab()>data::WORLD {
+            if let Some((anchor,pixels))=touch.fling_scroll() {
+                if let Some(wheel)=touch_wheel.as_deref_mut(){wheel.set(&pip,anchor,pixels);}
+                out.write(PointerInput::new(touch_items::POINTER,Location{target:target.clone(),position:anchor},PointerAction::Scroll{
+                    unit:bevy::input::mouse::MouseScrollUnit::Pixel,x:0.0,y:pixels,phase:bevy::input::touch::TouchPhase::Moved,
+                }));
             }
         }
     }

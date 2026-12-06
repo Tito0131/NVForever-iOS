@@ -109,6 +109,9 @@ pub(crate) fn sample_performance(
     store: Option<Res<bevy::diagnostic::DiagnosticsStore>>,
     mut physics: Option<ResMut<nvf_play::phys_load::PhysLoad>>,
     refs: Query<&nvf_play::RefVisual>, mut phases:ResMut<PhaseMeter>,
+    thermal_runtime:Option<Res<crate::mobile_performance::ThermalRuntime>>,
+    cameras:Query<&Camera,With<Camera3d>>,
+    skins:Query<(),With<bevy::mesh::skinning::SkinnedMesh>>,
 ) {
     use std::fmt::Write as _;
     let Ok(w)=windows.single() else {return;};
@@ -147,6 +150,8 @@ pub(crate) fn sample_performance(
     let mut line=format!("unix_ms={} elapsed_s={:.2} state={:?} FPS={:.2} frames={} p50_ms={:.2} p95_ms={:.2} p99_ms={:.2} peak_ms={:.2} >25ms={}/{} display={}x{} headroom_MiB={} process_cpu_ms_per_frame={:?} thermal={:?} visual_refs={} cap={:?}\n",
         unix_ms(),time.elapsed_secs_f64(),now_state,s.frames as f32/s.elapsed,s.frames,p50,p95,p99,s.peak*1000.0,s.slow,s.frames,w.physical_width(),w.physical_height(),available,cpu,thermal,refs.iter().count(),pace.as_deref().map(|p|p.cap));
     let _=writeln!(line,"main_thread_cpu_ms_per_frame={:?} avg_occupied_cpu_cores={:?} peak_rss_MiB={:?}",thread_ms,cpu.map(|ms|ms*f64::from(s.frames)/1000.0/f64::from(s.elapsed)),peak_rss);
+    let effective=pace.as_ref().map(|p|thermal_runtime.as_ref().map_or(p.cap,|r|r.effective_cap(p.cap)));
+    let _=writeln!(line,"effective_cap={effective:?} active_3d_cameras={} skinned_meshes={}",cameras.iter().filter(|c|c.is_active).count(),skins.iter().count());
     let n=phases.frames.max(1) as f64;
     let _=writeln!(line,"Update schedule wall segments (include concurrent work, not exclusive CPU): {:?} ms/frame [input,physics,activation,scripts,UI,sync]",phases.sums.map(|v|v*1000.0/n));
     phases.sums=[0.0;6];phases.frames=0;

@@ -197,6 +197,7 @@ static GPU_BRACKET_FRAME:AtomicU64=AtomicU64::new(0);
 static GPU_BRACKET_VALID:AtomicU64=AtomicU64::new(0);
 static GPU_BRACKET_INVALID:AtomicU64=AtomicU64::new(0);
 static GPU_BRACKET_PENDING:AtomicBool=AtomicBool::new(false);
+static GPU_BRACKET_DISABLED:AtomicBool=AtomicBool::new(false);
 struct GpuSlot {
     queries:wgpu::QuerySet, resolve:wgpu::Buffer, read:wgpu::Buffer,
     status:std::sync::Arc<std::sync::atomic::AtomicU8>,
@@ -215,6 +216,10 @@ fn gpu_bracket_begin(mut p:ResMut<GpuBracket>, tag:Res<FrameTag>,
             let interval=slot.read.get_mapped_range(..).ok().and_then(|data|{
                 let a=u64::from_le_bytes(data.get(0..8)?.try_into().ok()?);
                 let b=u64::from_le_bytes(data.get(8..16)?.try_into().ok()?);
+                // Preserve raw evidence, not just the count of rejected samples.
+                if GPU_BRACKET_VALID.load(Relaxed)==0 && GPU_BRACKET_INVALID.load(Relaxed)<3 {
+                    bevy::log::info!("mojave gpu timestamp raw start={a} end={b} period_ns={}",slot.period);
+                }
                 let ticks=b.checked_sub(a)?;
                 let us=ticks as f64*f64::from(slot.period)/1000.0;
                 (a>0 && ticks>0 && us.is_finite() && us<=3_000_000.0).then_some(us as u64)
@@ -223,9 +228,12 @@ fn gpu_bracket_begin(mut p:ResMut<GpuBracket>, tag:Res<FrameTag>,
             if let Some(us)=interval {record(39,us);GPU_BRACKET_VALID.fetch_add(1,Relaxed);GPU_BRACKET_FRAME.store(slot.id,Relaxed);}
             else {GPU_BRACKET_INVALID.fetch_add(1,Relaxed);}
             slot.status.store(0,Relaxed);GPU_BRACKET_PENDING.store(false,Relaxed);
+            if GPU_BRACKET_VALID.load(Relaxed)==0 && GPU_BRACKET_INVALID.load(Relaxed)>=3 {
+                p.disabled=true;GPU_BRACKET_DISABLED.store(true,Relaxed);return;
+            }
         } else if status==3 {
             GPU_BRACKET_INVALID.fetch_add(1,Relaxed);GPU_BRACKET_PENDING.store(false,Relaxed);
-            p.disabled=true;return;
+            p.disabled=true;GPU_BRACKET_DISABLED.store(true,Relaxed);return;
         }
     }
     if tag.0==0 || tag.0%60!=0 {return;}
@@ -287,6 +295,8 @@ pub(super) fn report(line:&mut String, previous_swap:&mut Option<(u64,u64,u64,u6
         DEVICE_SEEN.load(Relaxed),DEVICE_FEATURES.load(Relaxed)&1!=0,DEVICE_FEATURES.load(Relaxed)&2!=0,DEVICE_FEATURES.load(Relaxed)&4!=0,DEVICE_FEATURES.load(Relaxed)&8!=0);
     let _=writeln!(line,"gpu_queue_probe pending={} issued_main_id={} completed_main_id={} meaning=callback_delay_not_gpu_execution",QUEUE_PENDING.load(Relaxed),QUEUE_ISSUED_FRAME.load(Relaxed),QUEUE_COMPLETED_FRAME.load(Relaxed));
     let _=writeln!(line,"gpu_bracket last_main_id={} valid_total={} invalid_total={} pending={} meaning=gpu_timeline_elapsed_including_gaps",GPU_BRACKET_FRAME.load(Relaxed),GPU_BRACKET_VALID.load(Relaxed),GPU_BRACKET_INVALID.load(Relaxed),GPU_BRACKET_PENDING.load(Relaxed));
+    let (late_copies,late_misses)=bevy::render::view::mojave_late_present_totals();
+    let _=writeln!(line,"late_present copied_total={late_copies} acquire_or_size_misses_total={late_misses} gpu_bracket_disabled={}",GPU_BRACKET_DISABLED.load(Relaxed));
     let _=writeln!(line,"pipeline_cache sample_main_id={} total={} waiting={}",PIPELINE_FRAME.load(Relaxed),PIPELINE_TOTAL.load(Relaxed),PIPELINE_WAITING.load(Relaxed));
     let _=writeln!(line,"render_stall_stage_order={:?}",&NAMES[11..18]);
     for (name,h) in NAMES.iter().zip(w.metrics.iter().copied()) {

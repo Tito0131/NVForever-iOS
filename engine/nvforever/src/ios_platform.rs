@@ -5,9 +5,29 @@ pub(crate) mod profiler;
 pub(crate) fn install_profiler(app:&mut App){profiler::install(app);}
 use bevy::app::AppExit;
 use std::{fs,path::{Path,PathBuf}};
-const VERSION: &str = "0.0.29";
+const VERSION: &str = "0.0.30";
 // Compiled into the executable, rather than inferred from the name of the IPA.
 const BUILD_ID: &str = match option_env!("MOJAVE_BUILD_ID") { Some(id)=>id, None=>"local build; identity unavailable" };
+// Optional reproducible testing configuration, loaded once at launch from Documents.
+// Never changes saved graphics settings or overrides the thermal safety cap.
+#[derive(serde::Deserialize,Default)]
+#[serde(default,deny_unknown_fields)]
+struct Benchmark { drawable_latency:Option<u32>, fixed_resolution:bool, frame_cap:Option<u32> }
+static BENCHMARK: std::sync::OnceLock<Benchmark> = std::sync::OnceLock::new();
+pub(crate) fn benchmark_fixed_resolution()->bool { BENCHMARK.get().is_some_and(|b|b.fixed_resolution) }
+pub(crate) fn benchmark_cap(requested:u32)->u32 { BENCHMARK.get().and_then(|b|b.frame_cap).unwrap_or(requested) }
+fn benchmark_setup(doc:&Path)->String {
+    let path=doc.join("Mojave-Benchmark.json");
+    if !path.exists(){return "benchmark=off".into();}
+    let value=fs::metadata(&path).ok().filter(|m|m.len()<=4096).and_then(|_|fs::read(&path).ok())
+        .and_then(|data|serde_json::from_slice::<Benchmark>(&data).ok())
+        .filter(|b|b.drawable_latency.is_none_or(|n|matches!(n,1|2)) && b.frame_cap.is_none_or(|n|matches!(n,30|60|90|120)));
+    let Some(b)=value else {return "benchmark=invalid_config_ignored".into();};
+    if let Some(n)=b.drawable_latency { std::env::set_var("NVF_SWAPCHAIN_LATENCY",n.to_string()); }
+    let report=format!("benchmark=on drawable_latency={:?} fixed_resolution={} requested_cap_override={:?} thermal_protection=unchanged",b.drawable_latency,b.fixed_resolution,b.frame_cap);
+    let _=BENCHMARK.set(b);
+    report
+}
 static RESTART_NOTICE: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
 pub(crate) fn notice(message: String) { if let Ok(mut n) = RESTART_NOTICE.lock() { *n = Some(message); } }
 #[derive(Component)]
@@ -37,8 +57,9 @@ pub fn run() -> AppExit {
     let home=doc.join("NVForever");
     let game=doc.join("Game");
     if fs::create_dir_all(&home).and_then(|_|fs::create_dir_all(game.join("Data"))).is_err() { return AppExit::error(); }
+    let benchmark=benchmark_setup(&doc);
     let log=doc.join("Mojave-Engine-Diagnostics.txt");
-    let _=fs::write(&log,format!("Project Mojave {VERSION}\nDiagnostics schema 3\nBuild identity: {BUILD_ID}\nShared NVForever runtime\nNative ARM64 / Metal\nGame data read-only\nSession start unix_ms={}\n", unix_ms()));
+    let _=fs::write(&log,format!("Project Mojave {VERSION}\nDiagnostics schema 3\nBuild identity: {BUILD_ID}\n{benchmark}\nShared NVForever runtime\nNative ARM64 / Metal\nGame data read-only\nSession start unix_ms={}\n", unix_ms()));
     // Before the engine creates worker threads. Keep the established iOS landscape adapter.
     std::env::set_var("MOJAVE_LANDSCAPE","1");
     std::env::set_var("NVFOREVER_HOME",&home);
@@ -80,18 +101,20 @@ pub(crate) fn thermal_state() -> Option<usize> {
     }
 }
 fn unix_ms() -> u128 { std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0,|d|d.as_millis()) }
-#[repr(C)]
-struct Timespec { seconds: i64, nanos: i64 }
-fn cpu_seconds(clock:i32) -> Option<f64> {
-    extern "C" { fn clock_gettime(clock: i32, ts: *mut Timespec) -> i32; }
-    let mut t=Timespec{seconds:0,nanos:0};
-    // Darwin CLOCK_PROCESS_CPUTIME_ID (12).
-    (unsafe { clock_gettime(clock,&mut t) }==0).then(|| t.seconds as f64+t.nanos as f64/1e9)
+fn cpu_seconds(clock:libc::clockid_t) -> Option<f64> {
+    let mut t:libc::timespec=unsafe{std::mem::zeroed()};
+    (unsafe { libc::clock_gettime(clock,&mut t) }==0 && (0..1_000_000_000).contains(&t.tv_nsec))
+        .then(|| t.tv_sec as f64+t.tv_nsec as f64/1e9)
+}
+fn main_cpu_seconds()->Option<f64> {
+    // Never compare clocks belonging to different worker threads.
+    if unsafe{libc::pthread_main_np()}!=1{return None;}
+    cpu_seconds(libc::CLOCK_THREAD_CPUTIME_ID)
 }
 #[derive(Default)]
 pub(crate) struct PerformanceSample {
     elapsed: f32, frames: u32, peak: f32, slow: u32, samples: u32,
-    durations: Vec<f32>, cpu_at: Option<f64>, thread_at: Option<f64>, events: String,
+    durations: Vec<f32>, cpu_at: Option<f64>, thread_at: Option<f64>, cpu_wall_at:Option<std::time::Instant>, events: String,
     swap_totals:Option<(u64,u64,u64,u64)>,
     state_changes:u32,
     state: Option<nvf_play::PlayState>, thermal: Option<usize>,
@@ -143,6 +166,7 @@ fn append_diagnostics(line:String) {
     if sender.as_ref().is_none_or(|tx|tx.try_send(line).is_err()){REPORT_DROPS.fetch_add(1,Relaxed);}
 }
 pub(crate) fn sample_performance(
+    _main: bevy::ecs::system::NonSendMarker,
     time: Res<Time<Real>>, windows: Query<&Window, With<bevy::window::PrimaryWindow>>,
     mut s: Local<PerformanceSample>,
     (play, drawn, status, graphics, pace): (Option<Res<State<nvf_play::PlayState>>>, Option<Res<crate::upscaler::UpscaleDrawn>>, Option<Res<crate::upscaler::UpscalerStatus>>, Option<Res<crate::graphics::Graphics>>, Option<Res<crate::frame_pace::FramePace>>),
@@ -158,7 +182,7 @@ pub(crate) fn sample_performance(
     let Ok(w)=windows.single() else {return;};
     let dt=time.delta_secs();
     if !w.focused || !dt.is_finite() || dt<=0.0 || dt>3.0 {
-        s.elapsed=0.0;s.frames=0;s.peak=0.0;s.slow=0;s.durations.clear();s.cpu_at=None;s.thread_at=None;phases.sums=[0.0;6];phases.frames=0;let _=crate::crash::alloc_snapshot();return;
+        s.elapsed=0.0;s.frames=0;s.peak=0.0;s.slow=0;s.durations.clear();s.cpu_at=None;s.thread_at=None;s.cpu_wall_at=None;phases.sums=[0.0;6];phases.frames=0;let _=crate::crash::alloc_snapshot();return;
     }
     let now_state=play.as_deref().map(|v|*v.get());
     if now_state!=s.state {
@@ -166,7 +190,7 @@ pub(crate) fn sample_performance(
         let _=writeln!(s.events,"unix_ms={} event=play_state value={:?}",unix_ms(),now_state);
     }
     if dt>0.1 && s.events.len()<16384 { let _=writeln!(s.events,"unix_ms={} event=frame_stall ms={:.1} state={:?}",unix_ms(),dt*1000.0,now_state); }
-    if s.cpu_at.is_none() { s.cpu_at=cpu_seconds(12);s.thread_at=cpu_seconds(16); }
+    if s.cpu_wall_at.is_none() { s.cpu_at=cpu_seconds(libc::CLOCK_PROCESS_CPUTIME_ID);s.thread_at=main_cpu_seconds();s.cpu_wall_at=Some(std::time::Instant::now()); }
     s.elapsed+=dt;s.frames+=1;s.peak=s.peak.max(dt);
     if dt>0.025 {s.slow+=1;}
     if s.durations.len()<2048 { s.durations.push(dt); }
@@ -177,9 +201,12 @@ pub(crate) fn sample_performance(
     let available=unsafe{os_proc_available_memory()}/(1024*1024);
     let thermal=thermal_state();
     if thermal!=s.thermal {s.thermal=thermal;let _=writeln!(s.events,"unix_ms={} event=thermal state={:?}",unix_ms(),thermal);}
-    let cpu_now=cpu_seconds(12);
-    let thread_now=cpu_seconds(16);
-    let thread_ms=s.thread_at.zip(thread_now).map(|(a,b)|(b-a).max(0.0)*1000.0/f64::from(s.frames.max(1)));
+    let cpu_now=cpu_seconds(libc::CLOCK_PROCESS_CPUTIME_ID);
+    let thread_now=main_cpu_seconds();
+    let now=std::time::Instant::now();
+    let cpu_window=s.cpu_wall_at.replace(now).map(|at|now.duration_since(at).as_secs_f64());
+    let thread_delta=s.thread_at.zip(thread_now).map(|(a,b)|b-a);
+    let thread_ms=thread_delta.zip(cpu_window).filter(|(delta,wall)|*delta>=0.0&&*delta<=*wall+0.002).map(|(delta,_)|delta*1000.0/f64::from(s.frames.max(1)));
     s.thread_at=thread_now;
     let mut usage:libc::rusage=unsafe{std::mem::zeroed()};
     let peak_rss=(unsafe{libc::getrusage(libc::RUSAGE_SELF,&mut usage)}==0).then(||usage.ru_maxrss as u64/(1024*1024));
@@ -189,14 +216,15 @@ pub(crate) fn sample_performance(
     let n=s.durations.len();
     let percentile=|q:f32| if n==0 {0.0} else {s.durations[((n-1) as f32*q) as usize]*1000.0};
     let p50=percentile(0.5);let p95=percentile(0.95);let p99=percentile(0.99);
-    let misses=[1000.0/60.0,25.0,1000.0/30.0,50.0,100.0].map(|ms|s.durations.iter().filter(|&&d|d*1000.0>ms).count());
+    let misses=[1000.0/120.0,1000.0/90.0,1000.0/60.0,25.0,1000.0/30.0,50.0,100.0].map(|ms|s.durations.iter().filter(|&&d|d*1000.0>ms).count());
     let mut line=format!("unix_ms={} elapsed_s={:.2} state={:?} FPS={:.2} frames={} p50_ms={:.2} p95_ms={:.2} p99_ms={:.2} peak_ms={:.2} >25ms={}/{} display={}x{} headroom_MiB={} process_cpu_ms_per_frame={:?} thermal={:?} visual_refs={} cap={:?}\n",
         unix_ms(),time.elapsed_secs_f64(),now_state,s.frames as f32/s.elapsed,s.frames,p50,p95,p99,s.peak*1000.0,s.slow,s.frames,w.physical_width(),w.physical_height(),available,cpu,thermal,refs.iter().count(),pace.as_deref().map(|p|p.cap));
-    let _=writeln!(line,"main_thread_cpu_ms_per_frame={:?} avg_occupied_cpu_cores={:?} peak_rss_MiB={:?}",thread_ms,cpu.map(|ms|ms*f64::from(s.frames)/1000.0/f64::from(s.elapsed)),peak_rss);
-    let effective=pace.as_ref().map(|p|thermal_runtime.as_ref().map_or(p.cap,|r|r.effective_cap(p.cap)));
+    let _=writeln!(line,"main_thread_cpu_ms_per_frame={:?} avg_occupied_cpu_cores={:?} peak_rss_MiB={:?}",thread_ms,cpu.zip(cpu_window).filter(|(_,wall)|*wall>0.0).map(|(ms,wall)|ms*f64::from(s.frames)/1000.0/wall),peak_rss);
+    let _=writeln!(line,"cpu_sample_window_s={cpu_window:?} main_clock_valid={} main_clock_source=darwin_main_thread",thread_ms.is_some());
+    let effective=pace.as_ref().map(|p|thermal_runtime.as_ref().map_or(benchmark_cap(p.cap),|r|r.effective_cap(p.cap)));
     let _=writeln!(line,"effective_cap={effective:?} active_3d_cameras={} skinned_meshes={} view_visible_skinned_meshes={} mesh_entities={} monitor_millihertz={:?} requested_sync={:?}",
         cameras.iter().filter(|c|c.is_active).count(),skins.iter().count(),skins.iter().filter(|v|v.is_some_and(|v|v.get())).count(),meshes.iter().count(),refresh.as_ref().and_then(|r|r.millihertz),pace.as_ref().map(|p|p.sync));
-    let _=writeln!(line,"frame_budget_misses thresholds_ms=[16.67,25,33.33,50,100] counts={misses:?} sampled={n} state_changes={} writer_drops={} writer_errors={}",s.state_changes,REPORT_DROPS.load(std::sync::atomic::Ordering::Relaxed),WRITE_ERRORS.load(std::sync::atomic::Ordering::Relaxed));
+    let _=writeln!(line,"frame_budget_misses thresholds_ms=[8.33,11.11,16.67,25,33.33,50,100] counts={misses:?} sampled={n} state_changes={} writer_drops={} writer_errors={}",s.state_changes,REPORT_DROPS.load(std::sync::atomic::Ordering::Relaxed),WRITE_ERRORS.load(std::sync::atomic::Ordering::Relaxed));
     if let Some(st)=streamer {
         let _=writeln!(line,"stream_context loaded_cells={} spawning_cells={} fading_cells={} pending_actor_spawns={} pending_despawns={} interior={} settled={} cell_starts_total={} reference_attempts_total={} cells_waited_total={} cells_forced_total={} load_ms_total={:.2}",st.loaded.len(),st.spawning.len(),st.fades.len(),st.waiting.len(),st.dying.len(),st.interior.is_some(),st.settled,st.stats.cell_starts,st.stats.reference_attempts,st.stats.cells_waited,st.stats.cells_forced,st.stats.load_ms);
     }

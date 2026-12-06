@@ -443,6 +443,7 @@ pub(super) fn input(
         state.momentum=None;
         state.contacts.clear();
         state.first_row = 0;
+        state.momentum_row=0.0;
         state.column = 0;
         state.pan_x = 0.0;
         state.last_cursor = None;
@@ -730,7 +731,7 @@ pub(super) fn input(
     }
     if drop_tail {
         state.gesture = None;
-        state.momentum=None;
+        // Ended may have just created a fling. Canceled already clears it.
         state.contacts.clear();
         touches.clear();
     }

@@ -4137,6 +4137,8 @@ fn drive_body(
     ),
     (mut driven, parents, mut toddler): (ResMut<nvf_play::player::ViewDriven>, Query<&ChildOf>, Option<ResMut<nvf_play::player::PlayerToddler>>),
 ) {
+    #[cfg(target_os="ios")]
+    let _profile=crate::ios_platform::profiler::span(crate::ios_platform::profiler::PLAYER_RIG);
     let state = &mut *state;
     // Photo mode's Hide Player: no rig is drawn (the shadow stays).
     let hidden = photo.as_deref().is_some_and(|p| p.hides_player());

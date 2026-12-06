@@ -224,7 +224,7 @@ fn spawn(mut commands: Commands) {
                     font_size: FontSize::Px(16.),
                     ..default()
                 },
-                TextColor(Color::WHITE),
+                TextColor(if cfg!(target_os="ios"){nvf_play::interface::amber(255.0)}else{Color::WHITE}),
                 Pickable::IGNORE,
             ));
             for i in 0..24 {
@@ -243,7 +243,7 @@ fn spawn(mut commands: Commands) {
                         rotation: Rot2::radians(angle),
                         ..default()
                     },
-                    BackgroundColor(Color::WHITE),
+                    BackgroundColor(if cfg!(target_os="ios"){nvf_play::interface::amber(255.0)}else{Color::WHITE}),
                     Pickable::IGNORE,
                 ));
             }
@@ -255,8 +255,8 @@ fn show(
     play: Option<Res<State<nvf_play::PlayState>>>,
     windows: Query<&Window, With<PrimaryWindow>>,
     mut root: Query<(&mut Node, &mut Visibility), With<Root>>,
-    mut labels: Query<&mut Text, With<Label>>,
-    mut segments: Query<(&Segment, &mut Visibility), Without<Root>>,
+    mut labels: Query<(&mut Text,&mut TextColor), With<Label>>,
+    mut segments: Query<(&Segment, &mut Visibility,&mut BackgroundColor), Without<Root>>,
 ) {
     let Some((point, target)) = probe
         .point()
@@ -280,11 +280,17 @@ fn show(
         node.left = Val::Px((point.position.x - 90.).clamp(0., (window.width() - 180.).max(0.)));
         node.top = Val::Px((point.position.y - 90.).clamp(0., (window.height() - 100.).max(0.)));
     }
-    for mut text in &mut labels {
-        text.0 = format!("{}\n{}", target.name, target.action.label());
+    let color=if cfg!(target_os="ios"){nvf_play::interface::amber(255.0)}else{Color::WHITE};
+    for (mut text,mut tint) in &mut labels {
+        let mut lines=text.0.lines();
+        if lines.next()!=Some(target.name.as_str()) || lines.next()!=Some(target.action.label()) {
+            text.0 = format!("{}\n{}", target.name, target.action.label());
+        }
+        tint.set_if_neq(TextColor(color));
     }
     let steps = (probe.progress() * 24.).floor() as usize;
-    for (segment, mut visible) in &mut segments {
+    for (segment, mut visible,mut fill) in &mut segments {
+        fill.set_if_neq(BackgroundColor(color));
         *visible = if segment.0 < steps {
             Visibility::Inherited
         } else {

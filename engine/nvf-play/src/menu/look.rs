@@ -663,8 +663,10 @@ fn item_data(p: &mut ChildSpawnerCommands, c: &mut Ctx, m: &MenuModel, r: &Row, 
     let x0 = if matches!(m.mode, Mode::Barter(_)) { DATA_X_BARTER } else { DATA_X_CONTAINER };
     let i = item_figures(m, r, info);
     let tiles = tiles_in(&i, Vec2::new(3.0 * TILE.x, 3.0 * TILE.y));
-    let shown: Vec<String> = tiles.iter().map(|t| if t.value.is_empty() { t.title.clone() } else { format!("{} {}", t.title, t.value) }).collect();
-    if !cfg!(target_os="ios") {info!("menu: figures of {}: {}", r.name, shown.join(", "));}
+    if !cfg!(target_os="ios") {
+        let shown: Vec<String> = tiles.iter().map(|t| if t.value.is_empty() { t.title.clone() } else { format!("{} {}", t.title, t.value) }).collect();
+        info!("menu: figures of {}: {}", r.name, shown.join(", "));
+    }
     for t in tiles {
         let (x, y, w) = (x0 + t.rect.min.x, DATA_Y + t.rect.min.y, t.rect.width());
         card(p, c, x, y, w, &t.title, &t.value);

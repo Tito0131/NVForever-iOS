@@ -1294,6 +1294,8 @@ fn draw(
     views: ParticleViews,
     mut counts: Option<ResMut<crate::profile::ParticleCull>>,
 ) {
+    #[cfg(target_os="ios")]
+    let _profile=crate::ios_platform::profiler::span(crate::ios_platform::profiler::PARTICLES);
     // Taken: a frame whose `take_basis` did not run draws no world systems, as before;
     // camera-local overlay systems use the camera's local game-space basis directly.
     let world_basis = p.basis.take();

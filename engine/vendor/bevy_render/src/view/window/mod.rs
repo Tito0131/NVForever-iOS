@@ -320,7 +320,7 @@ impl ExtractedWindow {
                 size: wgpu::Extent3d {width,height,depth_or_array_layers:1},
                 mip_level_count:1, sample_count:1, dimension:wgpu::TextureDimension::D2,
                 format, usage:TextureUsages::RENDER_ATTACHMENT | TextureUsages::COPY_SRC,
-                view_formats: if format == view_format { &[] } else { &[view_format] },
+                view_formats: if format == view_format { &[] } else { core::slice::from_ref(&view_format) },
             });
             let view = texture.create_view(&TextureViewDescriptor{format:Some(view_format),..default()});
             self.late_target = Some(StandIn{texture,view,width,height,format});

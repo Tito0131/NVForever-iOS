@@ -649,6 +649,8 @@ pub fn draw(
     (hold, hotkeys, mut drawn): (Res<HotkeyHold>, Res<Hotkeys>, Local<DrawnState>),
     (pip, mut logged, mut drawn_with, mut scroll): ItemsDrawState<'_, '_>,
 ) {
+    #[cfg(target_os="ios")]
+    let _ios_profile=crate::ios_diagnostics::span(4);
     // Laid out in the Pip-Boy's screen texture, at its size whatever the UI scale (#1631).
     let _canvas = crate::interface::original_units();
     let Some((body, _)) = bodies.iter().find(|(_, b)| b.page == Page::Items) else { return };

@@ -1514,7 +1514,7 @@ fn labels(mut commands: Commands, mut images: ResMut<Assets<Image>>) {
 #[allow(clippy::type_complexity, clippy::too_many_arguments)]
 fn show_labels(
     (state, mut layout, mut hint_fade, time, practice, modal, gyro_options, gyro_state): (Res<TouchState>, ResMut<Layout>, ResMut<HintFade>, Res<Time<Real>>, Res<practice::Practice>, Res<modal::Capture>, Res<gyro::Options>, Res<gyro::State>),
-    (control, creator, paused, safe, vigor): (Option<Res<nvf_play::control::PlayerControl>>, Option<Res<nvf_play::creator::CreatorMenu>>, Option<Res<nvf_play::pause::Paused>>, Option<Res<nvf_play::touch_safe_area::SafeInsets>>, Option<Res<nvf_play::chargen::vigor::VigorMenu>>),
+    (control, creator, paused, safe, vigor, vats_mode): (Option<Res<nvf_play::control::PlayerControl>>, Option<Res<nvf_play::creator::CreatorMenu>>, Option<Res<nvf_play::pause::Paused>>, Option<Res<nvf_play::touch_safe_area::SafeInsets>>, Option<Res<nvf_play::chargen::vigor::VigorMenu>>, Option<Res<nvf_play::vats_mode::VatsMode>>),
     window: Query<&Window, With<PrimaryWindow>>,
     bindings: Option<Res<Bindings>>,
     pads: Query<&Gamepad>,
@@ -1553,6 +1553,9 @@ fn show_labels(
     let panel_hidden = editor_dragging || editor_collapsed;
     let palette = layout.config.appearance.palette();
     let color = |c: [f32; 3], a: f32| Color::srgba(c[0], c[1], c[2], a);
+    // Real time, not VATS's slowed simulation clock. No timer or allocation.
+    let vats_confirm = cfg!(target_os="ios") && !editing && vats_mode.as_ref().is_some_and(|v| v.active() && !v.playing_back() && v.screen_up());
+    let pulse = if vats_confirm { 0.5 + 0.5 * (time.elapsed_secs() * std::f32::consts::TAU * 1.15).sin() } else { 0.0 };
     let playing = layout.editor.as_ref().map_or(state.playing, |e| cfg!(target_os="ios") || e.playing);
     let movement = state
         .contacts
@@ -1604,7 +1607,9 @@ fn show_labels(
                         && control.as_deref().is_some_and(|c| c.sneak));
                 let selected = layout.editor.as_ref().is_some_and(|e| e.selected == target);
                 if let Some(bg) = background.as_deref_mut() {
-                    bg.0 = if pressed || selected {
+                    bg.0 = if vats_confirm && BUTTONS[i].text == "Fire" {
+                        Color::srgba(0.07,0.85,0.19,0.10+0.32*pulse)
+                    } else if pressed || selected {
                         color(palette.pressed, layout.config.opacity)
                     } else {
                         color(
@@ -1884,7 +1889,10 @@ fn show_labels(
                 if image.color != next { image.color = next; }
             }
             if let Some(mut border) = border {
-                border.set_if_neq(BorderColor::all(if cfg!(target_os="ios"){nvf_play::interface::amber(255.0).with_alpha(alpha)}else{color(palette.border,alpha)}));
+                let tint = if vats_confirm && matches!(visual, TouchVisual::Button(i) if BUTTONS[*i].text=="Fire") {
+                    Color::srgba(0.25,1.0,0.37,0.48+0.52*pulse)
+                } else if cfg!(target_os="ios"){nvf_play::interface::amber(255.0).with_alpha(alpha)}else{color(palette.border,alpha)};
+                border.set_if_neq(BorderColor::all(tint));
             }
             if let Some(mut color) = text_color {
                 color.set_if_neq(TextColor(if cfg!(target_os="ios"){nvf_play::interface::amber(255.0).with_alpha(alpha)}else{Color::srgba(palette.foreground[0],palette.foreground[1],palette.foreground[2],alpha)}));

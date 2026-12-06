@@ -555,6 +555,11 @@ impl SpecializedRenderPipeline for ScreenshotToScreenPipeline {
 pub(crate) type SubmitScreenshotCommandsState<'w, 's> =
     Query<'w, 's, (MainEntity, &'s ExtractedWindow)>;
 
+#[cfg(target_os = "ios")]
+pub(crate) fn has_pending_screenshots(world: &World) -> bool {
+    !world.resource::<RenderScreenshotTargets>().is_empty()
+}
+
 pub(crate) fn submit_screenshot_commands(
     world: &World,
     state: &mut SystemState<SubmitScreenshotCommandsState>,

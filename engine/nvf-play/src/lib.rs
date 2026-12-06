@@ -35,6 +35,7 @@ pub mod compass_strip;
 pub mod clipboard;
 pub mod console;
 pub mod soft_keyboard;
+pub(crate) mod mobile_scroll;
 pub mod editor;
 pub mod container_anim;
 pub mod control;

@@ -273,7 +273,9 @@ pub const STRIP_TILE: &str = "HUDMainMenu/HitPoints/compass_window";
 
 /// The [`KEPT_PIECES`] the tree has.
 pub fn kept_pieces(ui: &Ui) -> Vec<TileId> {
-    KEPT_PIECES.iter().filter_map(|p| ui.find_tile(&format!("{}/{p}", super::draw::HUD_MENU))).collect()
+    let mut kept:Vec<_>=KEPT_PIECES.iter().filter_map(|p| ui.find_tile(&format!("{}/{p}", super::draw::HUD_MENU))).collect();
+    if cfg!(target_os="ios"){for path in ["HUDMainMenu/Info","HUDMainMenu/XPMeter"]{if let Some(t)=ui.find_tile(path){kept.push(t);}}}
+    kept
 }
 
 /// A hand-built HUD node whose piece the tiles draw while the HUD is a tile menu: the
@@ -323,7 +325,7 @@ pub fn root_drawn(ui: &Ui, menu: TileId) -> bool {
 pub(crate) fn hide_hand_built(
     menus: Res<TileMenus>,
     script: Res<crate::script::ScriptState>,
-    mut nodes: Query<&mut Visibility, (Or<(With<DrawnByTiles>, With<EnemyPiece>, With<WordsRoot>, With<LimbRoot>, With<MeterRoot>, With<PromptTexts>, With<MessagesArea>, With<QuestArea>, With<BreathRoot>)>, Without<SubtitlesArea>)>,
+    mut nodes: Query<(&mut Visibility,Option<&MeterRoot>), (Or<(With<DrawnByTiles>, With<EnemyPiece>, With<WordsRoot>, With<LimbRoot>, With<MeterRoot>, With<PromptTexts>, With<MessagesArea>, With<QuestArea>, With<BreathRoot>)>, Without<SubtitlesArea>)>,
     mut subtitles: Query<&mut Visibility, With<SubtitlesArea>>,
 ) {
     let menu = script.rt.as_ref().filter(|rt| rt.game.ui_files.is_some()).and_then(|rt| rt.game.ui_tree.menu(super::draw::HUD_MENU).map(|m| (&rt.game.ui_tree, m)));
@@ -336,7 +338,8 @@ pub(crate) fn hide_hand_built(
     if !hide.pieces {
         return;
     }
-    for mut v in &mut nodes {
+    for (mut v,meter) in &mut nodes {
+        if cfg!(target_os="ios") && meter.is_some(){continue;}
         v.set_if_neq(Visibility::Hidden);
     }
 }

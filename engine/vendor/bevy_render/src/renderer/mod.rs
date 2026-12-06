@@ -92,6 +92,9 @@ pub fn render_system(
     #[cfg(feature = "trace")]
     let _span = info_span!("main_render_schedule").entered();
 
+    #[cfg(target_os = "ios")]
+    wgpu::hal::metal::platinum_profile_submit(1, || world.run_schedule(RenderGraph));
+    #[cfg(not(target_os = "ios"))]
     world.run_schedule(RenderGraph);
 
     {

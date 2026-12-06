@@ -5,27 +5,31 @@ pub(crate) mod profiler;
 pub(crate) fn install_profiler(app:&mut App){profiler::install(app);}
 use bevy::app::AppExit;
 use std::{fs,path::{Path,PathBuf}};
-const VERSION: &str = "0.0.31";
+const VERSION: &str = "0.0.32";
 // Compiled into the executable, rather than inferred from the name of the IPA.
 const BUILD_ID: &str = match option_env!("MOJAVE_BUILD_ID") { Some(id)=>id, None=>"local build; identity unavailable" };
 // Optional reproducible testing configuration, loaded once at launch from Documents.
 // Never changes saved graphics settings or overrides the thermal safety cap.
 #[derive(serde::Deserialize,Default)]
 #[serde(default,deny_unknown_fields)]
-struct Benchmark { drawable_latency:Option<u32>, fixed_resolution:bool, frame_cap:Option<u32>, late_drawable:bool }
+struct Benchmark { drawable_latency:Option<u32>, fixed_resolution:bool, frame_cap:Option<u32>, late_drawable:Option<bool> }
 static BENCHMARK: std::sync::OnceLock<Benchmark> = std::sync::OnceLock::new();
 pub(crate) fn benchmark_fixed_resolution()->bool { BENCHMARK.get().is_some_and(|b|b.fixed_resolution) }
 pub(crate) fn benchmark_cap(requested:u32)->u32 { BENCHMARK.get().and_then(|b|b.frame_cap).unwrap_or(requested) }
+pub(crate) fn benchmark_active()->bool { BENCHMARK.get().is_some() }
 fn benchmark_setup(doc:&Path)->String {
+    // Validated on device in 0.0.31; the renderer still checks COPY_DST support.
+    std::env::set_var("NVF_IOS_LATE_DRAWABLE","1");
     let path=doc.join("Mojave-Benchmark.json");
-    if !path.exists(){return "benchmark=off".into();}
+    if !path.exists(){return "benchmark=off late_drawable_requested=true".into();}
     let value=fs::metadata(&path).ok().filter(|m|m.len()<=4096).and_then(|_|fs::read(&path).ok())
         .and_then(|data|serde_json::from_slice::<Benchmark>(&data).ok())
         .filter(|b|b.drawable_latency.is_none_or(|n|matches!(n,1|2)) && b.frame_cap.is_none_or(|n|matches!(n,30|60|90|120)));
-    let Some(b)=value else {return "benchmark=invalid_config_ignored".into();};
+    let Some(b)=value else {return "benchmark=invalid_config_ignored late_drawable_requested=true".into();};
     if let Some(n)=b.drawable_latency { std::env::set_var("NVF_SWAPCHAIN_LATENCY",n.to_string()); }
-    if b.late_drawable { std::env::set_var("NVF_IOS_LATE_DRAWABLE","1"); }
-    let report=format!("benchmark=on drawable_latency={:?} fixed_resolution={} requested_cap_override={:?} late_drawable_requested={} thermal_protection=unchanged",b.drawable_latency,b.fixed_resolution,b.frame_cap,b.late_drawable);
+    let late=b.late_drawable.unwrap_or(true);
+    std::env::set_var("NVF_IOS_LATE_DRAWABLE",if late {"1"} else {"0"});
+    let report=format!("benchmark=on drawable_latency={:?} fixed_resolution={} requested_cap_override={:?} late_drawable_requested={} thermal_protection=unchanged",b.drawable_latency,b.fixed_resolution,b.frame_cap,late);
     let _=BENCHMARK.set(b);
     report
 }
@@ -60,7 +64,7 @@ pub fn run() -> AppExit {
     if fs::create_dir_all(&home).and_then(|_|fs::create_dir_all(game.join("Data"))).is_err() { return AppExit::error(); }
     let benchmark=benchmark_setup(&doc);
     let log=doc.join("Mojave-Engine-Diagnostics.txt");
-    let _=fs::write(&log,format!("Project Mojave {VERSION}\nDiagnostics schema 3\nBuild identity: {BUILD_ID}\n{benchmark}\nShared NVForever runtime\nNative ARM64 / Metal\nGame data read-only\nSession start unix_ms={}\n", unix_ms()));
+    let _=fs::write(&log,format!("Platinum Engine {VERSION}\nDiagnostics schema 3\nBuild identity: {BUILD_ID}\n{benchmark}\nShared NVForever runtime\nNative ARM64 / Metal\nGame data read-only\nSession start unix_ms={}\n", unix_ms()));
     // Before the engine creates worker threads. Keep the established iOS landscape adapter.
     std::env::set_var("MOJAVE_LANDSCAPE","1");
     std::env::set_var("NVFOREVER_HOME",&home);
@@ -68,10 +72,10 @@ pub fn run() -> AppExit {
     std::env::set_var("WGPU_BACKEND","metal");
     let install=fnv_install::GameInstall::open(&game).and_then(|i|{i.check_files()?;Ok(i)});
     if let Err(e)=install {
-        let message=format!("PROJECT MOJAVE {VERSION}\n{BUILD_ID}\n\nImport your own Fallout New Vegas files into\nMojave / Game / Data in Files.\nClose and reopen Mojave after copying.\n\n{e}");
+        let message=format!("PLATINUM ENGINE {VERSION}\n{BUILD_ID}\n\nImport your own Fallout New Vegas files into\nPlatinum Engine / Game / Data in Files.\nClose and reopen Platinum Engine after copying.\n\n{e}");
         let _=fs::write(&log,&message);
         let mut app=App::new();
-        app.add_plugins(DefaultPlugins.set(WindowPlugin{primary_window:Some(Window{title:"Mojave".into(),mode:bevy::window::WindowMode::BorderlessFullscreen(bevy::window::MonitorSelection::Primary),prefers_status_bar_hidden:true,prefers_home_indicator_hidden:true,..default()}),..default()}));
+        app.add_plugins(DefaultPlugins.set(WindowPlugin{primary_window:Some(Window{title:"Platinum Engine".into(),mode:bevy::window::WindowMode::BorderlessFullscreen(bevy::window::MonitorSelection::Primary),prefers_status_bar_hidden:true,prefers_home_indicator_hidden:true,..default()}),..default()}));
         app.add_systems(Startup,move |mut commands:Commands|{commands.spawn(Camera2d);commands.spawn((Text::new(message.clone()),TextFont{font_size:FontSize::Px(18.0),..default()},Node{position_type:PositionType::Absolute,left:Val::Px(45.0),top:Val::Px(45.0),right:Val::Px(45.0),..default()}));});
         return app.run();
     }
@@ -223,6 +227,7 @@ pub(crate) fn sample_performance(
     let _=writeln!(line,"main_thread_cpu_ms_per_frame={:?} avg_occupied_cpu_cores={:?} peak_rss_MiB={:?}",thread_ms,cpu.zip(cpu_window).filter(|(_,wall)|*wall>0.0).map(|(ms,wall)|ms*f64::from(s.frames)/1000.0/wall),peak_rss);
     let _=writeln!(line,"cpu_sample_window_s={cpu_window:?} main_clock_valid={} main_clock_source=darwin_main_thread",thread_ms.is_some());
     let effective=pace.as_ref().map(|p|thermal_runtime.as_ref().map_or(benchmark_cap(p.cap),|r|r.effective_cap(p.cap)));
+    if let Some(runtime)=thermal_runtime.as_deref() {let _=writeln!(line,"{}",runtime.thermal_diagnostics());}
     let _=writeln!(line,"effective_cap={effective:?} active_3d_cameras={} skinned_meshes={} view_visible_skinned_meshes={} mesh_entities={} monitor_millihertz={:?} requested_sync={:?}",
         cameras.iter().filter(|c|c.is_active).count(),skins.iter().count(),skins.iter().filter(|v|v.is_some_and(|v|v.get())).count(),meshes.iter().count(),refresh.as_ref().and_then(|r|r.millihertz),pace.as_ref().map(|p|p.sync));
     let _=writeln!(line,"frame_budget_misses thresholds_ms=[8.33,11.11,16.67,25,33.33,50,100] counts={misses:?} sampled={n} state_changes={} writer_drops={} writer_errors={}",s.state_changes,REPORT_DROPS.load(std::sync::atomic::Ordering::Relaxed),WRITE_ERRORS.load(std::sync::atomic::Ordering::Relaxed));

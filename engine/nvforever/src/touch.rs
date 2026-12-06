@@ -2002,13 +2002,13 @@ struct MobileBack;
 #[derive(Component)]
 struct MobileBackGlyph;
 #[cfg(target_os = "ios")]
-fn mobile_back_setup(mut commands: Commands) {
+fn mobile_back_setup(mut commands: Commands, mut images: ResMut<Assets<Image>>) {
+    let art=icons::mobile_icon("back").map(|image|images.add(image)).unwrap_or_default();
     commands.spawn((MobileBack, BackgroundColor(Color::srgba(0.03,0.04,0.03,0.90)),
         Node {position_type:PositionType::Absolute, width:Val::Px(82.0), height:Val::Px(44.0),
             align_items:AlignItems::Center, justify_content:JustifyContent::Center, ..default()},
         GlobalZIndex(2800), Visibility::Hidden, Pickable::IGNORE)).with_children(|p| {
-            p.spawn((MobileBackGlyph,Text::new("Back"),TextFont{font_size:FontSize::Px(17.0),..default()},
-                TextColor(nvf_play::interface::amber(255.0)),Pickable::IGNORE));
+            p.spawn((MobileBackGlyph, ImageNode {color:nvf_play::interface::amber(255.0),..ImageNode::new(art)}, Node {width:Val::Px(30.0),height:Val::Px(30.0),..default()},Pickable::IGNORE));
         });
 }
 #[cfg(target_os = "ios")]
@@ -2016,7 +2016,7 @@ fn mobile_back(
     state: Res<TouchState>, layout: Res<Layout>, touches: Res<bevy::input::touch::Touches>,
     window: Query<&Window, With<PrimaryWindow>>, safe: Option<Res<nvf_play::touch_safe_area::SafeInsets>>,
     mut button: Query<(&mut Node,&mut Visibility),With<MobileBack>>,
-    mut glyph: Query<&mut TextColor,With<MobileBackGlyph>>,
+    mut glyph: Query<&mut ImageNode,With<MobileBackGlyph>>,
     mut close: MessageWriter<nvf_play::menu::MenuInput>,
 ) {
     let (Ok(w),Ok((mut node,mut visible)))=(window.single(),button.single_mut()) else {return;};
@@ -2024,7 +2024,7 @@ fn mobile_back(
     let right=safe.right.max(12.0)+16.0; let top=safe.top.max(8.0)+12.0;
     let bounds=Rect::from_corners(Vec2::new(w.width()-right-82.0,top),Vec2::new(w.width()-right,top+44.0));
     if node.right!=Val::Px(right){node.right=Val::Px(right);} if node.top!=Val::Px(top){node.top=Val::Px(top);}
-    if let Ok(mut tint)=glyph.single_mut(){tint.set_if_neq(TextColor(nvf_play::interface::amber(255.0)));}
+    if let Ok(mut glyph)=glyph.single_mut(){let color=nvf_play::interface::amber(255.0);if glyph.color!=color{glyph.color=color;}}
     let show=state.mobile_item_menu && !state.suspended && w.focused && layout.editor.is_none();
     visible.set_if_neq(if show {Visibility::Inherited} else {Visibility::Hidden});
     if show && touches.iter_just_released().any(|t| bounds.contains(t.start_position()) && bounds.contains(t.position()) && t.position().distance(t.start_position())<18.0) {

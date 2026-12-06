@@ -388,8 +388,8 @@ pub struct Location {
 /// the loading screen is up.
 #[derive(Message, Clone, Copy, Debug, PartialEq)]
 pub struct Travel {
-    /// The destination worldspace (FormID) for travel outdoors; `None` into an interior,
-    /// or outdoors meaning the current worldspace.
+    /// Explicit destination worldspace, including restoration of an interior save.
+    /// `None` keeps the current worldspace.
     pub world: Option<u32>,
     pub interior: Option<u32>,
     /// Destination feet position, game space.
@@ -408,7 +408,7 @@ impl Travel {
     /// worldspace stays the one left.
     pub fn destination(&self, from: Location) -> Location {
         match self.interior {
-            Some(_) => Location { world: from.world, interior: self.interior },
+            Some(_) => Location { world: self.world.unwrap_or(from.world), interior: self.interior },
             None => Location { world: self.world.unwrap_or(from.world), interior: None },
         }
     }
@@ -631,6 +631,7 @@ mod tests {
         // Into an interior: the worldspace is kept for the way back out.
         let inside = travel(None, Some(HOUSE)).destination(outside);
         assert_eq!(inside, Location { world: MOJAVE, interior: Some(HOUSE) });
+        assert_eq!(travel(Some(FREESIDE), Some(HOUSE)).destination(outside), Location { world: FREESIDE, interior: Some(HOUSE) });
         // Out into the same worldspace, named or not.
         assert_eq!(travel(Some(MOJAVE), None).destination(inside), outside);
         assert_eq!(travel(None, None).destination(inside), outside);

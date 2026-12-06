@@ -222,6 +222,12 @@ pub struct MainMenu {
     logo_hidden: bool,
 }
 
+pub(crate) fn close_for_load(world: &mut World) {
+    if let Some(mut menu)=world.get_resource_mut::<MainMenu>() {menu.open=false;}
+    let roots:Vec<Entity>=world.query_filtered::<Entity,With<MenuRoot>>().iter(world).collect();
+    for root in roots { let _=world.despawn(root); }
+}
+
 /// Optional Android cover admission. Keep the existing menu until Java's own
 /// request/epoch cover frame commits; desktop routes have no such resource.
 #[derive(Resource, Default)]

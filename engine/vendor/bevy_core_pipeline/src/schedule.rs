@@ -289,6 +289,9 @@ pub(crate) fn submit_pending_command_buffers(
     if buffers.peek().is_some() {
         #[cfg(feature = "trace")]
         let _span = info_span!("queue_submit", count = buffer_count).entered();
+        #[cfg(target_os = "ios")]
+        bevy_render::renderer::platinum_profile_graph_submit(|| queue.submit(buffers));
+        #[cfg(not(target_os = "ios"))]
         queue.submit(buffers);
     }
 }

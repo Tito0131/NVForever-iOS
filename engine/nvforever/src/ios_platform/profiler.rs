@@ -221,11 +221,19 @@ pub(super) fn report(line:&mut String, previous_swap:&mut Option<(u64,u64,u64,u6
         DEVICE_SEEN.load(Relaxed),DEVICE_FEATURES.load(Relaxed)&1!=0,DEVICE_FEATURES.load(Relaxed)&2!=0,DEVICE_FEATURES.load(Relaxed)&4!=0,DEVICE_FEATURES.load(Relaxed)&8!=0);
     let _=writeln!(line,"gpu_queue_probe pending={} issued_main_id={} completed_main_id={} meaning=callback_delay_not_gpu_execution",QUEUE_PENDING.load(Relaxed),QUEUE_ISSUED_FRAME.load(Relaxed),QUEUE_COMPLETED_FRAME.load(Relaxed));
     let _=writeln!(line,"gpu_bracket disabled=true reason=replaced_by_native_metal");
-    let native=wgpu::hal::metal::platinum_gpu_totals();
-    for (name,row) in ["render_graph","late_copy"].into_iter().zip(native) {
-        let _=writeln!(line,"native_metal_gpu kind={name} tagged_submits={} sampled_submits={} valid_cb={} invalid_cb={} sum_us={} max_us={} skipped_cb={} pending_cb={} mean_us={:?} meaning=command_buffer_execution_not_frame_gpu_time",
-            row[0],row[1],row[2],row[3],row[4],row[5],row[6],row[7],row[4].checked_div(row[2]));
+    let (submits,roles)=wgpu::hal::metal::platinum_gpu_totals();
+    let _=writeln!(line,"native_metal_schema=2 sampling=per_submission_scope role=original_encoder_label");
+    for (i,name) in ["untagged","render_graph","late_copy","finalization"].into_iter().enumerate() {
+        let row=submits[i];
+        let _=writeln!(line,"native_metal_submit scope={name} nonempty_submits={} sampled_submits={} skipped_cb={}",row[0],row[1],row[2]);
+        for (kind,r) in ["graph_encoder","copy_encoder","finalize_encoder","other_unknown"].into_iter().zip(roles[i]) {
+            if r[0]==0 && r[1]==0 && r[4]==0 {continue;}
+            let _=writeln!(line,"native_metal_gpu scope={name} kind={kind} valid_cb={} invalid_cb={} sum_us={} max_us={} pending_cb={} mean_us={:?} meaning=command_buffer_execution_not_frame_gpu_time",
+                r[0],r[1],r[2],r[3],r[4],r[2].checked_div(r[0]));
+        }
     }
+    let (empty,full)=bevy::render::renderer::platinum_finalization_totals();
+    let _=writeln!(line,"frame_finalization dummy_encoders_avoided_total={empty} work_path_total={full} queue_flush_preserved=true");
     let (payload,unknown)=bevy::render::view::platinum_copy_payload_totals();
     let _=writeln!(line,"late_copy_payload bytes_total={payload} unknown_format_copies_total={unknown} meaning=logical_one_direction_not_measured_bandwidth");
     let (late_copies,late_misses)=bevy::render::view::mojave_late_present_totals();

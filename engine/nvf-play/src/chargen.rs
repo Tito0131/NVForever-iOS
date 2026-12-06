@@ -420,6 +420,7 @@ fn input(
                 match &k.logical_key {
                     Key::Backspace => ops.push((Op::Backspace, "key")),
                     Key::Enter if enter_done => ops.push((Op::Done, "Enter")),
+                    _ if cfg!(target_os="ios") && enter_done && k.text.as_deref().is_some_and(|s|s=="\n"||s=="\r") => ops.push((Op::Done,"iOS Return")),
                     Key::Enter => {}
                     _ => {
                         if let Some(t) = k.text.as_deref().filter(|t| !t.is_empty() && t.chars().all(|c| !c.is_control()) && fnv_util::text::encodable(t)) {
@@ -750,7 +751,7 @@ fn draw_menus(
     tags: Option<Res<crate::tiles::tag_menu::TagTiles>>,
     soft_keyboard: Option<Res<crate::soft_keyboard::SoftKeyboard>>,
     (windows, safe): (Query<&Window, With<PrimaryWindow>>, Option<Res<crate::touch_safe_area::SafeInsets>>),
-    mut last_frame: Local<Option<(Vec2, crate::touch_safe_area::SafeInsets, f32)>>,
+    mut last_frame: Local<Option<(Vec2, crate::touch_safe_area::SafeInsets, f32, bool)>>,
 ) {
     // The drawing's own decision, this frame's (`crate::tiles::trait_menu::drawn`): the menu
     // goes the frame its tiles draw, and comes back whole, its sheet as it stands, when they
@@ -764,7 +765,8 @@ fn draw_menus(
     }
     let view_px = windows.single().map_or(Vec2::new(1280.0, 720.0), |w| Vec2::new(w.width(), w.height()));
     let safe_insets = safe.as_deref().copied().unwrap_or_default();
-    let frame_key = (view_px, safe_insets, crate::interface::unit_scale());
+    let ime=soft_keyboard.as_ref().is_some_and(|k|if cfg!(target_os="ios"){k.shown()}else{k.enabled});
+    let frame_key = (view_px, safe_insets, crate::interface::unit_scale(),ime);
     if st.open.is_some() && *last_frame != Some(frame_key) {
         st.dirty = true;
     }
@@ -798,7 +800,6 @@ fn draw_menus(
     let st = st.into_inner();
     let kit = st.kit.get_or_insert_with(|| draw::Kit::load(data.as_deref(), &mut images, bc));
     let mut c = draw::Ctx { kit, data: data.as_deref(), images: &mut images, bc, glyphs: &glyphs };
-    let ime = soft_keyboard.is_some_and(|k| k.enabled);
     let fit = match &view {
         View::Name(m) => name::fit_layout(frame_key.2, view_px, safe_insets, m.size(), ime),
         // `lists::MAIN` is 1024 × 800, with list at x = -15, button hits to 1054, title at y = -10.

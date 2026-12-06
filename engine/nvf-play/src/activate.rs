@@ -1242,15 +1242,19 @@ pub fn sync_visuals(
     mut changes: MessageReader<RefChanged>,
     mut visuals: ParamSet<(NewVisuals, AllVisuals)>,
     index: Option<Res<VisualRootCache>>,
+    mut present: Local<HashMap<u32, bool>>,
+    mut changed: Local<HashMap<u32, (usize, bool)>>,
 ) {
     let script = script.as_deref();
-    let mut present: HashMap<u32, bool> = HashMap::new();
+    // These are frame-local facts, not persistent simulation state. Reuse their
+    // allocation on streaming frames instead of growing fresh hash tables.
+    present.clear();
     for (r, mut v) in &mut visuals.p0() {
         if !*present.entry(r.0).or_insert_with(|| drawn(&sim, script, r.0)) {
             v.set_if_neq(Visibility::Hidden);
         }
     }
-    let mut changed: HashMap<u32, (usize, bool)> = HashMap::new();
+    changed.clear();
     for m in changes.read() {
         changed
             .entry(m.form_id)
@@ -1262,7 +1266,7 @@ pub fn sync_visuals(
     }
     let mut all = visuals.p1();
     if let Some(index) = index {
-        for (&id, (n, _)) in &mut changed {
+        for (&id, (n, _)) in changed.iter_mut() {
             let target = if drawn(&sim, script, id) { Visibility::Inherited } else { Visibility::Hidden };
             for &entity in index.entities(id) {
                 let Ok((visual, mut visibility)) = all.get_mut(entity) else { continue };
@@ -1282,7 +1286,7 @@ pub fn sync_visuals(
         }
     }
     let mut restored_unloaded = 0usize;
-    for (id, (n, all_restored)) in changed {
+    for (id, (n, all_restored)) in changed.drain() {
         let how = if !sim.present(id) {
             "gone"
         } else if drawn(&sim, script, id) {

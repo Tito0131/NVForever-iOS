@@ -170,7 +170,7 @@ struct TouchState {
     aim_latched: bool,
     ads_ready: bool,
     mobile_item_menu: bool,
-    prompt_contact: Option<(u64,u32,Vec2,bool)>,
+    prompt_contact: Option<(u64,nvf_play::reticle::MobileAction,Vec2,bool)>,
     scratch_keys: HashSet<KeyCode>,
     scratch_mouse: HashSet<MouseButton>,
     scratch_controls: Vec<Control>,
@@ -625,12 +625,13 @@ struct TouchInputState<'w, 's> {
     paused: Option<Res<'w, nvf_play::pause::Paused>>,
     active_menu: Option<Res<'w, nvf_play::menu::ActiveMenu>>,
     prompt_target: Option<Res<'w, nvf_play::activate::MobilePromptTarget>>,
+    action_display: Option<Res<'w, nvf_play::reticle::MobilePromptDisplay>>,
     light: Option<ResMut<'w, nvf_play::flashlight::Flashlight>>,
     commands: Commands<'w, 's>,
 }
 #[allow(clippy::too_many_arguments)]
 fn input(
-    TouchInputState { mut state, mut held_sneak, platform, mut movement, mut editor_session, safe, creator, vigor, paused, active_menu, prompt_target, mut light, mut commands }: TouchInputState,
+    TouchInputState { mut state, mut held_sneak, platform, mut movement, mut editor_session, safe, creator, vigor, paused, active_menu, prompt_target, action_display, mut light, mut commands }: TouchInputState,
     mut layout: ResMut<Layout>,
     (ads, gyro_options): (Option<Res<nvf_play::aim_zoom::AimZoom>>, Res<gyro::Options>),
     mut touches: MessageReader<TouchInput>,
@@ -1010,31 +1011,33 @@ fn input(
         if arm.captures(){vats.cancel();arm.event(t,size);continue;}
         if !t.position.is_finite() { vats.cancel(); world_touch.cancel(); map.cancel(); state.cancel_touch(); sync_touch(&mut state, bindings.as_deref(), false); continue; }
         let p = t.position / size;
-        // The authored prompt is in the right-side mobile HUD. Its own contact never
-        // becomes a look gesture or another virtual button. Only a matching
-        // visible target on release generates the existing Activate control.
-        if cfg!(target_os = "ios") && playing && interactive && !controller && layout.editor.is_none() && !state.ui_capture && !map.captures() && !bar.captures_actions() {
-            let target = prompt_target.as_deref().and_then(|v| v.0);
-            let inside = nvf_play::reticle::mobile_prompt_rect(size).contains(t.position);
-            if let Some((id, expected, origin, valid)) = state.prompt_contact.filter(|c| c.0 == t.id) {
-                let _ = id;
-                if matches!(t.phase, TouchPhase::Ended | TouchPhase::Canceled) {
-                    state.prompt_contact = None;
-                    if valid && t.phase == TouchPhase::Ended && inside && target == Some(expected) && t.position.distance(origin) <= 18.0 {
+        // The action button has its own contact. The bottom hover text is display-only.
+        // Keep a cancelled contact quarantined until its terminal edge.
+        let action = action_display.as_deref().and_then(|d|d.0);
+        let can_action = cfg!(target_os="ios") && playing && interactive && !controller
+            && !state.controls_hidden && layout.editor.is_none() && !state.ui_capture
+            && !map.captures() && !bar.captures_actions();
+        if cfg!(target_os="ios") {
+            let bounds=mobile_action_rect(&layout,size);
+            let inside=t.position.distance(bounds.center())<=bounds.width()*0.5;
+            if let Some((id,expected,origin,valid))=state.prompt_contact.filter(|c|c.0==t.id) {
+                let same=can_action && action==Some(expected) && inside && t.position.distance(origin)<=18.0;
+                if matches!(t.phase,TouchPhase::Ended|TouchPhase::Canceled) {
+                    state.prompt_contact=None;
+                    if valid && same && expected.enabled && t.phase==TouchPhase::Ended
+                        && prompt_target.as_deref().and_then(|v|v.0)==Some(expected.form_id) {
                         state.pulses.push(Control::Activate);
-                        sync_touch(&mut state, bindings.as_deref(), pause);
+                        sync_touch(&mut state,bindings.as_deref(),pause);
                     }
-                } else if !inside || t.position.distance(origin) > 18.0 || target != Some(expected) {
-                    // Retain ownership of a cancelled tap until its own release.
-                    state.prompt_contact = Some((id,expected,origin,false));
-                }
+                } else if !same {state.prompt_contact=Some((id,expected,origin,false));}
                 continue;
             }
-            if t.phase == TouchPhase::Started && inside && state.prompt_contact.is_none()
-                && layout.config.hit_filtered(t.position,size,playing,false,|i|i!=gyro::BUTTON||gyro_options.enabled).is_none() && !bar.blocks(Rect::from_center_size(t.position,Vec2::splat(1.0))) {
-                if let Some(target) = target {
-                    state.prompt_contact = Some((t.id,target,t.position,true));
-                    world_touch.cancel();map.cancel();state.taps.clear();
+            if can_action && inside && t.phase==TouchPhase::Started && state.prompt_contact.is_none()
+                && layout.config.hit_filtered(t.position,size,playing,false,|i|i!=gyro::BUTTON||gyro_options.enabled).is_none()
+                && !bar.blocks(Rect::from_center_size(t.position,Vec2::ONE)) {
+                if let Some(expected)=action {
+                    state.prompt_contact=Some((t.id,expected,t.position,true));
+                    world_touch.cancel(); map.cancel(); state.taps.clear();
                     continue;
                 }
             }
@@ -1925,6 +1928,16 @@ fn show_labels(
     }
 }
 
+// The action circle shares the flashlight column and Fire row.
+fn mobile_action_rect(layout:&Layout,size:Vec2)->Rect {
+    let fire=layout.config.center(Target::Button(7),size);
+    let light=layout.config.center(Target::Button(LIGHT_BUTTON),size);
+    let diameter=layout.config.diameter(Target::Button(7),size);
+    Rect::from_center_size(Vec2::new(light.x,fire.y),Vec2::splat(diameter))
+}
+#[cfg(target_os = "ios")]
+#[derive(Resource)]
+struct MobileActionArt(HashMap<&'static str,Handle<Image>>);
 #[cfg(target_os = "ios")]
 #[derive(Component)]
 struct MobilePromptPanel;
@@ -1932,94 +1945,88 @@ struct MobilePromptPanel;
 #[derive(Component)]
 struct MobilePromptLabel;
 #[cfg(target_os = "ios")]
-fn mobile_prompt_setup(mut commands: Commands) {
+#[derive(Component)]
+struct MobilePromptGlyph;
+#[cfg(target_os = "ios")]
+fn mobile_prompt_setup(mut commands: Commands,mut images:ResMut<Assets<Image>>) {
+    let art:HashMap<_,_>=["take","search","hack","access","pick","unlock","inaccessible","broken","talk","pickpocket","disarm","interact"]
+        .into_iter().filter_map(|kind|icons::mobile_icon(kind).map(|image|(kind,images.add(image)))).collect();
+    commands.insert_resource(MobileActionArt(art));
     commands.spawn((MobilePromptPanel, Node {position_type:PositionType::Absolute,
         justify_content:JustifyContent::Center, align_items:AlignItems::Center,
-        padding:UiRect::all(Val::Px(4.0)), ..default()},
-        UiTransform::IDENTITY, BackgroundColor(Color::NONE), Visibility::Hidden,
-        GlobalZIndex(2450),Pickable::IGNORE)).with_children(|p| {
-            p.spawn((MobilePromptLabel,Text::new(""),TextFont{font_size:FontSize::Px(16.0),..default()},
-                TextLayout::new_with_justify(Justify::Center),TextColor(nvf_play::interface::amber(255.0)),
-                Node{width:Val::Percent(100.0),..default()},Pickable::IGNORE));
+        border:UiRect::all(Val::Px(1.5)),border_radius:BorderRadius::MAX,..default()},
+        UiTransform::IDENTITY, BackgroundColor(Color::NONE), BorderColor::all(Color::NONE),Visibility::Hidden,
+        GlobalZIndex(2500),Pickable::IGNORE)).with_children(|p| {
+            p.spawn((MobilePromptGlyph,ImageNode::default(),Node{width:Val::Percent(66.0),height:Val::Percent(66.0),..default()},Pickable::IGNORE));
+            p.spawn((MobilePromptLabel,Text::new(""),TextFont{font_size:FontSize::Px(12.0),..default()},
+                TextColor(nvf_play::interface::amber(255.0)),
+                Node{position_type:PositionType::Absolute,top:Val::Percent(102.0),..default()},Pickable::IGNORE));
         });
 }
 #[cfg(target_os = "ios")]
 fn mobile_prompt_draw(
     state: Res<TouchState>, display: Option<Res<nvf_play::reticle::MobilePromptDisplay>>,
-    target: Option<Res<nvf_play::activate::MobilePromptTarget>>,
+    art:Option<Res<MobileActionArt>>, bindings:Option<Res<Bindings>>,pads:Query<&Gamepad>,
     layout:Res<Layout>, windows:Query<&Window,With<PrimaryWindow>>,
-    mut panel:Query<(&mut Node,&mut Visibility,&mut UiTransform,&mut BackgroundColor),With<MobilePromptPanel>>,
+    mut panel:Query<(&mut Node,&mut Visibility,&mut UiTransform,&mut BackgroundColor,&mut BorderColor),With<MobilePromptPanel>>,
     mut label:Query<(&mut Text,&mut TextFont,&mut TextColor),With<MobilePromptLabel>>,
-    mut last:Local<Option<nvf_play::reticle::Prompt>>,
+    mut glyph:Query<&mut ImageNode,With<MobilePromptGlyph>>,
 ) {
-    let (Ok(w),Ok((mut node,mut visible,mut transform,mut bg)),Ok((mut text,mut font,mut tint)))=
-        (windows.single(),panel.single_mut(),label.single_mut()) else {return;};
-    let prompt=display.as_ref().and_then(|d|d.0.as_ref())
-        .filter(|_|state.playing && !state.suspended && !state.ui_capture && w.focused && layout.editor.is_none());
-    visible.set_if_neq(if prompt.is_some(){Visibility::Inherited}else{Visibility::Hidden});
-    let Some(prompt)=prompt else {return;};
-    let bounds=nvf_play::reticle::mobile_prompt_rect(Vec2::new(w.width(),w.height()));
-    if node.left!=Val::Px(bounds.min.x) {node.left=Val::Px(bounds.min.x);}
-    if node.top!=Val::Px(bounds.min.y) {node.top=Val::Px(bounds.min.y);}
-    if node.width!=Val::Px(bounds.width()) {node.width=Val::Px(bounds.width());}
-    if node.height!=Val::Px(bounds.height()) {node.height=Val::Px(bounds.height());}
-    if last.as_ref()!=Some(prompt) {
-        let mut lines=Vec::with_capacity(4);
-        if !prompt.action.is_empty(){lines.push(prompt.action.clone());}
-        if !prompt.name.is_empty(){lines.push(prompt.name.clone());}
-        if let Some(note)=&prompt.note{lines.push(note.clone());}
-        if let Some([weight,value])=&prompt.figures{lines.push(format!("Wg {weight}  |  Value {value}"));}
-        if let Some((_,second))=&prompt.second{lines.push(second.clone());}
-        text.0=lines.join("\n");
-        *last=Some(prompt.clone());
-    }
-    let rows=text.0.lines().count().max(1) as f32;
-    let longest=text.0.lines().map(|s|s.chars().count()).max().unwrap_or(1).max(1) as f32;
-    let px=16.0_f32.min((bounds.width()-8.0)/(0.74*longest)).min((bounds.height()-8.0)/(1.30*rows)).max(6.0);
+    let (Ok(w),Ok((mut node,mut visible,mut transform,mut bg,mut border)),Ok((mut text,mut font,mut tint)),Ok(mut glyph))=
+        (windows.single(),panel.single_mut(),label.single_mut(),glyph.single_mut()) else {return;};
+    let controller=bindings.is_some_and(|b|b.device==nvf_play::bindings::InputDevice::Controller)&&!pads.is_empty();
+    let action=display.as_ref().and_then(|d|d.0)
+        .filter(|_|state.playing && state.interactive_actions && !state.suspended && !state.controls_hidden && !state.ui_capture && !controller && w.focused && layout.editor.is_none());
+    visible.set_if_neq(if action.is_some(){Visibility::Inherited}else{Visibility::Hidden});
+    let Some(action)=action else {return;};
+    let bounds=mobile_action_rect(&layout,Vec2::new(w.width(),w.height()));
+    let (left,top,width,height)=(Val::Px(bounds.min.x),Val::Px(bounds.min.y),Val::Px(bounds.width()),Val::Px(bounds.height()));
+    if (node.left,node.top,node.width,node.height)!=(left,top,width,height){node.left=left;node.top=top;node.width=width;node.height=height;}
+    if text.0!=action.label {text.0=action.label.into();}
+    let px=if action.label.len()>9{10.0}else{12.0};
     if font.font_size!=FontSize::Px(px){font.font_size=FontSize::Px(px);}
-    let pressed=state.prompt_contact.is_some_and(|(_,id,_,valid)|valid && target.as_ref().is_some_and(|t|t.0==Some(id)));
-    transform.set_if_neq(UiTransform{scale:Vec2::splat(if pressed{0.96}else{1.0}),..UiTransform::IDENTITY});
-    bg.set_if_neq(BackgroundColor(if pressed{Color::srgba(0.05,0.05,0.05,0.50)}else{Color::NONE}));
-    let color=if prompt.crime {nvf_play::reticle::crime_colour()} else {nvf_play::interface::amber(255.0)};
-    tint.set_if_neq(TextColor(color.with_alpha(if prompt.grey{0.45}else if pressed{0.80}else{1.0})));
+    if let Some(handle)=art.as_ref().and_then(|a|a.0.get(action.kind)) {if glyph.image!=*handle{glyph.image=handle.clone();}}
+    let pressed=state.prompt_contact.is_some_and(|(_,expected,_,valid)|valid && expected==action);
+    transform.set_if_neq(UiTransform{scale:Vec2::splat(if pressed{0.94}else{1.0}),..UiTransform::IDENTITY});
+    let color=action.color().with_alpha(layout.config.opacity * if action.grey{0.45}else{1.0});
+    bg.set_if_neq(BackgroundColor(if pressed{color.with_alpha(0.22)}else{Color::srgba(0.02,0.06,0.07,layout.config.opacity*0.7)}));
+    border.set_if_neq(BorderColor::all(color));
+    tint.set_if_neq(TextColor(color));
+    if glyph.color!=color {glyph.color=color;}
 }
 
 #[cfg(target_os = "ios")]
 #[derive(Component)]
 struct MobileBack;
 #[cfg(target_os = "ios")]
-fn mobile_back_setup(mut commands: Commands, mut images: ResMut<Assets<Image>>) {
-    commands.spawn((MobileBack, BackgroundColor(Color::srgba(0.03,0.04,0.03,0.90)),
-        Node {position_type:PositionType::Absolute, width:Val::Px(82.0), height:Val::Px(44.0),
-            align_items:AlignItems::Center, justify_content:JustifyContent::Center, padding:UiRect::all(Val::Px(8.0)), ..default()},
-        GlobalZIndex(2800), Visibility::Hidden, Pickable::IGNORE)).with_children(|p| {
-            if let Some(art) = icons::mobile_icon("back") {
-                p.spawn((MobileBackGlyph, ImageNode {color:nvf_play::interface::amber(255.0), ..ImageNode::new(images.add(art))},
-                    Node {width:Val::Px(28.0),height:Val::Px(28.0),..default()},Pickable::IGNORE));
-            } else {
-                p.spawn((Text::new("Back"), TextFont {font_size:FontSize::Px(17.0),..default()}, Pickable::IGNORE));
-            }
-        });
-}
-#[cfg(target_os = "ios")]
 #[derive(Component)]
 struct MobileBackGlyph;
+#[cfg(target_os = "ios")]
+fn mobile_back_setup(mut commands: Commands) {
+    commands.spawn((MobileBack, BackgroundColor(Color::srgba(0.03,0.04,0.03,0.90)),
+        Node {position_type:PositionType::Absolute, width:Val::Px(82.0), height:Val::Px(44.0),
+            align_items:AlignItems::Center, justify_content:JustifyContent::Center, ..default()},
+        GlobalZIndex(2800), Visibility::Hidden, Pickable::IGNORE)).with_children(|p| {
+            p.spawn((MobileBackGlyph,Text::new("Back"),TextFont{font_size:FontSize::Px(17.0),..default()},
+                TextColor(nvf_play::interface::amber(255.0)),Pickable::IGNORE));
+        });
+}
 #[cfg(target_os = "ios")]
 fn mobile_back(
     state: Res<TouchState>, layout: Res<Layout>, touches: Res<bevy::input::touch::Touches>,
     window: Query<&Window, With<PrimaryWindow>>, safe: Option<Res<nvf_play::touch_safe_area::SafeInsets>>,
     mut button: Query<(&mut Node,&mut Visibility),With<MobileBack>>,
-    mut glyph: Query<&mut ImageNode,With<MobileBackGlyph>>,
+    mut glyph: Query<&mut TextColor,With<MobileBackGlyph>>,
     mut close: MessageWriter<nvf_play::menu::MenuInput>,
 ) {
     let (Ok(w),Ok((mut node,mut visible)))=(window.single(),button.single_mut()) else {return;};
     let safe=safe.as_deref().copied().unwrap_or_default();
-    let right=safe.right.max(12.0)+8.0; let top=safe.top.max(8.0)+4.0;
+    let right=safe.right.max(12.0)+16.0; let top=safe.top.max(8.0)+12.0;
     let bounds=Rect::from_corners(Vec2::new(w.width()-right-82.0,top),Vec2::new(w.width()-right,top+44.0));
-    node.right=Val::Px(right); node.top=Val::Px(top);
-    if let Ok(mut icon)=glyph.single_mut() { let tint=nvf_play::interface::amber(255.0); if icon.color!=tint {icon.color=tint;} }
+    if node.right!=Val::Px(right){node.right=Val::Px(right);} if node.top!=Val::Px(top){node.top=Val::Px(top);}
+    if let Ok(mut tint)=glyph.single_mut(){tint.set_if_neq(TextColor(nvf_play::interface::amber(255.0)));}
     let show=state.mobile_item_menu && !state.suspended && w.focused && layout.editor.is_none();
-    *visible=if show {Visibility::Inherited} else {Visibility::Hidden};
+    visible.set_if_neq(if show {Visibility::Inherited} else {Visibility::Hidden});
     if show && touches.iter_just_released().any(|t| bounds.contains(t.start_position()) && bounds.contains(t.position()) && t.position().distance(t.start_position())<18.0) {
         close.write(nvf_play::menu::MenuInput(nvf_play::menu::model::Command::Close));
     }

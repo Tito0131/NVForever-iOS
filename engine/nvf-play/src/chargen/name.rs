@@ -79,6 +79,10 @@ impl ScriptInput {
 #[derive(Component, Clone, Copy, Debug)]
 pub struct OkButton;
 
+/// Touchable name field: the platform keyboard bridge owns its focus.
+#[derive(Component)]
+pub(crate) struct NameField;
+
 impl NameMenu {
     /// The menu offering `offered`, its words from the running game's strings (or
     /// NVForever's labels alone without one).
@@ -227,6 +231,11 @@ pub fn spawn(root: &mut ChildSpawnerCommands, m: &NameMenu, c: &mut Ctx) {
         let top = (size.y - h) / 2.0;
         for (k, line) in lines.iter().enumerate() {
             set_line(p, &c.kit.glow, line, (size.x - line.width) / 2.0, top + BODY_BASE + LINE_PITCH * k as f32, bright);
+        }
+        if cfg!(target_os="ios") {
+            // A real hit target around the name; the OK button remains independently owned.
+            let field_w=wrap.max(250.0).min(size.x-32.0);
+            p.spawn((Button,NameField,at((size.x-field_w)*0.5,top-8.0,field_w,h+16.0)));
         }
         let ok_w = c.width(Which::Body, &m.ok) + 2.0 * BUTTON_PAD;
         let ok_h = BODY_H + 2.0 * BUTTON_PAD;

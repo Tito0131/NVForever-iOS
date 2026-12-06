@@ -151,13 +151,52 @@ pub struct Prompt {
 }
 
 /// Read-only presentation of the same verified activation target used by the HUD.
-/// The mobile overlay consumes this instead of re-running target acquisition.
+/// No text parsing or extra raycasts: derive from the engine's action and lock state.
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub struct MobileAction {
+    pub form_id:u32,
+    pub kind:&'static str,
+    pub label:&'static str,
+    pub crime:bool,
+    pub grey:bool,
+    pub enabled:bool,
+}
+impl MobileAction {
+    pub fn color(self)->Color {
+        let color=if self.crime {crime_colour()} else {amber(255.0)};
+        if self.grey {color.with_alpha(GREY)} else {color}
+    }
+}
 #[derive(Resource, Default)]
-pub struct MobilePromptDisplay(pub Option<Prompt>);
+pub struct MobilePromptDisplay(pub Option<MobileAction>);
 
-/// Shared normalized bounds used for both mobile layout and touch ownership.
-pub fn mobile_prompt_rect(size: Vec2) -> Rect {
-    Rect::from_corners(size * Vec2::new(0.57,0.27), size * Vec2::new(0.91,0.49))
+fn mobile_action(t:&Targeted,p:&Prompt,sim:&SimState,game:Option<&fnv_game::Game<'_>>)->Option<MobileAction> {
+    if p.action.is_empty() {return None;}
+    let base=sim.base_of(t.form_id).and_then(|b|sim.forms.get(b));
+    let terminal=base.is_some_and(|b| &b.sig==b"TERM");
+    let container=base.is_some_and(|b|matches!(&b.data,BaseData::Container(_)));
+    let id=fnv_sim::FormId(t.form_id);
+    let broken=matches!(&t.action,Action::Locked{..}) && game.is_some_and(|g| {
+        if terminal {g.terminals.access.get(&id)==Some(&fnv_game::terminal::Access::LockedOut)}
+        else {g.locks.broken.contains(&id)}
+    });
+    let (kind,label)=if broken {("broken","Broken")} else {match &t.action {
+        Action::Take{..}=>("take","Take"),
+        Action::Open if container=>("search","Search"),
+        Action::Search=>("search","Search"),
+        Action::Locked{level} if *level>=outcome::KEY_ONLY_LEVEL=>("unlock","Unlock"),
+        Action::Locked{..} if terminal=>("hack","Hack"),
+        Action::Locked{..}=>("pick","Pick"),
+        Action::Unlock|Action::UsePassword=>("unlock","Unlock"),
+        Action::Access=>("access","Access"),
+        Action::Inaccessible=>("inaccessible","Inaccessible"),
+        Action::Talk=>("talk","Talk"),
+        Action::Steal=>("pickpocket","Pickpocket"),
+        Action::Disarm=>("disarm","Disarm"),
+        Action::Name|Action::Hostile=>return None,
+        _=>("interact","Interact"),
+    }};
+    Some(MobileAction{form_id:t.form_id,kind,label,crime:p.crime,grey:p.grey,enabled:!p.grey})
 }
 
 /// Under the name of an empty container or body [owner 2026-10-27].
@@ -668,7 +707,7 @@ fn draw(
         Query<(&Cross, &mut Visibility, &mut Node, Option<&mut ImageNode>), Without<Root>>,
         Query<(&Bar, &mut Visibility, &mut Node, &mut ImageNode), (Without<Root>, Without<Cross>)>,
     ),
-    (texts, (roots, mut rebuild), glance, mut mobile_prompt, mut mobile_display): (Query<Entity, With<Texts>>, (Query<Entity, With<Root>>, crate::interface::HudRebuild), Option<Res<crate::pipboy::glance::Glance>>, Option<ResMut<crate::activate::MobilePromptTarget>>, Option<ResMut<MobilePromptDisplay>>),
+    (texts, (roots, mut rebuild), glance, mut mobile_prompt, mut mobile_display, script): (Query<Entity, With<Texts>>, (Query<Entity, With<Root>>, crate::interface::HudRebuild), Option<Res<crate::pipboy::glance::Glance>>, Option<ResMut<crate::activate::MobilePromptTarget>>, Option<ResMut<MobilePromptDisplay>>, Option<Res<crate::script::ScriptState>>),
 ) {
     if let Some(ref mut mobile) = mobile_prompt { mobile.0 = None; }
     // Record only what this drawing pass shows, including early hidden returns
@@ -833,17 +872,17 @@ fn draw(
     if cfg!(target_os="ios") {
         let hidden=tweaks.as_ref().is_some_and(|t|t.crosshair_hidden);
         if let Some(display)=mobile_display.as_deref_mut() {
-            let value=if hidden {None} else {want.as_ref()};
-            if display.0.as_ref()!=value {display.0=value.cloned();}
+            let value=if hidden {None} else {want.as_ref().zip(target.0.as_ref()).and_then(|(p,t)|mobile_action(t,p,&sim,script.as_ref().and_then(|s|s.rt.as_ref()).map(|rt|&rt.game)))};
+            if display.0!=value {display.0=value;}
         }
         if hidden {if let Some(mobile)=mobile_prompt.as_deref_mut(){mobile.0=None;}}
     }
     if *shown != want {
         let Ok(e) = texts.single() else { return };
         commands.entity(e).despawn_related::<Children>().with_children(|p| {
-            if !cfg!(target_os="ios") {if let Some(prompt) = &want {
+            if let Some(prompt) = &want {
                 spawn_texts(p, kit, prompt);
-            }}
+            }
         });
         // What the prompt says, once per change (docs/spec-notes/cells-refs.md §3).
         if let Some(p) = &want {

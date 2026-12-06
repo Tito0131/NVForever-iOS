@@ -13,12 +13,14 @@ pub struct SoftKeyboard {
     pub enabled: bool,
     shown: bool,
     reshow: bool,
+    name_requested: bool,
 }
 impl Default for SoftKeyboard {
-    fn default() -> Self { Self::for_platform(cfg!(target_os = "android")) }
+    fn default() -> Self { Self::for_platform(cfg!(any(target_os = "android",target_os="ios"))) }
 }
 impl SoftKeyboard {
-    pub fn for_platform(enabled: bool) -> Self { Self { enabled, shown: false, reshow: false } }
+    pub fn shown(&self)->bool {self.shown}
+    pub fn for_platform(enabled: bool) -> Self { Self { enabled, shown: false, reshow: false, name_requested:false } }
 }
 
 pub struct SoftKeyboardPlugin;
@@ -41,6 +43,7 @@ fn follow(
     (capture, form, form_text, chargen, console): Fields<'_>,
     mut touches: MessageReader<TouchInput>,
     mut windows: Query<&mut Window, With<PrimaryWindow>>,
+    name_field:Query<&crate::ui_pointer::PointerState,(With<crate::chargen::name::NameField>,Changed<crate::ui_pointer::PointerState>)>,
 ) {
     let tapped = touches.read().any(|t| t.phase == TouchPhase::Started);
     if !keyboard.enabled { return; }
@@ -48,8 +51,12 @@ fn follow(
     // Non-text overlays over the pause menu (Customize Touch Layout, Controls Help, DLSS dialog)
     // hold `FormOver` and `KeyboardCapture` to block menu keys, but must never open the soft keyboard.
     let non_text_form = form.is_some_and(|f| f.0) && !form_text.is_some_and(|t| t.0);
+    let name_open=chargen.is_some_and(|c|c.name_open());
+    let name_tapped=name_field.iter().any(|p|*p==crate::ui_pointer::PointerState::Pressed);
+    if !name_open {keyboard.name_requested=false;} else if name_tapped {keyboard.name_requested=true;}
+    let name_focus=name_open && (!cfg!(target_os="ios") || keyboard.name_requested);
     let focused = (capture.is_some_and(|c| c.0) && !non_text_form)
-        || chargen.is_some_and(|c| c.name_open())
+        || name_focus
         || console.is_some_and(|c| c.open);
     // Focus loss hides it; returning to a still-focused field shows it again.
     let wanted = focused && window.focused;
@@ -61,7 +68,7 @@ fn follow(
             return;
         }
     }
-    if wanted && keyboard.shown && tapped {
+    if wanted && keyboard.shown && (if cfg!(target_os="ios") && name_open {name_tapped}else{tapped}) {
         // A tap on the field asks again, so a keyboard the player put away comes back.
         // The IME switch only acts on a change: off this frame, on the next.
         window.ime_enabled = false;
@@ -169,6 +176,6 @@ mod tests {
         app.update();
         app.update();
         assert!(!ime(&app, window));
-        assert!(!SoftKeyboard::default().enabled || cfg!(target_os = "android"));
+        assert!(!SoftKeyboard::default().enabled || cfg!(any(target_os = "android",target_os="ios")));
     }
 }

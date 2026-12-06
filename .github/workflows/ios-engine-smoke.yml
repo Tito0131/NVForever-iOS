@@ -104,7 +104,10 @@ jobs:
         working-directory: engine
         shell: bash
         run: |
-          set -o pipefail
+          set -euo pipefail
+          export MOJAVE_BUILD_ID="run=${GITHUB_RUN_NUMBER} attempt=${GITHUB_RUN_ATTEMPT} commit=${GITHUB_SHA} compile_started_utc=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          printf 'MOJAVE_BUILD_ID=%s\n' "$MOJAVE_BUILD_ID" >> "$GITHUB_ENV"
+          printf '%s\n' "$MOJAVE_BUILD_ID" | tee ../ios-build-identity.txt
           # Report why Cargo invalidates restored artifacts; no optimization changes.
           CARGO_LOG=cargo::core::compiler::fingerprint=info cargo build --locked --timings \
             --target aarch64-apple-ios \
@@ -139,6 +142,8 @@ jobs:
           {
             file "$BIN"
             lipo "$BIN" -verify_arch arm64
+            strings "$BIN" | grep -F "$MOJAVE_BUILD_ID" > /dev/null
+            echo "Verified embedded build identity: $MOJAVE_BUILD_ID"
             xcrun vtool -show-build "$BIN"
             otool -L "$BIN"
             ls -lh "$BIN"
@@ -189,6 +194,7 @@ jobs:
           </dict>
           </plist>
           PLIST
+          /usr/libexec/PlistBuddy -c "Set :CFBundleVersion ${GITHUB_RUN_NUMBER}.${GITHUB_RUN_ATTEMPT}" "$APP/Info.plist"
           plutil -lint "$APP/Info.plist"
           # winit owns UIApplicationMain; do not register the UIKit diagnostic scene delegate.
           codesign --force --sign - "$APP"
@@ -199,12 +205,12 @@ jobs:
           )
           unzip -t build/Project-Mojave-0.0.29.ipa
           python3 - <<'PY'
-          import plistlib, zipfile
+          import os, plistlib, zipfile
           with zipfile.ZipFile('build/Project-Mojave-0.0.29.ipa') as z:
               prefix = 'Payload/Mojave.app/'
               p = plistlib.loads(z.read(prefix + 'Info.plist'))
               assert p['CFBundleShortVersionString'] == '0.0.29'
-              assert p['CFBundleVersion'] == '30'
+              assert p['CFBundleVersion'] == os.environ['GITHUB_RUN_NUMBER'] + '.' + os.environ['GITHUB_RUN_ATTEMPT']
               assert p['CFBundleIdentifier'] == 'com.illusionz131.mojave'
               assert set(p['UISupportedInterfaceOrientations']) == {'UIInterfaceOrientationLandscapeLeft','UIInterfaceOrientationLandscapeRight'}
               assert prefix + p['CFBundleExecutable'] in z.namelist()
@@ -213,24 +219,26 @@ jobs:
               assert prefix + 'schemas/fnv/common.json' in z.namelist()
               assert prefix + 'schemas/nif/core.json' in z.namelist()
           PY
-          shasum -a 256 build/Project-Mojave-0.0.29.ipa | tee build/ipa-sha256.txt
+          mv build/Project-Mojave-0.0.29.ipa "build/Project-Mojave-0.0.29-build-${GITHUB_RUN_NUMBER}-${GITHUB_RUN_ATTEMPT}.ipa"
+          shasum -a 256 "build/Project-Mojave-0.0.29-build-${GITHUB_RUN_NUMBER}-${GITHUB_RUN_ATTEMPT}.ipa" | tee build/ipa-sha256.txt
 
       - name: Upload shared engine IPA
         uses: actions/upload-artifact@v4
         with:
-          name: Project-Mojave-0.0.29
-          path: build/Project-Mojave-0.0.29.ipa
+          name: Project-Mojave-0.0.29-build-${{ github.run_number }}-${{ github.run_attempt }}
+          path: build/Project-Mojave-0.0.29-build-${{ github.run_number }}-${{ github.run_attempt }}.ipa
           if-no-files-found: error
 
       - name: Upload diagnostics
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: Project-Mojave-0.0.29-Build-Diagnostics
+          name: Project-Mojave-0.0.29-Build-Diagnostics-${{ github.run_number }}-${{ github.run_attempt }}
           path: |
             ios-native-build.log
             ios-workspace.json
             ios-binary-info.log
+            ios-build-identity.txt
             build/ipa-sha256.txt
             engine/target/cargo-timings/cargo-timing*.html
           if-no-files-found: warn

@@ -226,8 +226,10 @@ pub(super) fn report(line:&mut String, previous_swap:&mut Option<(u64,u64,u64,u6
         let _=writeln!(line,"native_metal_gpu kind={name} tagged_submits={} sampled_submits={} valid_cb={} invalid_cb={} sum_us={} max_us={} skipped_cb={} pending_cb={} mean_us={:?} meaning=command_buffer_execution_not_frame_gpu_time",
             row[0],row[1],row[2],row[3],row[4],row[5],row[6],row[7],row[4].checked_div(row[2]));
     }
+    let (payload,unknown)=bevy::render::view::platinum_copy_payload_totals();
+    let _=writeln!(line,"late_copy_payload bytes_total={payload} unknown_format_copies_total={unknown} meaning=logical_one_direction_not_measured_bandwidth");
     let (late_copies,late_misses)=bevy::render::view::mojave_late_present_totals();
-    let _=writeln!(line,"late_present copied_total={late_copies} acquire_or_size_misses_total={late_misses} gpu_bracket_disabled={}",true);
+    let _=writeln!(line,"late_present copied_total={late_copies} acquire_or_size_misses_total={late_misses} gpu_bracket_disabled=true");
     let _=writeln!(line,"pipeline_cache sample_main_id={} total={} waiting={}",PIPELINE_FRAME.load(Relaxed),PIPELINE_TOTAL.load(Relaxed),PIPELINE_WAITING.load(Relaxed));
     let _=writeln!(line,"render_stall_stage_order={:?}",&NAMES[11..18]);
     for (name,h) in NAMES.iter().zip(w.metrics.iter().copied()) {

@@ -540,6 +540,9 @@ impl<'w> FlushCommands<'w> {
     pub fn flush(&mut self) {
         let mut buffers = self.pending.finish().peekable();
         if buffers.peek().is_some() {
+            #[cfg(target_os = "ios")]
+            wgpu::hal::metal::platinum_profile_submit(1, || self.queue.submit(buffers));
+            #[cfg(not(target_os = "ios"))]
             self.queue.submit(buffers);
         }
     }

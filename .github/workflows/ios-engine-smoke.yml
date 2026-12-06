@@ -1,4 +1,4 @@
-name: Project Mojave - Shared Engine Integration IPA
+name: Platinum Engine - Native iOS IPA
 
 on:
   workflow_dispatch:
@@ -168,13 +168,13 @@ jobs:
           <plist version="1.0">
           <dict>
             <key>CFBundleDevelopmentRegion</key><string>en</string>
-            <key>CFBundleDisplayName</key><string>Mojave</string>
-            <key>CFBundleName</key><string>Mojave</string>
+            <key>CFBundleDisplayName</key><string>Platinum Engine</string>
+            <key>CFBundleName</key><string>Platinum Engine</string>
             <key>CFBundleExecutable</key><string>Mojave</string>
             <key>CFBundleIdentifier</key><string>com.illusionz131.mojave</string>
             <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
             <key>CFBundlePackageType</key><string>APPL</string>
-            <key>CFBundleShortVersionString</key><string>0.0.31</string>
+            <key>CFBundleShortVersionString</key><string>0.0.32</string>
             <key>CFBundleVersion</key><string>30</string>
             <key>CFBundleSupportedPlatforms</key><array><string>iPhoneOS</string></array>
             <key>MinimumOSVersion</key><string>16.0</string>
@@ -195,23 +195,42 @@ jobs:
           </plist>
           PLIST
           /usr/libexec/PlistBuddy -c "Set :CFBundleVersion ${GITHUB_RUN_NUMBER}.${GITHUB_RUN_ATTEMPT}" "$APP/Info.plist"
+          # The approved square PNG is supplied as a source asset; iOS masks it.
+          # Generate opaque Retina icon sizes before signing. Do not change the app ID.
+          ICON="engine/mojave-ios/PlatinumIcon.png"
+          if [[ -f "$ICON" ]]; then
+            sips -s format png -z 120 120 "$ICON" --out "$APP/AppIcon60x60@2x.png"
+            sips -s format png -z 180 180 "$ICON" --out "$APP/AppIcon60x60@3x.png"
+            /usr/libexec/PlistBuddy -c "Add :CFBundleIcons dict" "$APP/Info.plist"
+            /usr/libexec/PlistBuddy -c "Add :CFBundleIcons:CFBundlePrimaryIcon dict" "$APP/Info.plist"
+            /usr/libexec/PlistBuddy -c "Add :CFBundleIcons:CFBundlePrimaryIcon:CFBundleIconFiles array" "$APP/Info.plist"
+            /usr/libexec/PlistBuddy -c "Add :CFBundleIcons:CFBundlePrimaryIcon:CFBundleIconFiles:0 string AppIcon60x60" "$APP/Info.plist"
+            /usr/libexec/PlistBuddy -c "Add :CFBundleIcons:CFBundlePrimaryIcon:UIPrerenderedIcon bool true" "$APP/Info.plist"
+          else
+            echo "::warning::Approved PlatinumIcon.png not present; package has no custom icon"
+          fi
           plutil -lint "$APP/Info.plist"
           # winit owns UIApplicationMain; do not register the UIKit diagnostic scene delegate.
           codesign --force --sign - "$APP"
           codesign --verify --strict --verbose=2 "$APP"
           (
             cd build
-            ditto -c -k --keepParent Payload Project-Mojave-0.0.31.ipa
+            ditto -c -k --keepParent Payload Platinum-Engine-0.0.32.ipa
           )
-          unzip -t build/Project-Mojave-0.0.31.ipa
+          unzip -t build/Platinum-Engine-0.0.32.ipa
           python3 - <<'PY'
           import os, plistlib, zipfile
-          with zipfile.ZipFile('build/Project-Mojave-0.0.31.ipa') as z:
+          with zipfile.ZipFile('build/Platinum-Engine-0.0.32.ipa') as z:
               prefix = 'Payload/Mojave.app/'
               p = plistlib.loads(z.read(prefix + 'Info.plist'))
-              assert p['CFBundleShortVersionString'] == '0.0.31'
+              assert p['CFBundleShortVersionString'] == '0.0.32'
               assert p['CFBundleVersion'] == os.environ['GITHUB_RUN_NUMBER'] + '.' + os.environ['GITHUB_RUN_ATTEMPT']
               assert p['CFBundleIdentifier'] == 'com.illusionz131.mojave'
+              assert p['CFBundleDisplayName'] == 'Platinum Engine'
+              if os.path.isfile('engine/mojave-ios/PlatinumIcon.png'):
+                  assert p['CFBundleIcons']['CFBundlePrimaryIcon']['CFBundleIconFiles'] == ['AppIcon60x60']
+                  assert prefix + 'AppIcon60x60@2x.png' in z.namelist()
+                  assert prefix + 'AppIcon60x60@3x.png' in z.namelist()
               assert set(p['UISupportedInterfaceOrientations']) == {'UIInterfaceOrientationLandscapeLeft','UIInterfaceOrientationLandscapeRight'}
               assert prefix + p['CFBundleExecutable'] in z.namelist()
               assert prefix + '_CodeSignature/CodeResources' in z.namelist()
@@ -219,21 +238,21 @@ jobs:
               assert prefix + 'schemas/fnv/common.json' in z.namelist()
               assert prefix + 'schemas/nif/core.json' in z.namelist()
           PY
-          mv build/Project-Mojave-0.0.31.ipa "build/Project-Mojave-0.0.31-build-${GITHUB_RUN_NUMBER}-${GITHUB_RUN_ATTEMPT}.ipa"
-          shasum -a 256 "build/Project-Mojave-0.0.31-build-${GITHUB_RUN_NUMBER}-${GITHUB_RUN_ATTEMPT}.ipa" | tee build/ipa-sha256.txt
+          mv build/Platinum-Engine-0.0.32.ipa "build/Platinum-Engine-0.0.32-build-${GITHUB_RUN_NUMBER}-${GITHUB_RUN_ATTEMPT}.ipa"
+          shasum -a 256 "build/Platinum-Engine-0.0.32-build-${GITHUB_RUN_NUMBER}-${GITHUB_RUN_ATTEMPT}.ipa" | tee build/ipa-sha256.txt
 
       - name: Upload shared engine IPA
         uses: actions/upload-artifact@v4
         with:
-          name: Project-Mojave-0.0.31-build-${{ github.run_number }}-${{ github.run_attempt }}
-          path: build/Project-Mojave-0.0.31-build-${{ github.run_number }}-${{ github.run_attempt }}.ipa
+          name: Platinum-Engine-0.0.32-build-${{ github.run_number }}-${{ github.run_attempt }}
+          path: build/Platinum-Engine-0.0.32-build-${{ github.run_number }}-${{ github.run_attempt }}.ipa
           if-no-files-found: error
 
       - name: Upload diagnostics
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: Project-Mojave-0.0.31-Build-Diagnostics-${{ github.run_number }}-${{ github.run_attempt }}
+          name: Platinum-Engine-0.0.32-Build-Diagnostics-${{ github.run_number }}-${{ github.run_attempt }}
           path: |
             ios-native-build.log
             ios-workspace.json

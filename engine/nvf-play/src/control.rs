@@ -774,6 +774,13 @@ pub fn read_controls(
         c.lowered = !c.lowered;
         info!("Lower Weapon pressed: the weapon {}", if c.lowered { "lowered" } else { "raised" });
     }
+    // On iOS, the touch aim control requests a draw before resolving the trigger.
+    // Keep the ordinary Use-only press-to-draw behavior and all existing locks.
+    if cfg!(target_os="ios") && !c.wheel && !input.controller() && input.virtual_action_allowed(Control::Block)
+        && input.pressed(Control::Block) && !c.weapon_out {
+        c.weapon_out=true;
+        c.ready_held=None;
+    }
     // Use draws the weapon when it is away; held with it out, it is the trigger. The
     // press that draws does not fire.
     if c.wheel {

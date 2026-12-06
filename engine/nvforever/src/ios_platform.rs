@@ -3,7 +3,7 @@
 use bevy::prelude::*;
 use bevy::app::AppExit;
 use std::{fs,path::{Path,PathBuf}};
-const VERSION: &str = "0.0.28";
+const VERSION: &str = "0.0.29";
 static RESTART_NOTICE: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
 pub(crate) fn notice(message: String) { if let Ok(mut n) = RESTART_NOTICE.lock() { *n = Some(message); } }
 #[derive(Component)]

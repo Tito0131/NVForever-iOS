@@ -124,7 +124,6 @@ pub fn render_system(
                     #[cfg(target_os = "ios")]
                     if let Some(surface) = _surface {
                         if window.present_late(surface,&_render_device,&render_queue) {
-                            window.needs_initial_present = false;
                             continue;
                         }
                     }

@@ -217,6 +217,16 @@ pub(super) fn report(line:&mut String, previous_swap:&mut Option<(u64,u64,u64,u6
         if h.count==0 {continue;}
         let _=writeln!(line,"profile_span {name} count={} mean_us={} p50_bound_us={} p95_bound_us={} p99_bound_us={} max_us={}",h.count,h.sum/h.count,h.percentile_bound(50),h.percentile_bound(95),h.percentile_bound(99),h.max);
     }
+    // Rank like measurements separately. A p95 bound is not a CPU attribution;
+    // repeated/nested worker spans can overlap and notification delays are not GPU execution.
+    for (group,range) in [("gameplay_work",18..24),("menu_physics_script",26..38),("render_stages",11..18),("frame_waits",2..4)] {
+        let mut ranked:Vec<usize>=range.filter(|&i|w.metrics[i].count>0).collect();
+        ranked.sort_unstable_by_key(|&i|std::cmp::Reverse(w.metrics[i].percentile_bound(95)));
+        for (rank,i) in ranked.into_iter().take(5).enumerate() {
+            let h=w.metrics[i];
+            let _=writeln!(line,"profile_rank group={group} rank={} span={} p95_bound_us={} mean_us={} max_us={} samples={} meaning=wall_time_not_exclusive_cost",rank+1,NAMES[i],h.percentile_bound(95),h.sum/h.count,h.max,h.count);
+        }
+    }
     w.main.sort_unstable_by_key(|s|std::cmp::Reverse(s.map_or(0,|x|x.interval)));
     let _=writeln!(line,"main_stall_system_order={:?} + {:?}",&NAMES[ENGINE_BASE..ENGINE_BASE+6],nvf_play::ios_diagnostics::NAMES);
     for x in w.main.iter().copied().flatten(){

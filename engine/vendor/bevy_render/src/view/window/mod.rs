@@ -355,6 +355,7 @@ impl ExtractedWindow {
         queue.submit([encoder.finish()]);
         guard.present(queue,frame);
         LATE_COPIES.fetch_add(1,Relaxed);
+        self.needs_initial_present = false;
         true
     }
     fn set_swapchain_texture(&mut self, frame: wgpu::SurfaceTexture) {
@@ -694,6 +695,8 @@ pub fn prepare_windows(
                 };
                 window.set_swapchain_texture(frame);
             }
+            #[cfg(target_os = "ios")]
+            wgpu::CurrentSurfaceTexture::Lost => { surface_data.hold_back(); }
             wgpu::CurrentSurfaceTexture::Occluded => {}
             other => {
                 bevy_log::error!("Couldn't get swap chain texture: {other:?}");

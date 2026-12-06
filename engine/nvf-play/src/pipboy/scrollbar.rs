@@ -105,9 +105,18 @@ fn native_list(world: &World, pip: &PipBoy) -> NativeList {
 pub struct ItemsScroll {
     context: Option<(Category, Option<Folder>, usize)>,
     selected: usize, first: usize, most: usize, page: usize, manual: bool,
+    pixels:Option<f32>, offset:f32, max_pixels:f32, row_positions:Vec<f32>,
 }
 impl ItemsScroll {
     pub fn position(&self) -> Option<usize> { self.context.map(|_| self.first) }
+    pub(crate) fn offset(&self)->f32 {self.offset}
+    pub(crate) fn scroll_pixels(&mut self,delta:f32)->bool {
+        if self.context.is_none() || !delta.is_finite(){return false;}
+        let before=self.pixels.unwrap_or_else(||self.row_positions.get(self.first).copied().unwrap_or(0.0));
+        let next=(before+delta).clamp(0.0,self.max_pixels);
+        if next==before{return false;}
+        self.manual=true;self.pixels=Some(next);true
+    }
     pub fn matches(&self, model: &crate::menu::model::MenuModel) -> bool {
         self.context == Some((model.category[Side::Player as usize], model.folder, model.list(Side::Player).rows.len()))
     }
@@ -125,6 +134,17 @@ impl ItemsScroll {
             self.first = if model.pointer_pick { fallback } else { super::items::first_shown(heights, fallback, selected, room) };
         }
         self.first = self.first.min(self.most);
+        if cfg!(target_os="ios") {
+            if !self.manual {self.pixels=None;}
+            self.row_positions.clear();
+            let mut total=0.0;
+            for &height in heights {self.row_positions.push(total);total+=height;}
+            self.max_pixels=(total-room).max(0.0);
+            let pos=self.pixels.unwrap_or_else(||self.row_positions.get(self.first).copied().unwrap_or(0.0)).clamp(0.0,self.max_pixels);
+            self.first=self.row_positions.partition_point(|&y|y<=pos).saturating_sub(1);
+            self.offset=pos-self.row_positions.get(self.first).copied().unwrap_or(0.0);
+            self.pixels=Some(pos);
+        }
         self.context = next;
         self.selected = selected;
         self.page = 0;
@@ -140,6 +160,8 @@ impl ItemsScroll {
         self.manual = true;
         let moved = self.first != to as usize;
         self.first = to as usize;
+        self.pixels=None;
+        self.offset=0.0;
         moved
     }
 }

@@ -563,7 +563,7 @@ fn autosaves(
     pending: Option<Res<PendingEngine>>,
 ) {
     let auto = || SaveRequest { name: fnv_save::AUTO_NAME.into(), kind: SaveKind::Auto };
-    let active = loading.travelling();
+    let active = loading.travelling() && !loading.restoring_save();
     // A loading screen comes up only for travel (the start has none); not while a save
     // is still being put back.
     if *was && !active && pending.is_none() {
@@ -1422,6 +1422,63 @@ fn apply_engine(world: &mut World) {
             c.push(crate::script_events::Note { text, icon: None, seconds: Some(6.0) });
         }
     }
+}
+
+/// Restore a validated save while the existing solo game is covered by a loading screen.
+/// Keep the app, renderer, assets and plugin data alive. No on-disk save is changed.
+pub fn load_live(world: &mut World, path: PathBuf) -> Result<(), String> {
+    if !world.resource::<crate::loading::Loading>().can_restore_covered() {
+        return Err("The loading cover is not ready".into());
+    }
+    if world.contains_resource::<PendingEngine>() || world.resource::<SaveWrites>().busy() {
+        return Err("A save operation is already active".into());
+    }
+    if world.get_resource::<crate::main_menu::MainMenu>().is_some_and(|m| m.open) {
+        return Err("Live restoration requires an active game".into());
+    }
+    if world.get_resource::<crate::coop_progress::CoopProgress>().is_some_and(|p| p.role != crate::coop_progress::Role::Solo) {
+        return Err("Live restoration of a co-op session is not supported".into());
+    }
+    if !world.get_resource::<ScriptState>().and_then(|st| st.rt.as_ref()).is_some_and(|rt| !rt.game.coop_game) {
+        return Err("The solo script runtime is not ready".into());
+    }
+    let plugins = plugin_list(&world.resource::<PlayWorld>().0);
+    let (mut header, body, order) = read_for_load(&path, &plugins)?;
+    if let Some(o) = &order {
+        for id in [&mut header.place.world, &mut header.place.interior].into_iter().flatten() {
+            *id = o.remap.map(*id).ok_or_else(|| format!("Saved place 0x{id:08X} is not loaded"))?;
+        }
+    }
+    let place = &header.place;
+    if !place.feet.iter().all(|v| v.is_finite()) || !place.heading_deg.is_finite() || !place.pitch_deg.is_finite() {
+        return Err("The saved player position is invalid".into());
+    }
+    // The existing Travel API uses the remembered world for interior arrivals.
+    // Do not commit an unsupported cross-world interior until its transition can
+    // be rebuilt and tested without losing the previous active world.
+    if place.interior.is_some() && place.world.is_some_and(|w| w != world.resource::<Location>().world) {
+        return Err("Cross-world interior restore needs a cold load".into());
+    }
+    let travel = crate::Travel { world: place.world, interior: place.interior, feet: place.feet, heading_deg: place.heading_deg, pitch_deg: Some(place.pitch_deg) };
+    let now = world.resource::<Time<Real>>().elapsed_secs_f64();
+    // Runtime::restore_save validates the entire replacement before swapping either
+    // the simulation or game. Refusal leaves the active world intact.
+    let redraw = world.resource_scope(|world, mut sim: Mut<SimState>| {
+        let mut st = world.resource_mut::<ScriptState>();
+        st.rt.as_mut().expect("runtime preflight").restore_live(&mut sim, body.game, path.clone())
+    })?;
+    world.insert_resource(PendingEngine(body.engine, path.clone(), order));
+    world.resource_mut::<SaveQueue>().0.clear();
+    world.resource_mut::<FastTravelLanding>().0 = false;
+    *world.resource_mut::<death_recovery::DeathRecovery>() = Default::default();
+    if let Some(mut menu) = world.get_resource_mut::<crate::menu::ActiveMenu>() { menu.0 = None; }
+    world.resource_mut::<crate::pause::Paused>().0 = false;
+    for id in redraw {
+        world.write_message(crate::RefChanged::restored(id.0));
+    }
+    world.resource_mut::<crate::loading::Loading>().restore_covered(travel, now);
+    info!("load: {} restored in the existing process", path.display());
+    Ok(())
 }
 
 /// What the player is told when a save's plugins are missing (design §4.1).

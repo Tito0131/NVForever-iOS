@@ -55,7 +55,7 @@ pub fn built(ui: &Ui) -> Tiled {
 /// file built with every model path. Every drawing and input reader uses this decision
 /// [design].
 pub fn tiled(on: bool, game: &fnv_game::Game<'_>) -> bool {
-    on && game.ui_files.is_some() && game.menu == Some(crate::script::MENU_SLEEP_WAIT) && built(&game.ui_tree).yes()
+    !cfg!(target_os = "ios") && on && game.ui_files.is_some() && game.menu == Some(crate::script::MENU_SLEEP_WAIT) && built(&game.ui_tree).yes()
 }
 
 /// What the menu showed when last written: the menu's tile and the view.

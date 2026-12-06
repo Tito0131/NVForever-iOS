@@ -274,7 +274,7 @@ pub const STRIP_TILE: &str = "HUDMainMenu/HitPoints/compass_window";
 /// The [`KEPT_PIECES`] the tree has.
 pub fn kept_pieces(ui: &Ui) -> Vec<TileId> {
     let mut kept:Vec<_>=KEPT_PIECES.iter().filter_map(|p| ui.find_tile(&format!("{}/{p}", super::draw::HUD_MENU))).collect();
-    if cfg!(target_os="ios"){for path in ["HUDMainMenu/Info","HUDMainMenu/XPMeter"]{if let Some(t)=ui.find_tile(path){kept.push(t);}}}
+    if cfg!(target_os="ios"){for path in ["HUDMainMenu/XPMeter"]{if let Some(t)=ui.find_tile(path){kept.push(t);}}}
     kept
 }
 

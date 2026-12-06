@@ -70,7 +70,7 @@ impl State {
     }
 }
 impl Default for State {
-    fn default() -> Self { Self::for_platform(cfg!(target_os = "android")) }
+    fn default() -> Self { Self::for_platform(cfg!(any(target_os = "android", target_os = "ios"))) }
 }
 impl State {
     pub fn mode(&self) -> Mode { self.mode }

@@ -540,7 +540,7 @@ fn write_buttons(ui: &mut Ui, s: &Shown, file_repair_word: &mut Option<String>) 
             }
         };
         put(ui, &path, "visible", on(shown));
-        put(ui, &path, "_PCButtonText", text(hint));
+        put(ui, &path, "_PCButtonText", text(if cfg!(target_os = "ios") { "" } else { hint }));
         if let Some(usable) = usable {
             put(ui, &path, "target", on(usable));
         }

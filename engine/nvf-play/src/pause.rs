@@ -861,6 +861,7 @@ struct PauseRoot;
 
 #[derive(Component, Clone, Copy, PartialEq, Eq, Debug)]
 enum PauseButton {
+    MobileControls,
     /// An entry of the column at the right (its index).
     Column(usize),
     /// A line of the settings page's rail: Search, Changed or a tab.
@@ -906,6 +907,10 @@ enum PauseButton {
     /// "Report a Bug" under the column ([`ReportEntry`]).
     Report,
 }
+
+/// Request consumed by the mobile touch plugin; the shared pause remains authoritative.
+#[derive(Resource)]
+pub struct MobileControlLayoutRequest;
 
 /// A row's value, kept as text too (tests read it).
 #[derive(Component)]
@@ -2185,6 +2190,28 @@ fn band(root: &mut ChildSpawnerCommands, look: &PauseLook, node: Node) {
 /// Draw the page `d` (the one before it is gone already).
 fn spawn_page(commands: &mut Commands, d: &Drawn, look: &PauseLook, settings: &[Setting], list: &LoadList, glyphs: &crate::pad::PadGlyphs) {
     if d.under_main && d.page == Page::Main {
+        return;
+    }
+    if cfg!(target_os = "ios") && d.page == Page::Main && !d.under_main && d.confirm.is_none() && d.keep.is_none() {
+        commands.spawn((PauseRoot, full(), GlobalZIndex(110), BackgroundColor(Color::srgba(0.025,0.035,0.027,0.96)))).with_children(|root| {
+            let ink=Color::srgb(0.88,0.94,0.80);
+            root.spawn((Text::new("MOJAVE   /   PAUSED"),TextFont {font_size:FontSize::Px(24.0),..default()},TextColor(ink),
+                Node {position_type:PositionType::Absolute,left:Val::Percent(10.0),top:Val::Percent(9.0),..default()}));
+            let n=d.column.len()+1;
+            let cols=3usize; let rows=n.div_ceil(cols);
+            for (i,(label,ok)) in d.column.iter().enumerate() {
+                let name=match label.as_ref() {"Continue"=>"Resume","Save"=>"Save game","Load"=>"Load game","Settings"=>"Video / Audio / Settings","Quit"=>"Exit",other=>other};
+                let row=i/cols;let col=i%cols;
+                let left=10.0+col as f32*27.0;let top=26.0+row as f32*(63.0/rows as f32);
+                root.spawn((Button,PauseButton::Column(i),Node{position_type:PositionType::Absolute,left:Val::Percent(left),top:Val::Percent(top),width:Val::Percent(25.0),height:Val::Percent(63.0/rows as f32-3.0),align_items:AlignItems::Center,justify_content:JustifyContent::Center,border:UiRect::all(Val::Px(1.0)),border_radius:BorderRadius::all(Val::Px(8.0)),..default()},BackgroundColor(Color::srgb(0.11,0.16,0.11)),BorderColor::all(ink.with_alpha(0.4)))).with_children(|b| {
+                    b.spawn((Text::new(name.to_owned()),TextFont {font_size:FontSize::Px(17.0),..default()},TextColor(ink.with_alpha(if *ok {1.0}else{0.4})),Pickable::IGNORE));
+                });
+            }
+            let i=n-1;let left=10.0+(i%cols) as f32*27.0;let top=26.0+(i/cols) as f32*(63.0/rows as f32);
+            root.spawn((Button,PauseButton::MobileControls,Node{position_type:PositionType::Absolute,left:Val::Percent(left),top:Val::Percent(top),width:Val::Percent(25.0),height:Val::Percent(63.0/rows as f32-3.0),align_items:AlignItems::Center,justify_content:JustifyContent::Center,border:UiRect::all(Val::Px(1.0)),border_radius:BorderRadius::all(Val::Px(8.0)),..default()},BackgroundColor(Color::srgb(0.15,0.24,0.12)),BorderColor::all(ink.with_alpha(0.7)))).with_children(|b| {
+                b.spawn((Text::new("Control layout"),TextFont {font_size:FontSize::Px(17.0),..default()},TextColor(ink),Pickable::IGNORE));
+            });
+        });
         return;
     }
     let f = &look.faces;
@@ -4820,6 +4847,10 @@ fn choose(
         }
     }
     // "Report a bug": the form opens over the page (nvforever's `reports/form.rs`).
+    if clicked == Some(PauseButton::MobileControls) && cfg!(target_os = "ios") && *page == Page::Main && !under_main {
+        commands.queue(|w: &mut World| { w.insert_resource(MobileControlLayoutRequest); });
+        return;
+    }
     if clicked == Some(PauseButton::Report) {
         if let Some(r) = report.as_mut().filter(|r| r.shown) {
             info!("pause menu: report a bug");

@@ -81,6 +81,8 @@ impl Plugin for TouchControlsPlugin {
             )
             .add_systems(Startup, (layout::load, labels).chain())
             .add_systems(Update, show_labels);
+        #[cfg(target_os = "ios")]
+        app.add_systems(Startup, mobile_back_setup).add_systems(Update, mobile_back);
     }
 }
 const HINT_AUTO_HIDE_SECS: f32 = 15.0;
@@ -167,6 +169,7 @@ struct TouchState {
     move_deadzone: Vec2,
     aim_latched: bool,
     ads_ready: bool,
+    mobile_item_menu: bool,
     toggle_aim: bool,
     hold_sneak: bool,
     movement_options: movement::Options,
@@ -209,10 +212,12 @@ const PAUSE_BUTTON: usize = 0;
 const TAB_BUTTON: usize = 15;
 // Keep existing action indices stable; iOS adds one extra action at the end.
 const ADS_FIRE_BUTTON: usize = 19;
+const POV_BUTTON: usize = 20;
 fn ads_fire(i: usize) -> bool { cfg!(target_os = "ios") && i == ADS_FIRE_BUTTON }
 fn fire_drag_button(i: usize) -> bool { if cfg!(target_os = "ios") { ads_fire(i) } else { BUTTONS[i].control == Some(Control::Use) } }
 
 fn button_active(i: usize, playing: bool, paused_now: bool) -> bool {
+    if cfg!(target_os = "ios") && paused_now { return false; }
     if paused_now {
         if i == PAUSE_BUTTON {
             return true;
@@ -379,6 +384,8 @@ const BUTTONS: &[ButtonSpec] = &[
     },
     #[cfg(target_os = "ios")]
     ButtonSpec { text: "ADS + Fire", x: 0.88, y: 0.42, control: Some(Control::Use), key: None, playing: true },
+    #[cfg(target_os = "ios")]
+    ButtonSpec { text: "3P", x: 0.38, y: 0.03, control: Some(Control::TogglePov), key: None, playing: true },
 ];
 /// Record only real hardware events, before Bevy consumes them. Touch never injects
 /// fake release messages into this stream; raw typing and rebinding stay physical.
@@ -603,11 +610,12 @@ struct TouchInputState<'w, 's> {
     creator: Option<Res<'w, nvf_play::creator::CreatorMenu>>,
     vigor: Option<Res<'w, nvf_play::chargen::vigor::VigorMenu>>,
     paused: Option<Res<'w, nvf_play::pause::Paused>>,
+    active_menu: Option<Res<'w, nvf_play::menu::ActiveMenu>>,
     commands: Commands<'w, 's>,
 }
 #[allow(clippy::too_many_arguments)]
 fn input(
-    TouchInputState { mut state, mut held_sneak, platform, mut movement, mut editor_session, safe, creator, vigor, paused, mut commands }: TouchInputState,
+    TouchInputState { mut state, mut held_sneak, platform, mut movement, mut editor_session, safe, creator, vigor, paused, active_menu, mut commands }: TouchInputState,
     mut layout: ResMut<Layout>,
     (ads, gyro_options): (Option<Res<nvf_play::aim_zoom::AimZoom>>, Res<gyro::Options>),
     mut touches: MessageReader<TouchInput>,
@@ -653,6 +661,7 @@ fn input(
         _ => play.map(|state| *state.get()),
     };
     let playing = effective_play == Some(nvf_play::PlayState::Playing);
+    state.mobile_item_menu = cfg!(target_os = "ios") && effective_play == Some(nvf_play::PlayState::Menu) && !paused.as_deref().is_some_and(|p| p.0) && active_menu.as_deref().is_some_and(|m| m.0.is_some());
     let mut just_suspended = false;
     for event in lifecycle.read() {
         match event {
@@ -684,7 +693,7 @@ fn input(
     let suspended = state.suspended;
     let interactive = !suspended && window.focused && !lost_focus && size.min_element() >= 64.0;
     let safe_insets = safe.as_deref().copied().unwrap_or_default();
-    let toggle_rect = hide_toggle_rect(size, safe_insets);
+    let toggle_rect = if cfg!(target_os = "ios") && !playing { Rect::from_corners(Vec2::splat(-1000.0), Vec2::splat(-999.0)) } else { hide_toggle_rect(size, safe_insets) };
     let creator_open = (creator.as_deref().is_some_and(|c| c.is_open()) || (cfg!(target_os = "ios") && vigor.as_deref().and_then(|v| v.progress()).is_some_and(|v| v.page == nvf_play::chargen::vigor::model::Page::Review))) && !paused.as_deref().is_some_and(|p| p.0);
     if layout.editor.is_some() {
         state.controls_hidden = false;
@@ -832,7 +841,7 @@ fn input(
                 let p = t.position / size;
                 state.contacts.insert(t.id, Contact { origin: p, position: p,
                     role: Role::HideToggle, started: movement.now(), dragged: false });
-            } else if paused_now && !state.controls_hidden && t.phase == TouchPhase::Started
+            } else if !cfg!(target_os = "ios") && paused_now && !state.controls_hidden && t.phase == TouchPhase::Started
                 && layout.config.opacity > 0.0
                 && layout.config.button_hit(t.position, size, PAUSE_BUTTON, false)
             {
@@ -841,7 +850,7 @@ fn input(
                 state.contacts.insert(t.id, Contact { origin: p, position: p,
                     role: Role::SettingsOverlay(PAUSE_BUTTON), started: movement.now(), dragged: false });
             } else if let Some(i) = (!state.controls_hidden && t.phase == TouchPhase::Started && layout.config.opacity > 0.0)
-                .then(|| layout.config.hit_filtered(t.position, size, false, false, |i| !(paused_now && i == TAB_BUTTON))).flatten()
+                .then(|| layout.config.hit_filtered(t.position, size, false, false, |i| !cfg!(target_os = "ios") && !(paused_now && i == TAB_BUTTON))).flatten()
                 .and_then(|hit| match hit { Target::Button(i) => Some(i), _ => None })
             {
                 sheets.claim_overlay(t.id);
@@ -1103,10 +1112,10 @@ fn input(
                     None
                 } else if playing && options.run_lock && movement::lock_available(&layout, &state, size) && !bar.blocks(movement::lock_rect(&layout,&state,size)) && movement::lock_rect(&layout, &state, size).contains(t.position) {
                     Some(Role::RunLock)
-                } else if paused_now && layout.config.button_hit(t.position, size, PAUSE_BUTTON, false) {
+                } else if !cfg!(target_os = "ios") && paused_now && layout.config.button_hit(t.position, size, PAUSE_BUTTON, false) {
                     Some(Role::Button(PAUSE_BUTTON))
                 } else { match layout.config.hit_filtered(t.position,size,playing,false,
-                    |i| (i != gyro::BUTTON || gyro_options.enabled) && !(paused_now && i == TAB_BUTTON)) {
+                    |i| (i != gyro::BUTTON || gyro_options.enabled) && !(paused_now && i == TAB_BUTTON) && !(cfg!(target_os = "ios") && (state.mobile_item_menu || paused_now))) {
 
                     Some(Target::Button(i)) => Some(Role::Button(i)),
                     Some(Target::Stick) => Some(Role::Move),
@@ -1281,7 +1290,7 @@ fn labels(mut commands: Commands, mut images: ResMut<Assets<Image>>) {
                 TouchVisual::Button(i),
             ))
             .with_children(|p| {
-                let semantic = if i == gyro::BUTTON { icons::semantic_index("gyro") } else if ads_fire(i) { icons::semantic_index("fire") } else { Some(i) };
+                let semantic = if i == gyro::BUTTON { icons::semantic_index("gyro") } else if ads_fire(i) { icons::semantic_index("fire") } else if cfg!(target_os = "ios") && i == POV_BUTTON { None } else { Some(i) };
                 if let Some(index) = semantic {
                     p.spawn((
                         ImageNode::default(), icons::TouchIcon(index), TouchVisual::Glyph,
@@ -1293,7 +1302,7 @@ fn labels(mut commands: Commands, mut images: ResMut<Assets<Image>>) {
                     p.spawn((ImageNode::new(images.add(Image::transparent())), TouchVisual::Glyph,
                         Node { align_items: AlignItems::Center, justify_content: JustifyContent::Center, ..default() },
                         Pickable::IGNORE)).with_children(|glyph| {
-                            glyph.spawn((Text::new("GYR"), TextFont { font_size: FontSize::Px(14.0), ..default() },
+                            glyph.spawn((Text::new(if i == gyro::BUTTON { "GYR" } else { b.text }), TextFont { font_size: FontSize::Px(14.0), ..default() },
                                 TextColor(Color::WHITE), gyro::Fallback, Pickable::IGNORE));
                         });
                 }
@@ -1546,6 +1555,7 @@ fn show_labels(
                 !aiming_page
                     && !state.controls_hidden
                     && button_active(i, playing, paused_now)
+                    && (editing || !state.mobile_item_menu)
                     && (editing || (layout.config.buttons[i].visible && (i != gyro::BUTTON || gyro_options.enabled)))
             }
             TouchVisual::HideToggle => {
@@ -1566,7 +1576,7 @@ fn show_labels(
                 if let Some(b) = border.as_deref_mut() {
                     *b = BorderColor::all(color(palette.border, toggle_alpha));
                 }
-                !editing && !controller
+                !editing && !controller && (!cfg!(target_os = "ios") || playing)
             }
             TouchVisual::HideToggleLabel => {
                 let want = if state.controls_hidden { "Show" } else { "Hide" };
@@ -1581,9 +1591,9 @@ fn show_labels(
                     };
                     tc.0 = Color::srgba(palette.foreground[0], palette.foreground[1], palette.foreground[2], toggle_alpha);
                 }
-                !editing && !controller
+                !editing && !controller && (!cfg!(target_os = "ios") || playing)
             }
-            TouchVisual::Caption => !state.controls_hidden && (editing || (layout.config.hints && hint_alpha > 0.0)),
+            TouchVisual::Caption => !state.controls_hidden && (editing || (layout.config.hints && hint_alpha > 0.0) || (cfg!(target_os = "ios") && text.as_ref().is_some_and(|t| matches!(t.0.as_str(), "ADS + Fire" | "V.A.T.S." | "Aim" | "Fire" | "3P")))),
             TouchVisual::Glyph => !state.controls_hidden,
             TouchVisual::Stick => {
                 rect = Some(Rect::from_center_size(
@@ -1618,7 +1628,7 @@ fn show_labels(
                 if let Some(tc) = text_color.as_deref_mut() {
                     tc.0 = Color::srgba(1.0, 1.0, 1.0, hint_alpha);
                 }
-                !state.controls_hidden && !editing && layout.config.hints && hint_alpha > 0.0
+                !cfg!(target_os = "ios") && !state.controls_hidden && !editing && layout.config.hints && hint_alpha > 0.0
             }
             TouchVisual::EditorPanel => {
                 rect = Some(if tray_page {tray_editor::panel(size,layout.tray_safe)} else if aiming_page {
@@ -1801,7 +1811,7 @@ fn show_labels(
                 | TouchVisual::Knob
         ) {
             let alpha = layout.config.opacity
-                * if matches!(visual, TouchVisual::Caption) { hint_alpha } else { 1.0 };
+                * if matches!(visual, TouchVisual::Caption) && !cfg!(target_os = "ios") { hint_alpha } else { 1.0 };
             if let Some(mut image) = image {
                 image.color = color(palette.foreground, alpha);
             }
@@ -1842,6 +1852,36 @@ fn show_labels(
             node.width = px(rect.width());
             node.height = px(rect.height());
         }
+    }
+}
+
+#[cfg(target_os = "ios")]
+#[derive(Component)]
+struct MobileBack;
+#[cfg(target_os = "ios")]
+fn mobile_back_setup(mut commands: Commands) {
+    commands.spawn((MobileBack, Text::new("‹ Back"), TextFont {font_size: FontSize::Px(17.0), ..default()},
+        TextColor(Color::srgb(1.0,0.82,0.42)), BackgroundColor(Color::srgba(0.03,0.04,0.03,0.90)),
+        Node {position_type:PositionType::Absolute, width:Val::Px(82.0), height:Val::Px(44.0),
+            align_items:AlignItems::Center, justify_content:JustifyContent::Center, padding:UiRect::all(Val::Px(8.0)), ..default()},
+        GlobalZIndex(2800), Visibility::Hidden, Pickable::IGNORE));
+}
+#[cfg(target_os = "ios")]
+fn mobile_back(
+    state: Res<TouchState>, layout: Res<Layout>, touches: Res<bevy::input::touch::Touches>,
+    window: Query<&Window, With<PrimaryWindow>>, safe: Option<Res<nvf_play::touch_safe_area::SafeInsets>>,
+    mut button: Query<(&mut Node,&mut Visibility),With<MobileBack>>,
+    mut close: MessageWriter<nvf_play::menu::MenuInput>,
+) {
+    let (Ok(w),Ok((mut node,mut visible)))=(window.single(),button.single_mut()) else {return;};
+    let safe=safe.as_deref().copied().unwrap_or_default();
+    let right=safe.right.max(12.0)+8.0; let top=safe.top.max(8.0)+4.0;
+    let bounds=Rect::from_corners(Vec2::new(w.width()-right-82.0,top),Vec2::new(w.width()-right,top+44.0));
+    node.right=Val::Px(right); node.top=Val::Px(top);
+    let show=state.mobile_item_menu && !state.suspended && w.focused && layout.editor.is_none();
+    *visible=if show {Visibility::Inherited} else {Visibility::Hidden};
+    if show && touches.iter_just_released().any(|t| bounds.contains(t.start_position()) && bounds.contains(t.position()) && t.position().distance(t.start_position())<18.0) {
+        close.write(nvf_play::menu::MenuInput(nvf_play::menu::model::Command::Close));
     }
 }
 

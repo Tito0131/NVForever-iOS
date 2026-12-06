@@ -4099,6 +4099,11 @@ pub(crate) fn fire(
         vats_shot = None;
     }
     let own_dt = held_left.map_or(own_dt, |left| (left - 1e-4).max(0.0));
+    // Mobile held fire repeats semi-auto guns only when the original cycle is Ready.
+    // Keep thrown consumables, weapon timing, jams, reloads and ammo rules intact.
+    if cfg!(target_os = "ios") && control.trigger && !c.self_ammo && !broken_in_hand(&sim, id) {
+        cycle.repeat_held_semi_auto();
+    }
     let events = cycle.step(&c.tuning, Input { trigger: control.trigger && !broken_in_hand(&sim, id), reload: reload && !god, dt: own_dt, carried });
     // VATS mode's throw that wound up leaves now, at its point; one that no longer winds
     // up (the weapon went) is forgotten. Either way the mode goes on.

@@ -389,6 +389,12 @@ impl Cycle {
         matches!(self.phase, Phase::Jammed { .. })
     }
 
+    /// Mobile accessibility: a held trigger may request the next semi-auto shot at
+    /// the existing Ready boundary, never earlier or with an empty magazine.
+    pub fn repeat_held_semi_auto(&mut self) {
+        if !self.automatic && !self.no_ammo && matches!(self.phase, Phase::Ready) && self.magazine >= self.ammo_use && self.magazine > 0 { self.held = false; }
+    }
+
     pub fn step(&mut self, t: &CombatTuning, i: Input) -> Vec<Event> {
         let mut out = Vec::new();
         let fresh = i.trigger && !self.held;

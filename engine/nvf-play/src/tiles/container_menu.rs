@@ -190,7 +190,8 @@ pub fn write(ui: &mut Ui, s: &Snapshot, st: &mut ContainerTiles) {
     // The file's own one blank without a note [documented].
     set(ui, SUBTITLE, "string", Value::Str(s.note.clone().unwrap_or_else(|| " ".into())));
     set(ui, TAKE_ALL, "target", on(s.take_all));
-    set(ui, TAKE_ALL, "_PCButtonText", Value::Str(s.take_all_hint.clone()));
+    set(ui, TAKE_ALL, "_PCButtonText", Value::Str(if cfg!(target_os = "ios") { String::new() } else { s.take_all_hint.clone() }));
+    if cfg!(target_os = "ios") { set(ui, EXIT, "_PCButtonText", Value::Str(String::new())); }
     set(ui, BACKGROUND, "alpha", Value::Num(BACKGROUND_ALPHA));
 }
 

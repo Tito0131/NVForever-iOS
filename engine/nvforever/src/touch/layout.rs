@@ -68,6 +68,8 @@ impl Default for Config {
             config.buttons[8].center = Vec2::new(0.78, 0.85);
             config.buttons[super::ADS_FIRE_BUTTON].center = Vec2::new(0.92, 0.51);
             config.aiming.toggle_aim = true;
+            config.hints = false;
+            config.buttons[super::POV_BUTTON].center = Vec2::new(0.38, 0.18);
         }
         config
     }

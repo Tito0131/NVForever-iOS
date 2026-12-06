@@ -61,7 +61,7 @@ fn open(world: &mut World, name: &str) -> bool {
         || world.resource::<Layout>().editor.is_some()
         || !world.get_resource::<Paused>().is_some_and(|paused| paused.0)
         || !world.get_resource::<State<PlayState>>().is_some_and(|state| *state.get() == PlayState::Menu)
-        || !world.get_resource::<Page>().is_some_and(|page| matches!(page, Page::Settings { .. }))
+        || !world.get_resource::<Page>().is_some_and(|page| (matches!(page, Page::Settings { .. }) || (cfg!(target_os = "ios") && *page == Page::Main)))
         || world.resource::<FormOver>().0 { return false; }
     world.resource_mut::<Layout>().open(true);
     world.resource_mut::<Layout>().message =
@@ -94,7 +94,7 @@ fn prepare(
     if session.active {
         let valid = viewport == session.viewport && window.single().is_ok_and(|(_, window)| window.focused)
             && effective == Some(PlayState::Menu) && paused.as_ref().is_some_and(|paused| paused.0)
-            && page.as_deref().is_some_and(|page| matches!(page, Page::Settings { .. }));
+            && page.as_deref().is_some_and(|page| (matches!(page, Page::Settings { .. }) || (cfg!(target_os = "ios") && *page == Page::Main)));
         if escape || !valid { layout.cancel_editor(); session.closed(); }
         else if layout.editor.is_none() { session.closed(); }
     }
@@ -103,9 +103,14 @@ fn prepare(
     if !session.blocking && session.owns_form { over.0 = false; session.owns_form = false; }
     if !session.blocking && session.ids.iter().all(Option::is_none) { session.viewport = viewport; }
 }
+fn mobile_request(world: &mut World) {
+    if world.remove_resource::<nvf_play::pause::MobileControlLayoutRequest>().is_some() { let _ = open(world, OPEN); }
+}
 pub(super) fn install(app: &mut App) {
     app.init_resource::<Session>().init_resource::<FormOver>()
         .add_systems(PreUpdate, prepare.before(TouchInputSystems));
+    #[cfg(target_os = "ios")]
+    app.add_systems(Update, mobile_request);
     settings::add_choice_list(app, Setting {
         key: KEY, group: "Controls", label: OPEN,
         note: "Move or resize touch controls, change opacity, aiming and profiles. Save keeps changes; Cancel returns here without resuming the game.",

@@ -58,9 +58,9 @@ impl Default for Config {
         };
         if cfg!(target_os = "ios") {
             // Normalized centers measured from the owner's 1112×512 recording.
-            config.buttons[0].center = Vec2::new(0.968, 0.223);
+            config.buttons[0].center = Vec2::new(0.961, 0.223);
             config.buttons[1].center = Vec2::new(0.088, 0.375);
-            config.buttons[2].center = Vec2::new(0.968, 0.386);
+            config.buttons[2].center = Vec2::new(0.961, 0.386);
             config.buttons[3].center = Vec2::new(0.786, 0.873);
             config.buttons[4].center = Vec2::new(0.872, 0.578);
             config.buttons[5].center = Vec2::new(0.715, 0.070);
@@ -71,6 +71,7 @@ impl Default for Config {
             config.buttons[super::ADS_FIRE_BUTTON].scale = 1.5;
             config.buttons[super::POV_BUTTON].center = Vec2::new(0.320, 0.879);
             config.buttons[super::LIGHT_BUTTON].center=Vec2::new(0.172,0.375);
+            config.buttons[super::WAIT_BUTTON].center=Vec2::new(0.088,0.215);
             config.buttons[5].visible=false;
             config.stick.center = Vec2::new(0.133, 0.838);
             config.opacity = 0.35;
@@ -417,6 +418,17 @@ impl Config {
         // Move the previous stock flashlight placement into the approved row; keep custom layouts.
         if cfg!(target_os="ios") && c.buttons[super::LIGHT_BUTTON].center.distance(Vec2::new(0.172,0.468))<0.012 {
             c.buttons[super::LIGHT_BUTTON].center.y=c.buttons[1].center.y;
+        }
+        // Upgrade stock placements only; do not overwrite a player-edited layout.
+        if cfg!(target_os="ios") && v["buttons"].get("Wait").is_none() {
+            let aim = c.buttons[6].center;
+            for (i, old_y) in [(0, 0.223), (2, 0.386)] {
+                if c.buttons[i].center.distance(Vec2::new(0.968, old_y)) < 0.012 {
+                    c.buttons[i].center.x = aim.x;
+                }
+            }
+            let pip = c.buttons[1].center;
+            c.buttons[super::WAIT_BUTTON].center = Vec2::new(pip.x, (pip.y - 0.16).max(0.08));
         }
         if let Some(b) = v["floating"].as_bool() {
             c.floating = b;

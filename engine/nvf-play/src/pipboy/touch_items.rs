@@ -176,7 +176,7 @@ impl TouchItems {
         if !cfg!(target_os="ios") || self.pending_contact(){return None;}
         let (anchor,mut fling,native)=self.momentum.take()?;
         let total=fling.tick()+self.fling_remainder;
-        let pixels=(total/20.0).trunc().clamp(-12.0,12.0)*20.0;
+        let pixels=if cfg!(target_os="ios"){total.clamp(-256.0,256.0)}else{(total/20.0).trunc().clamp(-12.0,12.0)*20.0};
         self.fling_remainder=total-pixels;
         if fling.active(){self.momentum=Some((anchor,fling,native));}
         if pixels==0.0{return None;}
@@ -332,7 +332,7 @@ impl TouchItems {
                 };
                 if let Some((_, pixels)) = self.projected_scroll.as_mut() {
                     let total = *pixels + self.scroll_remainder;
-                    let whole = (total / 20.0).trunc().clamp(-12.0, 12.0) * 20.0;
+                    let whole = if cfg!(target_os="ios"){total.clamp(-256.0,256.0)}else{(total / 20.0).trunc().clamp(-12.0, 12.0) * 20.0};
                     self.scroll_remainder = (total - whole).clamp(-19.999, 19.999);
                     *pixels = whole;
                 }

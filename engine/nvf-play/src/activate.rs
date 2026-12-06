@@ -359,7 +359,7 @@ impl TargetPicker<'_,'_,'_>{
         let mut filter = p.player.as_ref().map_or_else(Filter::default, |c| Filter::excluding(c.key()));
         // Trigger volumes do not block the view [hypothesis].
         filter.exclude_layers.insert(layers::TRIGGER);
-        let far_hit = p.world.queries().ray(eye, dir, fnv_game::functions::senses::RETICLE_REACH, &filter);
+        let far_hit = if publish_crosshair { p.world.queries().ray(eye, dir, fnv_game::functions::senses::RETICLE_REACH, &filter) } else { None };
         far = far_hit.as_ref().map(|h| h.distance);
         far_limb = far_hit.as_ref().and_then(|h| reticle_target_limb(h.owner, parts, combat));
         far_node = far_hit.as_ref().and_then(|h| match h.owner {
@@ -406,9 +406,15 @@ impl TargetPicker<'_,'_,'_>{
         let t = gt.affine();
         let (c, h) = (Vec3::from(aabb.center), Vec3::from(aabb.half_extents));
         let (sc, sr) = pick::bounding_sphere(&t, c, h);
-        if sc.distance(o) - sr > REACH {
+        if sc.distance_squared(o) > (REACH + sr).powi(2) {
             return None;
         }
+        // Conservative world-space AABB versus the finite activation segment.
+        // Reject distant lateral boxes before inverting their affine transforms.
+        let ext = Vec3::from(t.matrix3.x_axis.abs()) * h.x + Vec3::from(t.matrix3.y_axis.abs()) * h.y + Vec3::from(t.matrix3.z_axis.abs()) * h.z;
+        let end = o + d * (REACH + pick::SURFACE_SLACK);
+        let pad = Vec3::splat(0.01);
+        if (sc + ext + pad).cmplt(o.min(end)).any() || (sc - ext - pad).cmpgt(o.max(end)).any() { return None; }
         let (entry, exit) = pick::ray_box_span(o, d, &t, c, h)?;
         Some((r.0, entry, exit))
     });

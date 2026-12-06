@@ -675,6 +675,85 @@ impl core::borrow::Borrow<dyn crate::DynTexture> for SurfaceTexture {
 unsafe impl Send for SurfaceTexture {}
 unsafe impl Sync for SurfaceTexture {}
 
+// Platinum Engine: sample real Metal command-buffer execution without issuing
+// probe commands or waiting for the GPU. Only explicitly tagged submits count.
+#[cfg(target_os = "ios")]
+mod platinum_gpu {
+    use super::*;
+    use core::cell::Cell;
+    std::thread_local! {
+        static KIND: Cell<u8> = const { Cell::new(0) };
+    }
+    struct Reset(u8);
+    impl Drop for Reset {
+        fn drop(&mut self) { KIND.with(|k| k.set(self.0)); }
+    }
+    pub(super) fn tagged<T>(kind: u8, f: impl FnOnce() -> T) -> T {
+        let _reset = Reset(KIND.with(|k| k.replace(kind)));
+        f()
+    }
+    // [tagged submissions, sampled submissions, valid CBs, invalid CBs,
+    //  sum GPU us, max GPU us, skipped CBs, pending sampled CBs].
+    static STATS: Mutex<[[u64; 8]; 2]> = Mutex::new([[0; 8]; 2]);
+    pub(super) fn snapshot() -> [[u64; 8]; 2] { *STATS.lock() }
+
+    pub(super) fn sample(buffers: &[&CommandBuffer]) {
+        if buffers.is_empty() { return; }
+        let Some(group) = KIND.with(|k| match k.get() { 1 => Some(0), 2 => Some(1), _ => None }) else { return; };
+        let count = {
+            let mut stats = STATS.lock();
+            let pending = stats[0][7].saturating_add(stats[1][7]);
+            let row = &mut stats[group];
+            row[0] = row[0].saturating_add(1);
+            // Separate cadence for graph and copy so a fixed submission
+            // pattern cannot cause one of the two to be systematically missed.
+            if (row[0] - 1) % 60 != 0 { return; }
+            row[1] = row[1].saturating_add(1);
+            let count = buffers.len().min(16).min(64u64.saturating_sub(pending) as usize);
+            row[6] = row[6].saturating_add((buffers.len() - count) as u64);
+            row[7] += count as u64;
+            count
+        };
+        for buffer in buffers.iter().take(count) {
+            let block = block2::RcBlock::new(move |ptr: NonNull<ProtocolObject<dyn MTLCommandBuffer>>| {
+                // Metal passes a live command buffer to its completion handler.
+                let raw = unsafe { ptr.as_ref() };
+                let start: f64 = unsafe { objc2::msg_send![raw, GPUStartTime] };
+                let end: f64 = unsafe { objc2::msg_send![raw, GPUEndTime] };
+                let delta = end - start;
+                let mut stats = STATS.lock();
+                let row = &mut stats[group];
+                row[7] = row[7].saturating_sub(1);
+                if raw.status() == MTLCommandBufferStatus::Completed && start.is_finite()
+                    && end.is_finite() && start > 0.0 && delta > 0.0 && delta <= 10.0 {
+                    let us = (delta * 1_000_000.0).round() as u64;
+                    row[2] = row[2].saturating_add(1);
+                    row[4] = row[4].saturating_add(us);
+                    row[5] = row[5].max(us);
+                } else {
+                    row[3] = row[3].saturating_add(1);
+                }
+            });
+            unsafe { buffer.raw.addCompletedHandler(block2::RcBlock::as_ptr(&block)) };
+        }
+    }
+}
+
+/// Tag one synchronous wgpu queue submission for sparse iOS GPU timing.
+/// Kind 1: render graph flush, kind 2: late drawable copy. Other kinds ignored.
+#[cfg(target_os = "ios")]
+pub fn platinum_profile_submit<T>(kind: u8, f: impl FnOnce() -> T) -> T {
+    platinum_gpu::tagged(kind, f)
+}
+
+/// Cumulative native Metal sample counters, graph and copy respectively.
+/// Rows: tagged submits, sampled submits, valid, invalid, sum us, max us,
+/// skipped command buffers, pending command buffers. Not whole-frame timings.
+#[cfg(target_os = "ios")]
+pub fn platinum_gpu_totals() -> [[u64; 8]; 2] {
+    platinum_gpu::snapshot()
+}
+
 impl crate::Queue for Queue {
     type A = Api;
 
@@ -780,6 +859,9 @@ impl crate::Queue for Queue {
                     None => Some(raw),
                 }
             };
+
+            #[cfg(target_os = "ios")]
+            platinum_gpu::sample(command_buffers);
 
             for cmd_buffer in command_buffers {
                 cmd_buffer.raw.commit();

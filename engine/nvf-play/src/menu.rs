@@ -751,10 +751,11 @@ fn menu_mouse(
     (tile_menu, barter_tiles, tile_title): MouseTiles,
     tweaks: Option<Res<crate::tweaks::TweakSettings>>,
     mouse: Res<ButtonInput<MouseButton>>,
+    owner:Option<Res<crate::ui_pointer::TouchUiCapture>>,
 ) {
     // iOS uses the normal_touch release validator, not legacy PointerState presses.
     // Those presses can be synthesized on touch-down before a drag is classified.
-    if cfg!(target_os="ios") {moved.clear();wheel.clear();return;}
+    if cfg!(target_os="ios") && owner.as_ref().is_some_and(|o|o.pointer_suppressed()) {moved.clear();wheel.clear();return;}
     let keys = keys.snapshot();
     let right_steps_back = tweaks.as_ref().is_some_and(|t| t.right_click_previous_category);
     // The player's tweak turns the wheel over a category title the other way [design: docs/design/tweaks.md].

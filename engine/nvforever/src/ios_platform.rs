@@ -6,6 +6,8 @@ pub(crate) fn install_profiler(app:&mut App){profiler::install(app);}
 use bevy::app::AppExit;
 use std::{fs,path::{Path,PathBuf}};
 const VERSION: &str = "0.0.29";
+// Compiled into the executable, rather than inferred from the name of the IPA.
+const BUILD_ID: &str = match option_env!("MOJAVE_BUILD_ID") { Some(id)=>id, None=>"local build; identity unavailable" };
 static RESTART_NOTICE: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
 pub(crate) fn notice(message: String) { if let Ok(mut n) = RESTART_NOTICE.lock() { *n = Some(message); } }
 #[derive(Component)]
@@ -36,7 +38,7 @@ pub fn run() -> AppExit {
     let game=doc.join("Game");
     if fs::create_dir_all(&home).and_then(|_|fs::create_dir_all(game.join("Data"))).is_err() { return AppExit::error(); }
     let log=doc.join("Mojave-Engine-Diagnostics.txt");
-    let _=fs::write(&log,format!("Project Mojave {VERSION}\nDiagnostics schema 3\nShared NVForever runtime\nNative ARM64 / Metal\nGame data read-only\nSession start unix_ms={}\n", unix_ms()));
+    let _=fs::write(&log,format!("Project Mojave {VERSION}\nDiagnostics schema 3\nBuild identity: {BUILD_ID}\nShared NVForever runtime\nNative ARM64 / Metal\nGame data read-only\nSession start unix_ms={}\n", unix_ms()));
     // Before the engine creates worker threads. Keep the established iOS landscape adapter.
     std::env::set_var("MOJAVE_LANDSCAPE","1");
     std::env::set_var("NVFOREVER_HOME",&home);
@@ -44,7 +46,7 @@ pub fn run() -> AppExit {
     std::env::set_var("WGPU_BACKEND","metal");
     let install=fnv_install::GameInstall::open(&game).and_then(|i|{i.check_files()?;Ok(i)});
     if let Err(e)=install {
-        let message=format!("PROJECT MOJAVE {VERSION}\n\nImport your own Fallout New Vegas files into\nMojave / Game / Data in Files.\nClose and reopen Mojave after copying.\n\n{e}");
+        let message=format!("PROJECT MOJAVE {VERSION}\n{BUILD_ID}\n\nImport your own Fallout New Vegas files into\nMojave / Game / Data in Files.\nClose and reopen Mojave after copying.\n\n{e}");
         let _=fs::write(&log,&message);
         let mut app=App::new();
         app.add_plugins(DefaultPlugins.set(WindowPlugin{primary_window:Some(Window{title:"Mojave".into(),mode:bevy::window::WindowMode::BorderlessFullscreen(bevy::window::MonitorSelection::Primary),prefers_status_bar_hidden:true,prefers_home_indicator_hidden:true,..default()}),..default()}));

@@ -177,7 +177,7 @@ pub fn message_tiled(on: bool, game: &fnv_game::Game<'_>) -> bool {
 /// A missing or short prompt file, and the frame before its tree builds, keep the
 /// hand-built prompt. The crafting menu's prompt stays hand-built.
 pub fn quantity_tiled(on: bool, game: &fnv_game::Game<'_>, open: bool, item_tiled: bool) -> bool {
-    prompt_tiled(on, item_tiled, open, game.ui_files.is_some(), &game.ui_tree)
+    !cfg!(target_os="ios") && prompt_tiled(on, item_tiled, open, game.ui_files.is_some(), &game.ui_tree)
 }
 
 /// [`quantity_tiled`]'s decision, `files` being whether the menu files were read.
@@ -573,7 +573,7 @@ pub fn meter_box(ui: &Ui) -> Option<super::layout::Rect> {
 
 /// Whether the tiled `QuantityMenu` is built and currently visible.
 pub(crate) fn normal_touch_quantity_shown(ui: &Ui) -> bool {
-    quantity_built(ui).yes() && ui.menu(QUANTITY_MENU).is_some_and(|menu| fnv_ui::input::shown(ui, menu))
+    !cfg!(target_os="ios") && quantity_built(ui).yes() && ui.menu(QUANTITY_MENU).is_some_and(|menu| fnv_ui::input::shown(ui, menu))
 }
 
 /// [design: docs/design/android.md] Touch hit-testing for the tiled `QuantityMenu`,

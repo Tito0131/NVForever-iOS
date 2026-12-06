@@ -27,6 +27,34 @@ pub struct Config {
     // Preserve newer action IDs, fields and saved slots when an older editor writes.
     pub(super) extra: Value,
 }
+// The common center pitch is 0.17 screen heights. Horizontal pitch 0.078
+// matches the reference iPhone's ~2.17:1 landscape aspect ratio. Keep the
+// larger combined fire button anchored; migrate only unmodified stock groups.
+const IOS_SPACING: [[(usize, (f32,f32), (f32,f32)); 3]; 3] = [
+    [(super::WAIT_BUTTON,(0.088,0.215),(0.088,0.220)),
+     (1,(0.088,0.375),(0.088,0.390)),
+     (7,(0.090,0.560),(0.088,0.560))],
+    [(0,(0.961,0.223),(0.961,0.220)),
+     (2,(0.961,0.386),(0.961,0.390)),
+     (6,(0.961,0.560),(0.961,0.560))],
+    [(4,(0.872,0.578),(0.883,0.560)),
+     (8,(0.805,0.701),(0.805,0.727)),
+     (3,(0.786,0.873),(0.805,0.897))],
+];
+fn ios_stock_spacing(buttons: &mut [Placement], migrate: bool, mirrored: bool) {
+    let point=|(x,y):(f32,f32)| Vec2::new(if mirrored {1.0-x} else {x},y);
+    let light=super::LIGHT_BUTTON;
+    let light_is_stock=buttons[light].center.distance(point((0.172,0.375)))<0.003
+        && buttons[1].center.distance(point((0.088,0.375)))<0.003;
+    for group in IOS_SPACING {
+        if !migrate || group.iter().all(|&(i,old,_)|buttons[i].center.distance(point(old))<0.003) {
+            // If the flashlight was moved independently, do not change the left group.
+            if migrate && group[0].0==super::WAIT_BUTTON && !light_is_stock {continue;}
+            for (i,_,new) in group {buttons[i].center=point(new);}
+            if group[0].0==super::WAIT_BUTTON {buttons[light].center=point((0.166,0.390));}
+        }
+    }
+}
 impl Default for Config {
     fn default() -> Self {
         let mut config = Self {
@@ -72,6 +100,7 @@ impl Default for Config {
             config.buttons[super::POV_BUTTON].center = Vec2::new(0.320, 0.879);
             config.buttons[super::LIGHT_BUTTON].center=Vec2::new(0.172,0.375);
             config.buttons[super::WAIT_BUTTON].center=Vec2::new(0.088,0.215);
+            ios_stock_spacing(&mut config.buttons,false,false);
             config.buttons[5].visible=false;
             config.stick.center = Vec2::new(0.133, 0.838);
             config.opacity = 0.35;
@@ -436,6 +465,7 @@ impl Config {
         if let Some(b) = v["southpaw"].as_bool() {
             c.southpaw = b;
         }
+        if cfg!(target_os="ios") {ios_stock_spacing(&mut c.buttons,true,c.southpaw);}
         if let Some(b) = v["hints"].as_bool() {
             c.hints = b;
         }
@@ -1297,5 +1327,26 @@ mod tests {
         send(&mut layout, 4, TouchPhase::Started, expand_pt);
         send(&mut layout, 4, TouchPhase::Ended, expand_pt);
         assert!(!layout.editor.as_ref().unwrap().collapsed);
+    }
+}
+
+#[cfg(test)]
+mod ios_spacing_tests {
+    use super::*;
+    #[test]
+    fn stock_columns_share_pitch_and_custom_groups_survive() {
+        let mut c=Config::default();
+        ios_stock_spacing(&mut c.buttons,false,false);
+        for group in &IOS_SPACING[..2] {
+            for pair in group.windows(2) {
+                let a=c.buttons[pair[0].0].center;
+                let b=c.buttons[pair[1].0].center;
+                assert!((b.y-a.y-0.17).abs()<0.00001);
+                assert!((a.x-b.x).abs()<0.00001);
+            }
+        }
+        let custom=Vec2::new(0.7,0.3);c.buttons[0].center=custom;
+        ios_stock_spacing(&mut c.buttons,true,false);
+        assert_eq!(c.buttons[0].center,custom);
     }
 }

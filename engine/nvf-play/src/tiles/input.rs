@@ -909,6 +909,8 @@ pub(crate) fn feed(
     mut inputs: MenuInputs,
     others: Others,
 ) {
+    #[cfg(target_os="ios")]
+    let _ios_profile=crate::ios_diagnostics::span(7);
     let Others { paused, page, mut stats, mut inventory, mut map, repair, modding, mut item_mod, pip } = others;
     *inputs.normal_event=None;
     *inputs.normal_emitted=false;

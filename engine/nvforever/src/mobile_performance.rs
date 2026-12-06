@@ -410,6 +410,7 @@ impl Default for ThermalRuntime {
     }
 }
 impl ThermalRuntime {
+    pub(crate) fn effective_cap(&self,requested:u32)->u32 {self.policy.cap(requested)}
     pub(crate) fn render_request(
         &self,
         requested: UpscalerChoice,

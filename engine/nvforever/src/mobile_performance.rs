@@ -416,6 +416,15 @@ impl ThermalRuntime {
         requested: UpscalerChoice,
         supported: bool,
     ) -> UpscalerChoice {
+        // On iOS the opt-in automatic policy may temporarily upscale a native request
+        // when measured gameplay misses its frame target. Persisted graphics remain untouched.
+        if cfg!(target_os = "ios") && supported && requested == UpscalerChoice::Off && self.fps_rank > 0 {
+            return UpscalerChoice::Sgsr2(match self.fps_rank {
+                1 => UpscaleQuality::Quality,
+                2 => UpscaleQuality::Balanced,
+                _ => UpscaleQuality::Performance,
+            });
+        }
         let quality = match requested { UpscalerChoice::Fsr(q) | UpscalerChoice::Sgsr2(q) => q, _ => return requested };
         if !supported {
             return requested;
@@ -505,8 +514,8 @@ fn thermal_update(
                 let fps=runtime.fps_frames as f32/runtime.fps_seconds;
                 let cap=runtime.policy.cap(pace.as_deref().map_or(60,|p|p.cap)).clamp(30,60) as f32;
                 let before=runtime.fps_rank;
-                if fps<cap*0.80 {runtime.fps_rank=3;runtime.good_windows=0;}
-                else if fps>=cap*0.97 {runtime.good_windows=runtime.good_windows.saturating_add(1);if runtime.good_windows>=6 {runtime.fps_rank=0;runtime.good_windows=0;}}
+                if fps<cap*0.80 {runtime.fps_rank=runtime.fps_rank.saturating_add(1).min(3);runtime.good_windows=0;}
+                else if fps>=cap*0.97 {runtime.good_windows=runtime.good_windows.saturating_add(1);if runtime.good_windows>=6 {runtime.fps_rank=runtime.fps_rank.saturating_sub(1);runtime.good_windows=0;}}
                 else {runtime.good_windows=0;}
                 if before!=runtime.fps_rank {info!("mobile adaptive resolution: rank {} -> {} at {:.1} FPS",before,runtime.fps_rank,fps);}
                 runtime.fps_seconds=0.0;runtime.fps_frames=0;

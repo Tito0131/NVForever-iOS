@@ -352,7 +352,7 @@ impl ExtractedWindow {
         }
         let mut encoder=device.create_command_encoder(&wgpu::CommandEncoderDescriptor{label:Some("mojave late present copy")});
         encoder.copy_texture_to_texture(target.texture.as_image_copy(),frame.texture.as_image_copy(),wgpu::Extent3d{width:target.width,height:target.height,depth_or_array_layers:1});
-        queue.submit([encoder.finish()]);
+        wgpu::hal::metal::platinum_profile_submit(2, || queue.submit([encoder.finish()]));
         guard.present(queue,frame);
         LATE_COPIES.fetch_add(1,Relaxed);
         self.needs_initial_present = false;

@@ -80,6 +80,12 @@ pub enum RenderGraphSystems {
 static PLATINUM_EMPTY_FINALIZATIONS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 #[cfg(target_os = "ios")]
 static PLATINUM_FULL_FINALIZATIONS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+/// Tag the actual graph submit from bevy_core_pipeline without a new dependency.
+#[cfg(target_os = "ios")]
+pub fn platinum_profile_graph_submit<T>(f: impl FnOnce() -> T) -> T {
+    wgpu::hal::metal::platinum_profile_submit(1, f)
+}
+
 /// Counts empty queue flushes that avoided a dummy encoder, and finalizations with work.
 #[cfg(target_os = "ios")]
 pub fn platinum_finalization_totals() -> (u64, u64) {

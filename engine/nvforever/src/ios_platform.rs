@@ -1,6 +1,8 @@
 //! iOS boundary for the shared NVForever runtime. One UIApplicationMain, Metal,
 //! read-only imported game, sandboxed state. No desktop child-process restart.
 use bevy::prelude::*;
+pub(crate) mod profiler;
+pub(crate) fn install_profiler(app:&mut App){profiler::install(app);}
 use bevy::app::AppExit;
 use std::{fs,path::{Path,PathBuf}};
 const VERSION: &str = "0.0.29";
@@ -34,7 +36,7 @@ pub fn run() -> AppExit {
     let game=doc.join("Game");
     if fs::create_dir_all(&home).and_then(|_|fs::create_dir_all(game.join("Data"))).is_err() { return AppExit::error(); }
     let log=doc.join("Mojave-Engine-Diagnostics.txt");
-    let _=fs::write(&log,format!("Project Mojave {VERSION}\nDiagnostics schema 2\nShared NVForever runtime\nNative ARM64 / Metal\nGame data read-only\nSession start unix_ms={}\n", unix_ms()));
+    let _=fs::write(&log,format!("Project Mojave {VERSION}\nDiagnostics schema 3\nShared NVForever runtime\nNative ARM64 / Metal\nGame data read-only\nSession start unix_ms={}\n", unix_ms()));
     // Before the engine creates worker threads. Keep the established iOS landscape adapter.
     std::env::set_var("MOJAVE_LANDSCAPE","1");
     std::env::set_var("NVFOREVER_HOME",&home);
@@ -88,19 +90,55 @@ fn cpu_seconds(clock:i32) -> Option<f64> {
 pub(crate) struct PerformanceSample {
     elapsed: f32, frames: u32, peak: f32, slow: u32, samples: u32,
     durations: Vec<f32>, cpu_at: Option<f64>, thread_at: Option<f64>, events: String,
-    log_offset:u64,
+    swap_totals:Option<(u64,u64,u64,u64)>,
+    state_changes:u32,
     state: Option<nvf_play::PlayState>, thermal: Option<usize>,
 }
 #[derive(Resource,Default)]
-pub(crate) struct PhaseMeter { last:Option<std::time::Instant>, sums:[f64;6], frames:u32 }
+pub(crate) struct PhaseMeter { last:Option<std::time::Instant>, sums:[f64;6], frames:u32, frame_us:[u64;6] }
 pub(crate) fn phase<const N:usize>(mut m:ResMut<PhaseMeter>) {
     let now=std::time::Instant::now();
-    if let Some(i)=N.checked_sub(1) {if let Some(last)=m.last {m.sums[i]+=now.duration_since(last).as_secs_f64();}}
+    if N==0 { m.frame_us=[0;6]; }
+    if let Some(i)=N.checked_sub(1) {if let Some(last)=m.last {let d=now.duration_since(last);m.sums[i]+=d.as_secs_f64();m.frame_us[i]=d.as_micros() as u64;profiler::phase(i,m.frame_us[i]);}}
     if N==6 {m.frames+=1;}
     m.last=Some(now);
 }
-fn append_diagnostics(line: &str) {
-    if let Some(doc)=documents() { use std::io::Write; if let Ok(mut out)=fs::OpenOptions::new().append(true).open(doc.join("Mojave-Engine-Diagnostics.txt")) { let _=out.write_all(line.as_bytes()); } }
+// One bounded nonblocking channel. File IO and log-tail collection never run on the game thread.
+static REPORT_DROPS:std::sync::atomic::AtomicU64=std::sync::atomic::AtomicU64::new(0);
+static WRITE_ERRORS:std::sync::atomic::AtomicU64=std::sync::atomic::AtomicU64::new(0);
+fn append_diagnostics(line:String) {
+    use std::sync::{OnceLock,mpsc::{self,SyncSender},atomic::Ordering::Relaxed};
+    static WRITER:OnceLock<Option<SyncSender<String>>>=OnceLock::new();
+    let sender=WRITER.get_or_init(|| {
+        let doc=documents()?;
+        let (tx,rx)=mpsc::sync_channel::<String>(4);
+        std::thread::Builder::new().name("mojave-diagnostics".into()).spawn(move ||{
+            use std::io::{Read,Seek,SeekFrom,Write};
+            let mut offset=0u64;
+            for mut report in rx {
+                if let Some(path)=crate::crash::run_log_path() {
+                    if let Ok(mut f)=fs::File::open(path) {
+                        let end=f.metadata().map_or(offset,|m|m.len());
+                        let start=offset.min(end).max(end.saturating_sub(16384));
+                        if start>offset {report.push_str("Engine log: older bytes omitted to bound report size\n");}
+                        if f.seek(SeekFrom::Start(start)).is_ok(){
+                            let mut bytes=Vec::new();
+                            if (&mut f).take(end.saturating_sub(start).min(16384)).read_to_end(&mut bytes).is_ok()&&!bytes.is_empty(){
+                                report.push_str("Engine events (runtime log; asynchronously collected):\n");
+                                report.push_str(&String::from_utf8_lossy(&bytes));report.push('\n');
+                            }
+                        }
+                        offset=end;
+                    }
+                }
+                let ok=fs::OpenOptions::new().append(true).open(doc.join("Mojave-Engine-Diagnostics.txt"))
+                    .and_then(|mut f|f.write_all(report.as_bytes())).is_ok();
+                if !ok {WRITE_ERRORS.fetch_add(1,Relaxed);}
+            }
+        }).ok()?;
+        Some(tx)
+    });
+    if sender.as_ref().is_none_or(|tx|tx.try_send(line).is_err()){REPORT_DROPS.fetch_add(1,Relaxed);}
 }
 pub(crate) fn sample_performance(
     time: Res<Time<Real>>, windows: Query<&Window, With<bevy::window::PrimaryWindow>>,
@@ -111,7 +149,8 @@ pub(crate) fn sample_performance(
     refs: Query<&nvf_play::RefVisual>, mut phases:ResMut<PhaseMeter>,
     thermal_runtime:Option<Res<crate::mobile_performance::ThermalRuntime>>,
     cameras:Query<&Camera,With<Camera3d>>,
-    skins:Query<(),With<bevy::mesh::skinning::SkinnedMesh>>,
+    skins:Query<Option<&bevy::camera::visibility::ViewVisibility>,With<bevy::mesh::skinning::SkinnedMesh>>,
+    (streamer,meshes,refresh): (Option<Res<crate::world::Streamer>>, Query<(),With<Mesh3d>>, Option<Res<crate::frame_pace::Refresh>>),
 ) {
     use std::fmt::Write as _;
     let Ok(w)=windows.single() else {return;};
@@ -121,7 +160,7 @@ pub(crate) fn sample_performance(
     }
     let now_state=play.as_deref().map(|v|*v.get());
     if now_state!=s.state {
-        s.state=now_state;
+        s.state=now_state;s.state_changes+=1;
         let _=writeln!(s.events,"unix_ms={} event=play_state value={:?}",unix_ms(),now_state);
     }
     if dt>0.1 && s.events.len()<16384 { let _=writeln!(s.events,"unix_ms={} event=frame_stall ms={:.1} state={:?}",unix_ms(),dt*1000.0,now_state); }
@@ -131,6 +170,7 @@ pub(crate) fn sample_performance(
     if s.durations.len()<2048 { s.durations.push(dt); }
     if s.samples%6==0 && s.elapsed>=4.0 {crate::crash::alloc_sample(true);}
     if s.elapsed<5.0 {return;}
+    let _collection=profiler::span(24);
     extern "C" {fn os_proc_available_memory()->usize;}
     let available=unsafe{os_proc_available_memory()}/(1024*1024);
     let thermal=thermal_state();
@@ -147,11 +187,18 @@ pub(crate) fn sample_performance(
     let n=s.durations.len();
     let percentile=|q:f32| if n==0 {0.0} else {s.durations[((n-1) as f32*q) as usize]*1000.0};
     let p50=percentile(0.5);let p95=percentile(0.95);let p99=percentile(0.99);
+    let misses=[1000.0/60.0,25.0,1000.0/30.0,50.0,100.0].map(|ms|s.durations.iter().filter(|&&d|d*1000.0>ms).count());
     let mut line=format!("unix_ms={} elapsed_s={:.2} state={:?} FPS={:.2} frames={} p50_ms={:.2} p95_ms={:.2} p99_ms={:.2} peak_ms={:.2} >25ms={}/{} display={}x{} headroom_MiB={} process_cpu_ms_per_frame={:?} thermal={:?} visual_refs={} cap={:?}\n",
         unix_ms(),time.elapsed_secs_f64(),now_state,s.frames as f32/s.elapsed,s.frames,p50,p95,p99,s.peak*1000.0,s.slow,s.frames,w.physical_width(),w.physical_height(),available,cpu,thermal,refs.iter().count(),pace.as_deref().map(|p|p.cap));
     let _=writeln!(line,"main_thread_cpu_ms_per_frame={:?} avg_occupied_cpu_cores={:?} peak_rss_MiB={:?}",thread_ms,cpu.map(|ms|ms*f64::from(s.frames)/1000.0/f64::from(s.elapsed)),peak_rss);
     let effective=pace.as_ref().map(|p|thermal_runtime.as_ref().map_or(p.cap,|r|r.effective_cap(p.cap)));
-    let _=writeln!(line,"effective_cap={effective:?} active_3d_cameras={} skinned_meshes={}",cameras.iter().filter(|c|c.is_active).count(),skins.iter().count());
+    let _=writeln!(line,"effective_cap={effective:?} active_3d_cameras={} skinned_meshes={} view_visible_skinned_meshes={} mesh_entities={} monitor_millihertz={:?} requested_sync={:?}",
+        cameras.iter().filter(|c|c.is_active).count(),skins.iter().count(),skins.iter().filter(|v|v.is_some_and(|v|v.get())).count(),meshes.iter().count(),refresh.as_ref().and_then(|r|r.millihertz),pace.as_ref().map(|p|p.sync));
+    let _=writeln!(line,"frame_budget_misses thresholds_ms=[16.67,25,33.33,50,100] counts={misses:?} sampled={n} state_changes={} writer_drops={} writer_errors={}",s.state_changes,REPORT_DROPS.load(std::sync::atomic::Ordering::Relaxed),WRITE_ERRORS.load(std::sync::atomic::Ordering::Relaxed));
+    if let Some(st)=streamer {
+        let _=writeln!(line,"stream_context loaded_cells={} spawning_cells={} fading_cells={} pending_actor_spawns={} pending_despawns={} interior={} settled={} cell_starts_total={} reference_attempts_total={} cells_waited_total={} cells_forced_total={} load_ms_total={:.2}",st.loaded.len(),st.spawning.len(),st.fades.len(),st.waiting.len(),st.dying.len(),st.interior.is_some(),st.settled,st.stats.cell_starts,st.stats.reference_attempts,st.stats.cells_waited,st.stats.cells_forced,st.stats.load_ms);
+    }
+    profiler::report(&mut line,&mut s.swap_totals);
     let n=phases.frames.max(1) as f64;
     let _=writeln!(line,"Update schedule wall segments (include concurrent work, not exclusive CPU): {:?} ms/frame [input,physics,activation,scripts,UI,sync]",phases.sums.map(|v|v*1000.0/n));
     phases.sums=[0.0;6];phases.frames=0;
@@ -160,29 +207,23 @@ pub(crate) fn sample_performance(
     let _=writeln!(line,"renderer requested={:?} effective={:?} render_world={:?}",graphics.as_deref().map(|g|g.upscaler),status.as_deref().map(|v|v.effective()),drawn.as_deref().and_then(|v|v.get()));
     if let (Some(g),Some(v))=(graphics.as_deref(),status.as_deref()) {let _=writeln!(line,"upscaler_status={}",v.describe(g.upscaler));}
     if let Some(store)=store {
-        let mut passes:Vec<_>=store.iter().filter(|d|d.path().as_str().starts_with("render/")&&(d.path().as_str().ends_with("/elapsed_gpu")||d.path().as_str().ends_with("/elapsed_cpu"))).filter_map(|d|Some((d.path().as_str(),d.average()?))).collect();
+        let now=std::time::Instant::now();
+        let cutoff=now.checked_sub(std::time::Duration::from_secs_f32(s.elapsed)).unwrap_or(now);
+        let mut passes:Vec<_>=store.iter().filter(|d|d.path().as_str().starts_with("render/")&&(d.path().as_str().ends_with("/elapsed_gpu")||d.path().as_str().ends_with("/elapsed_cpu"))).filter_map(|d|{
+            let mut sum=0.0f64;let mut max=0.0f64;let mut count=0u32;
+            for m in d.measurements().filter(|m|m.time>=cutoff&&m.value.is_finite()){sum+=m.value;max=max.max(m.value);count+=1;}
+            (count>0).then(||(d.path().as_str(),sum/f64::from(count),max,count))
+        }).collect();
         passes.sort_unstable_by(|a,b|b.1.total_cmp(&a.1));
-        if passes.is_empty(){line.push_str("render_pass_timings=unavailable\n");}
-        for (name,ms) in passes.into_iter().take(24){let _=writeln!(line,"render_pass {name} avg_ms={ms:.3}");}
+        for suffix in ["/elapsed_gpu","/elapsed_cpu"] {
+            let mut emitted=0;
+            for (name,mean,max,count) in passes.iter().filter(|p|p.0.ends_with(suffix)).take(32){let _=writeln!(line,"render_pass {name} fresh_mean_ms={mean:.3} max_ms={max:.3} samples={count}");emitted+=1;}
+            if emitted==0 {let _=writeln!(line,"render_pass {suffix} unavailable_or_no_fresh_samples");}
+        }
     } else {line.push_str("render_pass_timings=unavailable\n");}
     if let Some(ref mut phys)=physics {if let Some(physical)=phys.take_line(){let _=writeln!(line,"{physical}");}}
     if !s.events.is_empty(){line.push_str(&s.events);s.events.clear();}
-    if let Some(path)=crate::crash::run_log_path(){
-        use std::io::{Read,Seek,SeekFrom};
-        if let Ok(mut f)=fs::File::open(path) {
-            let end=f.metadata().map_or(s.log_offset,|m|m.len());
-            let start=s.log_offset.min(end).max(end.saturating_sub(32768));
-            if start>s.log_offset {line.push_str("Engine log: older bytes omitted to cap diagnostic size\n");}
-            if f.seek(SeekFrom::Start(start)).is_ok(){
-                let mut bytes=Vec::new();
-                if (&mut f).take(end.saturating_sub(start).min(32768)).read_to_end(&mut bytes).is_ok()&&!bytes.is_empty(){
-                    line.push_str("Engine events (existing runtime log):\n");
-                    line.push_str(&String::from_utf8_lossy(&bytes));line.push('\n');
-                }
-                s.log_offset=end;
-            }
-        }
-    }
-    append_diagnostics(&line);
+    append_diagnostics(line);
+    s.state_changes=0;
     s.samples+=1;s.elapsed=0.0;s.frames=0;s.peak=0.0;s.slow=0;s.durations.clear();
 }

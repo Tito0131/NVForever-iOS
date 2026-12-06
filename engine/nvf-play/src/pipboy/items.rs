@@ -465,6 +465,7 @@ pub fn keys(
     (pads, bindings): (crate::pad::ActionPads, Option<Res<crate::bindings::Bindings>>),
     tweaks: Option<Res<crate::tweaks::TweakSettings>>,
     taken: Res<super::KeysTaken>,
+    (mut mobile_tiles, mobile_script, mut mobile_scroll): (Option<ResMut<crate::tiles::inventory_menu::InventoryTiles>>,Option<Res<crate::script::ScriptState>>,Option<ResMut<super::scrollbar::ItemsScroll>>),
 ) {
     let keys = keys.snapshot();
     let deselect = tweaks.as_ref().is_some_and(|t| t.deselect_hotkeys);
@@ -531,7 +532,21 @@ pub fn keys(
             MouseScrollUnit::Pixel => w.y / 20.0,
         };
     }
-    if physical.as_ref().is_none_or(|p|!p.active) {*lines += touch_wheel.as_ref().map_or(0.0,|w|w.lines(&pip));}
+    if physical.as_ref().is_none_or(|p|!p.active) {
+        let touch=touch_wheel.as_ref().map_or(0.0,|w|w.lines(&pip));
+        if cfg!(target_os="ios") && touch!=0.0 && !asking {
+            let pixels=-touch*20.0;
+            if let Some((tiles,ui))=mobile_tiles.as_deref_mut().filter(|t|t.ready.is_some() && !t.modal && !t.others)
+                .zip(mobile_script.as_ref().and_then(|s|s.rt.as_ref()).map(|rt|&rt.game.ui_tree)) {
+                if let Some(delta)=tiles.view.list_tile(ui,Side::Player).and_then(|l|ui.tile(l).get("_scroll_delta")).map(fnv_ui::Value::num).filter(|d|d.is_finite() && *d>0.0) {
+                    let next=tiles.view.value(Side::Player)+f64::from(pixels)/delta;
+                    tiles.view.scroll_to(Side::Player,next);
+                }
+            } else if let Some(scroll)=mobile_scroll.as_deref_mut().filter(|s|active.0.as_ref().is_some_and(|m|s.matches(m))) {
+                scroll.scroll_pixels(pixels);
+            }
+        } else {*lines+=touch;}
+    }
     let whole = lines.trunc();
     if whole != 0.0 {
         send(Command::Scroll(-whole as i32));
@@ -726,7 +741,7 @@ pub fn draw(
             Card::new(CAPS.0, CAPS.1, built_in_label("sInventoryCaps"), caps.to_string()),
         ];
         frame::heading(p, &mut c, Page::Items.title(), &cards);
-        list(p, &mut c, m, first, &heights, pip.tab());
+        list(p, &mut c, m, first, &heights, pip.tab(),scroll.as_ref().map_or(0.0,|s|s.offset()));
         // The hotkey panel hides the picture, the badge and the hints (`IM_ButtonRect`).
         if let (true, Some(k)) = (panel, hold.slot) {
             info!("pipboy hotkeys: panel drawn, key {} chosen{}", k + 1, hold.said.as_ref().map_or_else(String::new, |s| format!(", says {s:?}")));
@@ -913,24 +928,26 @@ pub fn first_shown(heights: &[f32], first: usize, selected: usize, room: f32) ->
 /// [observed: observer check 288, text about half as bright].
 const DIM_ROW: f32 = 0.5;
 
-fn list(p: &mut ChildSpawnerCommands, c: &mut Ctx, m: &MenuModel, first: usize, heights: &[f32], tab: usize) {
+fn list(p: &mut ChildSpawnerCommands, c: &mut Ctx, m: &MenuModel, first: usize, heights: &[f32], tab: usize, offset:f32) {
     let bright = c.bright();
     let line = amber(LINE);
     let x0 = MAIN.min.x + LIST.min.x + ROW_X;
-    let mut y = MAIN.min.y + LIST.min.y;
+    let top=MAIN.min.y+LIST.min.y;
+    let mut y = -offset;
     let rows = &m.list(Side::Player).rows;
     let icon_advance = if rows.iter().any(|r| r.ysi.is_some()) { YSI_ICON_ADVANCE } else { 0.0 };
     let name_x = NAME_X + icon_advance;
     let wrap = WRAP - icon_advance;
     let selected = m.selected[Side::Player as usize];
     let mut fit = 0;
+    p.spawn((Node{overflow:Overflow::clip(),..at(0.0,top,super::TARGET.x as f32,LIST.height())},Pickable::IGNORE)).with_children(|p| {
     for i in first..rows.len() {
         let r = &rows[i];
         // Ammo the weapon cannot fire at half brightness (`Row::dim`, #3442).
         let bright = if r.dim { bright.with_alpha(bright.alpha() * DIM_ROW) } else { bright };
         let lines = c.lines(2, &row_text(r), Some(wrap));
         let h = heights[i];
-        if y + h > MAIN.min.y + LIST.max.y {
+        if if cfg!(target_os="ios"){y>=LIST.height()}else{y+h>LIST.height()} {
             break;
         }
         fit += 1;
@@ -952,6 +969,7 @@ fn list(p: &mut ChildSpawnerCommands, c: &mut Ctx, m: &MenuModel, first: usize, 
         p.spawn((at(x0, y, ROW_W, h), RowButton(i), Pickable::default())).observe(on_row_over).observe(on_touch_row_press).observe(on_row_click);
         y += h;
     }
+    });
     // The scroll bar, only while some rows do not show.
     if let Some((from, part)) = scroll_part(first, fit, rows.len()) {
         let (x, top) = (MAIN.min.x + LIST.min.x, MAIN.min.y + LIST.min.y);

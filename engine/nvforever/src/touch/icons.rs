@@ -356,15 +356,52 @@ fn rasterize(key: RasterKey) -> Option<Image> {
     let family = FAMILIES.get(key.family)?;
     let source = family.icons.get(key.index)?;
     debug_assert_eq!(semantic_index(source.id), Some(key.index));
-    let mut pixmap = Pixmap::new(key.size.x, key.size.y)?;
-    let scale = key.size.min_element() as f32 / 32.0;
+    rasterize_geometry(source.primitives, family, key.size)
+}
+
+// The iOS layout has two additional controls and uses its own precise-line glyphs.
+// Rasterize once at startup, not on each frame; use the normal white alpha-mask tint.
+pub(super) fn mobile_icon(kind: &str) -> Option<Image> {
+    use Verb::{M,L,C,Z};
+    const BULLET: Primitive = Primitive { geometry: Geometry::Path(&[
+        M(12.,27.), L(12.,15.), C(12.,11.,16.,6.,16.,6.), C(16.,6.,20.,11.,20.,15.),
+        L(20.,27.), Z, M(12.,23.), L(20.,23.),
+    ]), fill:false, stroke:true };
+    const ADS: &[Primitive] = &[
+        Primitive { geometry: Geometry::Circle(16.,16.,8.),fill:false,stroke:true },
+        Primitive { geometry: Geometry::Path(&[M(16.,3.),L(16.,10.),M(16.,22.),L(16.,29.),M(3.,16.),L(10.,16.),M(22.,16.),L(29.,16.)]),fill:false,stroke:true },
+        Primitive { geometry: Geometry::Path(&[M(14.,21.),L(14.,15.),L(16.,11.),L(18.,15.),L(18.,21.),Z]),fill:true,stroke:false },
+    ];
+    const LIGHT: &[Primitive] = &[Primitive {geometry:Geometry::Path(&[
+        M(10.,5.),L(22.,5.),L(22.,11.),L(19.,15.),L(19.,27.),L(13.,27.),L(13.,15.),L(10.,11.),Z,
+        M(10.,10.),L(22.,10.),M(16.,18.),L(16.,20.),
+    ]),fill:false,stroke:true}];
+    const BACK: &[Primitive] = &[Primitive {geometry:Geometry::Path(&[M(25.,16.),L(7.,16.),M(14.,9.),L(7.,16.),L(14.,23.)]),fill:false,stroke:true}];
+    const JUMP: &[Primitive] = &[
+        Primitive {geometry:Geometry::Circle(18.,7.,2.5),fill:false,stroke:true},
+        Primitive {geometry:Geometry::Path(&[M(16.,11.),L(13.,17.),L(19.,20.),L(24.,25.),M(13.,17.),L(9.,24.),L(4.,24.),M(15.,12.),L(21.,14.),L(25.,10.),M(5.,17.),L(5.,6.),M(2.,9.),L(5.,6.),L(8.,9.)]),fill:false,stroke:true}
+    ];
+    const SNEAK: &[Primitive] = &[
+        Primitive {geometry:Geometry::Circle(22.,10.,3.),fill:false,stroke:true},
+        Primitive {geometry:Geometry::Path(&[M(19.,14.),L(11.,17.),L(17.,21.),L(24.,21.),L(26.,27.),M(11.,17.),L(7.,23.),L(14.,27.),L(20.,27.),M(19.,14.),L(22.,18.),L(27.,17.)]),fill:false,stroke:true}
+    ];
+    let primitives = match kind {
+        "fire" => &[BULLET][..], "ads-fire" => ADS, "light" => LIGHT,
+        "back" => BACK, "jump" => JUMP, "sneak" => SNEAK, _ => return None,
+    };
+    rasterize_geometry(primitives, FAMILIES.first()?, UVec2::splat(128))
+}
+
+fn rasterize_geometry(primitives: &[Primitive], family: &IconFamily, size: UVec2) -> Option<Image> {
+    let mut pixmap = Pixmap::new(size.x, size.y)?;
+    let scale = size.min_element() as f32 / 32.0;
     let transform = Transform::from_row(
         scale,
         0.0,
         0.0,
         scale,
-        (key.size.x as f32 - 32.0 * scale) / 2.0,
-        (key.size.y as f32 - 32.0 * scale) / 2.0,
+        (size.x as f32 - 32.0 * scale) / 2.0,
+        (size.y as f32 - 32.0 * scale) / 2.0,
     );
     let mut paint = Paint::default();
     paint.set_color_rgba8(255, 255, 255, 255);
@@ -375,7 +412,7 @@ fn rasterize(key: RasterKey) -> Option<Image> {
         line_join: family.line_join,
         ..Stroke::default()
     };
-    for primitive in source.primitives {
+    for primitive in primitives {
         let mut builder = PathBuilder::new();
         match &primitive.geometry {
             Geometry::Circle(x, y, r) => builder.push_circle(*x, *y, *r),
@@ -407,8 +444,8 @@ fn rasterize(key: RasterKey) -> Option<Image> {
     }
     let mut image = Image::new(
         Extent3d {
-            width: key.size.x,
-            height: key.size.y,
+            width: size.x,
+            height: size.y,
             depth_or_array_layers: 1,
         },
         TextureDimension::D2,

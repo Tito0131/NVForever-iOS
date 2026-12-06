@@ -55,3 +55,5 @@ Compare with the same config minus late_drawable (or false), identical save/came
 The GPU timestamp bracket logs raw sample values and stops after three invalid results with no successful measurement (or a map failure), rather than repeatedly submitting known-unproductive probe work. This is a safety/overhead fix, not successful native Metal GPU timing. The map_buffers drain now moves directly into the existing mapped vector without collecting a temporary vector, retaining requested capacity. Pipeline disk saves were already performed on a dedicated worker; do not duplicate that subsystem.
 
 Native GPU pass measurements, asynchronous presentation, ProMotion pacing changes and larger world-streaming changes remain pending. Source-only inspection is not native compilation or device validation. No FPS gain has been established.
+
+Build #43 stopped at E0716 in the late target view format descriptor. The retry uses core::slice::from_ref(&view_format), matching the existing stand-in path. Version remains 0.0.31; native compilation and device validation remain pending.

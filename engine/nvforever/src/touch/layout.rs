@@ -1336,6 +1336,8 @@ mod ios_spacing_tests {
     #[test]
     fn stock_columns_share_pitch_and_custom_groups_survive() {
         let mut c=Config::default();
+        // Desktop test builds omit the four iOS-only button specs.
+        c.buttons.resize_with(super::super::WAIT_BUTTON+1,||Placement{center:Vec2::ZERO,scale:1.0,visible:true});
         ios_stock_spacing(&mut c.buttons,false,false);
         for group in &IOS_SPACING[..2] {
             for pair in group.windows(2) {

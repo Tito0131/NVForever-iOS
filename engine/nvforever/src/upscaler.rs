@@ -628,7 +628,7 @@ pub fn follow_request(mut commands: Commands, graphics: Res<crate::graphics::Gra
     let sgsr_supported = sgsr2.as_deref().is_some_and(|s| s.0);
     let fsr_supported = fsr.as_deref().is_some_and(|s| s.0);
     let session = session_now(fsr_supported, sgsr_supported);
-    let supported = match graphics.upscaler { UpscalerChoice::Sgsr2(_) => sgsr_supported, _ => fsr_supported };
+    let supported = match graphics.upscaler { UpscalerChoice::Sgsr2(_) => sgsr_supported, UpscalerChoice::Off if cfg!(target_os = "ios") => sgsr_supported, _ => fsr_supported };
     let requested = thermal.as_deref().map_or(graphics.upscaler, |t| t.render_request(graphics.upscaler, supported));
     match status {
         None => {

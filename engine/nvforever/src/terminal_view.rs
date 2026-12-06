@@ -115,13 +115,14 @@ fn show(
     mut commands: Commands,
     screen: Res<TerminalScreen>,
     picture: Option<Res<TerminalImage>>,
+    touch:Option<Res<nvf_play::terminal::touch::Settings>>,
     view: Option<Res<MonitorView>>,
     mut models: ModelCtx,
     mut plain: ResMut<Assets<StandardMaterial>>,
     window: Query<&Window, With<PrimaryWindow>>,
     mut drawn: Local<Drawn>,
 ) {
-    let Some(picture) = picture.filter(|_| screen.0.is_some()) else {
+    let Some(picture) = picture.filter(|_| screen.0.is_some() && !crate::menu_view::flat_hacking(touch.as_deref(),Some(&screen))) else {
         if !drawn.entities.is_empty() || view.is_some() || drawn.failed {
             for e in drawn.entities.drain(..) {
                 commands.entity(e).despawn();

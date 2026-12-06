@@ -328,6 +328,9 @@ pub struct FastTravelLanding(pub bool);
 #[derive(Resource, Default)]
 struct SaveQueue(Vec<SaveRequest>);
 
+#[derive(Resource)]
+struct TitleLoad { travel: crate::Travel, path: PathBuf }
+
 /// The outcome of each save and load, for the console.
 #[derive(Resource, Default)]
 pub struct SaveLog(pub Vec<String>);
@@ -483,7 +486,7 @@ impl Plugin for SavePlugin {
             .add_message::<LoadRequest>()
             .add_message::<LoadRefused>()
             .add_systems(Update, (requests, autosaves).in_set(PlaySet::Ui))
-            .add_systems(Update, (death_recovery::update, write_saves, take_shot, finish_writes, apply_engine, keep_solo).chain().after(PlaySet::Sync))
+            .add_systems(Update, (death_recovery::update, write_saves, take_shot, finish_writes, apply_engine, finish_title_load, keep_solo).chain().after(PlaySet::Sync))
             .add_systems(Last, flush_on_exit);
         if let Some(render_app) = app.get_sub_app_mut(RenderApp) {
             render_app
@@ -1433,13 +1436,13 @@ pub fn load_live(world: &mut World, path: PathBuf) -> Result<(), String> {
     if world.contains_resource::<PendingEngine>() || world.resource::<SaveWrites>().busy() {
         return Err("A save operation is already active".into());
     }
-    if world.get_resource::<crate::main_menu::MainMenu>().is_some_and(|m| m.open) {
-        return Err("Live restoration requires an active game".into());
-    }
+    let title=world.get_resource::<crate::main_menu::MainMenu>().is_some_and(|m| m.open);
     if world.get_resource::<crate::coop_progress::CoopProgress>().is_some_and(|p| p.role != crate::coop_progress::Role::Solo) {
         return Err("Live restoration of a co-op session is not supported".into());
     }
-    if !world.get_resource::<ScriptState>().and_then(|st| st.rt.as_ref()).is_some_and(|rt| !rt.game.coop_game) {
+    let st=world.get_resource::<ScriptState>().ok_or("The script runtime is unavailable")?;
+    let cold_title=title && st.rt.is_none() && st.loading();
+    if !cold_title && !st.rt.as_ref().is_some_and(|rt| !rt.game.coop_game) {
         return Err("The solo script runtime is not ready".into());
     }
     let plugins = plugin_list(&world.resource::<PlayWorld>().0);
@@ -1454,7 +1457,12 @@ pub fn load_live(world: &mut World, path: PathBuf) -> Result<(), String> {
         return Err("The saved player position is invalid".into());
     }
     let travel = crate::Travel { world: place.world, interior: place.interior, feet: place.feet, heading_deg: place.heading_deg, pitch_deg: Some(place.pitch_deg) };
-    let now = world.resource::<Time<Real>>().elapsed_secs_f64();
+    if cold_title {
+        world.insert_resource(PendingEngine(body.engine,path.clone(),order));
+        world.resource_mut::<ScriptState>().start_title_load(crate::script::PendingGame(Box::new(body.game),path.clone()));
+        world.insert_resource(TitleLoad{travel,path});
+        return Ok(());
+    }
     // Runtime::restore_save validates the entire replacement before swapping either
     // the simulation or game. Refusal leaves the active world intact.
     let redraw = world.resource_scope(|world, mut sim: Mut<SimState>| {
@@ -1464,17 +1472,39 @@ pub fn load_live(world: &mut World, path: PathBuf) -> Result<(), String> {
     if let Some(mut control) = world.get_resource_mut::<crate::control::PlayerControl>() { *control = Default::default(); }
     if let Some(mut combat) = world.get_resource_mut::<crate::combat::Combat>() { combat.reset_for_live_load(); }
     world.insert_resource(PendingEngine(body.engine, path.clone(), order));
+    for id in redraw { world.write_message(crate::RefChanged::restored(id.0)); }
+    commit_live_arrival(world, travel, &path);
+    Ok(())
+}
+
+fn finish_title_load(world:&mut World) {
+    if !world.contains_resource::<TitleLoad>() {return;}
+    let failure=world.get_resource::<ScriptState>().and_then(|s|s.live_title_error.clone().or_else(||s.off.clone()));
+    if let Some(why)=failure {
+        world.remove_resource::<TitleLoad>();
+        world.remove_resource::<PendingEngine>();
+        world.resource_mut::<ScriptState>().finish_title_load();
+        world.resource_mut::<SaveLog>().0.push(format!("Load failed: {why}"));
+        warn!("title load refused: {why}");
+        world.write_message(crate::loading::Uncover);
+        return;
+    }
+    if world.contains_resource::<PendingEngine>() || !world.get_resource::<ScriptState>().and_then(|s|s.rt.as_ref()).is_some_and(|r|r.restored_from_save) {return;}
+    let Some(TitleLoad{travel,path})=world.remove_resource::<TitleLoad>() else{return;};
+    world.resource_mut::<ScriptState>().finish_title_load();
+    commit_live_arrival(world,travel,&path);
+}
+
+fn commit_live_arrival(world:&mut World,travel:crate::Travel,path:&std::path::Path) {
+    if world.get_resource::<crate::main_menu::MainMenu>().is_some_and(|m|m.open) {crate::main_menu::close_for_load(world);}
     world.resource_mut::<SaveQueue>().0.clear();
     world.resource_mut::<FastTravelLanding>().0 = false;
     *world.resource_mut::<death_recovery::DeathRecovery>() = Default::default();
     if let Some(mut menu) = world.get_resource_mut::<crate::menu::ActiveMenu>() { menu.0 = None; }
     world.resource_mut::<crate::pause::Paused>().0 = false;
-    for id in redraw {
-        world.write_message(crate::RefChanged::restored(id.0));
-    }
+    let now=world.resource::<Time<Real>>().elapsed_secs_f64();
     world.resource_mut::<crate::loading::Loading>().restore_covered(travel, now);
     info!("load: {} restored in the existing process", path.display());
-    Ok(())
 }
 
 /// What the player is told when a save's plugins are missing (design §4.1).

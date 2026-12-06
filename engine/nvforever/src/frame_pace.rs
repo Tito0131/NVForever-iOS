@@ -522,7 +522,11 @@ fn wait_for_cap(world: &mut World) {
     let Some(left) = start.checked_duration_since(now).filter(|d| !d.is_zero()) else { return };
     if cfg!(target_os = "ios") {
         // No desktop busy-spin tail on battery-powered hardware.
+        #[cfg(target_os="ios")]
+        let profile_at=Instant::now();
         std::thread::sleep(left);
+        #[cfg(target_os="ios")]
+        crate::ios_platform::profiler::limiter(profile_at);
     } else {
         if let Some(sleep) = left.checked_sub(Duration::from_millis(1)) { std::thread::sleep(sleep); }
         while Instant::now() < start { std::hint::spin_loop(); }

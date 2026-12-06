@@ -868,9 +868,9 @@ pub(super) fn log_report(ui: &fnv_ui::Ui, report: &fnv_ui::input::Report) {
             Some(t) => {
                 let id = ui.tile(t).get("id").map_or_else(|| "no id".to_string(), |v| format!("id {}", v.text()));
                 let over = ui.tile(t).get(fnv_ui::input::MOUSEOVER).map_or(0.0, fnv_ui::Value::num);
-                info!("tiles: pointer over {} ({id}), mouseover {over}", ui.path_of(t));
+                if cfg!(target_os = "ios") { debug!("tiles: pointer over {} ({id}), mouseover {over}", ui.path_of(t)); } else { info!("tiles: pointer over {} ({id}), mouseover {over}", ui.path_of(t)); }
             }
-            None => info!("tiles: pointer over nothing"),
+            None => { if cfg!(target_os = "ios") { debug!("tiles: pointer over nothing"); } else { info!("tiles: pointer over nothing"); } },
         }
     }
     for c in &report.clicks {

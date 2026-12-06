@@ -1070,7 +1070,7 @@ fn spawn_menu(commands: &mut Commands) {
             });
             // What takes the mouse: the slider's length, from above the marker to under
             // the line.
-            b.spawn((SliderTrack, Button, RelativeCursorPosition::default(), at(MARK_X0, LINE_Y - 48.0, MARK_STEP * (MAX_HOURS + 1) as f32, if cfg!(target_os = "ios") { 68.0 } else { 60.0 })));
+            b.spawn((SliderTrack, Button, RelativeCursorPosition::default(), at(MARK_X0, LINE_Y - if cfg!(target_os = "ios") { 48.0 } else { 34.0 }, MARK_STEP * (MAX_HOURS + 1) as f32, if cfg!(target_os = "ios") { 68.0 } else { 46.0 })));
             b.spawn((HoursText, Glyphs::new(HOURS_FONT, false), line(168.0)));
             b.spawn((DateText, Glyphs::new(TIME_FONT, false), line(if cfg!(target_os = "ios") { 218.0 } else { 243.0 })));
             if cfg!(target_os = "ios") {

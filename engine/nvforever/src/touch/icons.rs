@@ -362,32 +362,47 @@ fn rasterize(key: RasterKey) -> Option<Image> {
 // The iOS layout has two additional controls and uses its own precise-line glyphs.
 // Rasterize once at startup, not on each frame; use the normal white alpha-mask tint.
 pub(super) fn mobile_icon(kind: &str) -> Option<Image> {
-    use Verb::{M,L,C,Z};
-    const BULLET: Primitive = Primitive { geometry: Geometry::Path(&[
-        M(12.,27.), L(12.,15.), C(12.,11.,16.,6.,16.,6.), C(16.,6.,20.,11.,20.,15.),
-        L(20.,27.), Z, M(12.,23.), L(20.,23.),
-    ]), fill:false, stroke:true };
-    const ADS: &[Primitive] = &[
-        Primitive { geometry: Geometry::Circle(16.,16.,8.),fill:false,stroke:true },
-        Primitive { geometry: Geometry::Path(&[M(16.,3.),L(16.,10.),M(16.,22.),L(16.,29.),M(3.,16.),L(10.,16.),M(22.,16.),L(29.,16.)]),fill:false,stroke:true },
-        Primitive { geometry: Geometry::Path(&[M(14.,21.),L(14.,15.),L(16.,11.),L(18.,15.),L(18.,21.),Z]),fill:true,stroke:false },
-    ];
-    const LIGHT: &[Primitive] = &[Primitive {geometry:Geometry::Path(&[
-        M(10.,5.),L(22.,5.),L(22.,11.),L(19.,15.),L(19.,27.),L(13.,27.),L(13.,15.),L(10.,11.),Z,
-        M(10.,10.),L(22.,10.),M(16.,18.),L(16.,20.),
-    ]),fill:false,stroke:true}];
-    const BACK: &[Primitive] = &[Primitive {geometry:Geometry::Path(&[M(25.,16.),L(7.,16.),M(14.,9.),L(7.,16.),L(14.,23.)]),fill:false,stroke:true}];
-    const JUMP: &[Primitive] = &[
-        Primitive {geometry:Geometry::Circle(18.,7.,2.5),fill:false,stroke:true},
-        Primitive {geometry:Geometry::Path(&[M(16.,11.),L(13.,17.),L(19.,20.),L(24.,25.),M(13.,17.),L(9.,24.),L(4.,24.),M(15.,12.),L(21.,14.),L(25.,10.),M(5.,17.),L(5.,6.),M(2.,9.),L(5.,6.),L(8.,9.)]),fill:false,stroke:true}
-    ];
-    const SNEAK: &[Primitive] = &[
-        Primitive {geometry:Geometry::Circle(22.,10.,3.),fill:false,stroke:true},
-        Primitive {geometry:Geometry::Path(&[M(19.,14.),L(11.,17.),L(17.,21.),L(24.,21.),L(26.,27.),M(11.,17.),L(7.,23.),L(14.,27.),L(20.,27.),M(19.,14.),L(22.,18.),L(27.,17.)]),fill:false,stroke:true}
-    ];
-    let primitives = match kind {
-        "fire" => &[BULLET][..], "ads-fire" => ADS, "light" => LIGHT,
-        "back" => BACK, "jump" => JUMP, "sneak" => SNEAK, _ => return None,
+    let primitives: &[Primitive] = match kind {
+        "fire" => &[Primitive {geometry:Geometry::Path(&[Verb::M(12.00,28.00),Verb::L(12.00,13.00),Verb::Q(12.00,9.00,16.00,4.00),Verb::Q(20.00,9.00,20.00,13.00),Verb::L(20.00,28.00),Verb::Z,Verb::M(12.00,24.00),Verb::L(20.00,24.00)]),fill:false,stroke:true}],
+        "ads-fire" => &[Primitive {geometry:Geometry::Circle(16.00,16.00,9.00),fill:false,stroke:true},
+            Primitive {geometry:Geometry::Path(&[Verb::M(16.00,2.00),Verb::L(16.00,8.00),Verb::M(16.00,24.00),Verb::L(16.00,30.00),Verb::M(2.00,16.00),Verb::L(8.00,16.00),Verb::M(24.00,16.00),Verb::L(30.00,16.00)]),fill:false,stroke:true},
+            Primitive {geometry:Geometry::Path(&[Verb::M(14.50,20.00),Verb::L(14.50,15.00),Verb::L(16.00,12.00),Verb::L(17.50,15.00),Verb::L(17.50,20.00),Verb::Z]),fill:false,stroke:true}],
+        "sneak" => &[Primitive {geometry:Geometry::Circle(22.00,7.00,3.50),fill:false,stroke:true},
+            Primitive {geometry:Geometry::Path(&[Verb::M(19.00,12.00),Verb::L(11.00,14.00),Verb::L(7.00,20.00),Verb::L(16.00,20.00),Verb::L(22.00,21.00),Verb::L(19.00,28.00),Verb::L(26.00,28.00),Verb::M(11.00,20.00),Verb::L(10.00,27.00),Verb::L(4.00,27.00),Verb::M(19.00,12.00),Verb::L(18.00,19.00)]),fill:false,stroke:true}],
+        "jump" => &[Primitive {geometry:Geometry::Path(&[Verb::M(5.00,14.00),Verb::L(14.00,14.00),Verb::L(14.00,19.00),Verb::L(19.00,23.00),Verb::L(25.00,23.00),Verb::Q(29.00,23.00,29.00,27.00),Verb::L(5.00,27.00),Verb::Z,Verb::M(5.00,29.00),Verb::L(29.00,29.00),Verb::M(9.00,18.00),Verb::L(14.00,18.00),Verb::M(10.00,21.00),Verb::L(16.00,21.00),Verb::M(19.00,10.00),Verb::L(19.00,2.00),Verb::M(15.00,6.00),Verb::L(19.00,2.00),Verb::L(23.00,6.00)]),fill:false,stroke:true}],
+        "light" => &[Primitive {geometry:Geometry::Path(&[Verb::M(3.00,12.00),Verb::L(7.00,12.00),Verb::L(7.00,21.00),Verb::L(3.00,21.00),Verb::Z,Verb::M(7.00,11.00),Verb::L(18.00,11.00),Verb::L(23.00,8.00),Verb::L(26.00,8.00),Verb::L(26.00,25.00),Verb::L(23.00,25.00),Verb::L(18.00,22.00),Verb::L(7.00,22.00),Verb::Z,Verb::M(18.00,11.00),Verb::L(18.00,22.00),Verb::M(29.00,11.00),Verb::L(32.00,9.00),Verb::M(29.00,16.00),Verb::L(32.00,16.00),Verb::M(29.00,22.00),Verb::L(32.00,24.00)]),fill:false,stroke:true}],
+        "take" => &[Primitive {geometry:Geometry::Path(&[Verb::M(5.00,25.00),Verb::L(9.00,17.00),Verb::L(10.00,8.00),Verb::Q(12.00,5.00,13.00,8.00),Verb::L(13.00,14.00),Verb::L(16.00,4.00),Verb::Q(18.00,2.00,19.00,5.00),Verb::L(17.00,14.00),Verb::L(22.00,5.00),Verb::Q(25.00,4.00,24.00,7.00),Verb::L(21.00,16.00),Verb::L(27.00,10.00),Verb::Q(30.00,9.00,29.00,12.00),Verb::L(22.00,21.00),Verb::L(27.00,20.00),Verb::Q(30.00,21.00,27.00,24.00),Verb::L(18.00,27.00),Verb::L(13.00,30.00),Verb::Z]),fill:true,stroke:false}],
+        "search" => &[Primitive {geometry:Geometry::Path(&[Verb::M(4.00,15.00),Verb::L(12.00,9.00),Verb::L(29.00,9.00),Verb::L(21.00,15.00),Verb::Z,Verb::M(4.00,15.00),Verb::L(21.00,15.00),Verb::L(21.00,28.00),Verb::L(4.00,28.00),Verb::Z,Verb::M(21.00,15.00),Verb::L(29.00,9.00),Verb::L(29.00,21.00),Verb::L(21.00,28.00),Verb::M(12.00,9.00),Verb::L(10.00,2.00),Verb::L(26.00,2.00),Verb::L(29.00,9.00)]),fill:false,stroke:true}],
+        "access" => &[Primitive {geometry:Geometry::Path(&[Verb::M(5.00,3.00),Verb::L(27.00,3.00),Verb::L(27.00,21.00),Verb::L(5.00,21.00),Verb::Z,Verb::M(9.00,8.00),Verb::L(13.00,12.00),Verb::L(9.00,16.00),Verb::M(16.00,16.00),Verb::L(22.00,16.00),Verb::M(5.00,23.00),Verb::L(27.00,23.00),Verb::L(30.00,29.00),Verb::L(2.00,29.00),Verb::Z,Verb::M(7.00,26.00),Verb::L(25.00,26.00)]),fill:false,stroke:true}],
+        "pick" => &[Primitive {geometry:Geometry::Path(&[Verb::M(7.00,15.00),Verb::L(25.00,15.00),Verb::L(25.00,29.00),Verb::L(7.00,29.00),Verb::Z,Verb::M(11.00,15.00),Verb::L(11.00,8.00),Verb::Q(11.00,2.00,17.00,2.00),Verb::Q(23.00,2.00,23.00,9.00),Verb::M(16.00,21.00),Verb::L(16.00,25.00)]),fill:false,stroke:true},
+            Primitive {geometry:Geometry::Circle(16.00,20.00,1.50),fill:false,stroke:true}],
+        "unlock" => &[Primitive {geometry:Geometry::Path(&[Verb::M(14.00,16.00),Verb::L(30.00,16.00),Verb::L(30.00,20.00),Verb::L(26.00,20.00),Verb::L(26.00,24.00),Verb::L(22.00,24.00),Verb::L(22.00,20.00),Verb::L(14.00,20.00)]),fill:false,stroke:true},
+            Primitive {geometry:Geometry::Circle(9.00,16.00,6.00),fill:false,stroke:true}],
+        "inaccessible" => &[Primitive {geometry:Geometry::Path(&[Verb::M(7.00,14.00),Verb::L(25.00,14.00),Verb::L(25.00,29.00),Verb::L(7.00,29.00),Verb::Z,Verb::M(11.00,14.00),Verb::L(11.00,8.00),Verb::Q(11.00,2.00,16.00,2.00),Verb::Q(21.00,2.00,21.00,8.00),Verb::L(21.00,14.00),Verb::M(16.00,21.00),Verb::L(16.00,25.00)]),fill:false,stroke:true},
+            Primitive {geometry:Geometry::Circle(16.00,20.00,1.50),fill:false,stroke:true}],
+        "broken" => &[Primitive {geometry:Geometry::Path(&[Verb::M(7.00,14.00),Verb::L(15.00,14.00),Verb::L(12.00,20.00),Verb::L(17.00,24.00),Verb::L(13.00,29.00),Verb::L(7.00,29.00),Verb::Z,Verb::M(18.00,14.00),Verb::L(25.00,14.00),Verb::L(25.00,29.00),Verb::L(17.00,29.00),Verb::L(21.00,23.00),Verb::L(16.00,19.00),Verb::Z,Verb::M(11.00,14.00),Verb::L(11.00,8.00),Verb::Q(11.00,2.00,16.00,2.00),Verb::Q(21.00,2.00,21.00,8.00),Verb::L(21.00,11.00)]),fill:false,stroke:true}],
+        "talk" => &[Primitive {geometry:Geometry::Path(&[Verb::M(10.00,25.00),Verb::L(4.00,29.00),Verb::L(5.00,21.00),Verb::Q(1.00,17.00,2.00,12.00),Verb::Q(3.00,5.00,10.00,5.00),Verb::L(23.00,5.00),Verb::Q(30.00,5.00,30.00,13.00),Verb::L(30.00,17.00),Verb::Q(30.00,24.00,23.00,24.00),Verb::L(12.00,24.00),Verb::Z]),fill:false,stroke:true},
+            Primitive {geometry:Geometry::Circle(9.00,14.00,1.00),fill:true,stroke:false},
+            Primitive {geometry:Geometry::Circle(16.00,14.00,1.00),fill:true,stroke:false},
+            Primitive {geometry:Geometry::Circle(23.00,14.00,1.00),fill:true,stroke:false}],
+        "pickpocket" => &[Primitive {geometry:Geometry::Path(&[Verb::M(3.00,9.00),Verb::L(24.00,3.00),Verb::Q(28.00,2.00,28.00,6.00),Verb::L(28.00,10.00),Verb::M(3.00,10.00),Verb::L(29.00,10.00),Verb::L(29.00,28.00),Verb::L(3.00,28.00),Verb::Z,Verb::M(29.00,16.00),Verb::L(21.00,16.00),Verb::Q(18.00,16.00,18.00,20.00),Verb::Q(18.00,24.00,21.00,24.00),Verb::L(29.00,24.00),Verb::M(6.00,13.00),Verb::L(15.00,13.00),Verb::M(6.00,25.00),Verb::L(15.00,25.00)]),fill:false,stroke:true},
+            Primitive {geometry:Geometry::Circle(22.00,20.00,1.50),fill:false,stroke:true}],
+        "disarm" => &[Primitive {geometry:Geometry::Path(&[Verb::M(2.00,12.00),Verb::L(5.00,5.00),Verb::L(9.00,12.00),Verb::L(13.00,5.00),Verb::L(16.00,12.00),Verb::L(20.00,5.00),Verb::L(24.00,12.00),Verb::L(28.00,5.00),Verb::L(30.00,12.00),Verb::Q(16.00,21.00,2.00,12.00),Verb::Z,Verb::M(2.00,19.00),Verb::L(6.00,26.00),Verb::L(10.00,20.00),Verb::L(14.00,26.00),Verb::L(18.00,20.00),Verb::L(22.00,26.00),Verb::L(26.00,20.00),Verb::L(30.00,19.00),Verb::M(2.00,12.00),Verb::L(2.00,19.00),Verb::M(30.00,12.00),Verb::L(30.00,19.00)]),fill:false,stroke:true},
+            Primitive {geometry:Geometry::Circle(16.00,28.00,2.50),fill:false,stroke:true}],
+        "interact" => &[Primitive {geometry:Geometry::Path(&[Verb::M(9.00,28.00),Verb::L(4.00,19.00),Verb::Q(3.00,16.00,6.00,16.00),Verb::L(11.00,21.00),Verb::L(11.00,6.00),Verb::Q(11.00,2.00,14.00,3.00),Verb::Q(16.00,3.00,16.00,6.00),Verb::L(16.00,15.00),Verb::Q(20.00,11.00,21.00,16.00),Verb::Q(25.00,13.00,26.00,18.00),Verb::Q(30.00,16.00,30.00,21.00),Verb::L(26.00,29.00),Verb::L(11.00,29.00),Verb::Z,Verb::M(6.00,3.00),Verb::L(3.00,0.00),Verb::M(21.00,3.00),Verb::L(24.00,0.00)]),fill:false,stroke:true}],
+        "hack" => &[Primitive {geometry:Geometry::Path(&[Verb::M(5.00,3.00),Verb::L(5.00,9.00)]),fill:false,stroke:true},
+            Primitive {geometry:Geometry::Path(&[Verb::M(10.00,3.00),Verb::L(14.00,3.00),Verb::L(14.00,9.00),Verb::L(10.00,9.00),Verb::Z]),fill:false,stroke:true},
+            Primitive {geometry:Geometry::Path(&[Verb::M(19.00,3.00),Verb::L(19.00,9.00)]),fill:false,stroke:true},
+            Primitive {geometry:Geometry::Path(&[Verb::M(24.00,3.00),Verb::L(28.00,3.00),Verb::L(28.00,9.00),Verb::L(24.00,9.00),Verb::Z]),fill:false,stroke:true},
+            Primitive {geometry:Geometry::Path(&[Verb::M(3.00,12.00),Verb::L(7.00,12.00),Verb::L(7.00,18.00),Verb::L(3.00,18.00),Verb::Z]),fill:false,stroke:true},
+            Primitive {geometry:Geometry::Path(&[Verb::M(12.00,12.00),Verb::L(12.00,18.00)]),fill:false,stroke:true},
+            Primitive {geometry:Geometry::Path(&[Verb::M(17.00,12.00),Verb::L(21.00,12.00),Verb::L(21.00,18.00),Verb::L(17.00,18.00),Verb::Z]),fill:false,stroke:true},
+            Primitive {geometry:Geometry::Path(&[Verb::M(26.00,12.00),Verb::L(26.00,18.00)]),fill:false,stroke:true},
+            Primitive {geometry:Geometry::Path(&[Verb::M(5.00,21.00),Verb::L(5.00,27.00)]),fill:false,stroke:true},
+            Primitive {geometry:Geometry::Path(&[Verb::M(10.00,21.00),Verb::L(14.00,21.00),Verb::L(14.00,27.00),Verb::L(10.00,27.00),Verb::Z]),fill:false,stroke:true},
+            Primitive {geometry:Geometry::Path(&[Verb::M(19.00,21.00),Verb::L(19.00,27.00)]),fill:false,stroke:true},
+            Primitive {geometry:Geometry::Path(&[Verb::M(24.00,21.00),Verb::L(28.00,21.00),Verb::L(28.00,27.00),Verb::L(24.00,27.00),Verb::Z]),fill:false,stroke:true}],
+        _ => return None,
     };
     rasterize_geometry(primitives, FAMILIES.first()?, UVec2::splat(128))
 }

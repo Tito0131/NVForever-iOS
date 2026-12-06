@@ -214,8 +214,8 @@ struct Geometry {
 }
 impl Geometry {
     fn new(size: Vec2, zoom: u8) -> Self {
-        let row = 48.0 + f32::from(zoom.min(2)) * 8.0;
-        let cell = 24.0 + f32::from(zoom.min(2)) * 4.0;
+        let row = if cfg!(target_os="ios") { 32.0 + f32::from(zoom.min(2))*6.0 } else {48.0 + f32::from(zoom.min(2))*8.0};
+        let cell = if cfg!(target_os="ios") {20.0 + f32::from(zoom.min(2))*3.0} else {24.0 + f32::from(zoom.min(2))*4.0};
         let columns = if size.x >= 2.0 * ROW_CHARS as f32 * cell + 56.0 {
             2
         } else {
@@ -224,7 +224,7 @@ impl Geometry {
         let action_columns = (((size.x - 16.0) / 52.0).floor() as usize).clamp(1, 7);
         let toolbar = 7usize.div_ceil(action_columns) as f32 * 52.0 + 8.0;
         let grid_top = if size.y - toolbar - row >= 112.0 {
-            104.0
+            if cfg!(target_os="ios") {76.0} else {104.0}
         } else {
             56.0
         };
@@ -829,7 +829,7 @@ pub(super) fn draw(
             label(
                 root,
                 &format!(
-                    "Terminal · {} attempts · {}",
+                    "Terminal | {} attempts | {}",
                     h.puzzle.attempts,
                     h.puzzle.log.last().map_or("", String::as_str)
                 ),
@@ -837,7 +837,7 @@ pub(super) fn draw(
                     16.0,
                     4.0,
                     g.size.x - if g.columns == 1 { 128.0 } else { 16.0 },
-                    if g.grid_top >= 104.0 { 32.0 } else { 4.0 },
+                    if g.grid_top >= 76.0 { 32.0 } else { 4.0 },
                 ),
                 20.0,
                 color,
@@ -945,7 +945,7 @@ pub(super) fn draw(
                             root,
                             &character.to_string(),
                             rect,
-                            24.0 + settings.zoom as f32 * 4.0,
+                            if cfg!(target_os="ios") {18.0 + settings.zoom as f32 * 3.0} else {24.0 + settings.zoom as f32 * 4.0},
                             if lit { Color::BLACK } else { color },
                         );
                     }
@@ -956,7 +956,7 @@ pub(super) fn draw(
                     "Scheme", "Tap mode", "Text -", "Text +", "Done", "Done", "Done",
                 ]
             } else {
-                ["←", "↑", "↓", "→", "Guess", "Options", "Exit"]
+                if cfg!(target_os="ios") {["Left","Up","Down","Right","Guess","Options","Exit"]} else {["←", "↑", "↓", "→", "Guess", "Options", "Exit"]}
             };
             for (i, text) in labels.iter().enumerate() {
                 let rect = g.action(i);

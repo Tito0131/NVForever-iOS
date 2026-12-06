@@ -1855,6 +1855,7 @@ struct Window {
 /// ([`PauseView::lines`], [`Drawn::lines`]) to everything that draws, scrolls or points at
 /// the window, so a later layout can make it depend on the view.
 fn window_lines() -> usize {
+    if cfg!(target_os="ios") {return 6;}
     let room = note_bottom() - OPTIONS_TOP - NOTE_GAP - NOTE_LINES as f32 * NOTE_STEP - LINKS_GAP - ITEM;
     ((room / OPTION_ROW).floor().max(1.0)) as usize
 }
@@ -2194,24 +2195,28 @@ fn spawn_page(commands: &mut Commands, d: &Drawn, look: &PauseLook, settings: &[
     }
     if cfg!(target_os = "ios") && d.page == Page::Main && !d.under_main && d.confirm.is_none() && d.keep.is_none() {
         commands.spawn((PauseRoot, full(), GlobalZIndex(110), BackgroundColor(Color::srgba(0.025,0.035,0.027,0.96)))).with_children(|root| {
-            let ink=Color::srgb(0.88,0.94,0.80);
+            let ink=crate::interface::amber(255.0);
             root.spawn((Text::new("MOJAVE   /   PAUSED"),TextFont {font_size:FontSize::Px(24.0),..default()},TextColor(ink),
                 Node {position_type:PositionType::Absolute,left:Val::Percent(10.0),top:Val::Percent(9.0),..default()}));
             let n=d.column.len()+1;
             let cols=3usize; let rows=n.div_ceil(cols);
             for (i,(label,ok)) in d.column.iter().enumerate() {
-                let name=match label.as_ref() {"Continue"=>"Resume","Save"=>"Save game","Load"=>"Load game","Settings"=>"Video / Audio / Settings","Quit"=>"Exit",other=>other};
+                let name=match label.as_ref() {"Continue"=>"Resume","Save"=>"Save game","Load"=>"Load game","Settings"=>"Settings","Quit"=>"Exit",other=>other};
                 let row=i/cols;let col=i%cols;
                 let left=10.0+col as f32*27.0;let top=26.0+row as f32*(63.0/rows as f32);
-                root.spawn((Button,PauseButton::Column(i),Node{position_type:PositionType::Absolute,left:Val::Percent(left),top:Val::Percent(top),width:Val::Percent(25.0),height:Val::Percent(63.0/rows as f32-3.0),align_items:AlignItems::Center,justify_content:JustifyContent::Center,border:UiRect::all(Val::Px(1.0)),border_radius:BorderRadius::all(Val::Px(8.0)),..default()},BackgroundColor(Color::srgb(0.11,0.16,0.11)),BorderColor::all(ink.with_alpha(0.4)))).with_children(|b| {
+                root.spawn((Button,PauseButton::Column(i),Node{position_type:PositionType::Absolute,left:Val::Percent(left),top:Val::Percent(top),width:Val::Percent(25.0),height:Val::Percent(63.0/rows as f32-3.0),align_items:AlignItems::Center,justify_content:JustifyContent::Center,border:UiRect::all(Val::Px(1.0)),border_radius:BorderRadius::all(Val::Px(8.0)),..default()},BackgroundColor(Color::srgb(0.08,0.08,0.08)),BorderColor::all(ink.with_alpha(0.4)))).with_children(|b| {
                     b.spawn((Text::new(name.to_owned()),TextFont {font_size:FontSize::Px(17.0),..default()},TextColor(ink.with_alpha(if *ok {1.0}else{0.4})),Pickable::IGNORE));
                 });
             }
             let i=n-1;let left=10.0+(i%cols) as f32*27.0;let top=26.0+(i/cols) as f32*(63.0/rows as f32);
-            root.spawn((Button,PauseButton::MobileControls,Node{position_type:PositionType::Absolute,left:Val::Percent(left),top:Val::Percent(top),width:Val::Percent(25.0),height:Val::Percent(63.0/rows as f32-3.0),align_items:AlignItems::Center,justify_content:JustifyContent::Center,border:UiRect::all(Val::Px(1.0)),border_radius:BorderRadius::all(Val::Px(8.0)),..default()},BackgroundColor(Color::srgb(0.15,0.24,0.12)),BorderColor::all(ink.with_alpha(0.7)))).with_children(|b| {
+            root.spawn((Button,PauseButton::MobileControls,Node{position_type:PositionType::Absolute,left:Val::Percent(left),top:Val::Percent(top),width:Val::Percent(25.0),height:Val::Percent(63.0/rows as f32-3.0),align_items:AlignItems::Center,justify_content:JustifyContent::Center,border:UiRect::all(Val::Px(1.0)),border_radius:BorderRadius::all(Val::Px(8.0)),..default()},BackgroundColor(Color::srgb(0.13,0.13,0.13)),BorderColor::all(ink.with_alpha(0.7)))).with_children(|b| {
                 b.spawn((Text::new("Control layout"),TextFont {font_size:FontSize::Px(17.0),..default()},TextColor(ink),Pickable::IGNORE));
             });
         });
+        return;
+    }
+    if cfg!(target_os="ios") && matches!(d.page,Page::Settings{..}) && d.keep.is_none() && d.confirm.is_none() && d.search.is_none() {
+        spawn_mobile_settings(commands,d,settings);
         return;
     }
     let f = &look.faces;
@@ -2372,6 +2377,69 @@ struct KeepLine;
 /// rows while it is open, the listed lines (headings, crumbs and rows) in a window of
 /// [`Drawn::lines`] round the chosen line, the chosen line's note under them and the heading
 /// links under the note.
+fn mobile_text(p:&mut ChildSpawnerCommands, text:impl Into<String>, size:f32, bright:f32) {
+    p.spawn((Text::new(text.into()),TextFont{font_size:FontSize::Px(size),..default()},TextColor(crate::interface::amber(bright)),Pickable::IGNORE));
+}
+fn mobile_button(p:&mut ChildSpawnerCommands, action:PauseButton, text:impl Into<String>, width:Val, height:Val, selected:bool) {
+    let ink=crate::interface::amber(255.0);
+    p.spawn((Button,action,Node{width,height,align_items:AlignItems::Center,justify_content:JustifyContent::Center,border:UiRect::all(Val::Px(1.0)),border_radius:BorderRadius::all(Val::Px(5.0)),padding:UiRect::all(Val::Px(3.0)),..default()},BackgroundColor(if selected {Color::srgb(0.19,0.19,0.19)} else {Color::srgb(0.065,0.065,0.065)}),BorderColor::all(ink.with_alpha(if selected{0.9}else{0.28})))).with_children(|b| mobile_text(b,text,13.0,255.0));
+}
+fn spawn_mobile_settings(commands:&mut Commands,d:&Drawn,list:&[Setting]) {
+    let Page::Settings{selected}=d.page else{return;};
+    commands.spawn((PauseRoot,full(),GlobalZIndex(110),BackgroundColor(Color::srgba(0.02,0.02,0.02,0.98)))).with_children(|root|{
+        root.spawn(Node{position_type:PositionType::Absolute,left:Val::Percent(6.0),right:Val::Percent(6.0),top:Val::Percent(3.0),height:Val::Percent(12.0),align_items:AlignItems::Center,justify_content:JustifyContent::SpaceBetween,..default()}).with_children(|r|{
+            mobile_text(r,"MOJAVE / SETTINGS",20.0,255.0);
+            mobile_button(r,PauseButton::Back,"Back",Val::Percent(16.0),Val::Percent(85.0),false);
+        });
+        let rail:Vec<_>=d.rail.iter().copied().filter(|r|!matches!(r,RailItem::Back|RailItem::Defaults)).collect();
+        let count=rail.len().max(1) as f32;
+        root.spawn(Node{position_type:PositionType::Absolute,left:Val::Percent(6.0),top:Val::Percent(17.0),width:Val::Percent(23.0),height:Val::Percent(72.0),flex_direction:FlexDirection::Column,row_gap:Val::Px(2.0),..default()}).with_children(|r|{
+            for item in rail {mobile_button(r,PauseButton::Rail(item),rail_label(item,d.device.1),Val::Percent(100.0),Val::Percent(94.0/count),RailItem::of(d.scope)==item);}
+        });
+        let lines=d.lines.max(1);let first=d.scroll.min(d.entries.len().saturating_sub(lines));
+        let surface=if d.dropdown.is_some(){touch::Surface::Choices}else{touch::Surface::Rows};
+        root.spawn((surface,Node{position_type:PositionType::Absolute,left:Val::Percent(31.0),right:Val::Percent(6.0),top:Val::Percent(17.0),height:Val::Percent(65.0),flex_direction:FlexDirection::Column,row_gap:Val::Px(1.0),..default()})).with_children(|rows|{
+            if let Some((o,names))=d.dropdown.and_then(|o|Some((o,d.list(o.row)?.0))){
+                for (k,name) in names.iter().enumerate().skip(o.first).take(DROP_ROWS){
+                    mobile_button(rows,PauseButton::Choice(o.row,k),d.choice_words(o.row,k,name),Val::Percent(100.0),Val::Percent(94.0/(names.len().min(DROP_ROWS).max(1) as f32)),k==o.at);
+                }
+            }else{
+                for k in crate::settings_view::drawn_slots(&d.entries,first,lines){
+                    let height=Val::Percent(94.0/lines as f32);
+                    match d.entries[k]{
+                        ViewEntry::Heading(p)|ViewEntry::Crumb(p)=>mobile_button(rows,PauseButton::Row(RowId::Heading(p)),heading_words(p,false),Val::Percent(100.0),height,selected==Some(RowId::Heading(p))),
+                        ViewEntry::Gap=>{rows.spawn(Node{height,..default()});},
+                        ViewEntry::Row(id)=>{
+                            let (name,value,slider)=match id {
+                                RowId::Setting(i)=>{let Some(s)=list.get(i)else{continue;};let v=d.states.get(i).copied().unwrap_or(0.0);
+                                    let value=if let Some(slider)=&s.slider{slider.text(v)}else if let Some((_,chosen))=d.list(i){d.chosen_words(i,chosen).0.to_string()}else{tr(if v>0.5{ON}else{OFF}).to_string()};
+                                    (s.label.to_string(),value,s.slider.is_some())
+                                },
+                                RowId::Control(c)=>{let (n,v)=control_line(d,c);(n.to_string(),v,matches!(c,ControlRow::Sensitivity(_)|ControlRow::Vertical(_)|ControlRow::AimSensitivity(_)))},
+                                RowId::Group=>(GROUP_ROW.to_string(),d.group.unwrap_or("").to_string(),false),
+                                RowId::Heading(_)=>continue,
+                            };
+                            rows.spawn(Node{height,width:Val::Percent(100.0),align_items:AlignItems::Center,column_gap:Val::Px(3.0),..default()}).with_children(|r|{
+                                if slider {
+                                    mobile_button(r,PauseButton::Row(id),format!("{name}  {value}"),Val::Percent(72.0),Val::Percent(100.0),selected==Some(id));
+                                    mobile_button(r,PauseButton::SliderStep(id,-1),"−",Val::Percent(12.0),Val::Percent(100.0),false);
+                                    mobile_button(r,PauseButton::SliderStep(id,1),"+",Val::Percent(12.0),Val::Percent(100.0),false);
+                                }else{mobile_button(r,PauseButton::Row(id),format!("{name}   •   {value}"),Val::Percent(100.0),Val::Percent(100.0),selected==Some(id));}
+                            });
+                        }
+                    }
+                }
+            }
+        });
+        root.spawn(Node{position_type:PositionType::Absolute,left:Val::Percent(31.0),right:Val::Percent(6.0),bottom:Val::Percent(5.0),height:Val::Percent(11.0),align_items:AlignItems::Center,justify_content:JustifyContent::SpaceBetween,..default()}).with_children(|r|{
+            mobile_button(r,PauseButton::ScrollStep(-(lines as i32)),"Previous",Val::Percent(28.0),Val::Percent(100.0),false);
+            mobile_text(r,format!("{} / {}",(first+1).min(d.entries.len()),d.entries.len()),12.0,180.0);
+            mobile_button(r,PauseButton::ScrollStep(lines as i32),"Next",Val::Percent(28.0),Val::Percent(100.0),false);
+            mobile_button(r,PauseButton::Defaults,"Reset",Val::Percent(22.0),Val::Percent(100.0),false);
+        });
+    });
+}
+
 fn settings_page(root: &mut ChildSpawnerCommands, d: &Drawn, look: &PauseLook, list: &[Setting], selected: Option<RowId>, lb: ListBox, glyphs: &crate::pad::PadGlyphs) {
     let f = &look.faces;
     rail_column(root, f, d, glyphs);

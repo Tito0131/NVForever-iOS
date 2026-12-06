@@ -309,6 +309,17 @@ pub fn mojave_late_present_totals() -> (u64,u64) {
     (LATE_COPIES.load(Relaxed), LATE_MISSES.load(Relaxed))
 }
 
+#[cfg(target_os = "ios")]
+static PLATINUM_COPY_BYTES: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+#[cfg(target_os = "ios")]
+static PLATINUM_COPY_UNKNOWN: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+/// Submitted uncompressed surface-copy payload (one direction), not measured memory traffic.
+#[cfg(target_os = "ios")]
+pub fn platinum_copy_payload_totals() -> (u64, u64) {
+    use core::sync::atomic::Ordering::Relaxed;
+    (PLATINUM_COPY_BYTES.load(Relaxed), PLATINUM_COPY_UNKNOWN.load(Relaxed))
+}
+
 impl ExtractedWindow {
     #[cfg(target_os = "ios")]
     fn prepare_late(&mut self, device: &RenderDevice, config: &SurfaceConfiguration) {
@@ -355,6 +366,13 @@ impl ExtractedWindow {
         wgpu::hal::metal::platinum_profile_submit(2, || queue.submit([encoder.finish()]));
         guard.present(queue,frame);
         LATE_COPIES.fetch_add(1,Relaxed);
+        // Surface targets are uncompressed color textures. Do not assume RGBA8:
+        // count the actual format footprint, including a possible HDR surface.
+        if let Some(bytes) = target.format.block_copy_size(None) {
+            PLATINUM_COPY_BYTES.fetch_add(u64::from(target.width) * u64::from(target.height) * u64::from(bytes), Relaxed);
+        } else {
+            PLATINUM_COPY_UNKNOWN.fetch_add(1, Relaxed);
+        }
         self.needs_initial_present = false;
         true
     }

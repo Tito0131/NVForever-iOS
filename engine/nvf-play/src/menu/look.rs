@@ -285,7 +285,7 @@ fn row_lines(m: &MenuModel, side: Side, kit: &Kit) -> (Vec<Vec<Line>>, Vec<f32>)
     let icon_advance = if rows.iter().any(|r| r.ysi.is_some()) { YSI_ICON_ADVANCE } else { 0.0 };
     let wrap = (if matches!(m.mode, Mode::Barter(_)) { WRAP_BARTER } else { WRAP_CONTAINER }) - icon_advance;
     let texts: Vec<Vec<Line>> = rows.iter().map(|r| kit.body.font.lines(&row_text(r), Some(wrap/kit.text_size))).collect();
-    let heights = texts.iter().map(|t| (row_height(t.len())*kit.text_size).max(ROW_H)).collect();
+    let heights = texts.iter().map(|t| (row_height(t.len())*kit.text_size).max(if cfg!(target_os="ios") {LIST_H/5.0} else {ROW_H})).collect();
     (texts, heights)
 }
 
@@ -305,7 +305,25 @@ fn shown_from(m: &MenuModel, side: Side, heights: &[f32], first: usize) -> usize
 /// scrolled it).
 pub fn drawn_first(m: &MenuModel, side: Side, kit: &Kit) -> usize {
     let (_, heights) = row_lines(m, side, kit);
-    shown_from(m, side, &heights, m.scroll[side as usize])
+    list_position(m,side,&heights).0
+}
+
+/// Continuous scroll origin, clamped to the entire measured content.
+fn list_position(m:&MenuModel,side:Side,heights:&[f32])->(usize,f32,f32) {
+    let first=shown_from(m,side,heights,m.scroll[side as usize]);
+    if !cfg!(target_os="ios") {return (first,0.0,0.0);}
+    let max=(heights.iter().sum::<f32>()-LIST_H).max(0.0);
+    let base=heights[..first.min(heights.len())].iter().sum::<f32>();
+    let pos=m.scroll_pixels[side as usize].unwrap_or(base).clamp(0.0,max);
+    let mut offset=pos;
+    let mut index=0;
+    while index<heights.len() && offset>=heights[index] {offset-=heights[index];index+=1;}
+    (index,offset,pos)
+}
+pub(crate) fn drawn_position(m:&MenuModel,side:Side,kit:&Kit)->(usize,f32) {
+    let (_,heights)=row_lines(m,side,kit);
+    let (first,_,pixels)=list_position(m,side,&heights);
+    (first,pixels)
 }
 
 /// The scroll bar's marker: its top and height inside the bar's track, or `None` when the
@@ -547,8 +565,8 @@ fn list(p: &mut ChildSpawnerCommands, c: &mut Ctx, m: &MenuModel, side: Side, x0
         let row_w = width - BAR_W - 5.0;
         let name_x = NAME_X + if rows.iter().any(|r| r.ysi.is_some()) { YSI_ICON_ADVANCE } else { 0.0 };
         let (texts, heights) = row_lines(m, side, c.kit);
-        let first = shown_from(m, side, &heights, first);
-        let mut y = 0.0;
+        let (first,offset,_) = list_position(m,side,&heights);
+        let mut y = -offset;
         for i in first..rows.len() {
             if y >= LIST_H {
                 break;
@@ -646,7 +664,7 @@ fn item_data(p: &mut ChildSpawnerCommands, c: &mut Ctx, m: &MenuModel, r: &Row, 
     let i = item_figures(m, r, info);
     let tiles = tiles_in(&i, Vec2::new(3.0 * TILE.x, 3.0 * TILE.y));
     let shown: Vec<String> = tiles.iter().map(|t| if t.value.is_empty() { t.title.clone() } else { format!("{} {}", t.title, t.value) }).collect();
-    info!("menu: figures of {}: {}", r.name, shown.join(", "));
+    if !cfg!(target_os="ios") {info!("menu: figures of {}: {}", r.name, shown.join(", "));}
     for t in tiles {
         let (x, y, w) = (x0 + t.rect.min.x, DATA_Y + t.rect.min.y, t.rect.width());
         card(p, c, x, y, w, &t.title, &t.value);
@@ -833,11 +851,11 @@ pub(super) fn spawn_quantity_reusing(root:&mut ChildSpawnerCommands,q:&Quantity,
             let h = (31.0 + BUTTON_PAD)*c.kit.text_size;
             // The prompt's own keys over any menu: A (Enter) and B (Esc) on a controller.
             let any = crate::pad::MenuAt::default();
-            let (ok, cancel) = if cfg!(target_os="ios") {(None,None)} else {(crate::pad::hint(&[KeyCode::KeyA, KeyCode::Enter], any), crate::pad::hint(&[KeyCode::KeyE, KeyCode::Escape], any))};
+            let (ok, cancel) = if cfg!(target_os="ios") {(String::new(),String::new())} else {(crate::pad::hint(&[KeyCode::KeyA, KeyCode::Enter], any), crate::pad::hint(&[KeyCode::KeyE, KeyCode::Escape], any))};
             for (i,((label,hint,cmd),old_y)) in [(words[0].as_str(),ok,Command::AmountOk),(words[1].as_str(),cancel,Command::AmountCancel)].into_iter().zip(Q_BUTTONS_Y).enumerate() {
                 let y=old_y - (2-i) as f32*(h-(31.0+BUTTON_PAD));
                 let w = c.text(p, false, label, Q_BUTTONS_RIGHT, y + BUTTON_PAD, Align::Right, bright);
-                c.text(p, false, &hint, Q_BUTTONS_RIGHT + HINT_GAP, y + BUTTON_PAD, Align::Left, bright);
+                if !cfg!(target_os="ios") {c.text(p, false, &hint, Q_BUTTONS_RIGHT + HINT_GAP, y + BUTTON_PAD, Align::Left, bright);}
                 p.spawn((Button, CmdButton(cmd), at(Q_BUTTONS_RIGHT - w - 10.0, y, w + 20.0 + HINT_GAP + 30.0, h)));
             }
         });

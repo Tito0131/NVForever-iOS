@@ -529,6 +529,17 @@ mod tests {
     use super::*;
 
     #[test]
+    fn completion_channel_can_be_reused_after_consuming_previous_result() {
+        let (tx, rx) = async_channel::bounded(1);
+        complete_mapping(Ok(()), &tx.clone(), || Some(vec![1, 2, 3]));
+        assert_eq!(rx.try_recv(), Ok(Some(vec![1, 2, 3])));
+        assert!(rx.is_empty());
+        complete_mapping(Ok(()), &tx.clone(), || Some(vec![4, 5]));
+        assert_eq!(rx.try_recv(), Ok(Some(vec![4, 5])));
+        assert!(rx.is_empty());
+    }
+
+    #[test]
     fn map_failure_completes_without_reading_the_range() {
         let (tx, rx) = async_channel::bounded(1);
         complete_mapping(Err(wgpu::BufferAsyncError), &tx, || {

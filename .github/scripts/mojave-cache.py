@@ -32,7 +32,7 @@ elif mode=="save":
         p=root/name
         if not p.is_file() or p.is_symlink():continue
         # Only source/build input paths; no generated files or game data.
-        if not name.startswith(("engine/","crates/","schemas/")):continue
+        if not name.startswith(("engine/","crates/","schemas/","vendor/")):continue
         data[name]=[digest(p),p.stat().st_mtime_ns]
     manifest.parent.mkdir(parents=True,exist_ok=True)
     manifest.write_text(json.dumps(data,separators=(",",":")))

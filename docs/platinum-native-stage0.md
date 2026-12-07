@@ -51,3 +51,19 @@ No runtime source modified; no new build triggered. No claim of performance gain
 
 ## Stage 0 continuation — detailed boundaries and raw-log ingestion
 See docs/platinum-native-gameplay-boundaries.md. The reducer was repaired to accept actual Rust Option state formatting (Some(Playing)) and guard cumulative deltas against settings/thermal changes. New synthetic checks: 20. Validated reducer core against the first 1000 lines of the actual Build 52 export via text retrieval: 5 window headers, 3 selected Playing windows, 1 eligible adjacent pairs. Raw log has 16508 lines; raw-byte materialization was unavailable, so this is a partial actual-log ingest, not a complete controlled baseline or CLI test. No raw user log committed. Existing device artifact still needs permanent retention. Stage 0 remains OPEN.
+
+## Full historical reference-log census
+The entire indexed text export of Build 52 (2026-12-07) was subsequently retrieved in contiguous line ranges: 16,508 of 16,508 lines, 85 monotonic report windows ending at 426.15 s, last reported writer drops/errors 0/0. Independent extraction selected 66 Playing windows with zero state changes, positive frames/FPS and complete frame interval samples. 13,330 frames / approximately 330.74 sampled seconds = 40.30 app FPS. Not hardware-presented FPS. This independent extraction cross-checks the prior real-log parser test; it is not a CLI execution or raw-file checksum verification.
+
+| Selection | Windows | Approx. sampled seconds | Weighted app FPS | Range of window p95 (ms) |
+|---|---:|---:|---:|---:|
+| All eligible Playing | 66 | 330.74 | 40.30 | 17.09–76.20 |
+| Nominal thermal, settled exterior, cap 60 | 26 | 130.25 | 43.20 | 17.09–38.46 |
+| Fair thermal, settled exterior, cap 60 | 38 | 190.46 | 38.62 | 27.79–76.20 |
+| Fair thermal, settled interior, cap 60 | 2 | 10.03 | 34.70 | 33.45–33.70 |
+| >=90% camera samples skyward | 1 | 5.01 | 59.94 | 17.09 |
+| No sampled skyward frames | 51 | 255.62 | 37.77 | 22.07–76.20 |
+
+FPS = sum(frames)/sum(frames/reported_window_FPS), approximate because window FPS is rounded. Quantiles are ranges across individual windows, not pooled quantiles. The skyward sample is only one window; the non-skyward set includes diverse views and potentially interiors. Thermal labels are end-of-window observations, not proof of causal thermal degradation or constant conditions. No exact scene labels, settings-lock, controlled repeats or physical GPU timing were established. Do not turn these into performance gains, GPU bottleneck attribution or a release gate pass. No raw private log or save committed.
+
+Next gate: run the existing Build 52 under a fixed selected resolution/AA/graphics profile, cap 60 and conventional presentation (late_drawable=false), with matched save/position, 60 s sky and horizon scenes, repeat same location and fire visible/offscreen, preserve separate exported logs and operator notes. A warm repeat, traversal, gameplay/save parity fixtures, archive retention and final audit are still required; no Stage 1 transition yet.

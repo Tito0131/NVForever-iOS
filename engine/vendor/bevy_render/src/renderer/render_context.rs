@@ -347,8 +347,6 @@ impl RenderContextState {
             .clone()
             .expect("RenderDevice must be set before accessing command_encoder");
 
-        #[cfg(target_os = "ios")]
-        let label = { let _ = label; "platinum render graph" };
         self.0.command_encoder.get_or_insert_with(|| {
             render_device
                 .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some(label) })
@@ -523,9 +521,6 @@ impl<'w, 's> RenderContext<'w, 's> {
         let command_encoder = self.state.0.command_encoder.get_or_insert_with(|| {
             self.render_device
                 .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                    #[cfg(target_os = "ios")]
-                    label: Some("platinum render graph"),
-                    #[cfg(not(target_os = "ios"))]
                     label: Some(self.system_name.as_str()),
                 })
         });

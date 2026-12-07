@@ -52,6 +52,8 @@ static LIMITER:AtomicU64=AtomicU64::new(0);
 static HANDOFF_PARTS:[AtomicU64;3]=[const{AtomicU64::new(0)};3];
 static DEVICE_FEATURES:AtomicU64=AtomicU64::new(0);
 static DEVICE_SEEN:AtomicU64=AtomicU64::new(0);
+// 0 = not sampled, 1 = CPU only, 2 = GPU preprocessing, 3 = GPU culling capable.
+static GPU_CULL_CAPABILITY:AtomicU64=AtomicU64::new(0);
 static QUEUE_PENDING:AtomicBool=AtomicBool::new(false);
 static QUEUE_ISSUED_FRAME:AtomicU64=AtomicU64::new(0);
 static QUEUE_COMPLETED_FRAME:AtomicU64=AtomicU64::new(0);
@@ -147,7 +149,7 @@ fn render_phase<const I:usize>(mut trace:ResMut<RenderTrace>) {
 }
 fn window_begin(mut trace:ResMut<RenderTrace>){trace.window_start=Some(Instant::now());}
 fn window_end(mut trace:ResMut<RenderTrace>){if let Some(at)=trace.window_start.take(){trace.window_us=micros(at.elapsed());record(25,trace.window_us);}}
-fn render_end(mut trace:ResMut<RenderTrace>, tag:Option<Res<FrameTag>>, device:Option<Res<bevy::render::renderer::RenderDevice>>, queue:Option<Res<bevy::render::renderer::RenderQueue>>, cache:Option<Res<bevy::render::render_resource::PipelineCache>>) {
+fn render_end(mut trace:ResMut<RenderTrace>, tag:Option<Res<FrameTag>>, device:Option<Res<bevy::render::renderer::RenderDevice>>, queue:Option<Res<bevy::render::renderer::RenderQueue>>, cache:Option<Res<bevy::render::render_resource::PipelineCache>>, preprocessing:Option<Res<bevy::render::batching::gpu_preprocessing::GpuPreprocessingSupport>>) {
     let now=Instant::now();
     if let Some(at)=trace.last.take(){trace.phases[6]=micros(now.saturating_duration_since(at));record(17,trace.phases[6]);}
     if let Some(at)=trace.start.take(){
@@ -178,6 +180,9 @@ fn render_end(mut trace:ResMut<RenderTrace>, tag:Option<Res<FrameTag>>, device:O
                 record(38,micros(started.elapsed()));QUEUE_COMPLETED_FRAME.store(id,Relaxed);QUEUE_PENDING.store(false,Relaxed);
             });
         }
+    }
+    if let Some(support)=preprocessing {
+        GPU_CULL_CAPABILITY.store(if support.is_culling_supported(){3}else if support.is_available(){2}else{1},Relaxed);
     }
     if let Some(device)=device {
         let f=device.features();
@@ -220,6 +225,7 @@ pub(super) fn report(line:&mut String, previous_swap:&mut Option<(u64,u64,u64,u6
     let _=writeln!(line,"gpu_timestamp_features device_seen={} query={} encoder={} pass={} pipeline_statistics={}",
         DEVICE_SEEN.load(Relaxed),DEVICE_FEATURES.load(Relaxed)&1!=0,DEVICE_FEATURES.load(Relaxed)&2!=0,DEVICE_FEATURES.load(Relaxed)&4!=0,DEVICE_FEATURES.load(Relaxed)&8!=0);
     let _=writeln!(line,"gpu_queue_probe pending={} issued_main_id={} completed_main_id={} meaning=callback_delay_not_gpu_execution",QUEUE_PENDING.load(Relaxed),QUEUE_ISSUED_FRAME.load(Relaxed),QUEUE_COMPLETED_FRAME.load(Relaxed));
+    let _=writeln!(line,"gpu_preprocessing_capability={} meaning=maximum_supported_mode_not_proof_occlusion_executed",match GPU_CULL_CAPABILITY.load(Relaxed){1=>"cpu_only",2=>"preprocessing_only",3=>"culling_supported",_=>"unavailable"});
     let _=writeln!(line,"gpu_bracket disabled=true reason=replaced_by_native_metal");
     let (submits,roles)=wgpu::hal::metal::platinum_gpu_totals();
     let _=writeln!(line,"native_metal_schema=2 sampling=per_submission_scope role=original_encoder_label");

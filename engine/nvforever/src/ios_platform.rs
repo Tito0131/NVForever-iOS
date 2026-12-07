@@ -158,6 +158,7 @@ pub(crate) struct PerformanceSample {
     durations: Vec<f32>, cpu_at: Option<f64>, thread_at: Option<f64>, cpu_wall_at:Option<std::time::Instant>, events: String,
     swap_totals:Option<(u64,u64,u64,u64)>,
     state_changes:u32,
+    camera_samples:u32, skyward_frames:u32, camera_forward_y_bounds:Option<(f32,f32)>,
     state: Option<nvf_play::PlayState>, thermal: Option<usize>,
 }
 #[derive(Resource,Default)]
@@ -215,15 +216,15 @@ pub(crate) fn sample_performance(
     mut physics: Option<ResMut<nvf_play::phys_load::PhysLoad>>,
     refs: Query<&nvf_play::RefVisual>, mut phases:ResMut<PhaseMeter>,
     thermal_runtime:Option<Res<crate::mobile_performance::ThermalRuntime>>,
-    cameras:Query<&Camera,With<Camera3d>>,
+    cameras:Query<(&Camera,Option<&GlobalTransform>,Has<crate::fly::FlyCam>,Has<bevy::render::occlusion_culling::OcclusionCulling>,Has<crate::taa::TemporalAa>),With<Camera3d>>,
     skins:Query<Option<&bevy::camera::visibility::ViewVisibility>,With<bevy::mesh::skinning::SkinnedMesh>>,
-    (streamer,meshes,refresh): (Option<Res<crate::world::Streamer>>, Query<(),With<Mesh3d>>, Option<Res<crate::frame_pace::Refresh>>),
+    (streamer,meshes,refresh): (Option<Res<crate::world::Streamer>>, Query<Option<&bevy::camera::visibility::ViewVisibility>,With<Mesh3d>>, Option<Res<crate::frame_pace::Refresh>>),
 ) {
     use std::fmt::Write as _;
     let Ok(w)=windows.single() else {return;};
     let dt=time.delta_secs();
     if !w.focused || !dt.is_finite() || dt<=0.0 || dt>3.0 {
-        s.elapsed=0.0;s.frames=0;s.peak=0.0;s.slow=0;s.durations.clear();s.cpu_at=None;s.thread_at=None;s.cpu_wall_at=None;phases.sums=[0.0;6];phases.frames=0;let _=crate::crash::alloc_snapshot();return;
+        s.elapsed=0.0;s.frames=0;s.peak=0.0;s.slow=0;s.durations.clear();s.cpu_at=None;s.thread_at=None;s.cpu_wall_at=None;s.camera_samples=0;s.skyward_frames=0;s.camera_forward_y_bounds=None;phases.sums=[0.0;6];phases.frames=0;let _=crate::crash::alloc_snapshot();return;
     }
     let now_state=play.as_deref().map(|v|*v.get());
     if now_state!=s.state {
@@ -235,6 +236,18 @@ pub(crate) fn sample_performance(
     s.elapsed+=dt;s.frames+=1;s.peak=s.peak.max(dt);
     if dt>0.025 {s.slow+=1;}
     if s.durations.len()<2048 { s.durations.push(dt); }
+    // Camera-only sample per frame; count meshes only once per report below.
+    // Positive Y means looking upward in Bevy world space. 0.866 ~= sin(60 degrees).
+    let world_camera=cameras.iter().find(|(camera,_,world,_,_)|camera.is_active && *world);
+    if let Some((_,Some(transform),_,_,_))=world_camera {
+        let y=transform.forward().as_vec3().y;
+        if y.is_finite() {
+            let y=y.clamp(-1.0,1.0);
+            s.camera_samples+=1;
+            if y>=0.8660254 {s.skyward_frames+=1;}
+            s.camera_forward_y_bounds=Some(s.camera_forward_y_bounds.map_or((y,y),|(lo,hi)|(lo.min(y),hi.max(y))));
+        }
+    }
     if s.samples%6==0 && s.elapsed>=4.0 {crate::crash::alloc_sample(true);}
     if s.elapsed<5.0 {return;}
     let _collection=profiler::span(24);
@@ -265,7 +278,13 @@ pub(crate) fn sample_performance(
     let effective=pace.as_ref().map(|p|thermal_runtime.as_ref().map_or(benchmark_cap(p.cap),|r|r.effective_cap(p.cap)));
     if let Some(runtime)=thermal_runtime.as_deref() {let _=writeln!(line,"{}",runtime.thermal_diagnostics());}
     let _=writeln!(line,"effective_cap={effective:?} active_3d_cameras={} skinned_meshes={} view_visible_skinned_meshes={} mesh_entities={} monitor_millihertz={:?} requested_sync={:?}",
-        cameras.iter().filter(|c|c.is_active).count(),skins.iter().count(),skins.iter().filter(|v|v.is_some_and(|v|v.get())).count(),meshes.iter().count(),refresh.as_ref().and_then(|r|r.millihertz),pace.as_ref().map(|p|p.sync));
+        cameras.iter().filter(|(c,_,_,_,_)|c.is_active).count(),skins.iter().count(),skins.iter().filter(|v|v.is_some_and(|v|v.get())).count(),meshes.iter().count(),refresh.as_ref().and_then(|r|r.millihertz),pace.as_ref().map(|p|p.sync));
+    let pitch_bounds=s.camera_forward_y_bounds.map(|(lo,hi)|(lo.asin().to_degrees(),hi.asin().to_degrees()));
+    let _=writeln!(line,"camera_window pitch_degrees_min_max={pitch_bounds:?} skyward_frames={} camera_samples={} skyward_threshold_deg=60 meaning=main_camera_transform_samples",s.skyward_frames,s.camera_samples);
+    let _=writeln!(line,"visibility_snapshot mesh_entities_visible_any_view={} main_camera_occlusion_component={:?} main_camera_taa_component={:?} meaning=ecs_visibility_not_gpu_draw_count",meshes.iter().filter(|v|v.is_some_and(|v|v.get())).count(),world_camera.map(|(_,_,_,occlusion,_)|occlusion),world_camera.map(|(_,_,_,_,taa)|taa));
+    let _=writeln!(line,"graphics_requested_snapshot={:?} requested_drawable_latency={:?}",graphics.as_deref(),w.desired_maximum_frame_latency);
+    let (taa_hits,taa_misses,taa_uncached)=crate::taa::ios_binding_totals();
+    let _=writeln!(line,"taa_bindings cumulative_hits={taa_hits} cumulative_misses={taa_misses} cumulative_uncached={taa_uncached} reuse_enabled={}",taa_resource_reuse());
     let _=writeln!(line,"frame_budget_misses thresholds_ms=[8.33,11.11,16.67,25,33.33,50,100] counts={misses:?} sampled={n} state_changes={} writer_drops={} writer_errors={}",s.state_changes,REPORT_DROPS.load(std::sync::atomic::Ordering::Relaxed),WRITE_ERRORS.load(std::sync::atomic::Ordering::Relaxed));
     if let Some(st)=streamer {
         let _=writeln!(line,"stream_context loaded_cells={} spawning_cells={} fading_cells={} pending_actor_spawns={} pending_despawns={} interior={} settled={} cell_starts_total={} reference_attempts_total={} cells_waited_total={} cells_forced_total={} load_ms_total={:.2}",st.loaded.len(),st.spawning.len(),st.fades.len(),st.waiting.len(),st.dying.len(),st.interior.is_some(),st.settled,st.stats.cell_starts,st.stats.reference_attempts,st.stats.cells_waited,st.stats.cells_forced,st.stats.load_ms);
@@ -297,5 +316,5 @@ pub(crate) fn sample_performance(
     if !s.events.is_empty(){line.push_str(&s.events);s.events.clear();}
     append_diagnostics(line);
     s.state_changes=0;
-    s.samples+=1;s.elapsed=0.0;s.frames=0;s.peak=0.0;s.slow=0;s.durations.clear();
+    s.samples+=1;s.elapsed=0.0;s.frames=0;s.peak=0.0;s.slow=0;s.durations.clear();s.camera_samples=0;s.skyward_frames=0;s.camera_forward_y_bounds=None;
 }

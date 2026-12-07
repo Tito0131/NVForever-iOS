@@ -232,6 +232,14 @@ struct TaaBindingCache {
     next: usize,
 }
 
+#[cfg(target_os = "ios")]
+static TAA_BINDING_COUNTS: [std::sync::atomic::AtomicU64;3] = [const {std::sync::atomic::AtomicU64::new(0)};3];
+#[cfg(target_os = "ios")]
+pub(crate) fn ios_binding_totals() -> (u64,u64,u64) {
+    let [hit,miss,uncached]=std::array::from_fn(|i|TAA_BINDING_COUNTS[i].load(std::sync::atomic::Ordering::Relaxed));
+    (hit,miss,uncached)
+}
+
 const HISTORY_FORMAT: TextureFormat = TextureFormat::Rgba16Float;
 
 fn init_pipelines(mut commands: Commands, device: Res<RenderDevice>, assets: Res<AssetServer>, fullscreen: Res<FullscreenShader>) {
@@ -392,8 +400,10 @@ pub(crate) fn taa_pass(
             taa.uniform.buffer().expect("TAA uniform binding exists").id(), pipelines.sampler.id(), layout.id());
         let mut bindings = taa.bindings.lock().unwrap_or_else(|e| e.into_inner());
         if let Some((_, group)) = bindings.slots.iter().flatten().find(|(k, _)| *k == key) {
+            TAA_BINDING_COUNTS[0].fetch_add(1,std::sync::atomic::Ordering::Relaxed);
             group.clone()
         } else {
+            TAA_BINDING_COUNTS[1].fetch_add(1,std::sync::atomic::Ordering::Relaxed);
             let group = make_bind_group();
             let index = bindings.next;
             bindings.slots[index] = Some((key, group.clone()));
@@ -401,6 +411,7 @@ pub(crate) fn taa_pass(
             group
         }
     } else {
+        TAA_BINDING_COUNTS[2].fetch_add(1,std::sync::atomic::Ordering::Relaxed);
         make_bind_group()
     };
     let attachment = |view| Some(RenderPassColorAttachment { view, depth_slice: None, resolve_target: None, ops: Operations::default() });

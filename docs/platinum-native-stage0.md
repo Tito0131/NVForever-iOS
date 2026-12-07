@@ -70,3 +70,6 @@ Next gate: run the existing Build 52 under a fixed selected resolution/AA/graphi
 
 ## Validation tooling continuation
 Added stage0-validation document, parity matrix, strict legacy digest comparator (22 synthetic assertions), baseline and attachment-counter A/B launch configurations. Full reference diagnostic overhead census: 84 collection spans, approx 140.52 us mean, 351 us max, 21 missed profiler records, 85 windows without fresh GPU pass timestamps. Reference overhead limitations and blocked live cache inventory recorded. Stage 0 remains OPEN pending user-held reference artifact and controlled device testing; source-only validation tools are not native parity proof.
+
+## First configured device benchmark
+Build 52 benchmark configuration verified in the new user export; 23 eligible windows, 48.337 FPS, serious thermal state throughout, 956x440 internal scene. Derived evidence and limitations in docs/platinum-stage0-device-benchmark-20261207.md. This capture is supplemental stressed-device evidence, not a matched nominal or complete four-scene baseline. Stage 0 remains OPEN. No source runtime change or build.

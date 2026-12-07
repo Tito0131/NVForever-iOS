@@ -697,6 +697,15 @@ mod platinum_gpu {
     // Submission groups: untagged, graph scope, late copy, finalization.
     // [nonempty submits, sampled submits, sampled CBs skipped].
     static SUBMITS: [atomic::AtomicU64; 4] = [const { atomic::AtomicU64::new(0) }; 4];
+    static BUFFERS: [atomic::AtomicU64; 4] = [const { atomic::AtomicU64::new(0) }; 4];
+    // Bound label cardinality. Indices are stable for the lifetime of the process.
+    // [valid, invalid, sum us, max us, pending].
+    static LABELS: Mutex<Vec<(String, [u64; 5])>> = Mutex::new(Vec::new());
+    static UNTRACKED_LABELS: atomic::AtomicU64 = atomic::AtomicU64::new(0);
+    pub(super) fn labels() -> ([u64; 4], Vec<(String, [u64; 5])>, u64) {
+        (core::array::from_fn(|i| BUFFERS[i].load(Relaxed)),
+         LABELS.lock().clone(), UNTRACKED_LABELS.load(Relaxed))
+    }
     static SAMPLES: Mutex<[[u64; 2]; 4]> = Mutex::new([[0; 2]; 4]);
     // Original encoder roles: graph, copy, finalization, other/unknown.
     // [valid, invalid, sum us, max us, pending]. No inferred GPU utilization.
@@ -715,7 +724,9 @@ mod platinum_gpu {
         if buffers.is_empty() { return; }
         let group = KIND.with(|k| usize::from(k.get()));
         // Include untagged submissions; the old explicit hook was never hit.
-        if SUBMITS[group].fetch_add(1, Relaxed) % 60 != 0 { return; }
+        BUFFERS[group].fetch_add(buffers.len() as u64, Relaxed);
+        let sequence = SUBMITS[group].fetch_add(1, Relaxed);
+        if sequence % 60 != 0 { return; }
         let mut roles = ROLES.lock();
         let pending: u64 = roles.iter().flatten().map(|r| r[4]).sum();
         let count = buffers.len().min(16).min(64u64.saturating_sub(pending) as usize);
@@ -727,7 +738,11 @@ mod platinum_gpu {
         // Evenly sample large submissions, including their last CB. No label
         // string conversion or mutex on unsampled submits.
         for i in 0..count {
-            let index = if count == 1 { buffers.len() - 1 } else { i * (buffers.len() - 1) / (count - 1) };
+            // Rotate the evenly spaced selection so constant-size graph submits
+            // do not permanently hide the same encoder positions.
+            let index = if count == buffers.len() { i } else {
+                (i * buffers.len() / count + (sequence / 60) as usize % buffers.len()) % buffers.len()
+            };
             let buffer = buffers[index];
             let label = buffer.raw.label().map(|s| s.to_string());
             let role = match label.as_deref() {
@@ -737,6 +752,21 @@ mod platinum_gpu {
                 _ => 3,
             };
             roles[group][role][4] += 1;
+            let label_slot = if group == 1 {
+                let name = label.as_deref().unwrap_or("(unlabeled)");
+                let mut rows = LABELS.lock();
+                let slot = if let Some(idx) = rows.iter().position(|row| row.0 == name) {
+                    Some(idx)
+                } else if rows.len() < 64 {
+                    rows.push((name.to_string(), [0; 5]));
+                    Some(rows.len() - 1)
+                } else {
+                    UNTRACKED_LABELS.fetch_add(1, Relaxed);
+                    None
+                };
+                if let Some(idx) = slot { rows[idx].1[4] += 1; }
+                slot
+            } else { None };
             let block = block2::RcBlock::new(move |ptr: NonNull<ProtocolObject<dyn MTLCommandBuffer>>| {
                 let raw = unsafe { ptr.as_ref() };
                 let start: f64 = unsafe { objc2::msg_send![raw, GPUStartTime] };
@@ -753,6 +783,20 @@ mod platinum_gpu {
                     row[3] = row[3].max(us);
                 } else {
                     row[1] = row[1].saturating_add(1);
+                }
+                if let Some(idx) = label_slot {
+                    let mut labels = LABELS.lock();
+                    let row = &mut labels[idx].1;
+                    row[4] = row[4].saturating_sub(1);
+                    if raw.status() == MTLCommandBufferStatus::Completed && start.is_finite()
+                        && end.is_finite() && start > 0.0 && delta > 0.0 && delta <= 10.0 {
+                        let us = (delta * 1_000_000.0).round() as u64;
+                        row[0] = row[0].saturating_add(1);
+                        row[2] = row[2].saturating_add(us);
+                        row[3] = row[3].max(us);
+                    } else {
+                        row[1] = row[1].saturating_add(1);
+                    }
                 }
             });
             // Uncommitted buffers cannot complete while this lock is held.
@@ -771,6 +815,12 @@ pub fn platinum_profile_submit<T>(kind: u8, f: impl FnOnce() -> T) -> T {
 #[cfg(target_os = "ios")]
 pub fn platinum_gpu_totals() -> ([[u64; 3]; 4], [[[u64; 5]; 4]; 4]) {
     platinum_gpu::snapshot()
+}
+
+/// Actual user command buffer counts by submit scope and bounded sampled graph labels.
+#[cfg(target_os = "ios")]
+pub fn platinum_gpu_labels() -> ([u64; 4], Vec<(String, [u64; 5])>, u64) {
+    platinum_gpu::labels()
 }
 
 impl crate::Queue for Queue {

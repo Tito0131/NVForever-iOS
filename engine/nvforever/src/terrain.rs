@@ -655,6 +655,7 @@ fn parallax_def(descriptor: &mut RenderPipelineDescriptor, key: TerrainLayersKey
 
 /// Launch-fixed mobile shader variants. Bakes, prepasses and enhanced terrain paths
 /// retain the original material pipeline and may coexist with these shaders.
+#[cfg(any(target_os = "ios", test))]
 fn mobile_terrain_defs(descriptor: &mut RenderPipelineDescriptor, key: TerrainLayersKey, mode: u8) {
     if !matches!(mode, 1 | 2) || key.surface_bake || key.height_blend || key.parallax || key.anti_tiling
         || descriptor.vertex.shader_defs.contains(&bevy::shader::ShaderDefVal::from("PREPASS_PIPELINE")) {
@@ -2643,6 +2644,46 @@ mod tests {
 
     fn close7(a: [f32; 7], b: [f32; 7], tol: f32) -> bool {
         a.iter().zip(b).all(|(x, y)| (x - y).abs() <= tol)
+    }
+
+    #[test]
+    fn mobile_terrain_variants_exclude_other_material_paths() {
+        use bevy::shader::ShaderDefVal;
+        let plain = TerrainLayersKey { height_blend: false, anti_tiling: false, surface_bake: false, parallax: false };
+        let make = || RenderPipelineDescriptor {
+            fragment: Some(bevy::render::render_resource::FragmentState {
+                shader_defs: vec!["VERTEX_UVS_A".into()], ..default()
+            }), ..default()
+        };
+        let ordered = ShaderDefVal::from("PLATINUM_TERRAIN_ORDERED");
+        let normal = ShaderDefVal::from("PLATINUM_TERRAIN_NORMAL_LOD");
+        for mode in [0, 1, 2, 3, 255] {
+            let mut d = make();
+            mobile_terrain_defs(&mut d, plain, mode);
+            let defs = &d.fragment.as_ref().unwrap().shader_defs;
+            assert_eq!(defs.contains(&ordered), matches!(mode, 1 | 2));
+            assert_eq!(defs.contains(&normal), mode == 2);
+        }
+        for key in [
+            TerrainLayersKey { surface_bake: true, ..plain },
+            TerrainLayersKey { height_blend: true, ..plain },
+            TerrainLayersKey { anti_tiling: true, ..plain },
+            TerrainLayersKey { parallax: true, ..plain },
+        ] {
+            let mut d = make();
+            mobile_terrain_defs(&mut d, key, 2);
+            let defs = &d.fragment.as_ref().unwrap().shader_defs;
+            assert!(!defs.contains(&ordered) && !defs.contains(&normal));
+        }
+        let mut d = make();
+        d.vertex.shader_defs.push("PREPASS_PIPELINE".into());
+        mobile_terrain_defs(&mut d, plain, 2);
+        let defs = &d.fragment.as_ref().unwrap().shader_defs;
+        assert!(!defs.contains(&ordered) && !defs.contains(&normal));
+        let mut d = make();
+        d.fragment = None;
+        mobile_terrain_defs(&mut d, plain, 2);
+        assert!(d.fragment.is_none());
     }
 
     #[test]

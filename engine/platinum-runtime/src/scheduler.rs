@@ -1,0 +1,408 @@
+//! Stage 1.3 A: bounded two-lane executor for independent, owned-value batches.
+//! No authoritative gameplay mutation, dependency graph or native QoS selection here.
+use super::{Runtime, WorkTicket};
+use std::{
+    marker::PhantomData, rc::Rc,
+    sync::{Arc, Condvar, Mutex, MutexGuard, TryLockError,
+           atomic::{AtomicBool, AtomicU64, Ordering}},
+    thread::{self, JoinHandle},
+};
+
+static NEXT_POOL: AtomicU64 = AtomicU64::new(1);
+pub const MAX_BATCH: usize = 256;
+pub const MAX_WORKERS: usize = 4;
+const FOREGROUND_BURST: u8 = 3;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Lane { Frame, Streaming }
+impl Lane {
+    fn index(self) -> usize { match self { Self::Frame => 0, Self::Streaming => 1 } }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct BatchHandle {
+    pool: u64, id: u64, ticket: WorkTicket, lane: Lane,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum JobError { Cancelled, Failed, Panicked }
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Error {
+    InvalidConfig, Spawn, Busy, Full, Blocked, Closed, Overflow,
+    InvalidHandle, Stale, Pending, OutputSize, Job(JobError), Fault,
+}
+
+/// A job is an owned value, not a borrowed world or a per-job allocated closure.
+/// The caller must bound its computation and check cancellation at suitable
+/// intervals. Copy does not by itself guarantee purity or bounded CPU time.
+pub type Kernel<I,O> = fn(I, &AtomicBool) -> Result<O,JobError>;
+
+struct Entry<I,O> { input: I, result: Option<Result<O,JobError>> }
+struct Batch<I,O> {
+    handle: Option<BatchHandle>,
+    entries: Vec<Entry<I,O>>,
+    limit: usize,
+    next: usize,
+    finished: usize,
+    cancelled: bool,
+}
+impl<I,O> Batch<I,O> {
+    fn new(limit: usize) -> Self {
+        Self { handle:None, entries:Vec::with_capacity(limit), limit, next:0, finished:0, cancelled:false }
+    }
+    fn ready(&self) -> bool {
+        self.handle.is_some() && !self.cancelled && self.next < self.entries.len()
+    }
+    fn done(&self) -> bool { self.finished == self.entries.len() }
+    fn clear(&mut self) {
+        debug_assert!(self.done());
+        self.handle=None; self.entries.clear(); self.next=0; self.finished=0; self.cancelled=false;
+    }
+    fn cancel(&mut self, flag: &AtomicBool) {
+        if self.handle.is_none() || self.cancelled { return; }
+        flag.store(true, Ordering::Release);
+        self.cancelled=true;
+        // Unclaimed inputs are canceled immediately. Claimed slots remain
+        // reserved until their workers have published completion.
+        self.finished += self.entries.len() - self.next;
+        self.next=self.entries.len();
+    }
+}
+struct State<I,O> {
+    lanes: [Batch<I,O>;2],
+    foreground_streak: u8,
+    closed: bool,
+}
+impl<I,O> State<I,O> {
+    fn choose(&mut self) -> Option<usize> {
+        let frame=self.lanes[0].ready();
+        let stream=self.lanes[1].ready();
+        if frame && (!stream || self.foreground_streak < FOREGROUND_BURST) {
+            self.foreground_streak=(self.foreground_streak+1).min(FOREGROUND_BURST);
+            Some(0)
+        } else if stream {
+            self.foreground_streak=0; Some(1)
+        } else { None }
+    }
+}
+struct Shared<I,O> {
+    state: Mutex<State<I,O>>,
+    wake: Condvar,
+    cancel: [AtomicBool;2],
+    kernel: Kernel<I,O>,
+}
+/// Owner confined. Startup and Drop are control-plane operations, not frame-loop
+/// calls. All normal owner methods use try_lock; Busy is explicit backpressure.
+pub struct Pool<I:Copy+Send+'static,O:Copy+Send+'static> {
+    shared: Arc<Shared<I,O>>,
+    threads: Vec<JoinHandle<()>>,
+    id: u64,
+    next_id: u64,
+    _owner: PhantomData<Rc<()>>,
+}
+
+fn worker<I:Copy+Send+'static,O:Copy+Send+'static>(shared: Arc<Shared<I,O>>) {
+    loop {
+        let (lane,index,input)={
+            let Ok(mut state)=shared.state.lock() else { return; };
+            loop {
+                if state.closed { return; }
+                if let Some(lane)=state.choose() {
+                    let b=&mut state.lanes[lane];
+                    let index=b.next;
+                    b.next+=1;
+                    break (lane,index,b.entries[index].input);
+                }
+                // Wait with the same mutex used for admission/stop, preventing
+                // lost notifications. No polling or active spin when idle.
+                state=match shared.wake.wait(state) { Ok(s)=>s,Err(_)=>return };
+            }
+        };
+        let flag=&shared.cancel[lane];
+        let result=if flag.load(Ordering::Acquire) { Err(JobError::Cancelled) } else {
+            // Catches unwinding panics only. Abort/OOM cannot be recovered.
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| (shared.kernel)(input,flag)))
+                .unwrap_or(Err(JobError::Panicked))
+        };
+        let Ok(mut state)=shared.state.lock() else { return; };
+        let b=&mut state.lanes[lane];
+        // A lane cannot be reused before every claimed slot finishes.
+        debug_assert!(b.handle.is_some() && b.entries[index].result.is_none());
+        b.entries[index].result=Some(if b.cancelled { Err(JobError::Cancelled) } else { result });
+        b.finished+=1;
+    }
+}
+impl<I:Copy+Send+'static,O:Copy+Send+'static> Pool<I,O> {
+    pub fn new(workers: usize, frame_capacity: usize, streaming_capacity: usize, kernel: Kernel<I,O>) -> Result<Self,Error> {
+        if !(1..=MAX_WORKERS).contains(&workers) ||
+            !(1..=MAX_BATCH).contains(&frame_capacity) ||
+            !(1..=MAX_BATCH).contains(&streaming_capacity) { return Err(Error::InvalidConfig); }
+        let id=NEXT_POOL.try_update(Ordering::Relaxed,Ordering::Relaxed,|n| n.checked_add(1)).map_err(|_|Error::Overflow)?;
+        let shared=Arc::new(Shared {
+            state:Mutex::new(State { lanes:[Batch::new(frame_capacity),Batch::new(streaming_capacity)],foreground_streak:0,closed:false }),
+            wake:Condvar::new(), cancel:[AtomicBool::new(false),AtomicBool::new(false)],kernel,
+        });
+        let mut threads=Vec::with_capacity(workers);
+        for n in 0..workers {
+            let s=Arc::clone(&shared);
+            match thread::Builder::new().name(format!("platinum-{n}")).spawn(move || worker(s)) {
+                Ok(t)=>threads.push(t),
+                Err(_)=>{
+                    // Startup only; no jobs have been admitted.
+                    Self::close_blocking(&shared);
+                    for t in threads { let _=t.join(); }
+                    return Err(Error::Spawn);
+                }
+            }
+        }
+        Ok(Self {shared,threads,id,next_id:1,_owner:PhantomData})
+    }
+    fn lock(&self) -> Result<MutexGuard<'_,State<I,O>>,Error> {
+        match self.shared.state.try_lock() {
+            Ok(s)=>Ok(s),
+            Err(TryLockError::WouldBlock)=>Err(Error::Busy),
+            Err(TryLockError::Poisoned(_))=>Err(Error::Fault),
+        }
+    }
+    fn close_blocking(shared:&Shared<I,O>) {
+        let mut s=shared.state.lock().unwrap_or_else(|p|p.into_inner());
+        s.closed=true;
+        for i in 0..2 { s.lanes[i].cancel(&shared.cancel[i]); }
+        drop(s); shared.wake.notify_all();
+    }
+    /// Cancel stale work and reclaim only fully finished stale lanes. Called
+    /// after lifecycle/world change and before admission/harvest each frame.
+    /// A Busy return must be retried; harvest independently checks live tickets.
+    pub fn try_reconcile(&mut self,runtime:&Runtime) -> Result<(),Error> {
+        let mut s=self.lock()?;
+        for i in 0..2 {
+            let b=&mut s.lanes[i];
+            if b.handle.is_some_and(|h|!runtime.accepts(h.ticket)) {
+                b.cancel(&self.shared.cancel[i]);
+                if b.done() { b.clear(); }
+            }
+        }
+        Ok(())
+    }
+    /// All-or-nothing admission. Input is copied into a preallocated lane;
+    /// on Busy/Full/Blocked the caller retains every input. One outstanding
+    /// batch per lane keeps queue and result memory strictly bounded.
+    pub fn try_submit(&mut self,runtime:&Runtime,lane:Lane,inputs:&[I]) -> Result<BatchHandle,Error> {
+        let ticket=runtime.admit_work().ok_or(Error::Blocked)?;
+        let id=self.next_id;
+        let next=id.checked_add(1).ok_or(Error::Overflow)?;
+        let i=lane.index();
+        let h=BatchHandle {pool:self.id,id,ticket,lane};
+        {
+            let mut s=self.lock()?;
+            if s.closed { return Err(Error::Closed); }
+            let b=&mut s.lanes[i];
+            if inputs.is_empty() || inputs.len()>b.limit { return Err(Error::InvalidConfig); }
+            if b.handle.is_some_and(|old|!runtime.accepts(old.ticket)) {
+                b.cancel(&self.shared.cancel[i]);
+                if b.done() { b.clear(); }
+            }
+            if b.handle.is_some() { return Err(Error::Full); }
+            self.shared.cancel[i].store(false,Ordering::Release);
+            b.handle=Some(h);
+            b.entries.extend(inputs.iter().copied().map(|input|Entry{input,result:None}));
+        }
+        self.next_id=next;
+        self.shared.wake.notify_all();
+        Ok(h)
+    }
+    /// Explicit cancellation does not recycle running slots.
+    pub fn try_cancel(&mut self,h:BatchHandle) -> Result<(),Error> {
+        if h.pool!=self.id { return Err(Error::InvalidHandle); }
+        let mut s=self.lock()?;
+        let i=h.lane.index();
+        let b=&mut s.lanes[i];
+        if b.handle!=Some(h) { return Err(Error::InvalidHandle); }
+        b.cancel(&self.shared.cancel[i]);
+        Ok(())
+    }
+    /// Atomic ordered harvest. The caller's output buffer stays untouched on
+    /// Pending, Busy, stale/cancelled/failed work or incorrect output length.
+    /// A successful handle is consumed; duplicates cannot commit twice.
+    pub fn try_take(&mut self,runtime:&Runtime,h:BatchHandle,out:&mut [O]) -> Result<(),Error> {
+        if h.pool!=self.id { return Err(Error::InvalidHandle); }
+        let mut s=self.lock()?;
+        let i=h.lane.index();
+        let b=&mut s.lanes[i];
+        if b.handle!=Some(h) { return Err(Error::InvalidHandle); }
+        if !runtime.accepts(h.ticket) {
+            b.cancel(&self.shared.cancel[i]);
+            if b.done() { b.clear(); }
+            return Err(Error::Stale);
+        }
+        if !b.done() { return Err(Error::Pending); }
+        if b.cancelled { b.clear(); return Err(Error::Job(JobError::Cancelled)); }
+        if out.len()!=b.entries.len() { return Err(Error::OutputSize); }
+        let failure=b.entries.iter().find_map(|e|match e.result {
+            Some(Ok(_))=>None,Some(Err(e))=>Some(Error::Job(e)),None=>Some(Error::Fault),
+        });
+        if let Some(e)=failure { b.clear(); return Err(e); }
+        for (dst,e) in out.iter_mut().zip(&b.entries) {
+            if let Some(Ok(value))=e.result { *dst=value; }
+        }
+        b.clear();
+        Ok(())
+    }
+    /// Stop admission, cancel queued/running work, wake idle workers. Nonblocking
+    /// owner-side lock acquisition. Call outside gameplay ownership transitions
+    /// or retry Busy. No job can publish to the game after this call succeeds.
+    pub fn try_shutdown(&mut self) -> Result<(),Error> {
+        let mut s=self.lock()?;
+        s.closed=true;
+        for i in 0..2 { s.lanes[i].cancel(&self.shared.cancel[i]); }
+        drop(s); self.shared.wake.notify_all(); Ok(())
+    }
+    /// Join only after all workers report finished, outside the frame loop.
+    /// Until then returns Pending. An uncooperative kernel delays teardown.
+    pub fn try_join(&mut self) -> Result<(),Error> {
+        if !self.lock()?.closed { return Err(Error::Blocked); }
+        if self.threads.iter().any(|t|!t.is_finished()) { return Err(Error::Pending); }
+        let mut failure=false;
+        for t in self.threads.drain(..) { failure |= t.join().is_err(); }
+        if failure { Err(Error::Fault) } else { Ok(()) }
+    }
+}
+impl<I:Copy+Send+'static,O:Copy+Send+'static> Drop for Pool<I,O> {
+    fn drop(&mut self) {
+        // Fallback control-plane close, never join a running kernel in Drop.
+        // Workers own Arc; storage lives until they exit. Explicit shutdown/join
+        // is mandatory for verified teardown, not merely dropping the handle.
+        Self::close_blocking(&self.shared);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use super::super::Event;
+    use std::time::{Duration,Instant};
+    fn active()->Runtime {
+        let mut r=Runtime::new().unwrap();
+        r.transition(Event::Ready).unwrap();r.transition(Event::BecomeActive).unwrap();r
+    }
+    fn kernel(x:u32,c:&AtomicBool)->Result<u32,JobError> {
+        if c.load(Ordering::Acquire) { return Err(JobError::Cancelled); }
+        if x==999 { return Err(JobError::Failed); }
+        Ok(x.wrapping_mul(17).wrapping_add(3))
+    }
+    fn retry<T>(mut f:impl FnMut()->Result<T,Error>)->Result<T,Error>{
+        let until=Instant::now()+Duration::from_secs(5);
+        loop {
+            match f() {
+                Err(Error::Busy|Error::Pending) if Instant::now()<until=>thread::sleep(Duration::from_micros(100)),
+                r=>return r,
+            }
+        }
+    }
+    fn close(p:&mut Pool<u32,u32>) {
+        retry(||p.try_shutdown()).unwrap();
+        retry(||p.try_join()).unwrap();
+    }
+    #[test] fn ordered_results_and_duplicate_rejection() {
+        let r=active();let mut p=Pool::new(4,64,8,kernel).unwrap();
+        let input=[5,2,8,1];let mut output=[0;4];
+        let h=retry(||p.try_submit(&r,Lane::Frame,&input)).unwrap();
+        retry(||p.try_take(&r,h,&mut output)).unwrap();
+        assert_eq!(output,input.map(|x|x*17+3));
+        assert_eq!(retry(||p.try_take(&r,h,&mut output)),Err(Error::InvalidHandle));
+        close(&mut p);
+    }
+    #[test] fn capacity_and_wrong_output_do_not_consume() {
+        let r=active();let mut p=Pool::new(2,2,2,kernel).unwrap();
+        assert_eq!(retry(||p.try_submit(&r,Lane::Frame,&[1,2,3])),Err(Error::InvalidConfig));
+        let h=retry(||p.try_submit(&r,Lane::Frame,&[1,2])).unwrap();
+        assert_eq!(retry(||p.try_submit(&r,Lane::Frame,&[7])),Err(Error::Full));
+        let mut short=[99];
+        assert_eq!(retry(||p.try_take(&r,h,&mut short)),Err(Error::OutputSize));
+        assert_eq!(short,[99]);
+        let mut out=[0;2];retry(||p.try_take(&r,h,&mut out)).unwrap();assert_eq!(out,[20,37]);
+        close(&mut p);
+    }
+    #[test] fn error_never_publishes_partial_results() {
+        let r=active();let mut p=Pool::new(2,4,4,kernel).unwrap();
+        let h=retry(||p.try_submit(&r,Lane::Frame,&[1,999,2])).unwrap();
+        let mut out=[42;3];
+        assert_eq!(retry(||p.try_take(&r,h,&mut out)),Err(Error::Job(JobError::Failed)));
+        assert_eq!(out,[42;3]);close(&mut p);
+    }
+    #[test] fn foreign_pool_and_world_ticket_rejected() {
+        let mut r=active();let mut p=Pool::new(1,4,4,kernel).unwrap();
+        let mut q=Pool::new(1,4,4,kernel).unwrap();
+        let h=retry(||p.try_submit(&r,Lane::Frame,&[1])).unwrap();
+        assert_eq!(q.try_take(&r,h,&mut [0]),Err(Error::InvalidHandle));
+        let t=r.begin_world_transition().unwrap();r.finish_world_transition(&t).unwrap();
+        let mut out=[42];assert_eq!(retry(||p.try_take(&r,h,&mut out)),Err(Error::Stale));assert_eq!(out,[42]);
+        close(&mut p);close(&mut q);
+    }
+    #[test] fn lifecycle_gate_and_new_batch() {
+        let mut r=active();let mut p=Pool::new(1,4,4,kernel).unwrap();
+        let h=retry(||p.try_submit(&r,Lane::Streaming,&[1,2])).unwrap();
+        r.transition(Event::ResignActive).unwrap();
+        assert_eq!(p.try_submit(&r,Lane::Frame,&[1]),Err(Error::Blocked));
+        retry(||p.try_reconcile(&r)).unwrap();
+        r.transition(Event::BecomeActive).unwrap();
+        let mut out=[99;2];
+        let e=retry(||p.try_take(&r,h,&mut out)).unwrap_err();
+        assert!(matches!(e,Error::Stale|Error::InvalidHandle));assert_eq!(out,[99;2]);
+        let h2=retry(||p.try_submit(&r,Lane::Frame,&[3])).unwrap();
+        retry(||p.try_take(&r,h2,&mut out[..1])).unwrap();assert_eq!(out[0],54);
+        close(&mut p);
+    }
+    #[test] fn explicit_cancel_and_stop() {
+        let r=active();let mut p=Pool::new(2,32,8,kernel).unwrap();
+        let h=retry(||p.try_submit(&r,Lane::Frame,&[2;32])).unwrap();
+        retry(||p.try_cancel(h)).unwrap();
+        let mut out=[7;32];
+        assert_eq!(retry(||p.try_take(&r,h,&mut out)),Err(Error::Job(JobError::Cancelled)));
+        assert_eq!(out,[7;32]);
+        retry(||p.try_shutdown()).unwrap();
+        assert_eq!(retry(||p.try_submit(&r,Lane::Frame,&[1])),Err(Error::Closed));
+        retry(||p.try_join()).unwrap();
+    }
+    #[test] fn fairness_when_both_lanes_ready() {
+        let r=active();let t=r.admit_work().unwrap();
+        let mut s=State{lanes:[Batch::<u32,u32>::new(4),Batch::new(4)],foreground_streak:0,closed:false};
+        for (i,b) in s.lanes.iter_mut().enumerate(){
+            b.handle=Some(BatchHandle{pool:1,id:i as u64+1,ticket:t,lane:if i==0{Lane::Frame}else{Lane::Streaming}});
+            b.entries.extend((0..4).map(|input|Entry{input,result:None}));
+        }
+        assert_eq!((0..8).map(|_|s.choose().unwrap()).collect::<Vec<_>>(),vec![0,0,0,1,0,0,0,1]);
+    }
+    #[test] fn serial_parallel_fixture_and_repeated_reuse() {
+        let r=active();let input:[u32;64]=std::array::from_fn(|i|i as u32);
+        let flag=AtomicBool::new(false);let expected=input.map(|x|kernel(x,&flag).unwrap());
+        for workers in 1..=4{
+            let mut p=Pool::new(workers,64,64,kernel).unwrap();
+            for _ in 0..32 {
+                let a=retry(||p.try_submit(&r,Lane::Frame,&input)).unwrap();
+                let b=retry(||p.try_submit(&r,Lane::Streaming,&input)).unwrap();
+                let mut out=[0;64];retry(||p.try_take(&r,a,&mut out)).unwrap();assert_eq!(out,expected);
+                retry(||p.try_take(&r,b,&mut out)).unwrap();assert_eq!(out,expected);
+            }
+            close(&mut p);
+        }
+    }
+    #[test] fn checked_batch_identity_exhaustion() {
+        let r=active();let mut p=Pool::new(1,1,1,kernel).unwrap();
+        p.next_id=u64::MAX;
+        assert_eq!(p.try_submit(&r,Lane::Frame,&[1]),Err(Error::Overflow));close(&mut p);
+    }
+    #[test] fn invalid_configuration_and_idle_shutdown() {
+        assert!(matches!(Pool::new(0,1,1,kernel),Err(Error::InvalidConfig)));
+        assert!(matches!(Pool::new(1,MAX_BATCH+1,1,kernel),Err(Error::InvalidConfig)));
+        let mut p=Pool::new(4,1,1,kernel).unwrap();close(&mut p);
+    }
+    #[cfg(panic="unwind")]
+    #[test] fn panic_is_failed_batch_on_unwind_build() {
+        fn bad(_:u32,_:&AtomicBool)->Result<u32,JobError>{panic!("test kernel")}
+        let r=active();let mut p=Pool::new(1,1,1,bad).unwrap();
+        let h=retry(||p.try_submit(&r,Lane::Frame,&[1])).unwrap();
+        assert_eq!(retry(||p.try_take(&r,h,&mut [0])),Err(Error::Job(JobError::Panicked)));
+        close(&mut p);
+    }
+}

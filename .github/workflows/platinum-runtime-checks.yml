@@ -1,0 +1,52 @@
+name: Platinum runtime foundation checks
+on:
+  push:
+    branches: [platinum-native-reconstruction]
+    paths:
+      - 'engine/platinum-runtime/**'
+      - '.github/workflows/platinum-runtime-checks.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  host-tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Compile and execute isolated Rust tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustup toolchain install 1.100.1 --profile minimal
+          rustc +1.100.1 --edition=2021 -D warnings --test engine/platinum-runtime/src/lib.rs -o /tmp/platinum-runtime-tests
+          /tmp/platinum-runtime-tests --nocapture
+      - name: Check offline validation tools
+        run: |
+          node .github/scripts/platinum-stage0-report.mjs --self-test
+          node .github/scripts/platinum-stage0-parity.mjs --self-test
+  ios-probe:
+    runs-on: macos-15-intel
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Compile ARM64 Rust and link standalone UIKit probe
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo xcode-select -s /Applications/Xcode_26.3.app
+          rustup toolchain install 1.100.1 --profile minimal --target aarch64-apple-ios
+          export IPHONEOS_DEPLOYMENT_TARGET=16.0
+          out="$(mktemp -d)"
+          trap 'rm -rf "$out"' EXIT
+          rustc +1.100.1 --edition=2021 --target aarch64-apple-ios -C target-cpu=apple-a11 -C opt-level=3 -C panic=abort --crate-type staticlib engine/platinum-runtime/src/ios_ffi.rs -o "$out/libplatinum_runtime.a"
+          xcrun --sdk iphoneos clang -target arm64-apple-ios16.0 -fobjc-arc -O2 -Wall -Wextra \
+            engine/platinum-runtime/ios/main.m "$out/libplatinum_runtime.a" \
+            -framework UIKit -framework Foundation -framework Security -framework SystemConfiguration -lresolv -liconv -o "$out/PlatinumProbe"
+          lipo "$out/PlatinumProbe" -verify_arch arm64
+          xcrun vtool -show-build "$out/PlatinumProbe"
+          # Link validation only; not a signed or launched iPhone app.

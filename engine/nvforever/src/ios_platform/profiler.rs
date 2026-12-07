@@ -228,6 +228,10 @@ pub(super) fn report(line:&mut String, previous_swap:&mut Option<(u64,u64,u64,u6
     let _=writeln!(line,"gpu_preprocessing_capability={} meaning=maximum_supported_mode_not_proof_occlusion_executed",match GPU_CULL_CAPABILITY.load(Relaxed){1=>"cpu_only",2=>"preprocessing_only",3=>"culling_supported",_=>"unavailable"});
     let _=writeln!(line,"gpu_bracket disabled=true reason=replaced_by_native_metal");
     let _=writeln!(line,"platinum_particles direct_views_registered={} gpu_instancing_active={}",super::particle_direct_ready(),super::particle_instancing());
+    if super::particle_instancing(){
+        let [draws,instances,skips]=bevy::pbr::platinum_particle_draw_totals();
+        let _=writeln!(line,"platinum_particle_draws cumulative_draws={draws} cumulative_instances={instances} cumulative_guard_skips={skips} meaning=encoded_draws_all_views");
+    }
     let (native,regular,effect,transparent)=super::workload_config();
     let _=writeln!(line,"platinum_workload native_draw_counts={} hide_regular_particles={} hide_effect_particles={} skip_non_oit_transparent_3d={}",native,regular,effect,transparent);
     if native {

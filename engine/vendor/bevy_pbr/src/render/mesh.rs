@@ -116,6 +116,16 @@ use nonmax::{NonMaxU16, NonMaxU32};
 pub const PLATINUM_PARTICLE_RIGHT: MeshVertexAttribute = MeshVertexAttribute::new("PlatinumParticleRight", 0x504c1001, VertexFormat::Float32x3);
 pub const PLATINUM_PARTICLE_UP: MeshVertexAttribute = MeshVertexAttribute::new("PlatinumParticleUp", 0x504c1002, VertexFormat::Float32x3);
 pub const PLATINUM_PARTICLE_UV_RECT: MeshVertexAttribute = MeshVertexAttribute::new("PlatinumParticleUvRect", 0x504c1003, VertexFormat::Float32x4);
+static PLATINUM_PARTICLE_DRAWS:AtomicU64=AtomicU64::new(0);
+static PLATINUM_PARTICLE_INSTANCES:AtomicU64=AtomicU64::new(0);
+static PLATINUM_PARTICLE_SKIPS:AtomicU64=AtomicU64::new(0);
+pub fn platinum_particle_draw_totals()->[u64;3] {
+    [PLATINUM_PARTICLE_DRAWS.load(Ordering::Relaxed),PLATINUM_PARTICLE_INSTANCES.load(Ordering::Relaxed),PLATINUM_PARTICLE_SKIPS.load(Ordering::Relaxed)]
+}
+fn platinum_particle_skip()->RenderCommandResult {
+    PLATINUM_PARTICLE_SKIPS.fetch_add(1,Ordering::Relaxed);
+    RenderCommandResult::Skip
+}
 
 /// Provides support for rendering 3D meshes.
 pub struct MeshRenderPlugin {
@@ -4840,18 +4850,20 @@ impl<P: PhaseItem> RenderCommand<P> for DrawMesh {
                 || gpu_mesh.vertex_count == 0
                 || !matches!(&gpu_mesh.buffer_info, RenderMeshBufferInfo::NonIndexed)
             {
-                return RenderCommandResult::Skip;
+                return platinum_particle_skip();
             }
-            let Some(first) = batch_range.start.checked_mul(6) else { return RenderCommandResult::Skip; };
-            let Some(end) = first.checked_add(6) else { return RenderCommandResult::Skip; };
+            let Some(first) = batch_range.start.checked_mul(6) else { return platinum_particle_skip(); };
+            let Some(end) = first.checked_add(6) else { return platinum_particle_skip(); };
             let stride = gpu_mesh.layout.0.layout().array_stride;
             let byte_start = u64::from(vertex_buffer_slice.range.start) * stride;
             let byte_end = byte_start + u64::from(gpu_mesh.vertex_count) * stride;
             if byte_end > u64::from(vertex_buffer_slice.range.end) * stride {
-                return RenderCommandResult::Skip;
+                return platinum_particle_skip();
             }
             pass.set_vertex_buffer(0, vertex_buffer_slice.buffer.slice(byte_start..byte_end));
             pass.draw(first..end, 0..gpu_mesh.vertex_count);
+            PLATINUM_PARTICLE_DRAWS.fetch_add(1,Ordering::Relaxed);
+            PLATINUM_PARTICLE_INSTANCES.fetch_add(u64::from(gpu_mesh.vertex_count),Ordering::Relaxed);
             return RenderCommandResult::Success;
         }
         pass.set_vertex_buffer(0, vertex_buffer_slice.buffer.slice(..));

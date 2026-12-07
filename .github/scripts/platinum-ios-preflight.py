@@ -213,4 +213,6 @@ assert "NoAutomaticBatching" in read("engine/nvforever/src/particles.rs")
 assert "NoAutomaticBatching" in read("engine/nvforever/src/effect_particles.rs")
 assert "e.solid_core.is_none()" in particle_source
 assert "platinum_particle_center(&mesh)" in read("engine/vendor/bevy_render/src/mesh/mod.rs")
+assert "PLATINUM_PARTICLE_SKIPS.fetch_add" in pbr_mesh
+assert "cumulative_guard_skips" in read("engine/nvforever/src/ios_platform/profiler.rs")
 print(f"Platinum Engine {version}: profile, cache, packaging, shader, visibility, Metal, streaming, lifetime, workload and particle guards passed.")

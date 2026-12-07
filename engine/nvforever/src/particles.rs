@@ -1691,7 +1691,7 @@ mod tests {
             let b = (k * 4) as u32;
             indices.extend([b, b + 1, b + 2, b, b + 2, b + 3]);
         }
-        ParticleGeometry { normals: vec![back.to_array(); positions.len()], positions, uvs, colors, indices, points: Vec::new() }
+        ParticleGeometry { normals: vec![back.to_array(); positions.len()], positions, uvs, colors, indices, points: Vec::new(), instance_geometry: None }
     }
 
     fn assert_geometry_eq(actual: &ParticleGeometry, expected: &ParticleGeometry) {

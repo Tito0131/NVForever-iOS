@@ -65,6 +65,16 @@ pub fn run() -> AppExit {
     let benchmark=benchmark_setup(&doc);
     let log=doc.join("Mojave-Engine-Diagnostics.txt");
     let _=fs::write(&log,format!("Platinum Engine {VERSION}\nDiagnostics schema 3\nBuild identity: {BUILD_ID}\n{benchmark}\nShared NVForever runtime\nNative ARM64 / Metal\nGame data read-only\nSession start unix_ms={}\n", unix_ms()));
+    // Record the build's declared target and the actual compile-time feature flags once.
+    // The available parallelism is an OS estimate, not measured P/E-core residency.
+    use std::io::Write as _;
+    if let Ok(mut out) = fs::OpenOptions::new().append(true).open(&log) {
+        let _ = writeln!(out, "compiler profile={} requested_cpu={} neon={} debug_assertions={} available_parallelism={:?}",
+            option_env!("PLATINUM_IOS_PROFILE").unwrap_or("unspecified"),
+            option_env!("PLATINUM_IOS_CPU").unwrap_or("unspecified"),
+            cfg!(target_feature = "neon"), cfg!(debug_assertions),
+            std::thread::available_parallelism().ok().map(|n| n.get()));
+    }
     // Before the engine creates worker threads. Keep the established iOS landscape adapter.
     std::env::set_var("MOJAVE_LANDSCAPE","1");
     std::env::set_var("NVFOREVER_HOME",&home);

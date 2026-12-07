@@ -11,6 +11,9 @@ use std::{
 static NEXT_POOL: AtomicU64 = AtomicU64::new(1);
 pub const MAX_BATCH: usize = 256;
 pub const MAX_WORKERS: usize = 4;
+/// Provisional isolated pool inline slot budget, not total engine memory.
+pub const MAX_POOL_BYTES: usize = 256 * 1024;
+pub mod graph;
 const FOREGROUND_BURST: u8 = 3;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -28,7 +31,7 @@ pub struct BatchHandle {
 pub enum JobError { Cancelled, Failed, Panicked }
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Error {
-    InvalidConfig, Spawn, Busy, Full, Blocked, Closed, Overflow,
+    InvalidConfig, Allocation, Spawn, Busy, Full, Blocked, Closed, Overflow,
     InvalidHandle, Stale, Pending, OutputSize, Job(JobError), Fault,
 }
 
@@ -47,8 +50,10 @@ struct Batch<I,O> {
     cancelled: bool,
 }
 impl<I,O> Batch<I,O> {
-    fn new(limit: usize) -> Self {
-        Self { handle:None, entries:Vec::with_capacity(limit), limit, next:0, finished:0, cancelled:false }
+    fn new(limit: usize) -> Result<Self,Error> {
+        let mut entries=Vec::new();
+        entries.try_reserve_exact(limit).map_err(|_|Error::Allocation)?;
+        Ok(Self { handle:None, entries, limit, next:0, finished:0, cancelled:false })
     }
     fn ready(&self) -> bool {
         self.handle.is_some() && !self.cancelled && self.next < self.entries.len()
@@ -137,12 +142,15 @@ impl<I:Copy+Send+'static,O:Copy+Send+'static> Pool<I,O> {
         if !(1..=MAX_WORKERS).contains(&workers) ||
             !(1..=MAX_BATCH).contains(&frame_capacity) ||
             !(1..=MAX_BATCH).contains(&streaming_capacity) { return Err(Error::InvalidConfig); }
+        let bytes=(frame_capacity+streaming_capacity).checked_mul(std::mem::size_of::<Entry<I,O>>()).ok_or(Error::Allocation)?;
+        if bytes>MAX_POOL_BYTES || std::mem::size_of::<I>()>4096 || std::mem::size_of::<O>()>4096 { return Err(Error::Allocation); }
         let id=NEXT_POOL.try_update(Ordering::Relaxed,Ordering::Relaxed,|n| n.checked_add(1)).map_err(|_|Error::Overflow)?;
         let shared=Arc::new(Shared {
-            state:Mutex::new(State { lanes:[Batch::new(frame_capacity),Batch::new(streaming_capacity)],foreground_streak:0,closed:false }),
+            state:Mutex::new(State { lanes:[Batch::new(frame_capacity)?,Batch::new(streaming_capacity)?],foreground_streak:0,closed:false }),
             wake:Condvar::new(), cancel:[AtomicBool::new(false),AtomicBool::new(false)],kernel,
         });
-        let mut threads=Vec::with_capacity(workers);
+        let mut threads=Vec::new();
+        threads.try_reserve_exact(workers).map_err(|_|Error::Allocation)?;
         for n in 0..workers {
             let s=Arc::clone(&shared);
             match thread::Builder::new().name(format!("platinum-{n}")).spawn(move || worker(s)) {
@@ -366,7 +374,7 @@ mod tests {
     }
     #[test] fn fairness_when_both_lanes_ready() {
         let r=active();let t=r.admit_work().unwrap();
-        let mut s=State{lanes:[Batch::<u32,u32>::new(4),Batch::new(4)],foreground_streak:0,closed:false};
+        let mut s=State{lanes:[Batch::<u32,u32>::new(4).unwrap(),Batch::new(4).unwrap()],foreground_streak:0,closed:false};
         for (i,b) in s.lanes.iter_mut().enumerate(){
             b.handle=Some(BatchHandle{pool:1,id:i as u64+1,ticket:t,lane:if i==0{Lane::Frame}else{Lane::Streaming}});
             b.entries.extend((0..4).map(|input|Entry{input,result:None}));
@@ -396,6 +404,41 @@ mod tests {
         assert!(matches!(Pool::new(0,1,1,kernel),Err(Error::InvalidConfig)));
         assert!(matches!(Pool::new(1,MAX_BATCH+1,1,kernel),Err(Error::InvalidConfig)));
         let mut p=Pool::new(4,1,1,kernel).unwrap();close(&mut p);
+    }
+    #[test] fn rejects_excessive_inline_payloads(){
+        fn big(x:[u8;8192],_:&AtomicBool)->Result<[u8;8192],JobError>{Ok(x)}
+        assert!(matches!(Pool::new(1,1,1,big),Err(Error::Allocation)));
+    }
+    #[test] fn cancellation_of_claimed_job_reserves_lane_until_completion(){
+        use std::sync::atomic::AtomicUsize;
+        static ENTER:AtomicUsize=AtomicUsize::new(0);
+        static RELEASE:AtomicBool=AtomicBool::new(false);
+        fn held(x:u32,c:&AtomicBool)->Result<u32,JobError>{
+            if x==42 {
+                ENTER.fetch_add(1,Ordering::Release);
+                let until=Instant::now()+Duration::from_secs(4);
+                while !RELEASE.load(Ordering::Acquire)&&Instant::now()<until{
+                    thread::sleep(Duration::from_micros(100));
+                }
+            }
+            if c.load(Ordering::Acquire){Err(JobError::Cancelled)}else{Ok(x)}
+        }
+        let r=active();let mut p=Pool::new(1,2,2,held).unwrap();
+        let h=retry(||p.try_submit(&r,Lane::Frame,&[42,7])).unwrap();
+        let until=Instant::now()+Duration::from_secs(2);
+        while ENTER.load(Ordering::Acquire)==0&&Instant::now()<until{thread::sleep(Duration::from_micros(100));}
+        assert_eq!(ENTER.load(Ordering::Acquire),1);
+        retry(||p.try_cancel(h)).unwrap();
+        assert_eq!(retry(||p.try_submit(&r,Lane::Frame,&[1])),Err(Error::Full));
+        let mut out=[99;2];
+        // Do not use retry here: the intentionally held worker has not returned.
+        loop {match p.try_take(&r,h,&mut out){Err(Error::Busy)=>thread::yield_now(),r=>{assert_eq!(r,Err(Error::Pending));break;}}}
+        RELEASE.store(true,Ordering::Release);
+        assert_eq!(retry(||p.try_take(&r,h,&mut out)),Err(Error::Job(JobError::Cancelled)));
+        assert_eq!(out,[99;2]);
+        let h2=retry(||p.try_submit(&r,Lane::Frame,&[5])).unwrap();
+        retry(||p.try_take(&r,h2,&mut out[..1])).unwrap();assert_eq!(out[0],5);
+        close(&mut p);
     }
     #[cfg(panic="unwind")]
     #[test] fn panic_is_failed_batch_on_unwind_build() {

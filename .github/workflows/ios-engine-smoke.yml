@@ -35,6 +35,7 @@ on:
       - 'engine/nvforever/src/**'
       - 'engine/nvf-play/**'
       - 'crates/**'
+      - 'vendor/**'
 
 permissions:
   contents: read
@@ -42,9 +43,10 @@ permissions:
 jobs:
   ios-native-build:
     runs-on: ${{ inputs.runner || 'macos-15-intel' }}
-    timeout-minutes: 180
+    timeout-minutes: 350
     env:
-      CARGO_INCREMENTAL: '1'
+      CARGO_INCREMENTAL: '0'
+      CARGO_BUILD_JOBS: '3'
 
     steps:
       - name: Checkout source
@@ -60,34 +62,24 @@ jobs:
           rustup toolchain install 1.100.1 --profile minimal --target aarch64-apple-ios
           rustup default 1.100.1
 
-      - name: Restore full development artifacts
+      - name: Restore optimized iOS artifacts
         id: native-cache
         if: ${{ !inputs.clean_validation }}
         uses: actions/cache/restore@v4
         with:
           path: |
-            engine/target/aarch64-apple-ios/android-dev
-            engine/target/android-dev
+            engine/target/aarch64-apple-ios/ios-performance
+            engine/target/ios-performance
             engine/target/mojave-source-mtimes.json
-          key: mojave-native-v3-${{ runner.os }}-${{ runner.arch }}-rust1.100.1-xcode26.3-${{ hashFiles('engine/Cargo.lock', 'Cargo.lock') }}-${{ github.sha }}
+          key: platinum-ios-perf-v1-${{ runner.os }}-${{ runner.arch }}-rust1.100.1-xcode26.3-${{ hashFiles('engine/Cargo.lock', 'Cargo.lock') }}-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: |
-            mojave-native-v3-${{ runner.os }}-${{ runner.arch }}-rust1.100.1-xcode26.3-${{ hashFiles('engine/Cargo.lock', 'Cargo.lock') }}-
-            mojave-native-v3-${{ runner.os }}-${{ runner.arch }}-rust1.100.1-xcode26.3-
-            mojave-native-v2-${{ runner.os }}-${{ runner.arch }}-rust1.100.1-xcode26.3-
+            platinum-ios-perf-v1-${{ runner.os }}-${{ runner.arch }}-rust1.100.1-xcode26.3-${{ hashFiles('engine/Cargo.lock', 'Cargo.lock') }}-${{ github.sha }}-
+            platinum-ios-perf-v1-${{ runner.os }}-${{ runner.arch }}-rust1.100.1-xcode26.3-${{ hashFiles('engine/Cargo.lock', 'Cargo.lock') }}-
+            platinum-ios-perf-v1-${{ runner.os }}-${{ runner.arch }}-rust1.100.1-xcode26.3-
 
       - name: Restore unchanged source timestamps
         if: ${{ !inputs.clean_validation && steps.native-cache.outputs.cache-matched-key != '' }}
         run: python3 .github/scripts/mojave-cache.py restore
-
-      - name: Restore previous dependency cache on first development build
-        if: ${{ !inputs.clean_validation && steps.native-cache.outputs.cache-matched-key == '' }}
-        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-        with:
-          workspaces: engine -> target
-          cache-on-failure: true
-          cache-workspace-crates: true
-          shared-key: mojave-ios-dev-v1
-          save-if: false
 
       - name: Environment diagnostics
         run: |
@@ -108,10 +100,11 @@ jobs:
           export MOJAVE_BUILD_ID="run=${GITHUB_RUN_NUMBER} attempt=${GITHUB_RUN_ATTEMPT} commit=${GITHUB_SHA} compile_started_utc=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
           printf 'MOJAVE_BUILD_ID=%s\n' "$MOJAVE_BUILD_ID" >> "$GITHUB_ENV"
           printf '%s\n' "$MOJAVE_BUILD_ID" | tee ../ios-build-identity.txt
-          # Report why Cargo invalidates restored artifacts; no optimization changes.
+          # Record the optimized profile and keep Cargo fingerprint reasons for cache auditing.
+          echo 'profile=ios-performance opt-level=3 lto=thin codegen-units=16 incremental=false' | tee ../ios-optimization-profile.txt
           CARGO_LOG=cargo::core::compiler::fingerprint=info cargo build --locked --timings \
             --target aarch64-apple-ios \
-            --profile android-dev \
+            --profile ios-performance \
             -p nvforever \
             --bin mojave-ios \
             --features sysinfo/unknown-ci \
@@ -123,22 +116,22 @@ jobs:
         if: ${{ !cancelled() && !inputs.clean_validation && (steps.native-compile.outcome == 'success' || steps.native-compile.outcome == 'failure') }}
         run: python3 .github/scripts/mojave-cache.py save
 
-      - name: Save rolling native development cache
+      - name: Save optimized iOS compilation checkpoint
         if: ${{ !cancelled() && !inputs.clean_validation && steps.source-mtimes.outcome == 'success' && steps.native-cache.outputs.cache-hit != 'true' }}
         continue-on-error: true
         uses: actions/cache/save@v4
         with:
           path: |
-            engine/target/aarch64-apple-ios/android-dev
-            engine/target/android-dev
+            engine/target/aarch64-apple-ios/ios-performance
+            engine/target/ios-performance
             engine/target/mojave-source-mtimes.json
-          key: mojave-native-v3-${{ runner.os }}-${{ runner.arch }}-rust1.100.1-xcode26.3-${{ hashFiles('engine/Cargo.lock', 'Cargo.lock') }}-${{ github.sha }}
+          key: platinum-ios-perf-v1-${{ runner.os }}-${{ runner.arch }}-rust1.100.1-xcode26.3-${{ hashFiles('engine/Cargo.lock', 'Cargo.lock') }}-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
 
       - name: Verify native executable
         shell: bash
         run: |
           set -euo pipefail
-          BIN="engine/target/aarch64-apple-ios/android-dev/mojave-ios"
+          BIN="engine/target/aarch64-apple-ios/ios-performance/mojave-ios"
           {
             file "$BIN"
             lipo "$BIN" -verify_arch arm64
@@ -155,7 +148,7 @@ jobs:
           set -euo pipefail
           APP="build/Payload/Mojave.app"
           mkdir -p "$APP"
-          cp engine/target/aarch64-apple-ios/android-dev/mojave-ios "$APP/Mojave"
+          cp engine/target/aarch64-apple-ios/ios-performance/mojave-ios "$APP/Mojave"
           chmod 755 "$APP/Mojave"
           mkdir -p "$APP/schemas"
           cp -R schemas/fnv schemas/nif schemas/script "$APP/schemas/"
@@ -174,7 +167,7 @@ jobs:
             <key>CFBundleIdentifier</key><string>com.illusionz131.mojave</string>
             <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
             <key>CFBundlePackageType</key><string>APPL</string>
-            <key>CFBundleShortVersionString</key><string>0.0.35</string>
+            <key>CFBundleShortVersionString</key><string>0.0.36</string>
             <key>CFBundleVersion</key><string>30</string>
             <key>CFBundleSupportedPlatforms</key><array><string>iPhoneOS</string></array>
             <key>MinimumOSVersion</key><string>16.0</string>
@@ -212,15 +205,15 @@ jobs:
           codesign --verify --strict --verbose=2 "$APP"
           (
             cd build
-            ditto -c -k --keepParent Payload Platinum-Engine-0.0.35.ipa
+            ditto -c -k --keepParent Payload Platinum-Engine-0.0.36.ipa
           )
-          unzip -t build/Platinum-Engine-0.0.35.ipa
+          unzip -t build/Platinum-Engine-0.0.36.ipa
           python3 - <<'PY'
           import os, plistlib, zipfile
-          with zipfile.ZipFile('build/Platinum-Engine-0.0.35.ipa') as z:
+          with zipfile.ZipFile('build/Platinum-Engine-0.0.36.ipa') as z:
               prefix = 'Payload/Mojave.app/'
               p = plistlib.loads(z.read(prefix + 'Info.plist'))
-              assert p['CFBundleShortVersionString'] == '0.0.35'
+              assert p['CFBundleShortVersionString'] == '0.0.36'
               assert p['CFBundleVersion'] == os.environ['GITHUB_RUN_NUMBER'] + '.' + os.environ['GITHUB_RUN_ATTEMPT']
               assert p['CFBundleIdentifier'] == 'com.illusionz131.mojave'
               assert p['CFBundleDisplayName'] == 'Platinum Engine'
@@ -237,26 +230,27 @@ jobs:
               assert prefix + 'schemas/fnv/common.json' in z.namelist()
               assert prefix + 'schemas/nif/core.json' in z.namelist()
           PY
-          mv build/Platinum-Engine-0.0.35.ipa "build/Platinum-Engine-0.0.35-build-${GITHUB_RUN_NUMBER}-${GITHUB_RUN_ATTEMPT}.ipa"
-          shasum -a 256 "build/Platinum-Engine-0.0.35-build-${GITHUB_RUN_NUMBER}-${GITHUB_RUN_ATTEMPT}.ipa" | tee build/ipa-sha256.txt
+          mv build/Platinum-Engine-0.0.36.ipa "build/Platinum-Engine-0.0.36-build-${GITHUB_RUN_NUMBER}-${GITHUB_RUN_ATTEMPT}.ipa"
+          shasum -a 256 "build/Platinum-Engine-0.0.36-build-${GITHUB_RUN_NUMBER}-${GITHUB_RUN_ATTEMPT}.ipa" | tee build/ipa-sha256.txt
 
       - name: Upload shared engine IPA
         uses: actions/upload-artifact@v4
         with:
-          name: Platinum-Engine-0.0.35-build-${{ github.run_number }}-${{ github.run_attempt }}
-          path: build/Platinum-Engine-0.0.35-build-${{ github.run_number }}-${{ github.run_attempt }}.ipa
+          name: Platinum-Engine-0.0.36-build-${{ github.run_number }}-${{ github.run_attempt }}
+          path: build/Platinum-Engine-0.0.36-build-${{ github.run_number }}-${{ github.run_attempt }}.ipa
           if-no-files-found: error
 
       - name: Upload diagnostics
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: Platinum-Engine-0.0.35-Build-Diagnostics-${{ github.run_number }}-${{ github.run_attempt }}
+          name: Platinum-Engine-0.0.36-Build-Diagnostics-${{ github.run_number }}-${{ github.run_attempt }}
           path: |
             ios-native-build.log
             ios-workspace.json
             ios-binary-info.log
             ios-build-identity.txt
+            ios-optimization-profile.txt
             build/ipa-sha256.txt
             engine/target/cargo-timings/cargo-timing*.html
           if-no-files-found: warn

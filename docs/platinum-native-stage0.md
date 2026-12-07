@@ -1,0 +1,50 @@
+# Platinum native reconstruction — Stage 0 work record
+Status: OPEN. Research and tooling, not a native engine build. Start clean from compiled Build 52; the earlier experimental 0.1.0 staging branch is archived in place (f19c1d6686bedb29d7a06b93e399b19c22954e58). Do not merge uncompiled particle/terrain experiments into this baseline.
+
+## Verified reference
+- Source: 2d3232436b301037a9dc022124746f54c568ca86, tree 7d10b604ce24e7e3ed3183459795e72c5f52d98c. Both mojave-0.0.29-dev and platinum-0.0.38-build52-compiled-checkpoint point here at audit time.
+- Actions run 47884532599 (52), success. IPA archive artifact 16093643940 (86,751,616 bytes), archive digest sha256:e43feb1eefc4a857735de9b5170832f882ecaf2bf370db430ceff6207a0b54c5. Diagnostics artifact 16095585821 (225,916 bytes), sha256:e47432a8dd5765763e599f416c335becb19053ce7c91849254b4dd64cb05f421. Both listed unexpired through 2027-03-07T17:55:26Z. Metadata verified, binary archive not downloaded or independently hashed; download to Files for permanent offline recovery before expiry. Cache retention not independently verified.
+- Separate texture-quality staging 93c756b90a82903fc1f36a52c23615188e812dd8 remains unchanged.
+- Workspace pins Bevy 0.20.1, wgpu 30. iOS startup sets WGPU_BACKEND=metal, so prior backend is already native Metal through wgpu; overhead and architecture must be measured, not attributed to emulation.
+
+## Source boundary census (reference commit)
+| Domain | Preserve semantics and data | Coupling to replace / bridge |
+|---|---|---|
+| Format and content | crates/fnv-esm, fnv-world, fnv-vfs, fnv-bsa, fnv-nif, fnv-dds, fnv-font, fnv-voice, fnv-install | nvf-assets converts into Bevy meshes/materials/images and KF playback; isolate render-ready representation from format readers |
+| Core gameplay | fnv-game, fnv-sim, fnv-script, fnv-combat, fnv-actor, fnv-ai, fnv-nav | nvf-play and nvforever actor/script orchestration; preserve ordering, clocks, RNG, events and reference identity |
+| Physics | fnv-phys, fnv-collide and Rapier integration | nvf-play/phys.rs streams collision, poses doors and groups in PlaySet::Physics; decouple physics residency from visual residency |
+| Player and interaction | nvf-play/player.rs, activate.rs, combat.rs, doors.rs, hitvol.rs, dropped.rs, moved.rs | PlayerCamera, RefVisual, PickVisuals use Bevy transforms, AABB, inherited visibility; picking must use gameplay proxies independently of GPU visibility |
+| Game state / scripts | nvf-play/lib.rs PlayWorld, PlayState, PlaySet; sim.rs advance_clock before Scripts; script.rs | Input -> Physics -> Activation -> Scripts -> Ui -> Sync is ordered in Update. Menus/dialogue/loading pause semantics; preserve gameplay clock and event order, no arbitrary fixed-step conversion |
+| Saves | fnv-save, nvf-play/save.rs, main.rs save hooks | coordinate capture of world/player/script state; UI thumbnail and visual restoration are adapters, not canonical state |
+| World streaming | world.rs WorldData, Streamer, stream, spawn_ref, spawn_model; cell_buffer.rs | WorldData shares static load order/schema/index with gameplay. Split simulation residency, resource preparation, visual residency, cancellation, transitions; do not tie quest/physics state to camera culling |
+| Actors / animation | actors.rs ActorWorld, spawn_body, spawn_creature_body; anim_state, attack_anims, idles, nav, npc_combat | split pose and event semantics from skinning/materials/mesh transforms; no loss of hitboxes, animation notifies or pathing |
+| Rendering | preserve decoded content and visual intent | main.rs plugin registration; terrain, lod, terrain_surface, gpu_occlusion, lights, sky, water, particles, effect_particles, pbr and render vendor layers; replace native world rendering behind staged contract |
+| UI / audio | fnv-ui, nvf-play menu logic, dialogue, inventory, HUD, audio_out, music and voice | separate user intent and UI presentation; retain audio and gameplay event semantics; replace rendering and settings interface |
+| Host / frame scheduling | nvforever/src/bin/mojave_ios.rs -> ios_platform::run -> run_with_args | current main.rs single-thread Update default (desktop Ryzen-derived choice), optional parallel test; runtime lifecycle, input snapshots, native drawable presentation and scheduling owned by Platinum |
+| Graphics/performance settings | preserve user-facing choices where equivalent | graphics.rs, settings.rs, quality.rs, mobile_performance.rs, frame_pace.rs, upscaler.rs, nvf-play/settings*; design independent versioned schema and explicit effective settings |
+
+The source tree lists 32 format/support workspace crates and 10 engine workspace members. Census is subsystem-level, not exhaustive call graph; mixed files must be traced at each ownership boundary. Major blockers: gameplay code directly queries render transforms/bounds; visual spawn and physics residency share stream lifecycle; game clock currently Update-driven; render-dependent scripts, UI and save thumbnails must be adapted. Do not remove Bevy globally or change gameplay time until event/pause/replay parity is demonstrated. Preserve existing asset-reader APIs until a native representation has golden tests.
+
+## Measurement contract
+Primary device A19 Pro, iPhone 17 Pro Max. Stage 0 reference scenarios (same save/load order, exact camera/route, resolution and graphics, battery/charging, ambient conditions, brightness, requested and effective cap, thermal state; no screen recording):
+1. Sky stationary (60 s) and same location long-distance view (60 s).
+2. Fire/smoke near camera (60 s), and matched camera with effect off-screen (60 s).
+3. Goodsprings traversal and interior/exterior transitions; mark route and loads separately.
+4. Crowded combat, dialogue and Pip-Boy/terminal interactions; separate states.
+5. Warm repeat after 30 minutes continuous play; preserve raw logs and note thermal transitions. Three repeats for comparable stationary workloads; let streaming settle before timing.
+Start with installed Build 52, don't rebuild it just to collect logs. Files/Documents/Mojave-Benchmark.json: {"fixed_resolution":true,"frame_cap":60,"late_drawable":false,"drawable_latency":2}. Record actual applied settings and effective cap from log; don't claim direct path solely from config. Use a separate exported log per scenario, note exact elapsed start/end; logs overwrite at launch. Never share pairing files or private save contents in public repo.
+Raw diagnostic schema 3 already reports five-second frame windows, interval quantiles, CPU main/process consumption, effective cap, camera pitch, visibility, streamed cells, thermal state, profiler spans, Metal commits/attachment actions and sampled command-buffer counters. No fresh per-frame GPU timeline is guaranteed. Window FPS is app frame rate not confirmed presented rate; quantiles cannot be pooled from window quantiles. Compute fresh cumulative counter deltas only across valid contiguous windows; unknown is not zero. Stage 0 tool .github/scripts/platinum-stage0-report.mjs reduces logs on a host using Node.js; no runtime dependency. Usage: node .github/scripts/platinum-stage0-report.mjs LOG 30 90 Playing. Verify settings, cap, thermal, interior/settled and operator scene notes before treating as matched. Tool self-test: node .github/scripts/platinum-stage0-report.mjs --self-test. Core functions passed 15 synthetic assertions in development; CLI and real-log ingest still need verification.
+Historical evidence only (from prior report extracts, not a controlled baseline): Build 52 playing at elapsed 85.18s p50/p95/p99=21.72/28.90/29.50 ms nominal; at 295.59s 33.21/35.68/36.70 ms fair. Earlier Config C sample 25.74 FPS, 36.04 ms p95, nominal; distinct config, cannot establish causal comparison. User reports high sky FPS, low distance FPS, severe fire drop. These observations motivate benchmark scenes; they do not establish individual subsystem cost.
+
+## Stage 0 exit gates
+- [x] Verify successful source checkpoint and current artifact metadata.
+- [x] Preserve experiments and create clean reconstruction branch.
+- [x] Initial subsystem boundary census and known coupling risks.
+- [x] Specify controlled benchmark scenarios and measurement semantics.
+- [x] Implement and synthetically test offline window/counter reducer.
+- [ ] Validate reducer against actual raw exported logs and complete matched baseline runs.
+- [ ] Verify checkpoint IPA retained outside expiring Actions storage and record actual cache identity.
+- [ ] Complete dependency-level ownership/interface map for runtime migration and gameplay replay/parity fixtures.
+- [ ] Deep audit of measurement overhead and GPU/present timing coverage, identify remaining instrumentation needs (native timing implementation belongs to Stage 2, reference measurement limitations explicit).
+- [ ] Review findings, resolve gaps and approve Stage 0 before Stage 1.
+No runtime source modified; no new build triggered. No claim of performance gains.

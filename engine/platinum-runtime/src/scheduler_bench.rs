@@ -8,6 +8,7 @@ extern "C" {
     fn platinum_bench_wall_ns()->u64;
     fn platinum_bench_cpu_ns()->u64;
     fn platinum_bench_cancelled()->i32;
+    fn platinum_bench_thermal_guard()->i32;
 }
 fn wall()->u64{unsafe{platinum_bench_wall_ns()}}
 fn cpu()->u64{unsafe{platinum_bench_cpu_ns()}}
@@ -61,20 +62,23 @@ fn check(deadline:Instant)->Result<(),i32>{
 }
 fn execute(pool:&mut Pool<Input,BenchJob>,runtime:&Runtime,count:usize,iterations:u32,batches:u32,stats:&mut BenchStats)->Result<(),i32>{
     let mut input=[Input::default();MAX_JOBS];let mut output=[BenchJob::default();MAX_JOBS];
-    let deadline=Instant::now()+Duration::from_secs(30);
+    let deadline=Instant::now()+Duration::from_secs(45);
     for batch in 0..batches{
         check(deadline)?;
+        if batch%32==0 && unsafe{platinum_bench_thermal_guard()}!=0{return Err(-5);}
         let start=wall();if start==u64::MAX{return Err(-2);}
         for (j,v) in input[..count].iter_mut().enumerate(){*v=Input{seed:u64::from(batch)*64+j as u64+1,iterations,enqueue:start};}
         let h=loop{
             check(deadline)?;let t=wall();let r=pool.try_submit(runtime,Lane::Frame,&input[..count]);add_api(stats,t);
-            match r{Ok(h)=>break h,Err(Error::Busy)=>{stats.busy+=1;thread::sleep(Duration::from_micros(100));},Err(_)=>return Err(-2)}
+            match r{Ok(h)=>break h,Err(Error::Busy)=>{stats.busy+=1;thread::yield_now();},Err(_)=>return Err(-2)}
         };
         loop{
             check(deadline)?;let t=wall();let r=pool.try_take(runtime,h,&mut output[..count]);add_api(stats,t);
             match r{Ok(())=>break,Err(Error::Busy)=>stats.busy+=1,Err(Error::Pending)=>stats.pending+=1,
                 Err(Error::Job(JobError::Cancelled)) if cancelled()=>return Err(-1),Err(_)=>return Err(-2)}
-            thread::sleep(Duration::from_micros(100));
+            match pool.wait_ready_background(h,Duration::from_millis(10)) {
+                Ok(())|Err(Error::Pending)=>{},Err(_)=>return Err(-2),
+            }
         }
         let dt=delta(start,wall());if dt==u64::MAX{return Err(-2);}
         stats.batch_max_ns=stats.batch_max_ns.max(dt);
@@ -86,7 +90,7 @@ fn execute(pool:&mut Pool<Input,BenchJob>,runtime:&Runtime,count:usize,iteration
 #[no_mangle]
 pub extern "C" fn platinum_bench_pool(workers:u32,count:u32,iterations:u32,batches:u32)->BenchStats{
     let mut s=BenchStats::default();
-    if !(1..=4).contains(&workers)||count==0||count as usize>MAX_JOBS||iterations==0||iterations>MAX_ITERATIONS||batches==0||batches>128{
+    if !(1..=4).contains(&workers)||count==0||count as usize>MAX_JOBS||iterations==0||iterations>MAX_ITERATIONS||batches==0||batches>8192{
         s.status=-2;return s;
     }
     if cancelled(){s.status=-1;return s;}

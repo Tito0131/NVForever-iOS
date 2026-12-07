@@ -94,6 +94,7 @@ impl<I,O> State<I,O> {
 struct Shared<I,O> {
     state: Mutex<State<I,O>>,
     wake: Condvar,
+    completed: Condvar,
     cancel: [AtomicBool;2],
     kernel: Kernel<I,O>,
 }
@@ -136,6 +137,7 @@ fn worker<I:Copy+Send+'static,O:Copy+Send+'static>(shared: Arc<Shared<I,O>>) {
         debug_assert!(b.handle.is_some() && b.entries[index].result.is_none());
         b.entries[index].result=Some(if b.cancelled { Err(JobError::Cancelled) } else { result });
         b.finished+=1;
+        if b.done() { drop(state); shared.completed.notify_all(); }
     }
 }
 impl<I:Copy+Send+'static,O:Copy+Send+'static> Pool<I,O> {
@@ -148,7 +150,7 @@ impl<I:Copy+Send+'static,O:Copy+Send+'static> Pool<I,O> {
         let id=NEXT_POOL.try_update(Ordering::Relaxed,Ordering::Relaxed,|n| n.checked_add(1)).map_err(|_|Error::Overflow)?;
         let shared=Arc::new(Shared {
             state:Mutex::new(State { lanes:[Batch::new(frame_capacity)?,Batch::new(streaming_capacity)?],foreground_streak:0,closed:false }),
-            wake:Condvar::new(), cancel:[AtomicBool::new(false),AtomicBool::new(false)],kernel,
+            wake:Condvar::new(), completed:Condvar::new(), cancel:[AtomicBool::new(false),AtomicBool::new(false)],kernel,
         });
         let mut threads=Vec::new();
         threads.try_reserve_exact(workers).map_err(|_|Error::Allocation)?;
@@ -177,7 +179,7 @@ impl<I:Copy+Send+'static,O:Copy+Send+'static> Pool<I,O> {
         let mut s=shared.state.lock().unwrap_or_else(|p|p.into_inner());
         s.closed=true;
         for i in 0..2 { s.lanes[i].cancel(&shared.cancel[i]); }
-        drop(s); shared.wake.notify_all();
+        drop(s); shared.wake.notify_all(); shared.completed.notify_all();
     }
     /// Cancel stale work and reclaim only fully finished stale lanes. Called
     /// after lifecycle/world change and before admission/harvest each frame.
@@ -228,7 +230,24 @@ impl<I:Copy+Send+'static,O:Copy+Send+'static> Pool<I,O> {
         let b=&mut s.lanes[i];
         if b.handle!=Some(h) { return Err(Error::InvalidHandle); }
         b.cancel(&self.shared.cancel[i]);
+        drop(s); self.shared.completed.notify_all();
         Ok(())
+    }
+    /// Background coordinator only: wait on the completion predicate with a
+    /// bounded timeout. Never call on the game/main frame thread. A notification
+    /// before entry is safe; spurious wakeups recheck the predicate. No result
+    /// is consumed and runtime admission must still be checked by try_take.
+    pub fn wait_ready_background(&self,h:BatchHandle,timeout:std::time::Duration)->Result<(),Error>{
+        if h.pool!=self.id {return Err(Error::InvalidHandle);}
+        let s=self.shared.state.lock().map_err(|_|Error::Fault)?;
+        let (s,_)=self.shared.completed.wait_timeout_while(s,timeout,|s|{
+            let b=&s.lanes[h.lane.index()];
+            !s.closed && b.handle==Some(h) && !b.done()
+        }).map_err(|_|Error::Fault)?;
+        if s.closed {return Err(Error::Closed);}
+        let b=&s.lanes[h.lane.index()];
+        if b.handle!=Some(h){return Err(Error::InvalidHandle);}
+        if b.done(){Ok(())}else{Err(Error::Pending)}
     }
     /// Atomic ordered harvest. The caller's output buffer stays untouched on
     /// Pending, Busy, stale/cancelled/failed work or incorrect output length.
@@ -264,7 +283,7 @@ impl<I:Copy+Send+'static,O:Copy+Send+'static> Pool<I,O> {
         let mut s=self.lock()?;
         s.closed=true;
         for i in 0..2 { s.lanes[i].cancel(&self.shared.cancel[i]); }
-        drop(s); self.shared.wake.notify_all(); Ok(())
+        drop(s); self.shared.wake.notify_all(); self.shared.completed.notify_all(); Ok(())
     }
     /// Join only after all workers report finished, outside the frame loop.
     /// Until then returns Pending. An uncooperative kernel delays teardown.
@@ -395,6 +414,18 @@ mod tests {
             }
             close(&mut p);
         }
+    }
+    #[test] fn completion_notification_before_or_after_wait(){
+        let r=active();let mut p=Pool::new(2,4,4,kernel).unwrap();
+        for _ in 0..64{
+            let h=retry(||p.try_submit(&r,Lane::Frame,&[1,2,3,4])).unwrap();
+            p.wait_ready_background(h,Duration::from_secs(2)).unwrap();
+            p.wait_ready_background(h,Duration::ZERO).unwrap();
+            let mut out=[0;4];retry(||p.try_take(&r,h,&mut out)).unwrap();
+            assert_eq!(out,[20,37,54,71]);
+            assert_eq!(p.wait_ready_background(h,Duration::ZERO),Err(Error::InvalidHandle));
+        }
+        close(&mut p);
     }
     #[test] fn checked_batch_identity_exhaustion() {
         let r=active();let mut p=Pool::new(1,1,1,kernel).unwrap();

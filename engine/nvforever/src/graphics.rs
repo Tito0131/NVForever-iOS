@@ -797,7 +797,10 @@ pub(crate) fn add_render_diagnostics(app: &mut App) -> bool {
 impl Plugin for GraphicsPlugin {
     fn build(&self, app: &mut App) {
         let g = self.0;
+        #[cfg(not(target_os = "ios"))]
         nvf_assets::texture::set_anisotropy(if g.anisotropic { 16 } else { 8 });
+        #[cfg(target_os = "ios")]
+        crate::settings::init_ios_texture_choices(app,g.anisotropic);
         app.insert_resource(g)
             .insert_resource(MsaaSetting(self.1))
             .insert_resource(DirectionalLightShadowMap { size: SHADOW_MAP })

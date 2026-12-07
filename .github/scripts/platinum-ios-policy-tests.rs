@@ -8,3 +8,6 @@ mod cache;
 
 #[path = "../../engine/nvforever/src/stream_scratch_policy.rs"]
 mod stream_scratch;
+
+#[path = "../../engine/nvf-assets/src/texture/quality.rs"]
+mod texture_quality;

@@ -5,7 +5,7 @@ pub(crate) mod profiler;
 pub(crate) fn install_profiler(app:&mut App){profiler::install(app);}
 use bevy::app::AppExit;
 use std::{fs,path::{Path,PathBuf}};
-const VERSION: &str = "0.0.38";
+const VERSION: &str = "0.0.39";
 // Compiled into the executable, rather than inferred from the name of the IPA.
 const BUILD_ID: &str = match option_env!("MOJAVE_BUILD_ID") { Some(id)=>id, None=>"local build; identity unavailable" };
 // Optional reproducible testing configuration, loaded once at launch from Documents.
@@ -309,6 +309,8 @@ pub(crate) fn sample_performance(
     let _=writeln!(line,"effective_cap={effective:?} active_3d_cameras={} skinned_meshes={} view_visible_skinned_meshes={} mesh_entities={total} monitor_millihertz={:?} requested_sync={:?}",
         cameras.iter().filter(|(c,_,_,_,_)|c.is_active).count(),skins.iter().count(),skins.iter().filter(|v|v.is_some_and(|v|v.get())).count(),refresh.as_ref().and_then(|r|r.millihertz),pace.as_ref().map(|p|p.sync));
     let _=writeln!(line,"visibility_snapshot mesh_entities_visible_any_view={} main_camera_occlusion_component={:?} main_camera_taa_component={:?} meaning=ecs_visibility_not_gpu_draw_count",visible,world_camera.map(|(_,_,_,occlusion,_)|occlusion),world_camera.map(|(_,_,_,_,taa)|taa));
+    let (reduced,removed)=nvf_assets::texture::quality_totals();
+    let _=writeln!(line,"texture_policy effective_quality={} effective_anisotropy={} reduced_images_total={reduced} removed_mip_bytes_total={removed} meaning=cumulative_payload_not_resident_memory",nvf_assets::texture::quality::QUALITY_NAMES[nvf_assets::texture::world_texture_quality() as usize],nvf_assets::texture::anisotropy());
     let _=writeln!(line,"geometry_census total_meshes={total} visible_no_automatic_batching={blocked} visible_unskinned_nif_batch_candidates={candidates} distinct_mesh_material_pairs={} pair_limit_reached={overflow} meaning=any_view_candidate_groups_not_actual_draws",s.visible_mesh_material_pairs.len());
     let _=writeln!(line,"graphics_requested_snapshot={:?} requested_drawable_latency={:?}",graphics.as_deref(),w.desired_maximum_frame_latency);
     let (taa_hits,taa_misses,taa_uncached)=crate::taa::ios_binding_totals();

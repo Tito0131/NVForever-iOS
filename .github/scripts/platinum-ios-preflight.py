@@ -187,4 +187,15 @@ assert "if !marked && neutral_grade" in grade
 assert "if count_attachments { super::platinum_gpu::attachments(actions); }" in metal_command
 assert "metal_attachment_diagnostics:Option<bool>" in ios_source
 assert "NVF_IOS_METAL_ATTACHMENT_DIAGNOSTICS" in metal
+quality = read("engine/nvf-assets/src/texture/quality.rs")
+texture_loader = read("engine/nvf-assets/src/texture.rs")
+texture_rows = read("engine/nvforever/src/settings.rs")
+assert 'reduce_world_mips(path,usage,cube,false,&mut decoded.image)' in texture_loader
+assert 'reduce_world_mips(file,usage,cube,clamp,&mut image)' in texture_loader
+assert 'WORLD_QUALITY: AtomicU16 = AtomicU16::new(0)' in texture_loader
+assert 'source_offset(width,height,mips,drawn.width,drawn.height,drawn.mips)' in read("engine/nvf-assets/src/texture/levels.rs")
+assert 'key:"texture-quality"' in texture_rows and 'register_ios_texture_rows(app)' in texture_rows
+assert 'quality::FILTER_NAMES' in texture_rows
+assert 'texture_policy effective_quality=' in ios_source
+assert 'texture/quality.rs' in read(".github/scripts/platinum-ios-policy-tests.rs")
 print(f"Platinum Engine {version}: profile, cache, packaging, shader, visibility, Metal, streaming and lifetime guards passed.")

@@ -4,6 +4,7 @@
 
 mod filtering;
 pub mod levels;
+pub mod quality;
 
 use crate::data::GameData;
 use bevy::asset::RenderAssetUsages;
@@ -209,6 +210,7 @@ fn worker_texture_key(
         crate::authored::srgb_warning(&workers.authored, path, usage, decoded.srgb_code);
         let size = decoded.image.texture_descriptor.size;
         crate::authored::note_source(&workers.authored, path, decoded.source, (size.width, size.height));
+        reduce_world_mips(path,usage,cube,false,&mut decoded.image);
         Ok(decoded)
     })
 }
@@ -283,6 +285,38 @@ pub fn resolved_path(raw_path: &str, exists: impl Fn(&str) -> bool) -> String {
 /// Anisotropic filtering of the game's textures made from now on (8 unless the
 /// renderer's graphics settings say otherwise: nvforever `graphics.rs`).
 static ANISOTROPY: AtomicU16 = AtomicU16::new(8);
+static WORLD_QUALITY: AtomicU16 = AtomicU16::new(0);
+static REDUCED_TEXTURES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static REMOVED_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Called before any game DDS loads; changes require full app restart.
+pub fn set_world_texture_quality(level:u16) { WORLD_QUALITY.store(level.min(3),Ordering::Relaxed); }
+pub fn world_texture_quality()->u16 { WORLD_QUALITY.load(Ordering::Relaxed) }
+pub fn anisotropy()->u16 { ANISOTROPY.load(Ordering::Relaxed) }
+pub fn quality_totals()->(u64,u64) { (REDUCED_TEXTURES.load(Ordering::Relaxed),REMOVED_BYTES.load(Ordering::Relaxed)) }
+
+fn reduce_world_mips(path:&str,usage:TextureUsage,cube:bool,clamped:bool,image:&mut Image) {
+    let level=world_texture_quality();
+    if level==0 || cube || clamped || !quality::world_path(path)
+        || !matches!(usage,TextureUsage::Color|TextureUsage::Normal|TextureUsage::NormalTwoChannel) {return;}
+    let d=&mut image.texture_descriptor;
+    if d.size.depth_or_array_layers!=1 || d.dimension!=TextureDimension::D2 || image.texture_view_descriptor.is_some() {return;}
+    let (w,h,mips)=(d.size.width,d.size.height,d.mip_level_count);
+    let (bw,bh)=d.format.block_dimensions();
+    let skip=quality::skip_levels(level,w,h,mips,bw,bh);
+    if skip==0 {return;}
+    let Some(block)=d.format.block_copy_size(None) else {return;};
+    let Some(prefix)=quality::prefix_bytes(w,h,skip,bw,bh,block as usize) else {return;};
+    let Some(data)=image.data.as_mut() else {return;};
+    if prefix>=data.len() {return;}
+    // Use a new bounded suffix allocation so removed bytes are not retained in
+    // Vec capacity. The original decoder validated the complete chain already.
+    *data=data[prefix..].to_vec();
+    d.size.width=(w>>skip).max(1);
+    d.size.height=(h>>skip).max(1);
+    d.mip_level_count=mips-skip;
+    REDUCED_TEXTURES.fetch_add(1,Ordering::Relaxed);
+    REMOVED_BYTES.fetch_add(prefix as u64,Ordering::Relaxed);
+}
 
 /// Set the anisotropic filtering (1, 2, 4, 8 or 16) of textures made from now on.
 pub fn set_anisotropy(clamp: u16) {
@@ -1005,6 +1039,7 @@ impl TextureCache {
                 crate::authored::srgb_warning(&self.workers.authored, file, usage, srgb_code);
                 let size = image.texture_descriptor.size;
                 crate::authored::note_source(&self.workers.authored, file, source, (size.width, size.height));
+                reduce_world_mips(file,usage,cube,clamp,&mut image);
                 if clamp {
                     if let ImageSampler::Descriptor(d) = &mut image.sampler {
                         d.address_mode_u = ImageAddressMode::ClampToEdge;

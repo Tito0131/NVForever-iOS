@@ -105,18 +105,20 @@ fn levels_unguarded(bytes: &[u8], usage: TextureUsage, drawn: &Drawn, tested: bo
     colour_shape_ok(&dds, mips).map_err(Lost::Broken)?;
     let (width, height) = (dds.header.width, dds.header.height);
     // The GPU takes blocks only where both sides are multiples of 4 (`dds_image_unguarded`).
-    let blocks = !drawn.format.is_compressed() || (width.is_multiple_of(4) && height.is_multiple_of(4));
-    if (width, height, mips) != (drawn.width, drawn.height, drawn.mips) || !blocks || !drawn_as(dds.format, usage, drawn.format) {
+    let blocks = !drawn.format.is_compressed() || (drawn.width.is_multiple_of(4) && drawn.height.is_multiple_of(4));
+    let offset=super::quality::source_offset(width,height,mips,drawn.width,drawn.height,drawn.mips);
+    if offset.is_none() || !blocks || !drawn_as(dds.format, usage, drawn.format) {
         return Err(Lost::Broken(format!("{} {width}x{height}, {mips} levels; drawn for {usage:?} as {drawn:?}", dds.format.name())));
     }
     if matches!(dds.format, Format::Bc7 | Format::Bc4U | Format::Bc4S | Format::Bc5U | Format::Bc5S) {
         return Err(Lost::Undecoded(dds.format));
     }
+    let offset=offset.expect("validated source mip suffix");
     let dims = |m: u32| {
-        let (w, h) = dds.header.level_dims(m);
+        let (w, h) = dds.header.level_dims(m+offset);
         [w as usize, h as usize]
     };
-    let sides: Vec<[usize; 2]> = (0..mips).map(dims).collect();
+    let sides: Vec<[usize; 2]> = (0..drawn.mips).map(dims).collect();
     let read = nvf_rtgi::levels_read(&sides, tested);
     // All of them before the first is decoded.
     if let Some([w, h]) = read.iter().map(|l| sides[*l]).find(|[w, h]| *w.max(h) > MOST_SIDE) {
@@ -124,7 +126,7 @@ fn levels_unguarded(bytes: &[u8], usage: TextureUsage, drawn: &Drawn, tested: bo
     }
     let level = |l: &usize| -> Result<Level, Lost> {
         let [width, height] = sides[*l];
-        let texels = texels(dds.format, drawn.format.is_compressed(), width, height, dds.levels[0][*l]);
+        let texels = texels(dds.format, drawn.format.is_compressed(), width, height, dds.levels[0][*l+offset as usize]);
         Ok(Level { width, height, texels: texels.ok_or_else(|| Lost::Broken(format!("level {l} is not decoded")))? })
     };
     Ok(Texture { levels: read.iter().map(level).collect::<Result<_, _>>()?, srgb: drawn.format.is_srgb(), wrap: drawn.wrap })

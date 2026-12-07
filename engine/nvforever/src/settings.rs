@@ -1260,6 +1260,45 @@ fn register_graphics(app: &mut App) {
 
 /// [`register_graphics`]; `frame_generation`: with the Frame generation and Generated frames
 /// rows (a benchmark run has neither: it draws no generated frames).
+#[cfg(target_os = "ios")]
+#[derive(Resource)]
+pub(crate) struct IosTextureChoices { quality:u16, anisotropy:u16 }
+
+#[cfg(target_os = "ios")]
+pub(crate) fn init_ios_texture_choices(app:&mut App, enhanced:bool) {
+    use nvf_assets::texture::{self,quality};
+    let q=stored_at_start("texture-quality").as_deref().and_then(quality::quality_named).unwrap_or(0);
+    let a=stored_at_start("anisotropic").as_deref().and_then(quality::filter_named).unwrap_or(if enhanced {16} else {8});
+    texture::set_world_texture_quality(q);
+    texture::set_anisotropy(a);
+    app.insert_resource(IosTextureChoices{quality:q,anisotropy:a});
+    info!("iOS texture policy: quality={} anisotropy={} (startup effective)",quality::QUALITY_NAMES[q as usize],quality::filter_name(a));
+}
+
+#[cfg(target_os = "ios")]
+fn ios_texture_quality_pick(w:&mut World,name:&str)->bool {
+    let Some(q)=nvf_assets::texture::quality::quality_named(name) else {return false;};
+    w.resource_mut::<IosTextureChoices>().quality=q;
+    true
+}
+#[cfg(target_os = "ios")]
+fn ios_anisotropy_pick(w:&mut World,name:&str)->bool {
+    let Some(a)=nvf_assets::texture::quality::filter_named(name) else {return false;};
+    w.resource_mut::<IosTextureChoices>().anisotropy=a;
+    w.resource_mut::<Graphics>().anisotropic=a==16;
+    true
+}
+#[cfg(target_os = "ios")]
+fn register_ios_texture_rows(app:&mut App) {
+    use nvf_assets::texture::quality;
+    add_choice_list(app,
+        Setting {key:"texture-quality",group:GROUP_GRAPHICS,label:"Texture quality",note:"Controls large world DDS textures only. Ultra is original; High, Medium and Low use existing smaller mip levels. Restart the app to apply.",switches:"",get:|_|false,set:|_,_|{},slider:None},
+        ChoiceList {names:|_|quality::QUALITY_NAMES.iter().map(|s|s.to_string()).collect(),chosen:|w|quality::QUALITY_NAMES[w.resource::<IosTextureChoices>().quality as usize].to_string(),pick:ios_texture_quality_pick,save:|w|quality::QUALITY_NAMES[w.resource::<IosTextureChoices>().quality as usize].to_string(),load:ios_texture_quality_pick,ask_keep:false});
+    add_choice_list(app,
+        Setting {key:"anisotropic",group:GROUP_GRAPHICS,label:"Anisotropic filtering",note:"Off uses ordinary trilinear sampling (1x). Higher values sharpen angled textures. Restart the app to apply.",switches:"--graphics",get:|_|false,set:|_,_|{},slider:None},
+        ChoiceList {names:|_|quality::FILTER_NAMES.iter().map(|s|s.to_string()).collect(),chosen:|w|quality::filter_name(w.resource::<IosTextureChoices>().anisotropy).to_string(),pick:ios_anisotropy_pick,save:|w|quality::filter_name(w.resource::<IosTextureChoices>().anisotropy).to_string(),load:ios_anisotropy_pick,ask_keep:false});
+}
+
 fn register_graphics_rows(app: &mut App, frame_generation: bool) {
     // Key, label, note, command-line switches, get, set.
     type Switch = (&'static str, &'static str, &'static str, &'static str, fn(&World) -> bool, fn(&mut World, bool));
@@ -1756,8 +1795,12 @@ fn register_graphics_rows(app: &mut App, frame_generation: bool) {
         ),
     ];
     for (key, label, note, switches, get, set) in switches {
+        #[cfg(target_os = "ios")]
+        if key=="anisotropic" {continue;}
         add_setting(app, Setting { key, group: GROUP_GRAPHICS, label, note, switches, get, set, slider: None });
     }
+    #[cfg(target_os = "ios")]
+    register_ios_texture_rows(app);
     // Read once at the start like Authored materials; the row keeps the next start's choice
     // (gpu_occlusion.rs).
     crate::gpu_occlusion::add_row(app, GROUP_GRAPHICS);

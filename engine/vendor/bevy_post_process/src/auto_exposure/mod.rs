@@ -218,9 +218,12 @@ fn auto_exposure(
 
         compute_pass.set_bind_group(0, &compute_bind_group, &[view_uniform_offset.offset]);
         compute_pass.set_pipeline(histogram_pipeline);
+        // Each 16x16 workgroup covers 32x32 source pixels with the iOS
+        // shader's 2x2 phase; retain the stock full-density dispatch elsewhere.
+        let coverage = if cfg!(target_os = "ios") { 32 } else { 16 };
         compute_pass.dispatch_workgroups(
-            extracted_view.viewport.z.div_ceil(16),
-            extracted_view.viewport.w.div_ceil(16),
+            extracted_view.viewport.z.div_ceil(coverage),
+            extracted_view.viewport.w.div_ceil(coverage),
             1,
         );
         compute_pass.set_pipeline(average_pipeline);

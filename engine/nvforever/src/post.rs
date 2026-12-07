@@ -86,7 +86,15 @@ pub struct ImageSpaceGlow;
 /// the original's frames at night, docs/spec-notes/world.md §6 "HDR and bloom"]; the
 /// strength follows the image space ([`glow_intensity`]).
 pub fn glow_bloom() -> bevy::post_process::bloom::Bloom {
-    bevy::post_process::bloom::Bloom { intensity: glow_intensity(&fnv_world::imagespace::Hdr::default()), low_frequency_boost: GLOW_LOW_FREQUENCY_BOOST, ..bevy::post_process::bloom::Bloom::NATURAL }
+    bevy::post_process::bloom::Bloom {
+        intensity: glow_intensity(&fnv_world::imagespace::Hdr::default()),
+        low_frequency_boost: GLOW_LOW_FREQUENCY_BOOST,
+        // The HDR blur is intrinsically low-frequency. Keep the full-resolution
+        // composite and original energy-conserving intensity, but quarter the
+        // intermediate pixel area on iOS. Other platforms retain their preset.
+        max_mip_dimension: if cfg!(target_os = "ios") { 256 } else { bevy::post_process::bloom::Bloom::NATURAL.max_mip_dimension },
+        ..bevy::post_process::bloom::Bloom::NATURAL
+    }
 }
 
 /// Light glow strength at the image space's "Bright Scale" 2 (the Mojave's

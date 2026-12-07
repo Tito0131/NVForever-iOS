@@ -5,16 +5,40 @@ pub(crate) mod profiler;
 pub(crate) fn install_profiler(app:&mut App){profiler::install(app);}
 use bevy::app::AppExit;
 use std::{fs,path::{Path,PathBuf}};
-const VERSION: &str = "0.0.36";
+const VERSION: &str = "0.0.37";
 // Compiled into the executable, rather than inferred from the name of the IPA.
 const BUILD_ID: &str = match option_env!("MOJAVE_BUILD_ID") { Some(id)=>id, None=>"local build; identity unavailable" };
 // Optional reproducible testing configuration, loaded once at launch from Documents.
 // Never changes saved graphics settings or overrides the thermal safety cap.
 #[derive(serde::Deserialize,Default)]
 #[serde(default,deny_unknown_fields)]
-struct Benchmark { drawable_latency:Option<u32>, fixed_resolution:bool, frame_cap:Option<u32>, late_drawable:Option<bool> }
+struct Benchmark { drawable_latency:Option<u32>, fixed_resolution:bool, frame_cap:Option<u32>, late_drawable:Option<bool>, baseline_cpu_pools:bool, parallel_update:bool }
 static BENCHMARK: std::sync::OnceLock<Benchmark> = std::sync::OnceLock::new();
-pub(crate) fn benchmark_fixed_resolution()->bool { BENCHMARK.get().is_some_and(|b|b.fixed_resolution) }
+// fixed_resolution remains accepted for older benchmark files; resolution is now always manual.
+pub(crate) fn benchmark_parallel_update()->bool { BENCHMARK.get().is_some_and(|b|b.parallel_update) }
+fn device_model() -> Option<String> {
+    let mut name: libc::utsname=unsafe { std::mem::zeroed() };
+    if unsafe { libc::uname(&mut name) } != 0 { return None; }
+    let end=name.machine.iter().position(|&c|c==0)?;
+    let bytes:Vec<u8>=name.machine[..end].iter().map(|&c|c as u8).collect();
+    String::from_utf8(bytes).ok()
+}
+fn select_a19_profile(model:&str, cores:Option<usize>, baseline:bool)->bool {
+    !baseline && cores.is_some_and(|n|n>=6) && matches!(model,"iPhone18,1"|"iPhone18,2"|"iPhone18,3"|"iPhone18,4"|"iPhone18,5")
+}
+static A19_PROFILE:std::sync::OnceLock<bool>=std::sync::OnceLock::new();
+pub(crate) fn a19_profile()->bool { *A19_PROFILE.get_or_init(||select_a19_profile(&device_model().unwrap_or_default(),std::thread::available_parallelism().ok().map(|n|n.get()),BENCHMARK.get().is_some_and(|b|b.baseline_cpu_pools))) }
+#[cfg(test)]
+mod hardware_tests {
+    use super::select_a19_profile;
+    #[test] fn known_models_and_fallback() {
+        for model in ["iPhone18,1","iPhone18,2","iPhone18,3","iPhone18,4","iPhone18,5"] { assert!(select_a19_profile(model,Some(6),false)); }
+        for model in ["iPhone17,2","iPhone19,2","arm64",""] { assert!(!select_a19_profile(model,Some(6),false)); }
+        assert!(!select_a19_profile("iPhone18,2",Some(4),false));
+        assert!(!select_a19_profile("iPhone18,2",None,false));
+        assert!(!select_a19_profile("iPhone18,2",Some(6),true));
+    }
+}
 pub(crate) fn benchmark_cap(requested:u32)->u32 { BENCHMARK.get().and_then(|b|b.frame_cap).unwrap_or(requested) }
 pub(crate) fn benchmark_active()->bool { BENCHMARK.get().is_some() }
 fn benchmark_setup(doc:&Path)->String {
@@ -29,7 +53,7 @@ fn benchmark_setup(doc:&Path)->String {
     if let Some(n)=b.drawable_latency { std::env::set_var("NVF_SWAPCHAIN_LATENCY",n.to_string()); }
     let late=b.late_drawable.unwrap_or(true);
     std::env::set_var("NVF_IOS_LATE_DRAWABLE",if late {"1"} else {"0"});
-    let report=format!("benchmark=on drawable_latency={:?} fixed_resolution={} requested_cap_override={:?} late_drawable_requested={} thermal_protection=unchanged",b.drawable_latency,b.fixed_resolution,b.frame_cap,late);
+    let report=format!("benchmark=on drawable_latency={:?} fixed_resolution={} requested_cap_override={:?} late_drawable_requested={} thermal_protection=active baseline_cpu_pools={} parallel_update={}",b.drawable_latency,b.fixed_resolution,b.frame_cap,late,b.baseline_cpu_pools,b.parallel_update);
     let _=BENCHMARK.set(b);
     report
 }
@@ -63,6 +87,8 @@ pub fn run() -> AppExit {
     let game=doc.join("Game");
     if fs::create_dir_all(&home).and_then(|_|fs::create_dir_all(game.join("Data"))).is_err() { return AppExit::error(); }
     let benchmark=benchmark_setup(&doc);
+    let model=device_model().unwrap_or_else(||"unknown".into());
+    let profile=if a19_profile() {"a19-compute-balanced"} else {"baseline"};
     let log=doc.join("Mojave-Engine-Diagnostics.txt");
     let _=fs::write(&log,format!("Platinum Engine {VERSION}\nDiagnostics schema 3\nBuild identity: {BUILD_ID}\n{benchmark}\nShared NVForever runtime\nNative ARM64 / Metal\nGame data read-only\nSession start unix_ms={}\n", unix_ms()));
     // Record the build's declared target and the actual compile-time feature flags once.
@@ -74,6 +100,7 @@ pub fn run() -> AppExit {
             option_env!("PLATINUM_IOS_CPU").unwrap_or("unspecified"),
             cfg!(target_feature = "neon"), cfg!(debug_assertions),
             std::thread::available_parallelism().ok().map(|n| n.get()));
+        let _=writeln!(out,"hardware model={} runtime_cpu_profile={} requested_pools={} parallel_update_benchmark={} affinity=os_managed",model,profile,if a19_profile() {"io=1,async=2,compute=3"} else {"bevy_default"},benchmark_parallel_update());
     }
     // Before the engine creates worker threads. Keep the established iOS landscape adapter.
     std::env::set_var("MOJAVE_LANDSCAPE","1");
@@ -89,7 +116,7 @@ pub fn run() -> AppExit {
         app.add_systems(Startup,move |mut commands:Commands|{commands.spawn(Camera2d);commands.spawn((Text::new(message.clone()),TextFont{font_size:FontSize::Px(18.0),..default()},Node{position_type:PositionType::Absolute,left:Val::Px(45.0),top:Val::Px(45.0),right:Val::Px(45.0),..default()}));});
         return app.run();
     }
-    let mut args=vec!["mojave".into(),"--data".into(),game.display().to_string(),"--play".into(),"--window".into(),"borderless".into(),"--msaa".into(),"1".into(),"--graphics".into(),"vanilla".into(),"--no-grass".into(),"--no-sun-shadows".into(),"--no-lodgen".into(),"--upscaler".into(),"sgsr2".into(),"--upscaler-quality".into(),"balanced".into(),"--frame-generation".into(),"off".into()];
+    let mut args=vec!["mojave".into(),"--data".into(),game.display().to_string(),"--play".into(),"--window".into(),"borderless".into(),"--msaa".into(),"1".into(),"--graphics".into(),"vanilla".into(),"--no-grass".into(),"--no-sun-shadows".into(),"--no-lodgen".into(),"--upscaler".into(),"off".into(),"--upscaler-quality".into(),"balanced".into(),"--frame-generation".into(),"off".into()];
     // Use authored New Game / save restoration rather than a fabricated quest checkpoint.
     let next=marker().and_then(|p| {let bytes=fs::read(&p).ok()?;let value=serde_json::from_slice::<Option<PathBuf>>(&bytes).ok()?;let _=fs::remove_file(p);Some(value)}).flatten();
     if let Some(save)=next {args.extend(["--load".into(),save.display().to_string()]);} else {args.push("--menu".into());}

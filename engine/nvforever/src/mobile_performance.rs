@@ -352,7 +352,7 @@ pub fn register(app: &mut App) {
             key: "mobile-thermal-auto",
             group: "Display",
             label: "Automatic thermal adjustment",
-            note: "Reduce workload in menus and while hot, then recover when cool. Saved choices stay.",
+            note: if cfg!(target_os="ios") { "Reduce menu and Serious-state FPS; Critical protection is always on. Resolution stays selected." } else { "Reduce workload in menus and while hot, then recover when cool. Saved choices stay." },
             switches: "",
             get: |w| w.resource::<ThermalSettings>().automatic,
             set: |w, automatic| w.resource_mut::<ThermalSettings>().automatic = automatic,
@@ -364,7 +364,7 @@ pub fn register(app: &mut App) {
         setting(
             "mobile-thermal-status",
             "Thermal adjustment status",
-            "Shows the temporary limit. Native rendering stays native; automatic resolution changes apply to supported upscalers. Phone thermal reports may be incomplete.",
+            if cfg!(target_os="ios") { "Shows the temporary FPS limit. Fair does not trigger a new limit; selected resolution is preserved." } else { "Shows the temporary limit. Native rendering stays native; automatic resolution changes apply to supported upscalers. Phone thermal reports may be incomplete." },
         ),
         ChoiceList {
             names: |w| vec![thermal_status(w)],
@@ -390,10 +390,6 @@ pub(crate) struct ThermalRuntime {
     suspended: bool,
     running: bool,
     focused: bool,
-    fps_seconds:f32,
-    fps_frames:u32,
-    fps_rank:u8,
-    good_windows:u8,
     #[cfg(target_os = "ios")]
     ios_menu_saving: bool,
     #[cfg(target_os = "ios")]
@@ -413,7 +409,6 @@ impl Default for ThermalRuntime {
             suspended: false,
             running: true,
             focused: true,
-            fps_seconds:0.0,fps_frames:0,fps_rank:0,good_windows:0,
             #[cfg(target_os = "ios")]
             ios_menu_saving: false,
             #[cfg(target_os = "ios")]
@@ -429,7 +424,10 @@ impl ThermalRuntime {
     pub(crate) fn effective_cap(&self,requested:u32)->u32 {
         #[cfg(target_os="ios")]
         let requested=crate::ios_platform::benchmark_cap(requested);
+        #[cfg(not(target_os="ios"))]
         let cap=self.policy.cap(requested);
+        #[cfg(target_os="ios")]
+        let cap=self.policy.ios_cap(requested);
         #[cfg(target_os="ios")]
         {
             let ceiling=if self.ios_critical {20} else if self.ios_menu_saving {30} else {0};
@@ -439,25 +437,17 @@ impl ThermalRuntime {
     }
     #[cfg(target_os="ios")]
     pub(crate) fn thermal_diagnostics(&self)->String {
-        format!("thermal_policy level={:?} menu_power_saving={} critical_cap={} adaptive_rank={} observed_state_ms_nominal_fair_serious_critical={:?} observed_transitions={}",
-            self.policy.level,self.ios_menu_saving,self.ios_critical,self.fps_rank,self.ios_thermal_ms,self.ios_thermal_transitions)
+        format!("thermal_policy level={:?} menu_power_saving={} critical_cap={} adaptive_rank={} resolution_policy=manual observed_state_ms_nominal_fair_serious_critical={:?} observed_transitions={}",
+            self.policy.level,self.ios_menu_saving,self.ios_critical,0,self.ios_thermal_ms,self.ios_thermal_transitions)
     }
     pub(crate) fn render_request(
         &self,
         requested: UpscalerChoice,
         supported: bool,
     ) -> UpscalerChoice {
-        #[cfg(target_os="ios")]
-        if crate::ios_platform::benchmark_fixed_resolution() {return requested;}
-        // On iOS the opt-in automatic policy may temporarily upscale a native request
-        // when measured gameplay misses its frame target. Persisted graphics remain untouched.
-        if cfg!(target_os = "ios") && supported && requested == UpscalerChoice::Off && self.fps_rank > 0 {
-            return UpscalerChoice::Sgsr2(match self.fps_rank {
-                1 => UpscaleQuality::Quality,
-                2 => UpscaleQuality::Balanced,
-                _ => UpscaleQuality::Performance,
-            });
-        }
+        // iOS never overrides the user-selected world resolution. Android retains
+        // its existing opt-in thermal upscaler policy.
+        if cfg!(target_os="ios") { return requested; }
         let quality = match requested { UpscalerChoice::Fsr(q) | UpscalerChoice::Sgsr2(q) => q, _ => return requested };
         if !supported {
             return requested;
@@ -469,7 +459,7 @@ impl ThermalRuntime {
             UpscaleQuality::Performance => 3,
             UpscaleQuality::UltraPerformance => 4,
         };
-        let quality = match self.policy.fsr_rank(rank).max(self.fps_rank) {
+        let quality = match self.policy.fsr_rank(rank) {
             0 => UpscaleQuality::NativeAa,
             1 => UpscaleQuality::Quality,
             2 => UpscaleQuality::Balanced,
@@ -495,7 +485,6 @@ fn thermal_update(
     mut runtime: ResMut<ThermalRuntime>,
     mut lifecycle: MessageReader<bevy::window::AppLifecycle>,
     mut focus: MessageReader<bevy::window::WindowFocused>,
-    pace: Option<Res<FramePace>>,
     play: Option<Res<State<nvf_play::PlayState>>>,
 ) {
     let mut boundary = false;
@@ -515,7 +504,6 @@ fn thermal_update(
     if boundary {
         runtime.policy = Policy::default();
         runtime.sample = None;
-        runtime.fps_seconds=0.0;runtime.fps_frames=0;runtime.good_windows=0;runtime.fps_rank=0;
         #[cfg(any(target_os = "android", target_os = "ios"))]
         {
             runtime.last_poll = None;
@@ -537,11 +525,11 @@ fn thermal_update(
     if !runtime.suspended && runtime.last_poll.is_none_or(|last| elapsed.saturating_sub(last).as_secs() >= 2) {
         // Account only for bounded foreground polling intervals. Do not infer
         // thermal residency across suspension or long stalls.
-        let next=crate::ios_platform::thermal_state().map(|state| Sample { active: true, status: match state { 0=>0,1=>2,2=>3,_=>6 }, headroom_milli: -1, age_ms: 0 });
+        let next=crate::ios_platform::thermal_state().map(|state| Sample { active: true, status: policy::ios_status(state), headroom_milli: -1, age_ms: 0 });
         if let (Some(before),Some(last))=(runtime.sample,runtime.last_poll) {
             let duration=elapsed.saturating_sub(last);
             if duration.as_millis()<=5000 {
-                let index=match before.status {0=>0,2=>1,3=>2,_=>3};
+                let index=match before.status {0=>0,1=>1,3=>2,_=>3};
                 runtime.ios_thermal_ms[index]=runtime.ios_thermal_ms[index].saturating_add(duration.as_millis() as u64);
             }
             if next.is_some_and(|after|after.status!=before.status) {
@@ -553,31 +541,15 @@ fn thermal_update(
     }
     #[cfg(target_os = "ios")]
     {
-        let playing=play.as_deref().is_some_and(|s| *s.get()==nvf_play::PlayState::Playing);
-        let fixed=crate::ios_platform::benchmark_fixed_resolution();
         // Reduce drawing while menus are open; do not change gameplay/physics
         // or the persisted requested cap. Exclude ordinary A/B benchmarks.
         runtime.ios_menu_saving=settings.automatic && !runtime.suspended
             && !crate::ios_platform::benchmark_active()
             && play.as_deref().is_some_and(|s| *s.get()==nvf_play::PlayState::Menu);
-        // The existing Hot policy provides gradual recovery. A critical OS
-        // report receives an additional immediate conservative ceiling.
-        runtime.ios_critical=settings.automatic && !runtime.suspended
+        // Critical OS feedback always enforces the emergency ceiling, even in
+        // manual or benchmark mode. Serious uses the opt-in policy and hysteresis.
+        runtime.ios_critical=!runtime.suspended
             && runtime.sample.is_some_and(|s|s.status>=6);
-        if !settings.automatic || fixed { runtime.fps_rank=0;runtime.good_windows=0; }
-        if settings.automatic && !fixed && !runtime.suspended && playing && time.delta_secs()>0.0 && time.delta_secs()<0.25 {
-            runtime.fps_seconds+=time.delta_secs();runtime.fps_frames+=1;
-            if runtime.fps_seconds>=10.0 {
-                let fps=runtime.fps_frames as f32/runtime.fps_seconds;
-                let cap=runtime.effective_cap(pace.as_deref().map_or(60,|p|p.cap)).clamp(20,60) as f32;
-                let before=runtime.fps_rank;
-                if fps<cap*0.80 {runtime.fps_rank=runtime.fps_rank.saturating_add(1).min(3);runtime.good_windows=0;}
-                else if fps>=cap*0.97 {runtime.good_windows=runtime.good_windows.saturating_add(1);if runtime.good_windows>=6 {runtime.fps_rank=runtime.fps_rank.saturating_sub(1);runtime.good_windows=0;}}
-                else {runtime.good_windows=0;}
-                if before!=runtime.fps_rank {info!("mobile adaptive resolution: rank {} -> {} at {:.1} FPS",before,runtime.fps_rank,fps);}
-                runtime.fps_seconds=0.0;runtime.fps_frames=0;
-            }
-        } else {runtime.fps_seconds=0.0;runtime.fps_frames=0;}
     }
     let sample = if runtime.suspended {
         None
@@ -614,6 +586,8 @@ fn pick_fps(world: &mut World, value: &str) -> bool {
 fn thermal_status(world: &World) -> String {
     let runtime = world.resource::<ThermalRuntime>();
     let settings = world.resource::<ThermalSettings>();
+    #[cfg(target_os="ios")]
+    if runtime.ios_critical { return format!("Critical - {} FPS", runtime_cap(world, world.resource::<FramePace>().cap)); }
     if !settings.automatic {
         return "Off - manual settings".into();
     }

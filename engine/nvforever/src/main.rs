@@ -1274,6 +1274,20 @@ fn task_pools(placed: Option<usize>) -> TaskPoolPlugin {
     if let Some(n) = placed {
         task_pool_options.max_total_threads = n;
     }
+    #[cfg(target_os="ios")]
+    if crate::ios_platform::a19_profile() {
+        // Redistribute the existing Bevy worker budget, not pin threads or keep
+        // every core awake. Separate file-read and Rayon pools remain unchanged.
+        task_pool_options.min_total_threads = 6;
+        task_pool_options.max_total_threads = 6;
+        task_pool_options.io.min_threads = 1;
+        task_pool_options.io.max_threads = 1;
+        task_pool_options.async_compute.min_threads = 2;
+        task_pool_options.async_compute.max_threads = 2;
+        task_pool_options.compute.min_threads = 3;
+        task_pool_options.compute.max_threads = 3;
+        info!("iOS A19 compute-balanced worker profile: io=1 async=2 compute=3; OS-managed placement");
+    }
     if let Some(n) = std::env::var("NVF_PLAY_TEST_ASYNC_THREADS").ok().and_then(|v| v.parse::<usize>().ok()) {
         task_pool_options.async_compute.min_threads = n;
         task_pool_options.async_compute.max_threads = n;
@@ -2982,7 +2996,11 @@ pub(crate) fn run_with_args(line: Vec<String>) -> AppExit {
     // measured no different either way and keep Bevy's default.
     // `NVF_PLAY_TEST_UPDATE_EXECUTOR=multi` (test aid) puts Bevy's default back, for
     // measuring one against the other.
-    if std::env::var("NVF_PLAY_TEST_UPDATE_EXECUTOR").as_deref() != Ok("multi") {
+    let multi_update=std::env::var("NVF_PLAY_TEST_UPDATE_EXECUTOR").as_deref() == Ok("multi");
+    #[cfg(target_os="ios")]
+    let multi_update=multi_update || crate::ios_platform::benchmark_parallel_update();
+    info!("Update executor: {}",if multi_update {"parallel benchmark"} else {"single-threaded with internal parallel systems"});
+    if !multi_update {
         app.edit_schedule(Update, |s| {
             s.set_executor(bevy::ecs::schedule::SingleThreadedExecutor::new());
         });

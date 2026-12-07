@@ -60,6 +60,13 @@ impl Sample {
     }
 }
 
+// Apple Nominal/Fair/Serious/Critical -> shared policy status. Fair is
+// monitoring only, while Serious immediately requests reduced workload.
+#[cfg(any(target_os="ios", test))]
+pub(super) fn ios_status(state: usize) -> i32 {
+    match state { 0=>0, 1=>1, 2=>3, _=>6 }
+}
+
 #[derive(Clone, Debug, Default)]
 pub(super) struct Policy {
     pub level: Level,
@@ -131,6 +138,13 @@ impl Policy {
             requested.min(temporary)
         }
     }
+    // iOS retains the selected cap unless Serious/Hot. Recovery to Warm
+    // after a full cool minute restores it. Critical is a separate ceiling.
+    #[cfg(any(target_os="ios", test))]
+    pub fn ios_cap(&self, requested: u32) -> u32 {
+        if self.level != Level::Hot { return requested; }
+        if requested == 0 { 45 } else { requested.min(45) }
+    }
     /// Rank 0=native AA, 1=67%, 2=59%, 3=50%, 4=33%. Never increases workload.
     pub fn fsr_rank(&self, requested: u8) -> u8 {
         requested.max(match self.level {
@@ -151,6 +165,27 @@ mod tests {
             headroom_milli: headroom,
             age_ms: 0,
         })
+    }
+    #[test]
+    fn ios_fair_monitoring_serious_ceiling_and_cool_recovery() {
+        let mut p=Policy::default();
+        for now in [0, 5000, 10000, 20000] {
+            p.update(now,true,reading(ios_status(1),-1));
+            assert_eq!(p.ios_cap(60),60);
+            assert_eq!(p.ios_cap(120),120);
+        }
+        p.update(20001,true,reading(ios_status(2),-1));
+        assert_eq!(p.ios_cap(60),45);
+        assert_eq!(p.ios_cap(30),30);
+        assert_eq!(p.ios_cap(0),45);
+        p.update(20002,true,reading(ios_status(1),-1));
+        for now in [30002,40002,50002,60002,70002,80001] {
+            p.update(now,true,reading(ios_status(1),-1));
+            assert_eq!(p.ios_cap(60),45);
+        }
+        p.update(80002,true,reading(ios_status(1),-1));
+        assert_eq!(p.ios_cap(60),60);
+        assert_eq!(ios_status(3),6);
     }
     #[test]
     fn consent_and_feedback_loss_use_manual_settings() {

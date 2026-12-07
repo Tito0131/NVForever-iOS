@@ -114,16 +114,13 @@ pub struct ReflectionPlugin;
 impl Plugin for ReflectionPlugin {
     fn build(&self, app: &mut App) {
         clouds::install(app);
+        #[cfg(target_os = "ios")]
+        let reflection_systems = (resize_reflection, update_reflection, read_water_pixels);
+        #[cfg(not(target_os = "ios"))]
+        let reflection_systems = (resize_reflection, read_water_pixels, update_reflection);
         app.init_resource::<WaterPixels>().init_resource::<WaterProbe>().init_resource::<ReflectionGate>().add_systems(Startup, setup_reflection).add_systems(
             PostUpdate,
-            (
-                resize_reflection,
-                #[cfg(not(target_os = "ios"))]
-                read_water_pixels,
-                update_reflection,
-                #[cfg(target_os = "ios")]
-                read_water_pixels,
-            )
+            reflection_systems
                 .chain()
                 .after(TransformSystems::Propagate)
                 .after(crate::underwater::underwater_fog)
@@ -267,6 +264,8 @@ impl WaterSample {
 struct WaterPixels {
     #[cfg(any(not(target_os = "android"), test))]
     requested: Option<(AssetId<ShaderBuffer>, Entity)>,
+    #[cfg(any(target_os = "ios", test))]
+    paused: bool,
     #[cfg(any(target_os = "android", test))]
     pending: Option<(Entity, AssetId<ShaderBuffer>)>,
     #[cfg(any(target_os = "android", test))]
@@ -352,15 +351,10 @@ fn read_water_pixels(
             request_android_water_pixels(&mut commands, counter, &mut px);
         }
     }
-    #[cfg(not(target_os = "android"))]
+    #[cfg(target_os = "ios")]
+    follow_ios_water_pixels(&mut commands, cache.seen_counter().filter(|_| probe.target.is_some()), &mut px);
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
     {
-        // On iOS only subscribe when the CPU visibility test has an eligible
-        // reflection target. The existing generation/age checks reject late
-        // completions. Keep consecutive samples while a target is active;
-        // throttling those would break the hidden-water decision.
-        #[cfg(target_os = "ios")]
-        let counter = cache.seen_counter().filter(|_| probe.target.is_some());
-        #[cfg(not(target_os = "ios"))]
         let counter = cache.seen_counter();
         if px.requested.map(|(id, _)| id) == counter.map(Handle::id) {
             return;
@@ -378,6 +372,39 @@ fn read_water_pixels(
         ).id();
         px.requested = Some((counter.id(), entity));
     }
+}
+
+// Retain one observer while idle so outstanding GPU completions always have
+// a live recipient. Removing Readback stops extraction of new copies, just
+// as the existing ReadbackOnce cleanup does. Generation and age checks in
+// WaterPixels::read reject old results, and active probes retain full cadence.
+#[cfg(any(target_os = "ios", test))]
+fn follow_ios_water_pixels(commands: &mut Commands, counter: Option<&Handle<ShaderBuffer>>, px: &mut WaterPixels) {
+    if let Some((old_id, entity)) = px.requested {
+        match counter {
+            Some(counter) if px.paused || old_id != counter.id() => {
+                commands.entity(entity).insert(Readback::buffer(counter.clone()));
+                px.requested = Some((counter.id(), entity));
+                px.paused = false;
+            }
+            None if !px.paused => {
+                commands.entity(entity).remove::<Readback>();
+                px.paused = true;
+            }
+            _ => {}
+        }
+        return;
+    }
+    let Some(counter) = counter else { return };
+    let entity = commands.spawn((Name::new("Water pixel readback"), Readback::buffer(counter.clone()))).observe(
+        |ev: On<ReadbackComplete>, probe: Res<WaterProbe>, mut px: ResMut<WaterPixels>, time: Res<Time<Real>>| {
+            if let Some(sample) = WaterSample::decode(&ev.data) {
+                px.read(sample, &probe, time.elapsed_secs());
+            }
+        },
+    ).id();
+    px.requested = Some((counter.id(), entity));
+    px.paused = false;
 }
 
 #[cfg(any(target_os = "android", test))]
@@ -1190,6 +1217,57 @@ mod tests {
     fn complete_readback(app: &mut App, entity: Entity, data: Vec<u8>) {
         app.world_mut().trigger(ReadbackComplete { entity, data });
         app.world_mut().flush();
+    }
+
+    #[test]
+    fn ios_water_readback_pauses_and_reuses_observer_without_accepting_stale_samples() {
+        fn follow(mut commands: Commands, counter: Res<CounterFixture>, probe: Res<WaterProbe>, mut px: ResMut<WaterPixels>) {
+            follow_ios_water_pixels(&mut commands, probe.target.map(|_| &counter.0), &mut px);
+        }
+        let mut app = App::new();
+        app.add_plugins((MinimalPlugins, bevy::render::gpu_readback::GpuReadbackPlugin::default()))
+            .init_resource::<Assets<ShaderBuffer>>()
+            .init_resource::<WaterPixels>()
+            .init_resource::<WaterProbe>()
+            .add_systems(Update, follow);
+        let counter = app.world_mut().resource_mut::<Assets<ShaderBuffer>>()
+            .add(ShaderBuffer::new(vec![0_u32; 4], default()));
+        app.insert_resource(CounterFixture(counter));
+        app.update();
+        assert!(request_entities(&mut app).is_empty());
+        {
+            let mut probe = app.world_mut().resource_mut::<WaterProbe>();
+            probe.target = Some((0, 0.0));
+            probe.generation = 1;
+        }
+        app.update();
+        let entity = app.world().resource::<WaterPixels>().requested.unwrap().1;
+        assert!(app.world().get::<Readback>(entity).is_some());
+        {
+            let mut probe = app.world_mut().resource_mut::<WaterProbe>();
+            probe.target = None;
+            probe.generation = 2;
+        }
+        app.update();
+        assert!(app.world().get::<Readback>(entity).is_none());
+        assert_eq!(request_entities(&mut app), vec![entity]);
+        let now = app.world().resource::<Time<Real>>().elapsed_secs();
+        let stale = WaterSample { count: 99, generation: 1, frame: 1, time: now };
+        complete_readback(&mut app, entity, stale.bytes().to_vec());
+        assert!(app.world().resource::<WaterPixels>().last.is_none());
+        {
+            let mut probe = app.world_mut().resource_mut::<WaterProbe>();
+            probe.target = Some((0, 0.0));
+            probe.generation = 3;
+        }
+        app.update();
+        assert_eq!(request_entities(&mut app), vec![entity]);
+        assert!(app.world().get::<Readback>(entity).is_some());
+        complete_readback(&mut app, entity, stale.bytes().to_vec());
+        assert!(app.world().resource::<WaterPixels>().last.is_none());
+        let now = app.world().resource::<Time<Real>>().elapsed_secs();
+        complete_readback(&mut app, entity, WaterSample { count: 7, generation: 3, frame: 2, time: now }.bytes().to_vec());
+        assert_eq!(app.world().resource::<WaterPixels>().last.map(|s| s.count), Some(7));
     }
 
     #[test]

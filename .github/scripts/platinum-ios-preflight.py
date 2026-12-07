@@ -219,7 +219,7 @@ assert "cumulative_guard_skips" in read("engine/nvforever/src/ios_platform/profi
 terrain_rust=read("engine/nvforever/src/terrain.rs")
 terrain_shader=read("engine/nvforever/src/terrain.wesl")
 terrain_weights=read("engine/nvforever/src/terrain_weights.wesl")
-assert "terrain_mobile_mode:u8" in ios_source and "b.terrain_mobile_mode<=2" in ios_source
+assert "terrain_mobile_mode:u8" in ios_source and "b.terrain_mobile_mode<=3" in ios_source
 assert "key.surface_bake || key.height_blend || key.parallax || key.anti_tiling" in terrain_rust
 assert "PLATINUM_TERRAIN_ORDERED" in terrain_rust and "PLATINUM_TERRAIN_NORMAL_LOD" in terrain_rust
 assert "if mobile_remaining == 0.0" in terrain_shader
@@ -227,4 +227,8 @@ assert "if mobile_detail > 0.0 && (counts.y" in terrain_shader
 assert "colour = mobile_colour + mobile_remaining * colour;" in terrain_shader
 assert "normal = mix(plain, mobile_unit, mobile_detail);" in terrain_shader
 assert "smoothstep(4194304.0, 16777216.0, distance_squared)" in terrain_weights
+assert "PLATINUM_TERRAIN_BASE_PRUNING" in terrain_rust
+assert "@if(SCREEN_SPACE_AMBIENT_OCCLUSION) mobile_need_base = true;" in terrain_shader
+assert "mobile_base_share > 0.0 && mobile_normal_detail > 0.0" in terrain_shader
+assert "let uv_dx = mobile_fp.dx;" in terrain_shader
 print(f"Platinum Engine {version}: profile, cache, packaging, shader, visibility, Metal, streaming, lifetime, workload, particle and terrain guards passed.")

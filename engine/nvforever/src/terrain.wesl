@@ -60,6 +60,8 @@ import bevy_pbr::{
 };
 @if(SURFACE_BAKE) import nvforever::terrain_surface::surface_bake;
 @if(PLATINUM_TERRAIN_NORMAL_LOD) import nvforever::terrain_weights::platinum_terrain_normal_detail;
+@if(PLATINUM_TERRAIN_BASE_PRUNING) import nvf_assets::terrain_sampling::{TerrainFootprint, TerrainTap, TerrainTaps, terrain_world_normal};
+@if(PLATINUM_TERRAIN_BASE_PRUNING) import nvf_assets::terrain_pbr::{terrain_pbr_begin, terrain_pbr_occlusion, terrain_base_diffuse, terrain_base_normal, terrain_back_face};
 @if(VISIBILITY_RANGE_DITHER) import bevy_pbr::render::pbr_functions::visibility_range_dither;
 @if(BINDLESS) import bevy_render::bindless::{bindless_textures_2d, bindless_samplers_filtering};
 @if(BINDLESS) import bevy_pbr::render::pbr_bindings::{material_indices, material_array};
@@ -650,6 +652,20 @@ fn fragment(
             height_dy = dpdy(height_uv);
         }
     }
+    // Base-pruning variant takes explicit gradients before discard, layer opacity
+    // branches or distance-dependent sampling. Same source UV and material transform.
+    @if(PLATINUM_TERRAIN_BASE_PRUNING && VERTEX_UVS_A) {
+        let mobile_tile = layer_tile(in.instance_index);
+        let mobile_local_uv = (get_local_from_world(in.instance_index) * in.world_position).xy / select(1.0, mobile_tile, mobile_tile > 0.0);
+        let mobile_uv_raw = select(in.uv, mobile_local_uv, mobile_tile > 0.0);
+        let mobile_uv = (standard_material(in.instance_index).uv_transform * vec3(mobile_uv_raw, 1.0)).xy;
+        let mobile_bias = exp2(view.mip_bias);
+        let mobile_fp = TerrainFootprint(mobile_uv, dpdx(mobile_uv) * mobile_bias, dpdy(mobile_uv) * mobile_bias);
+        let mobile_tap = TerrainTap(mobile_uv, mat2x2<f32>(1.0, 0.0, 0.0, 1.0), 1.0);
+        let mobile_taps = TerrainTaps(array<TerrainTap, 3>(mobile_tap, mobile_tap, mobile_tap), 1u);
+        let mobile_view_delta = view.world_position - in.world_position.xyz;
+        let mobile_normal_detail = platinum_terrain_normal_detail(dot(mobile_view_delta, mobile_view_delta));
+    }
     @if(VISIBILITY_RANGE_DITHER) visibility_range_dither(in.position, in.visibility_range_dither);
     // The layers' opacities, taken out of the attributes that carried them, which then
     // hold what the standard material expects: an opaque vertex colour and a tangent of
@@ -723,7 +739,34 @@ fn fragment(
         in.uv += parallax_delta;
     }
 
+    @if(!PLATINUM_TERRAIN_BASE_PRUNING || !VERTEX_UVS_A) {
     @if(!TERRAIN_ANTI_TILING && !TERRAIN_PARALLAX) var pbr_input = pbr_input_from_standard_material(in, is_front);
+    }
+    @if(PLATINUM_TERRAIN_BASE_PRUNING && VERTEX_UVS_A) {
+        // The same constrained landscape PBR setup already used by anti-tiling and
+        // parallax. No extra textures beyond the diffuse and normal map contract.
+        let mobile_standard = standard_material(in.instance_index);
+        var pbr_input = terrain_pbr_begin(in, is_front, mobile_standard);
+        let mobile_pre_normal = pbr_input.N;
+        var mobile_base_share = 1.0;
+        for (var j = 0u; j < min(layer_counts(in.instance_index).x, 6u); j += 1u) {
+            mobile_base_share *= 1.0 - saturate(opacity[j]);
+        }
+        var mobile_need_base = mobile_base_share > 0.0;
+        // Legacy SSAO multibounce uses the BASE colour even under opaque overlays.
+        // Preserve this dependency rather than incorrectly dropping the read.
+        @if(SCREEN_SPACE_AMBIENT_OCCLUSION) mobile_need_base = true;
+        if mobile_need_base {
+            pbr_input.material.base_color *= terrain_base_diffuse(in.instance_index, mobile_standard.flags, mobile_taps, mobile_fp);
+        }
+        @if(VERTEX_TANGENTS && STANDARD_MATERIAL_NORMAL_MAP && !LOAD_PREPASS_NORMALS) {
+            if mobile_base_share > 0.0 && mobile_normal_detail > 0.0 {
+                let mobile_tbn = calculate_tbn_mikktspace(pbr_input.world_normal, in.world_tangent);
+                pbr_input.N = terrain_world_normal(mobile_tbn, terrain_base_normal(in.instance_index, mobile_standard.flags, mobile_taps, mobile_fp), terrain_back_face(pbr_input, is_front));
+            }
+        }
+        pbr_input = terrain_pbr_occlusion(pbr_input, mobile_pre_normal);
+    }
     @if(TERRAIN_ANTI_TILING) var pbr_input = terrain_pbr_begin(in, is_front, standard_material(in.instance_index));
     // Parallax: the surface set up as anti-tiling sets it up (terrain_pbr.wesl: no read at the
     // plain place), the base's diffuse and normal map read at the moved place with the plain
@@ -764,18 +807,21 @@ fn fragment(
             // The coordinate's screen derivatives, taken once before the loop (#2868), with the
             // view's mip bias folded in as a scale (a gradient read takes no bias of its own):
             // the mip level textureSampleBias(.., view.mip_bias) picks.
-            @if(!TERRAIN_PARALLAX) let bias_scale = exp2(view.mip_bias);
-            @if(!TERRAIN_PARALLAX) let uv_dx = dpdx(uv) * bias_scale;
-            @if(!TERRAIN_PARALLAX) let uv_dy = dpdy(uv) * bias_scale;
+            @if(!TERRAIN_PARALLAX && !PLATINUM_TERRAIN_BASE_PRUNING) let bias_scale = exp2(view.mip_bias);
+            @if(!TERRAIN_PARALLAX && !PLATINUM_TERRAIN_BASE_PRUNING) let uv_dx = dpdx(uv) * bias_scale;
+            @if(!TERRAIN_PARALLAX && !PLATINUM_TERRAIN_BASE_PRUNING) let uv_dy = dpdy(uv) * bias_scale;
+            @if(PLATINUM_TERRAIN_BASE_PRUNING) let uv_dx = mobile_fp.dx;
+            @if(PLATINUM_TERRAIN_BASE_PRUNING) let uv_dy = mobile_fp.dy;
             @if(PLATINUM_TERRAIN_ORDERED && !TERRAIN_PARALLAX) {
                 // Reverse the ordered alpha blend into its equivalent weighted sum.
                 // Fully covered earlier layers and zero-share layers are never sampled.
                 // Explicit gradients were evaluated above, before divergent control flow.
                 var mobile_detail = 1.0;
-                @if(PLATINUM_TERRAIN_NORMAL_LOD) {
+                @if(PLATINUM_TERRAIN_NORMAL_LOD && !PLATINUM_TERRAIN_BASE_PRUNING) {
                     let mobile_delta = view.world_position - in.world_position.xyz;
                     mobile_detail = platinum_terrain_normal_detail(dot(mobile_delta, mobile_delta));
                 }
+                @if(PLATINUM_TERRAIN_BASE_PRUNING) mobile_detail = mobile_normal_detail;
                 var mobile_remaining = 1.0;
                 var mobile_colour = vec3(0.0);
                 var mobile_normal = vec3(0.0);

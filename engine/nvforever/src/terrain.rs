@@ -657,14 +657,17 @@ fn parallax_def(descriptor: &mut RenderPipelineDescriptor, key: TerrainLayersKey
 /// retain the original material pipeline and may coexist with these shaders.
 #[cfg(any(target_os = "ios", test))]
 fn mobile_terrain_defs(descriptor: &mut RenderPipelineDescriptor, key: TerrainLayersKey, mode: u8) {
-    if !matches!(mode, 1 | 2) || key.surface_bake || key.height_blend || key.parallax || key.anti_tiling
+    if !matches!(mode, 1..=3) || key.surface_bake || key.height_blend || key.parallax || key.anti_tiling
         || descriptor.vertex.shader_defs.contains(&bevy::shader::ShaderDefVal::from("PREPASS_PIPELINE")) {
         return;
     }
     if let Some(fragment) = descriptor.fragment.as_mut() {
         fragment.shader_defs.push("PLATINUM_TERRAIN_ORDERED".into());
-        if mode == 2 {
+        if mode >= 2 {
             fragment.shader_defs.push("PLATINUM_TERRAIN_NORMAL_LOD".into());
+        }
+        if mode == 3 {
+            fragment.shader_defs.push("PLATINUM_TERRAIN_BASE_PRUNING".into());
         }
     }
 }
@@ -2657,12 +2660,14 @@ mod tests {
         };
         let ordered = ShaderDefVal::from("PLATINUM_TERRAIN_ORDERED");
         let normal = ShaderDefVal::from("PLATINUM_TERRAIN_NORMAL_LOD");
-        for mode in [0, 1, 2, 3, 255] {
+        let base = ShaderDefVal::from("PLATINUM_TERRAIN_BASE_PRUNING");
+        for mode in [0, 1, 2, 3, 4, 255] {
             let mut d = make();
             mobile_terrain_defs(&mut d, plain, mode);
             let defs = &d.fragment.as_ref().unwrap().shader_defs;
-            assert_eq!(defs.contains(&ordered), matches!(mode, 1 | 2));
-            assert_eq!(defs.contains(&normal), mode == 2);
+            assert_eq!(defs.contains(&ordered), matches!(mode, 1..=3));
+            assert_eq!(defs.contains(&normal), matches!(mode, 2 | 3));
+            assert_eq!(defs.contains(&base), mode == 3);
         }
         for key in [
             TerrainLayersKey { surface_bake: true, ..plain },
@@ -2671,18 +2676,18 @@ mod tests {
             TerrainLayersKey { parallax: true, ..plain },
         ] {
             let mut d = make();
-            mobile_terrain_defs(&mut d, key, 2);
+            mobile_terrain_defs(&mut d, key, 3);
             let defs = &d.fragment.as_ref().unwrap().shader_defs;
-            assert!(!defs.contains(&ordered) && !defs.contains(&normal));
+            assert!(!defs.contains(&ordered) && !defs.contains(&normal) && !defs.contains(&base));
         }
         let mut d = make();
         d.vertex.shader_defs.push("PREPASS_PIPELINE".into());
-        mobile_terrain_defs(&mut d, plain, 2);
+        mobile_terrain_defs(&mut d, plain, 3);
         let defs = &d.fragment.as_ref().unwrap().shader_defs;
-        assert!(!defs.contains(&ordered) && !defs.contains(&normal));
+        assert!(!defs.contains(&ordered) && !defs.contains(&normal) && !defs.contains(&base));
         let mut d = make();
         d.fragment = None;
-        mobile_terrain_defs(&mut d, plain, 2);
+        mobile_terrain_defs(&mut d, plain, 3);
         assert!(d.fragment.is_none());
     }
 

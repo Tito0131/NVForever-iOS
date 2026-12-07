@@ -5,7 +5,7 @@ pub(crate) mod profiler;
 pub(crate) fn install_profiler(app:&mut App){profiler::install(app);}
 use bevy::app::AppExit;
 use std::{fs,path::{Path,PathBuf}};
-const VERSION: &str = "0.0.35";
+const VERSION: &str = "0.0.36";
 // Compiled into the executable, rather than inferred from the name of the IPA.
 const BUILD_ID: &str = match option_env!("MOJAVE_BUILD_ID") { Some(id)=>id, None=>"local build; identity unavailable" };
 // Optional reproducible testing configuration, loaded once at launch from Documents.

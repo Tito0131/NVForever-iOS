@@ -116,7 +116,14 @@ impl Plugin for ReflectionPlugin {
         clouds::install(app);
         app.init_resource::<WaterPixels>().init_resource::<WaterProbe>().init_resource::<ReflectionGate>().add_systems(Startup, setup_reflection).add_systems(
             PostUpdate,
-            (resize_reflection, read_water_pixels, update_reflection)
+            (
+                resize_reflection,
+                #[cfg(not(target_os = "ios"))]
+                read_water_pixels,
+                update_reflection,
+                #[cfg(target_os = "ios")]
+                read_water_pixels,
+            )
                 .chain()
                 .after(TransformSystems::Propagate)
                 .after(crate::underwater::underwater_fog)
@@ -333,7 +340,12 @@ impl WaterPixels {
 }
 
 /// Follow the shared counter asset. Old observers cannot deliver into a new probe.
-fn read_water_pixels(mut commands: Commands, cache: Res<WaterCache>, mut px: ResMut<WaterPixels>) {
+fn read_water_pixels(
+    mut commands: Commands,
+    cache: Res<WaterCache>,
+    mut px: ResMut<WaterPixels>,
+    #[cfg(target_os = "ios")] probe: Res<WaterProbe>,
+) {
     #[cfg(target_os = "android")]
     {
         if let Some(counter) = cache.seen_counter() {
@@ -342,6 +354,13 @@ fn read_water_pixels(mut commands: Commands, cache: Res<WaterCache>, mut px: Res
     }
     #[cfg(not(target_os = "android"))]
     {
+        // On iOS only subscribe when the CPU visibility test has an eligible
+        // reflection target. The existing generation/age checks reject late
+        // completions. Keep consecutive samples while a target is active;
+        // throttling those would break the hidden-water decision.
+        #[cfg(target_os = "ios")]
+        let counter = cache.seen_counter().filter(|_| probe.target.is_some());
+        #[cfg(not(target_os = "ios"))]
         let counter = cache.seen_counter();
         if px.requested.map(|(id, _)| id) == counter.map(Handle::id) {
             return;

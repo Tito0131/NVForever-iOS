@@ -97,6 +97,42 @@ fn vertex(vertex_no_morph: Vertex) -> VertexOutput {
     return out;
 }
 
+// Instance-rate records preserve the old game-space camera basis even for reflections.
+@if(PLATINUM_PARTICLE_INSTANCING)
+struct PlatinumParticleVertex {
+    @builtin(vertex_index) vertex_index: u32,
+    @location(0) center: vec3<f32>,
+    @location(1) back: vec3<f32>,
+    @location(5) color: vec4<f32>,
+    @location(8) right: vec3<f32>,
+    @location(9) up: vec3<f32>,
+    @location(10) uv_rect: vec4<f32>,
+};
+
+@if(PLATINUM_PARTICLE_INSTANCING)
+@vertex
+fn platinum_particle_vertex(p: PlatinumParticleVertex) -> VertexOutput {
+    let mesh_index = p.vertex_index / 6u;
+    let corner = p.vertex_index % 6u;
+    // Legacy indexed winding: 0,1,2,0,2,3.
+    let right_side = corner == 1u || corner == 2u || corner == 4u;
+    let top_side = corner == 2u || corner == 4u || corner == 5u;
+    let x = select(-p.right, p.right, right_side);
+    let y = select(-p.up, p.up, top_side);
+    let world_from_local = mesh_functions::get_world_from_local(mesh_index);
+    var out: VertexOutput;
+    out.world_position = mesh_functions::mesh_position_local_to_world(world_from_local, vec4<f32>(p.center + (x + y), 1.0));
+    out.position = position_world_to_clip(out.world_position.xyz);
+    out.world_normal = mesh_functions::mesh_normal_local_to_world(p.back, mesh_index);
+    out.uv = vec2(p.uv_rect.x + select(0.0, p.uv_rect.y, right_side),
+                  p.uv_rect.z + select(p.uv_rect.w, 0.0, top_side));
+    out.color = p.color;
+    out.instance_index = mesh_index;
+    @if(VISIBILITY_RANGE_DITHER)
+    out.visibility_range_dither = mesh_functions::get_visibility_range_dither_level(mesh_index, world_from_local[3]);
+    return out;
+}
+
 @fragment
 fn fragment(
     mesh: VertexOutput,

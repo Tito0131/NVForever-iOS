@@ -85,6 +85,7 @@ struct Burst {
     owed: f32,
     /// The play still goes on (births); once it ends the burst goes when empty.
     playing: bool,
+    instance_geometry: Option<Box<crate::platinum_particles::InstanceGeometry>>,
 }
 
 #[derive(Resource)]
@@ -202,8 +203,10 @@ pub fn draw(
             cull_mode: None,
             ..default()
         }));
-        let mesh = models.meshes.add(particle_mesh());
+        let instanced=crate::platinum_particles::enabled() && models.materials.get(&material).is_some_and(crate::platinum_particles::eligible);
+        let mesh = models.meshes.add(if instanced {crate::platinum_particles::instance_mesh()} else {particle_mesh()});
         let entity = commands.spawn((Mesh3d(mesh.clone()), MeshMaterial3d(material), Transform::IDENTITY, Visibility::Hidden, NotShadowCaster, NoFrustumCulling, ChildOf(root))).id();
+        if instanced { commands.entity(entity).insert(bevy::render::batching::NoAutomaticBatching); }
         st.plays += 1;
         let who = if a.on == FormId::PLAYER_REF.0 { "the player".to_string() } else { script.as_deref().and_then(|s| s.rt.as_ref()).map_or_else(|| format!("{:08X}", a.on), |rt| rt.game.data.name(FormId(a.on)).to_string()) };
         info!(
@@ -216,7 +219,7 @@ pub fn draw(
             def.frames[0],
             def.frames[1]
         );
-        st.bursts.insert(*key, Burst { def: def.clone(), edid: a.shader.edid.clone(), particles: Vec::new(), mesh, entity, owed: 0.0, playing: true });
+        st.bursts.insert(*key, Burst { def: def.clone(), edid: a.shader.edid.clone(), particles: Vec::new(), mesh, entity, owed: 0.0, playing: true, instance_geometry: None });
     }
 
     // Births on the covered meshes.
@@ -337,7 +340,7 @@ pub fn build(
     let hide = crate::ios_platform::hide_effect_particles();
     #[cfg(not(target_os="ios"))]
     let hide = false;
-    for b in st.bursts.values() {
+    for b in st.bursts.values_mut() {
         let alive = !b.particles.is_empty();
         let seen = !hide && alive && frame.may_see(burst_bounds(b), b.entity, &views);
         // The burst's entity may have gone with the world root (a load); nothing to show then.
@@ -348,6 +351,7 @@ pub fn build(
             }
         }
         if !alive {
+            b.instance_geometry=None;
             continue;
         }
         if let Some(c) = counts.as_deref_mut() {
@@ -358,6 +362,23 @@ pub fn build(
             continue;
         }
         let Some(mut mesh) = meshes.get_mut(&b.mesh) else { continue };
+        if crate::platinum_particles::is_instance_mesh(&mesh) {
+            let [right,up,back]=basis;
+            let g=b.instance_geometry.get_or_insert_with(Default::default);
+            g.clear();
+            let d=&b.def;let [fu,fv]=d.frames;
+            let (w,h)=(1.0/fu as f32,1.0/fv as f32);
+            for q in &b.particles {
+                let f=(q.age/q.life).clamp(0.0,1.0);
+                let half=0.5*d.scale(f).max(0.0);
+                let (s,c)=q.angle.sin_cos();
+                let (x,y)=((right*c+up*s)*half,(up*c-right*s)*half);
+                let (u,v)=((q.frame%fu) as f32*w,(q.frame/fu%fv) as f32*h);
+                g.push(q.pos,x,y,back,[u,w,v,h],display_colour(d.tint(f)));
+            }
+            g.swap_into_mesh(&mut mesh);
+            continue;
+        }
         let g = squares(b, basis);
         mesh.insert_attribute(Mesh::ATTRIBUTE_NORMAL, g.normals);
         mesh.insert_attribute(Mesh::ATTRIBUTE_POSITION, g.positions);
@@ -451,7 +472,7 @@ mod tests {
                 frame: i as u32,
             })
             .collect();
-        Burst { def, edid: "TestShader".into(), particles, mesh, entity, owed: 0.0, playing: true }
+        Burst { def, edid: "TestShader".into(), particles, mesh, entity, owed: 0.0, playing: true, instance_geometry: None }
     }
 
     /// The burst's box holds every corner of its squares whatever way the camera faces.
@@ -596,7 +617,7 @@ mod tests {
             world.insert_resource(shaders);
             let mut st = EffectParticles::default();
             // The burst made already (its texture is not looked up again).
-            st.bursts.insert(key, Burst { def, edid: "TestShader".into(), particles: Vec::new(), mesh, entity, owed: 0.0, playing: true });
+            st.bursts.insert(key, Burst { def, edid: "TestShader".into(), particles: Vec::new(), mesh, entity, owed: 0.0, playing: true, instance_geometry: None });
             world.insert_resource(st);
             let mut most = 0;
             for k in 0..150 {

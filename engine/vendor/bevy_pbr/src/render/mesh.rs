@@ -33,7 +33,7 @@ use bevy_light::{
 use bevy_math::{Affine3, Affine3Ext, Rect, UVec2, Vec3, Vec4};
 use bevy_mesh::{
     skinning::SkinnedMesh, BaseMeshPipelineKey, Mesh, Mesh3d, MeshAttributeCompressionFlags,
-    MeshTag, MeshVertexBufferLayoutRef, VertexAttributeDescriptor,
+    MeshTag, MeshVertexAttribute, MeshVertexBufferLayoutRef, VertexAttributeDescriptor,
 };
 use bevy_platform::collections::HashSet;
 use bevy_platform::collections::{hash_map::Entry, HashMap};
@@ -111,6 +111,11 @@ use bevy_tasks::ComputeTaskPool;
 
 use bytemuck::{Pod, Zeroable};
 use nonmax::{NonMaxU16, NonMaxU32};
+
+// Unique IDs: only the dedicated particle-record mesh uses these attributes.
+pub const PLATINUM_PARTICLE_RIGHT: MeshVertexAttribute = MeshVertexAttribute::new("PlatinumParticleRight", 0x504c1001, VertexFormat::Float32x3);
+pub const PLATINUM_PARTICLE_UP: MeshVertexAttribute = MeshVertexAttribute::new("PlatinumParticleUp", 0x504c1002, VertexFormat::Float32x3);
+pub const PLATINUM_PARTICLE_UV_RECT: MeshVertexAttribute = MeshVertexAttribute::new("PlatinumParticleUvRect", 0x504c1003, VertexFormat::Float32x4);
 
 /// Provides support for rendering 3D meshes.
 pub struct MeshRenderPlugin {
@@ -3595,7 +3600,21 @@ impl SpecializedMeshPipeline for MeshPipeline {
             shader_defs.push("OIT_ENABLED".into());
         }
 
-        let vertex_buffer_layout = layout.0.get_layout(&vertex_attributes)?;
+        let platinum_particles = layout.0.contains(PLATINUM_PARTICLE_RIGHT);
+        if platinum_particles {
+            shader_defs.push("PLATINUM_PARTICLE_INSTANCING".into());
+            shader_defs.push("VERTEX_UVS".into());
+            shader_defs.push("VERTEX_UVS_A".into());
+            vertex_attributes.extend([
+                PLATINUM_PARTICLE_RIGHT.at_shader_location(8),
+                PLATINUM_PARTICLE_UP.at_shader_location(9),
+                PLATINUM_PARTICLE_UV_RECT.at_shader_location(10),
+            ]);
+        }
+        let mut vertex_buffer_layout = layout.0.get_layout(&vertex_attributes)?;
+        if platinum_particles {
+            vertex_buffer_layout.step_mode = VertexStepMode::Instance;
+        }
 
         let (label, blend, depth_write_enabled);
         let pass = key.intersection(MeshPipelineKey::BLEND_RESERVED_BITS);
@@ -3859,6 +3878,7 @@ impl SpecializedMeshPipeline for MeshPipeline {
                 shader: self.shader.clone(),
                 shader_defs: shader_defs.clone(),
                 buffers: vec![vertex_buffer_layout],
+                entry_point: platinum_particles.then(|| "platinum_particle_vertex".into()),
                 ..default()
             },
             fragment: Some(FragmentState {
@@ -4810,9 +4830,31 @@ impl<P: PhaseItem> RenderCommand<P> for DrawMesh {
             return RenderCommandResult::Skip;
         };
 
-        pass.set_vertex_buffer(0, vertex_buffer_slice.buffer.slice(..));
-
         let batch_range = item.batch_range();
+        if gpu_mesh.layout.0.contains(PLATINUM_PARTICLE_RIGHT) {
+            // Particle records are instance-rate, with no vertex-rate stream.
+            // Six procedural vertices encode the original single mesh uniform index.
+            // Never bypass a GPU-generated indirect command or draw a merged batch.
+            if !matches!(item.extra_index(), PhaseItemExtraIndex::None | PhaseItemExtraIndex::DynamicOffset(_))
+                || batch_range.end.checked_sub(batch_range.start) != Some(1)
+                || gpu_mesh.vertex_count == 0
+                || !matches!(&gpu_mesh.buffer_info, RenderMeshBufferInfo::NonIndexed)
+            {
+                return RenderCommandResult::Skip;
+            }
+            let Some(first) = batch_range.start.checked_mul(6) else { return RenderCommandResult::Skip; };
+            let Some(end) = first.checked_add(6) else { return RenderCommandResult::Skip; };
+            let stride = gpu_mesh.layout.0.layout().array_stride;
+            let byte_start = u64::from(vertex_buffer_slice.range.start) * stride;
+            let byte_end = byte_start + u64::from(gpu_mesh.vertex_count) * stride;
+            if byte_end > u64::from(vertex_buffer_slice.range.end) * stride {
+                return RenderCommandResult::Skip;
+            }
+            pass.set_vertex_buffer(0, vertex_buffer_slice.buffer.slice(byte_start..byte_end));
+            pass.draw(first..end, 0..gpu_mesh.vertex_count);
+            return RenderCommandResult::Success;
+        }
+        pass.set_vertex_buffer(0, vertex_buffer_slice.buffer.slice(..));
 
         // Draw either directly or indirectly, as appropriate. If we're in
         // indirect mode, we can additionally multi-draw. (We can't multi-draw

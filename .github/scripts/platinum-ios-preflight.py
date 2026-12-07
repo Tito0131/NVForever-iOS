@@ -198,4 +198,19 @@ assert 'if !has_oit && *SKIP.get_or_init' in read("engine/vendor/bevy_core_pipel
 for n in range(8):
     assert metal_command.count(f"platinum_workload::add({n},") == 1
 assert "hal_encoded_calls_not_gpu_executed_draws" in read("engine/nvforever/src/ios_platform/profiler.rs")
-print(f"Platinum Engine {version}: profile, cache, packaging, shader, visibility, Metal, streaming, lifetime and workload guards passed.")
+# Stage 2: instance-rate record path, procedural six-vertex quad, and legacy fallback.
+particle_source=read("engine/nvforever/src/platinum_particles.rs")
+pbr_mesh=read("engine/vendor/bevy_pbr/src/render/mesh.rs")
+pbr_shader=read("engine/vendor/bevy_pbr/src/render/mesh.wesl")
+for key in ("particle_direct_views","particle_instancing"):
+    assert f"{key}:bool" in ios_source
+assert "VertexStepMode::Instance" in pbr_mesh
+assert "pass.draw(first..end, 0..gpu_mesh.vertex_count)" in pbr_mesh
+assert "batch_range.end.checked_sub(batch_range.start) != Some(1)" in pbr_mesh
+assert "p.vertex_index / 6u" in pbr_shader and "p.vertex_index % 6u" in pbr_shader
+assert "platinum_particle_vertex" in pbr_mesh
+assert "NoAutomaticBatching" in read("engine/nvforever/src/particles.rs")
+assert "NoAutomaticBatching" in read("engine/nvforever/src/effect_particles.rs")
+assert "e.solid_core.is_none()" in particle_source
+assert "platinum_particle_center(&mesh)" in read("engine/vendor/bevy_render/src/mesh/mod.rs")
+print(f"Platinum Engine {version}: profile, cache, packaging, shader, visibility, Metal, streaming, lifetime, workload and particle guards passed.")

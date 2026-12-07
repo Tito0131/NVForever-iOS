@@ -1,0 +1,8 @@
+# Stage 2 — experimental hardware-instanced particles
+One per-particle 80-byte record (center, back, right, up, UV rectangle, color), one instance per particle, six procedural vertices, original NIF fragment shader. No per-particle index buffer or CPU expansion of four world-space vertices. Existing allocator still updates the mesh stream; dedicated persistent GPU ring allocation and GPU simulation are deferred. Scratch vectors swap with mesh attributes. Original simulation, births, sorting approximation (expanded bounds center), texture animation and game-space basis are retained. Ribbons, camera-local and idle-controlled systems, unsupported materials and normal-mapped/refraction/depth-writing/cutout effects retain CPU geometry.
+
+Experimental only: requires direct 3D view draws. Registration occurs before camera spawn; on failure use CPU geometry. NoIndirectDrawing on Camera3d also affects other world draws; occlusion is disabled during this experiment. Compare three matched runs:
+- normal: {"frame_cap":60,"fixed_resolution":true,"native_draw_counts":true}
+- direct control: {"frame_cap":60,"fixed_resolution":true,"native_draw_counts":true,"particle_direct_views":true}
+- instanced: {"frame_cap":60,"fixed_resolution":true,"native_draw_counts":true,"particle_instancing":true}
+All default off. The draw path refuses indirect or merged batches rather than using the wrong mesh uniform. Check that every eligible effect appears in world, reflection and scope views, UV animation and blend order remain correct, and FPS/thermal/CPU time improve. A missing effect is a failure. Native compilation and WESL/device tests remain pending. Remove benchmark JSON and restart for normal CPU path. No build or release promotion triggered.

@@ -30,6 +30,24 @@ use bytemuck::{Pod, Zeroable};
 use glam::{Vec3, Vec4};
 use wgpu::IndexFormat;
 
+// Matches the dedicated record layout in bevy_pbr. RenderMesh needs the expanded
+// bounds center for the existing transparent sorting calculation.
+const PLATINUM_RIGHT: MeshVertexAttribute=MeshVertexAttribute::new("PlatinumParticleRight",0x504c1001,wgpu::VertexFormat::Float32x3);
+const PLATINUM_UP: MeshVertexAttribute=MeshVertexAttribute::new("PlatinumParticleUp",0x504c1002,wgpu::VertexFormat::Float32x3);
+fn platinum_particle_center(mesh:&Mesh)->Option<Vec3>{
+    let VertexAttributeValues::Float32x3(centers)=mesh.attribute(Mesh::ATTRIBUTE_POSITION)? else {return None;};
+    let VertexAttributeValues::Float32x3(rights)=mesh.attribute(PLATINUM_RIGHT)? else {return None;};
+    let VertexAttributeValues::Float32x3(ups)=mesh.attribute(PLATINUM_UP)? else {return None;};
+    if centers.is_empty() || centers.len()!=rights.len() || centers.len()!=ups.len(){return None;}
+    let mut lo=Vec3::splat(f32::INFINITY);let mut hi=Vec3::splat(f32::NEG_INFINITY);
+    for ((p,x),y) in centers.iter().zip(rights).zip(ups) {
+        let p=Vec3::from_array(*p);let x=Vec3::from_array(*x);let y=Vec3::from_array(*y);
+        let extent=x.abs()+y.abs();
+        lo=lo.min(p-extent);hi=hi.max(p+extent);
+    }
+    Some((lo+hi)*0.5)
+}
+
 #[cfg(feature = "morph")]
 use crate::mesh::morph::RenderMorphTargetAllocator;
 
@@ -283,10 +301,10 @@ impl RenderAsset for RenderMesh {
 
         Ok(RenderMesh {
             vertex_count: mesh.count_vertices() as u32,
-            aabb_center: match mesh.get_aabb() {
+            aabb_center: platinum_particle_center(&mesh).unwrap_or_else(|| match mesh.get_aabb() {
                 Some(aabb) => aabb.center.into(),
                 None => Vec3::ZERO,
-            },
+            }),
             buffer_info,
             key_bits,
             layout: mesh_vertex_buffer_layout,

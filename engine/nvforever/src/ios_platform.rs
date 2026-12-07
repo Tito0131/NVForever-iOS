@@ -2,7 +2,14 @@
 //! read-only imported game, sandboxed state. No desktop child-process restart.
 use bevy::prelude::*;
 pub(crate) mod profiler;
-pub(crate) fn install_profiler(app:&mut App){profiler::install(app);}
+pub(crate) fn install_profiler(app:&mut App){
+    if BENCHMARK.get().is_some_and(|b|b.particle_direct_views || b.particle_instancing) {
+        let ready=app.world_mut().try_register_required_components::<Camera3d,bevy::render::view::NoIndirectDrawing>().is_ok();
+        PARTICLE_DIRECT_READY.store(ready,std::sync::atomic::Ordering::Relaxed);
+        if !ready { warn!("Platinum particle direct-view registration failed; keeping CPU particles"); }
+    }
+    profiler::install(app);
+}
 use bevy::app::AppExit;
 use std::{fs,path::{Path,PathBuf}};
 const VERSION: &str = "0.1.0";
@@ -12,8 +19,11 @@ const BUILD_ID: &str = match option_env!("MOJAVE_BUILD_ID") { Some(id)=>id, None
 // Never changes saved graphics settings or overrides the thermal safety cap.
 #[derive(serde::Deserialize,Default)]
 #[serde(default,deny_unknown_fields)]
-struct Benchmark { drawable_latency:Option<u32>, fixed_resolution:bool, frame_cap:Option<u32>, late_drawable:Option<bool>, baseline_cpu_pools:bool, parallel_update:bool, full_render_diagnostics:bool, gpu_occlusion:Option<bool>, taa_resource_reuse:Option<bool>, indexed_first_person_culling:Option<bool>, blur_resource_reuse:Option<bool>, stream_scratch_reuse:Option<bool>, metal_attachment_diagnostics:Option<bool>, native_draw_counts:bool, hide_regular_particles:bool, hide_effect_particles:bool, skip_transparent_3d:bool }
+struct Benchmark { drawable_latency:Option<u32>, fixed_resolution:bool, frame_cap:Option<u32>, late_drawable:Option<bool>, baseline_cpu_pools:bool, parallel_update:bool, full_render_diagnostics:bool, gpu_occlusion:Option<bool>, taa_resource_reuse:Option<bool>, indexed_first_person_culling:Option<bool>, blur_resource_reuse:Option<bool>, stream_scratch_reuse:Option<bool>, metal_attachment_diagnostics:Option<bool>, native_draw_counts:bool, hide_regular_particles:bool, hide_effect_particles:bool, skip_transparent_3d:bool, particle_direct_views:bool, particle_instancing:bool }
 static BENCHMARK: std::sync::OnceLock<Benchmark> = std::sync::OnceLock::new();
+static PARTICLE_DIRECT_READY:std::sync::atomic::AtomicBool=std::sync::atomic::AtomicBool::new(false);
+pub(crate) fn particle_direct_ready()->bool { PARTICLE_DIRECT_READY.load(std::sync::atomic::Ordering::Relaxed) }
+pub(crate) fn particle_instancing()->bool { particle_direct_ready() && BENCHMARK.get().is_some_and(|b|b.particle_instancing) }
 // fixed_resolution remains accepted for older benchmark files; resolution is now always manual.
 pub(crate) fn benchmark_parallel_update()->bool { BENCHMARK.get().is_some_and(|b|b.parallel_update) }
 fn device_model() -> Option<String> {
@@ -58,7 +68,9 @@ fn benchmark_setup(doc:&Path)->String {
     let Some(b)=value else {return format!("benchmark=invalid_config_ignored drawable_latency=2 late_drawable_requested={default_late} gpu_occlusion_override=None taa_resource_reuse=true indexed_first_person_culling=true blur_resource_reuse=true stream_scratch_reuse=true metal_attachment_diagnostics=true cpu_only_render_publish_stride=4");};
     if let Some(n)=b.drawable_latency { std::env::set_var("NVF_SWAPCHAIN_LATENCY",n.to_string()); }
     let late=b.late_drawable.unwrap_or(default_late);
-    if let Some(on)=b.gpu_occlusion { std::env::set_var("NVF_OCCLUSION_CULLING",if on {"1"} else {"0"}); }
+    if b.particle_direct_views || b.particle_instancing {
+        std::env::set_var("NVF_OCCLUSION_CULLING","0");
+    } else if let Some(on)=b.gpu_occlusion { std::env::set_var("NVF_OCCLUSION_CULLING",if on {"1"} else {"0"}); }
     std::env::set_var("NVF_IOS_LATE_DRAWABLE",if late {"1"} else {"0"});
     std::env::set_var("NVF_IOS_METAL_ATTACHMENT_DIAGNOSTICS",if b.metal_attachment_diagnostics.unwrap_or(true) {"1"} else {"0"});
     let stride=if b.full_render_diagnostics {1} else {4};

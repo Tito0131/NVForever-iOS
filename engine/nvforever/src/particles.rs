@@ -368,6 +368,7 @@ struct ParticleGeometry {
     indices: Vec<u32>,
     /// A ribbon's points (its trail and its place), reused from ribbon to ribbon.
     points: Vec<Vec3>,
+    instance_geometry: Option<Box<crate::platinum_particles::InstanceGeometry>>,
 }
 
 /// Shrink `v` to twice its length when it uses under a quarter of its capacity.
@@ -839,10 +840,13 @@ fn systems_of<'a>(
             pp.systems
                 .iter()
                 .map(|def| {
-                    let mesh = models.meshes.add(particle_mesh());
+                    let instanced = crate::platinum_particles::enabled() && def.strip.is_none()
+                        && idle.is_none() && !camera_local && models.materials.get(&def.material).is_some_and(crate::platinum_particles::eligible);
+                    let mesh = models.meshes.add(if instanced { crate::platinum_particles::instance_mesh() } else { particle_mesh() });
                     let entity = commands
                         .spawn((Mesh3d(mesh.clone()), MeshMaterial3d(def.material.clone()), Transform::IDENTITY, Visibility::Hidden, NotShadowCaster, NoFrustumCulling, ChildOf(root)))
                         .id();
+                    if instanced { commands.entity(entity).insert(bevy::render::batching::NoAutomaticBatching); }
                     if let Some(layer) = layer {
                         commands.entity(entity).insert(layer.clone());
                     }
@@ -1316,7 +1320,7 @@ fn draw(
         }
         if !alive {
             // An emptied system keeps only the mesh's set (its last geometry, hidden).
-            if live.geometry.positions.capacity() > 0 {
+            if live.geometry.positions.capacity() > 0 || live.geometry.instance_geometry.is_some() {
                 live.geometry = ParticleGeometry::default();
             }
             continue;
@@ -1329,6 +1333,23 @@ fn draw(
             continue;
         }
         let Some(mut mesh) = meshes.get_mut(&live.mesh) else { continue };
+        if crate::platinum_particles::is_instance_mesh(&mesh) {
+            let g=live.geometry.instance_geometry.get_or_insert_with(Default::default);
+            g.clear();
+            let d=&live.def;
+            for q in &live.particles {
+                let t=(q.age/q.life).clamp(0.0,1.0);
+                let half=q.radius*d.scale(q.age,q.life);
+                let (s,c)=q.angle.sin_cos();
+                let (x,y)=((right*c+up*s)*half,(up*c-right*s)*half);
+                let rect=d.subtextures.get(q.tex).copied().unwrap_or([0.0,1.0,0.0,1.0]);
+                let tint=d.tint(t);let e=d.emitter.color;
+                let color=display_colour([tint[0]*e[0],tint[1]*e[1],tint[2]*e[2],tint[3]*e[3]*keyed_alpha(d,q)]);
+                g.push(q.pos,x,y,back,rect,color);
+            }
+            g.swap_into_mesh(&mut mesh);
+            continue;
+        }
         live.geometry.rebuild(&live.def, &live.particles, right, up, back);
         let matched = live.geometry.swap_into_mesh(&mut mesh);
         debug_assert!(matched, "particles: {}: mesh layout differs from particle_mesh's; geometry inserted", live.def.name);

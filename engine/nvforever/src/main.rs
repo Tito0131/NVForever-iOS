@@ -210,6 +210,7 @@ mod post;
 mod quality;
 mod quality_probe;
 mod particles;
+mod platinum_particles;
 mod shot_fx;
 mod ragdoll;
 mod swing_traps;

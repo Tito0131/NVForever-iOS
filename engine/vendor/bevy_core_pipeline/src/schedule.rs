@@ -165,7 +165,12 @@ pub fn camera_driver(
 
     let diagnostics_enabled = world.contains_resource::<DiagnosticsRecorder>();
     let mut reached_root_camera = false;
-    if diagnostics_enabled {
+    #[cfg(target_os = "ios")]
+    let cpu_auxiliary_span = world.get_resource::<DiagnosticsRecorder>()
+        .and_then(|recorder| recorder.platinum_begin_cpu_span("auxiliary_views".into()));
+    #[cfg(not(target_os = "ios"))]
+    let cpu_auxiliary_span: Option<u64> = None;
+    if diagnostics_enabled && cpu_auxiliary_span.is_none() {
         let device = world.resource::<RenderDevice>().clone();
         let mut encoder = device.create_command_encoder(&CommandEncoderDescriptor {
             label: Some("camera_driver_diagnostic_span"),
@@ -178,6 +183,11 @@ pub fn camera_driver(
             .push_encoder(encoder, "camera_driver_span_begin");
     }
     let end_time_span = |world: &mut World| {
+        #[cfg(target_os = "ios")]
+        if let Some(id) = cpu_auxiliary_span {
+            world.resource::<DiagnosticsRecorder>().platinum_end_cpu_span(id);
+            return;
+        }
         let device = world.resource::<RenderDevice>().clone();
         let mut encoder = device.create_command_encoder(&CommandEncoderDescriptor {
             label: Some("camera_driver_diagnostic_span"),

@@ -81,6 +81,15 @@ fn fragment(in: FullscreenVertexOutput) -> Out {
     let p = vec2<i32>(floor(in.position.xy));
     let here = textureLoad(current, p, 0);
 
+    // A reset never uses history. Preserve both outputs, including the picture's
+    // alpha marker, without fetching depth or the 3x3 neighborhood.
+    if taa.params.z > 0.5 {
+        var out: Out;
+        out.picture = here;
+        out.history = vec4(here.rgb, 1.0);
+        return out;
+    }
+
     // Points nearer than params.y move with the camera (the first-person arms and weapon).
     let own = textureLoad(depth, p, 0);
     let locked = own > 0.0 && taa.params.x / own < taa.params.y;
@@ -98,12 +107,17 @@ fn fragment(in: FullscreenVertexOutput) -> Out {
     for (var y = -1; y <= 1; y++) {
         for (var x = -1; x <= 1; x++) {
             let q = clamp(p + vec2(x, y), vec2(0), dims - 1);
-            let c = rgb_to_ycocg(textureLoad(current, q, 0).rgb);
+            var rgb = here.rgb;
+            var d = own;
+            if x != 0 || y != 0 {
+                rgb = textureLoad(current, q, 0).rgb;
+                d = textureLoad(depth, q, 0);
+            }
+            let c = rgb_to_ycocg(rgb);
             m1 += c;
             m2 += c * c;
             lo = min(lo, c);
             hi = max(hi, c);
-            let d = textureLoad(depth, q, 0);
             let same_side = (d > 0.0 && taa.params.x / d < taa.params.y) == locked;
             if same_side && d > nearest {
                 nearest = d;

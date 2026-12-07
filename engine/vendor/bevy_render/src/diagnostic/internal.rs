@@ -116,6 +116,27 @@ impl DiagnosticsRecorder {
         self.0.current_frame.lock().expect("lock poisoned")
     }
 
+    /// On iOS devices without encoder timestamps, keep a CPU-only span without
+    /// manufacturing a GPU command encoder. Return None on timestamp-capable
+    /// devices or Tracy builds, which must keep the existing path.
+    #[cfg(target_os = "ios")]
+    pub fn platinum_begin_cpu_span(&self, name: Cow<'static, str>) -> Option<u64> {
+        if cfg!(feature = "tracing-tracy") { return None; }
+        let mut frame = self.current_frame_lock();
+        if frame.supports_timestamps_inside_encoders { return None; }
+        let (id, span) = frame.open_span(None, name);
+        span.begin_instant = Some(Instant::now());
+        Some(id)
+    }
+
+    /// Close the exact CPU-only span started by platinum_begin_cpu_span.
+    #[cfg(target_os = "ios")]
+    pub fn platinum_end_cpu_span(&self, id: u64) {
+        if let Some(span) = self.current_frame_lock().close_span_by_id(id) {
+            span.end_instant = Some(Instant::now());
+        }
+    }
+
     /// Begins recording diagnostics for a new frame.
     pub fn begin_frame(&mut self) {
         let internal = &mut self.0;

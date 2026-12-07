@@ -137,7 +137,12 @@ fn fragment(in: FullscreenVertexOutput) -> @location(0) vec4<f32> {
     // it already, so this part is zero.
     var excess = max(lin - vec3(1.0), vec3(0.0));
     let marked = abs(src.a - SCREEN_MARK) < 0.02;
-    if !marked {
+    // Keep the original sRGB conversion, HDR excess and alpha-marker behavior.
+    // The exact neutral grade needs no luminance, tint, brightness or contrast
+    // arithmetic. Other effects below (VATS, fade, photo) still run normally.
+    let neutral_grade = grade.saturation == 1.0 && grade.contrast == 1.0
+        && grade.brightness == 1.0 && grade.tint.a == 0.0;
+    if !marked && !neutral_grade {
         let lum = dot(c, vec3(0.2125, 0.7154, 0.0721));
         c = mix(vec3(lum), c, grade.saturation);
         c = mix(c, lum * grade.tint.rgb, grade.tint.a);

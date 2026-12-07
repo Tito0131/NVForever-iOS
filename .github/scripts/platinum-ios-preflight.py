@@ -123,4 +123,22 @@ for dim in (1, 2, 15, 16, 17, 31, 32, 33, 89, 90, 127, 255, 256,
         assert pixels == list(range(phase, dim, 2)), (dim, phase)
         phases.extend(pixels)
     assert sorted(phases) == list(range(dim)), dim
-print(f"Platinum Engine {version}: profile, cache, packaging, and sparse histogram coverage checks passed.")
+# Shader invariants: the reset writes both outputs before any depth/history reads;
+# center reuse does not change neighborhood accumulation order.
+taa = read("engine/nvforever/src/taa.wesl")
+assert taa.index("if taa.params.z > 0.5") < taa.index("let own = textureLoad(depth")
+assert "out.picture = here;" in taa and "out.history = vec4(here.rgb, 1.0);" in taa
+assert "if x != 0 || y != 0" in taa
+assert "m1 += c;" in taa and "m2 += c * c;" in taa
+grade = read("engine/nvforever/src/imagespace.wesl")
+assert "if !marked && !neutral_grade" in grade
+assert "select(src.a, 1.0, marked)" in grade
+assert "c = photo_look(c, in.uv);" in grade
+assert "grade.fade.a" in grade and "grade.vats_tint.a" in grade
+recorder = read("engine/vendor/bevy_render/src/diagnostic/internal.rs")
+assert 'if cfg!(feature = "tracing-tracy") { return None; }' in recorder
+assert "if frame.supports_timestamps_inside_encoders { return None; }" in recorder
+schedule = read("engine/vendor/bevy_core_pipeline/src/schedule.rs")
+assert "diagnostics_enabled && cpu_auxiliary_span.is_none()" in schedule
+assert "platinum_end_cpu_span(id)" in schedule
+print(f"Platinum Engine {version}: profile, cache, packaging, shader invariants and sparse histogram coverage checks passed.")

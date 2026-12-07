@@ -46,7 +46,7 @@ jobs:
           rustc +1.100.1 --edition=2021 --target aarch64-apple-ios -C target-cpu=apple-a11 -C opt-level=3 -C panic=abort --crate-type staticlib engine/platinum-runtime/src/ios_ffi.rs -o "$out/libplatinum_runtime.a"
           xcrun --sdk iphoneos clang -target arm64-apple-ios16.0 -fobjc-arc -O2 -Wall -Wextra \
             engine/platinum-runtime/ios/main.m "$out/libplatinum_runtime.a" \
-            -framework UIKit -framework Foundation -framework Security -framework SystemConfiguration -lresolv -liconv -o "$out/PlatinumProbe"
+            -framework UIKit -framework Foundation -framework CoreGraphics -framework Security -framework SystemConfiguration -lresolv -liconv -o "$out/PlatinumProbe"
           lipo "$out/PlatinumProbe" -verify_arch arm64
           xcrun vtool -show-build "$out/PlatinumProbe"
           # Package a separate ad-hoc signed probe for the user's existing signing workflow.
@@ -56,6 +56,7 @@ jobs:
           chmod 755 "$app/PlatinumProbe"
           cp engine/platinum-runtime/ios/Info.plist "$app/Info.plist"
           /usr/libexec/PlistBuddy -c "Set :CFBundleVersion ${GITHUB_RUN_NUMBER}.${GITHUB_RUN_ATTEMPT}" "$app/Info.plist"
+          /usr/libexec/PlistBuddy -c "Set :PlatinumSourceCommit ${GITHUB_SHA}" "$app/Info.plist"
           plutil -lint "$app/Info.plist"
           codesign --force --sign - "$app"
           codesign --verify --strict --verbose=2 "$app"
@@ -63,12 +64,13 @@ jobs:
           unzip -t probe-build/Platinum-Probe.ipa
           shasum -a 256 probe-build/Platinum-Probe.ipa > probe-build/ipa-sha256.txt
           python3 - <<'PY'
-          import plistlib, zipfile
+          import os, plistlib, zipfile
           with zipfile.ZipFile('probe-build/Platinum-Probe.ipa') as z:
               prefix = 'Payload/PlatinumProbe.app/'
               p = plistlib.loads(z.read(prefix + 'Info.plist'))
               assert p['CFBundleIdentifier'] == 'com.illusionz131.platinumprobe'
               assert p['CFBundleExecutable'] == 'PlatinumProbe'
+              assert p['PlatinumSourceCommit'] == os.environ['GITHUB_SHA']
               assert not p['UIApplicationSceneManifest']['UIApplicationSupportsMultipleScenes']
               assert prefix + 'PlatinumProbe' in z.namelist()
               assert prefix + '_CodeSignature/CodeResources' in z.namelist()

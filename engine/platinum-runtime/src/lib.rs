@@ -26,7 +26,7 @@ pub struct Runtime {
 }
 impl Runtime {
     pub fn new() -> Result<Self, RuntimeError> {
-        let session = NEXT_SESSION.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
+        let session = NEXT_SESSION.try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
             .map_err(|_| RuntimeError::GenerationExhausted)?;
         Ok(Self { phase: Phase::Booting, session, lifecycle: 1, world: 1, world_pending: false, _owner_thread: PhantomData })
     }

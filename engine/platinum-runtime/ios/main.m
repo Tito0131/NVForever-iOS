@@ -21,7 +21,9 @@
     if (!self.history) self.history = [NSMutableArray array];
     [self.history addObject:line];
     if (self.history.count > 64) [self.history removeObjectAtIndex:0];
-    NSString *log = [self.history componentsJoinedByString:@"\n"];
+    NSString *commit = [NSBundle.mainBundle objectForInfoDictionaryKey:@"PlatinumSourceCommit"] ?: @"unknown";
+    NSString *build = [NSBundle.mainBundle objectForInfoDictionaryKey:@"CFBundleVersion"] ?: @"unknown";
+    NSString *log = [NSString stringWithFormat:@"Platinum Stage 1.1 build=%@ commit=%@\n%@", build, commit, [self.history componentsJoinedByString:@"\n"]];
     NSURL *docs = [[[NSFileManager defaultManager] URLsForDirectory:NSDocumentDirectory inDomains:NSUserDomainMask] firstObject];
     if (docs) {
         NSError *error = nil;

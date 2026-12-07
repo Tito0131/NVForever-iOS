@@ -1,6 +1,6 @@
 //! Narrow C ABI for the standalone UIKit lifecycle harness; no gameplay data.
 //! Build directly as a static library with panic=abort. All calls are main-only.
-#[path = "lib.rs"] mod runtime;
+#[path = "lib.rs"] pub mod runtime;
 use runtime::{AppState, LifecycleAdapter, Phase};
 use std::cell::RefCell;
 thread_local! { static OWNER: RefCell<Option<LifecycleAdapter>> = const { RefCell::new(None) }; }

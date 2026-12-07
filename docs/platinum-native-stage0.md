@@ -73,3 +73,6 @@ Added stage0-validation document, parity matrix, strict legacy digest comparator
 
 ## First configured device benchmark
 Build 52 benchmark configuration verified in the new user export; 23 eligible windows, 48.337 FPS, serious thermal state throughout, 956x440 internal scene. Derived evidence and limitations in docs/platinum-stage0-device-benchmark-20261207.md. This capture is supplemental stressed-device evidence, not a matched nominal or complete four-scene baseline. Stage 0 remains OPEN. No source runtime change or build.
+
+## Cooler-device reference capture
+76 windows, nominal-to-fair, 74 eligible gameplay windows and 19,552 frames. Fair sky 59.95 FPS vs no-skyward 43.89 FPS, same reported settings and cap; camera position and scene not independently matched. Full derived analysis in docs/platinum-stage0-cool-benchmark-20261207.md. Cool-start reference captured. Stage 0 remains OPEN for final audit and disposition of remaining exact scene, artifact and parity gates. No runtime source change.

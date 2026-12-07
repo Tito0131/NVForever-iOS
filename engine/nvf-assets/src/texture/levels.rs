@@ -105,9 +105,9 @@ fn levels_unguarded(bytes: &[u8], usage: TextureUsage, drawn: &Drawn, tested: bo
     colour_shape_ok(&dds, mips).map_err(Lost::Broken)?;
     let (width, height) = (dds.header.width, dds.header.height);
     // The GPU takes blocks only where both sides are multiples of 4 (`dds_image_unguarded`).
-    let blocks = !drawn.format.is_compressed() || (drawn.width.is_multiple_of(4) && drawn.height.is_multiple_of(4));
+    let blocks = !drawn.format.is_compressed() || (width.is_multiple_of(4) && height.is_multiple_of(4) && drawn.width.is_multiple_of(4) && drawn.height.is_multiple_of(4));
     let offset=super::quality::source_offset(width,height,mips,drawn.width,drawn.height,drawn.mips);
-    if offset.is_none() || !blocks || !drawn_as(dds.format, usage, drawn.format) {
+    if offset.is_none() || (!cfg!(target_os = "ios") && offset != Some(0)) || !blocks || !drawn_as(dds.format, usage, drawn.format) {
         return Err(Lost::Broken(format!("{} {width}x{height}, {mips} levels; drawn for {usage:?} as {drawn:?}", dds.format.name())));
     }
     if matches!(dds.format, Format::Bc7 | Format::Bc4U | Format::Bc4S | Format::Bc5U | Format::Bc5S) {

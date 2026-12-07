@@ -1258,8 +1258,6 @@ fn register_graphics(app: &mut App) {
     register_graphics_rows(app, true);
 }
 
-/// [`register_graphics`]; `frame_generation`: with the Frame generation and Generated frames
-/// rows (a benchmark run has neither: it draws no generated frames).
 #[cfg(target_os = "ios")]
 #[derive(Resource)]
 pub(crate) struct IosTextureChoices { quality:u16, anisotropy:u16 }
@@ -1299,6 +1297,8 @@ fn register_ios_texture_rows(app:&mut App) {
         ChoiceList {names:|_|quality::FILTER_NAMES.iter().map(|s|s.to_string()).collect(),chosen:|w|quality::filter_name(w.resource::<IosTextureChoices>().anisotropy).to_string(),pick:ios_anisotropy_pick,save:|w|quality::filter_name(w.resource::<IosTextureChoices>().anisotropy).to_string(),load:ios_anisotropy_pick,ask_keep:false});
 }
 
+/// [`register_graphics`]; `frame_generation`: with the Frame generation and Generated frames
+/// rows (a benchmark run has neither: it draws no generated frames).
 fn register_graphics_rows(app: &mut App, frame_generation: bool) {
     // Key, label, note, command-line switches, get, set.
     type Switch = (&'static str, &'static str, &'static str, &'static str, fn(&World) -> bool, fn(&mut World, bool));

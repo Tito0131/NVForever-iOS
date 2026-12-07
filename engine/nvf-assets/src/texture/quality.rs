@@ -6,9 +6,9 @@ pub fn quality_named(name:&str)->Option<u16> {
 }
 pub fn filter_named(name:&str)->Option<u16> {
     match name.trim().to_ascii_lowercase().as_str() {
-        "off"|"1"|"1x"|"false"|"no"|"0"=>Some(1),
+        "off"|"1x"|"false"|"no"|"0"=>Some(1),
         "2x"=>Some(2),"4x"=>Some(4),"8x"=>Some(8),
-        "16x"|"true"|"yes"|"on"=>Some(16),_=>None,
+        "16x"|"1"|"true"|"yes"|"on"=>Some(16),_=>None,
     }
 }
 pub fn filter_name(level:u16)->&'static str {
@@ -19,9 +19,9 @@ pub fn world_path(path:&str)->bool {
     let path=path.to_ascii_lowercase().replace('/', "\\");
     if !path.ends_with(".dds") {return false;}
     ["textures\\architecture\\","textures\\clutter\\","textures\\landscape\\"]
-        .iter().any(|p|path.starts_with(p))
+        .iter().any(|&p|path.starts_with(p))
         && !["\\plants\\","\\trees\\","\\lod\\","\\effects\\","\\interface\\","\\menus\\","\\fonts\\"]
-        .iter().any(|p|path.contains(p))
+        .iter().any(|&p|path.contains(p))
 }
 /// Only remove complete existing levels. Keep at least one level, a useful top
 /// size, and block alignment for compressed textures.
@@ -75,6 +75,9 @@ mod tests {
         assert_eq!(source_offset(2048,1024,12,512,256,11),None);
         assert_eq!(filter_named("false"),Some(1));
         assert_eq!(filter_named("true"),Some(16));
+        assert_eq!(filter_named("1"),Some(16));
+        assert_eq!(filter_named("0"),Some(1));
+        assert_eq!(filter_named("1x"),Some(1));
         assert_eq!(filter_named("8x"),Some(8));
     }
 }

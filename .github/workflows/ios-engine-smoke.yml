@@ -73,7 +73,10 @@ jobs:
         run: |
           set -euo pipefail
           # Global rustflags override the target-specific Cargo setting.
-          test -z "${RUSTFLAGS:-}" && test -z "${CARGO_ENCODED_RUSTFLAGS:-}"
+          if [[ -n "${RUSTFLAGS:-}" || -n "${CARGO_ENCODED_RUSTFLAGS:-}" ]]; then
+            echo "Unexpected global Rust flags would override the iOS CPU target" >&2
+            exit 1
+          fi
           test "$CARGO_TARGET_AARCH64_APPLE_IOS_RUSTFLAGS" = '-C target-cpu=apple-a11'
           rustc -Vv | tee ios-cpu-target.txt
           rustc --print target-cpus --target aarch64-apple-ios > ios-supported-cpus.txt

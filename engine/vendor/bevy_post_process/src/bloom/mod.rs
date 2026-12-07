@@ -100,6 +100,7 @@ pub fn bloom(
     pipeline_cache: Res<PipelineCache>,
     uniforms: Res<ComponentUniforms<BloomUniforms>>,
     mut ctx: RenderContext,
+    #[cfg(target_os = "ios")] mut first_groups: Local<Vec<((TextureViewId, BufferId, SamplerId), BindGroup)>>,
 ) {
     let (
         camera,
@@ -136,8 +137,9 @@ pub fn bloom(
     let view_texture = view_target.main_texture_view();
     let view_texture_unsampled = view_target.get_unsampled_color_attachment();
 
-    // Create the first downsampling bind group (reads from main texture)
-    let downsampling_first_bind_group = ctx.render_device().create_bind_group(
+    // First downsample reads the current main texture (which can ping-pong).
+    // Cache by the actual texture view, uniform buffer and sampler identities.
+    let make_first_group = || ctx.render_device().create_bind_group(
         "bloom_downsampling_first_bind_group",
         &pipeline_cache.get_bind_group_layout(&downsampling_pipeline_res.bind_group_layout),
         &BindGroupEntries::sequential((
@@ -146,6 +148,25 @@ pub fn bloom(
             uniforms_binding.clone(),
         )),
     );
+    #[cfg(target_os = "ios")]
+    let downsampling_first_bind_group = {
+        let key = (view_texture.id(), uniforms.buffer().unwrap().id(), bind_groups.sampler.id());
+        if let Some(idx) = first_groups.iter().position(|(k, _)| *k == key) {
+            let entry = first_groups.remove(idx);
+            let group = entry.1.clone();
+            first_groups.push(entry);
+            group
+        } else {
+            let group = make_first_group();
+            // Bounded LRU: retain ping-pong views, but not an unbounded history
+            // of resized or replaced render targets.
+            if first_groups.len() >= 4 { first_groups.remove(0); }
+            first_groups.push((key, group.clone()));
+            group
+        }
+    };
+    #[cfg(not(target_os = "ios"))]
+    let downsampling_first_bind_group = make_first_group();
 
     let diagnostics = ctx.diagnostic_recorder();
     let diagnostics = diagnostics.as_deref();
@@ -156,7 +177,7 @@ pub fn bloom(
 
     // First downsample pass
     {
-        let view = &bloom_texture.view(0);
+        let view = &bind_groups.mip_views[0];
         let mut downsampling_first_pass =
             command_encoder.begin_render_pass(&RenderPassDescriptor {
                 label: Some("bloom_downsampling_first_pass"),
@@ -182,7 +203,7 @@ pub fn bloom(
 
     // Other downsample passes
     for mip in 1..bloom_texture.mip_count {
-        let view = &bloom_texture.view(mip);
+        let view = &bind_groups.mip_views[mip as usize];
         let mut downsampling_pass = command_encoder.begin_render_pass(&RenderPassDescriptor {
             label: Some("bloom_downsampling_pass"),
             color_attachments: &[Some(RenderPassColorAttachment {
@@ -207,7 +228,7 @@ pub fn bloom(
 
     // Upsample passes except the final one
     for mip in (1..bloom_texture.mip_count).rev() {
-        let view = &bloom_texture.view(mip - 1);
+        let view = &bind_groups.mip_views[(mip - 1) as usize];
         let mut upsampling_pass = command_encoder.begin_render_pass(&RenderPassDescriptor {
             label: Some("bloom_upsampling_pass"),
             color_attachments: &[Some(RenderPassColorAttachment {
@@ -386,6 +407,8 @@ pub struct BloomBindGroups {
     cache_key: (TextureId, BufferId),
     #[cfg(all(feature = "webgl", target_arch = "wasm32", not(feature = "webgpu")))]
     cache_key: (Vec<TextureId>, BufferId),
+    // These views belong to the same texture identity as the cached bind groups.
+    mip_views: Box<[TextureView]>,
     downsampling_bind_groups: Box<[BindGroup]>,
     upsampling_bind_groups: Box<[BindGroup]>,
     sampler: Sampler,
@@ -429,6 +452,10 @@ fn prepare_bloom_bind_groups(
         }
 
         let bind_group_count = bloom_texture.mip_count as usize - 1;
+        let mip_views: Box<[TextureView]> = (0..bloom_texture.mip_count)
+            .map(|mip| bloom_texture.view(mip))
+            .collect::<Vec<_>>()
+            .into_boxed_slice();
 
         let mut downsampling_bind_groups = Vec::with_capacity(bind_group_count);
         for mip in 1..bloom_texture.mip_count {
@@ -436,20 +463,20 @@ fn prepare_bloom_bind_groups(
                 "bloom_downsampling_bind_group",
                 &pipeline_cache.get_bind_group_layout(&downsampling_pipeline.bind_group_layout),
                 &BindGroupEntries::sequential((
-                    &bloom_texture.view(mip - 1),
+                    &mip_views[(mip - 1) as usize],
                     sampler,
                     uniforms.binding().unwrap(),
                 )),
             ));
         }
 
-        let mut upsampling_bind_groups = Vec::with_capacity(bind_group_count);
+        let mut upsampling_bind_groups = Vec::with_capacity(bloom_texture.mip_count as usize);
         for mip in (0..bloom_texture.mip_count).rev() {
             upsampling_bind_groups.push(render_device.create_bind_group(
                 "bloom_upsampling_bind_group",
                 &pipeline_cache.get_bind_group_layout(&upsampling_pipeline.bind_group_layout),
                 &BindGroupEntries::sequential((
-                    &bloom_texture.view(mip),
+                    &mip_views[mip as usize],
                     sampler,
                     uniforms.binding().unwrap(),
                 )),
@@ -458,6 +485,7 @@ fn prepare_bloom_bind_groups(
 
         commands.entity(entity).insert(BloomBindGroups {
             cache_key,
+            mip_views,
             downsampling_bind_groups: downsampling_bind_groups.into_boxed_slice(),
             upsampling_bind_groups: upsampling_bind_groups.into_boxed_slice(),
             sampler: sampler.clone(),

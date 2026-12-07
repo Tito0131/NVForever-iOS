@@ -1300,10 +1300,14 @@ fn draw(
     // camera-local overlay systems use the camera's local game-space basis directly.
     let world_basis = p.basis.take();
     let frame = views.frame();
+    #[cfg(target_os="ios")]
+    let hide = crate::ios_platform::hide_regular_particles();
+    #[cfg(not(target_os="ios"))]
+    let hide = false;
     for live in p.systems.values_mut().flatten().flatten() {
         let Some([right, up, back]) = (if live.camera_local { Some([Vec3::X, Vec3::Z, -Vec3::Y]) } else { world_basis }) else { continue };
         let alive = !live.particles.is_empty();
-        let seen = alive && frame.may_see(particle_bounds(&live.def, &live.particles), live.entity, &views);
+        let seen = !hide && alive && frame.may_see(particle_bounds(&live.def, &live.particles), live.entity, &views);
         if let Ok(mut v) = visibility.get_mut(live.entity) {
             let want = if seen { Visibility::Inherited } else { Visibility::Hidden };
             if *v != want {

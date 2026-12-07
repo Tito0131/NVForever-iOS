@@ -5,14 +5,14 @@ pub(crate) mod profiler;
 pub(crate) fn install_profiler(app:&mut App){profiler::install(app);}
 use bevy::app::AppExit;
 use std::{fs,path::{Path,PathBuf}};
-const VERSION: &str = "0.0.38";
+const VERSION: &str = "0.1.0";
 // Compiled into the executable, rather than inferred from the name of the IPA.
 const BUILD_ID: &str = match option_env!("MOJAVE_BUILD_ID") { Some(id)=>id, None=>"local build; identity unavailable" };
 // Optional reproducible testing configuration, loaded once at launch from Documents.
 // Never changes saved graphics settings or overrides the thermal safety cap.
 #[derive(serde::Deserialize,Default)]
 #[serde(default,deny_unknown_fields)]
-struct Benchmark { drawable_latency:Option<u32>, fixed_resolution:bool, frame_cap:Option<u32>, late_drawable:Option<bool>, baseline_cpu_pools:bool, parallel_update:bool, full_render_diagnostics:bool, gpu_occlusion:Option<bool>, taa_resource_reuse:Option<bool>, indexed_first_person_culling:Option<bool>, blur_resource_reuse:Option<bool>, stream_scratch_reuse:Option<bool>, metal_attachment_diagnostics:Option<bool> }
+struct Benchmark { drawable_latency:Option<u32>, fixed_resolution:bool, frame_cap:Option<u32>, late_drawable:Option<bool>, baseline_cpu_pools:bool, parallel_update:bool, full_render_diagnostics:bool, gpu_occlusion:Option<bool>, taa_resource_reuse:Option<bool>, indexed_first_person_culling:Option<bool>, blur_resource_reuse:Option<bool>, stream_scratch_reuse:Option<bool>, metal_attachment_diagnostics:Option<bool>, native_draw_counts:bool, hide_regular_particles:bool, hide_effect_particles:bool, skip_transparent_3d:bool }
 static BENCHMARK: std::sync::OnceLock<Benchmark> = std::sync::OnceLock::new();
 // fixed_resolution remains accepted for older benchmark files; resolution is now always manual.
 pub(crate) fn benchmark_parallel_update()->bool { BENCHMARK.get().is_some_and(|b|b.parallel_update) }
@@ -36,6 +36,9 @@ pub(crate) fn indexed_first_person_culling()->bool { BENCHMARK.get().and_then(|b
 pub(crate) fn blur_resource_reuse()->bool { BENCHMARK.get().and_then(|b|b.blur_resource_reuse).unwrap_or(true) }
 pub(crate) fn stream_scratch_reuse()->bool { BENCHMARK.get().and_then(|b|b.stream_scratch_reuse).unwrap_or(true) }
 pub(crate) fn metal_attachment_diagnostics()->bool { BENCHMARK.get().and_then(|b|b.metal_attachment_diagnostics).unwrap_or(true) }
+pub(crate) fn hide_regular_particles()->bool { BENCHMARK.get().is_some_and(|b|b.hide_regular_particles) }
+pub(crate) fn hide_effect_particles()->bool { BENCHMARK.get().is_some_and(|b|b.hide_effect_particles) }
+pub(crate) fn workload_config()->(bool,bool,bool,bool) { BENCHMARK.get().map_or((false,false,false,false),|b|(b.native_draw_counts,b.hide_regular_particles,b.hide_effect_particles,b.skip_transparent_3d)) }
 fn benchmark_setup(doc:&Path)->String {
     // Config B: three drawables, direct output. Retain the previous path on other hardware.
     // Hardware selection is independent of the benchmark CPU-pool override.
@@ -45,6 +48,8 @@ fn benchmark_setup(doc:&Path)->String {
     std::env::set_var("NVF_IOS_LATE_DRAWABLE",if default_late {"1"} else {"0"});
     std::env::set_var("NVF_IOS_CPU_DIAGNOSTIC_STRIDE","4");
     std::env::set_var("NVF_IOS_METAL_ATTACHMENT_DIAGNOSTICS","1");
+    std::env::set_var("NVF_IOS_NATIVE_DRAW_COUNTS","0");
+    std::env::set_var("NVF_IOS_SKIP_TRANSPARENT_3D","0");
     let path=doc.join("Mojave-Benchmark.json");
     if !path.exists(){return format!("benchmark=off drawable_latency=2 late_drawable_requested={default_late} gpu_occlusion_override=None taa_resource_reuse=true indexed_first_person_culling=true blur_resource_reuse=true stream_scratch_reuse=true metal_attachment_diagnostics=true cpu_only_render_publish_stride=4");}
     let value=fs::metadata(&path).ok().filter(|m|m.len()<=4096).and_then(|_|fs::read(&path).ok())
@@ -59,6 +64,8 @@ fn benchmark_setup(doc:&Path)->String {
     let stride=if b.full_render_diagnostics {1} else {4};
     std::env::set_var("NVF_IOS_CPU_DIAGNOSTIC_STRIDE",stride.to_string());
     let report=format!("benchmark=on drawable_latency={:?} fixed_resolution={} requested_cap_override={:?} late_drawable_requested={} thermal_protection=active baseline_cpu_pools={} parallel_update={} cpu_only_render_publish_stride={stride} gpu_occlusion_override={:?} taa_resource_reuse={} indexed_first_person_culling={} blur_resource_reuse={} stream_scratch_reuse={} metal_attachment_diagnostics={}",b.drawable_latency.or(Some(2)),b.fixed_resolution,b.frame_cap,late,b.baseline_cpu_pools,b.parallel_update,b.gpu_occlusion,b.taa_resource_reuse.unwrap_or(true),b.indexed_first_person_culling.unwrap_or(true),b.blur_resource_reuse.unwrap_or(true),b.stream_scratch_reuse.unwrap_or(true),b.metal_attachment_diagnostics.unwrap_or(true));
+    std::env::set_var("NVF_IOS_NATIVE_DRAW_COUNTS",if b.native_draw_counts {"1"} else {"0"});
+    std::env::set_var("NVF_IOS_SKIP_TRANSPARENT_3D",if b.skip_transparent_3d {"1"} else {"0"});
     let _=BENCHMARK.set(b);
     report
 }

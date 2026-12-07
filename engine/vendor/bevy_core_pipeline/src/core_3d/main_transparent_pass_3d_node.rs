@@ -47,6 +47,15 @@ pub fn main_transparent_pass_3d(
         return;
     };
 
+    // Benchmark only. OIT retains its normal path; its buffers have a distinct lifetime.
+    #[cfg(target_os="ios")]
+    {
+        static SKIP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if !has_oit && *SKIP.get_or_init(|| std::env::var("NVF_IOS_SKIP_TRANSPARENT_3D").as_deref() == Ok("1")) {
+            return;
+        }
+    }
+
     if !transparent_phase.items.is_empty() {
         #[cfg(feature = "trace")]
         let _main_transparent_pass_3d_span = info_span!("main_transparent_pass_3d").entered();

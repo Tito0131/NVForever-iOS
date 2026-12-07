@@ -99,8 +99,7 @@ jobs:
           rustc --target aarch64-apple-ios -C target-cpu=apple-a11 -C opt-level=3 \
             --crate-type lib --emit=obj -o "$PROBE/probe.o" "$PROBE/probe.rs"
           lipo "$PROBE/probe.o" -verify_arch arm64
-          xcrun vtool -show-build "$PROBE/probe.o" | tee ios-cpu-probe-mach-o.txt
-          python3 .github/scripts/platinum-ios-preflight.py --mach-o ios-cpu-probe-mach-o.txt
+          python3 .github/scripts/platinum-ios-preflight.py --mach-o "$PROBE/probe.o" | tee ios-cpu-probe-mach-o.txt
 
       - name: Restore optimized iOS artifacts
         id: native-cache
@@ -183,8 +182,8 @@ jobs:
             lipo "$BIN" -verify_arch arm64
             strings "$BIN" | grep -F "$MOJAVE_BUILD_ID" > /dev/null
             echo "Verified embedded build identity: $MOJAVE_BUILD_ID"
-            xcrun vtool -show-build "$BIN" | tee ios-executable-mach-o.txt
-            python3 .github/scripts/platinum-ios-preflight.py --mach-o ios-executable-mach-o.txt
+            xcrun vtool -show-build "$BIN"
+            python3 .github/scripts/platinum-ios-preflight.py --mach-o "$BIN" | tee ios-executable-mach-o.txt
             otool -L "$BIN"
             ls -lh "$BIN"
           } 2>&1 | tee ios-binary-info.log

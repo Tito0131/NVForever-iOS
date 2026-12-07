@@ -79,3 +79,6 @@ Build 52 benchmark configuration verified in the new user export; 23 eligible wi
 
 ## Final Stage 0 source audit
 See docs/platinum-native-stage0-final-audit.md. Source/checkpoints and both full raw benchmark metrics independently verified. Host diagnostic reducer hardened; 36 synthetic checks, parity comparator 22; complete cooler indexed capture rechecked before precision follow-up, first 1,000 actual lines rechecked after. No runtime changes or build. Source audit complete; Stage 0 exit remains OPEN for recovery and explicit user disposition of outstanding validation scope. No Stage 1 advancement.
+
+## User approval
+Revised validation scope approved; see docs/platinum-stage0-approved-gates.md. Permanent local Build 52 IPA/diagnostics recovery still requires confirmation. Stage 1 source implementation not started.

@@ -42,3 +42,6 @@ https://developer.apple.com/documentation/xcode/analyzing-the-performance-of-you
 https://developer.apple.com/documentation/metal/improving-your-games-graphics-performance-and-settings
 https://developer.apple.com/documentation/metal/choosing-a-resource-storage-mode-for-apple-gpus
 https://developer.apple.com/documentation/Metal/encoding-indirect-command-buffers-on-the-gpu
+
+## Approved Stage 0 gate revision (2026-12-07)
+See docs/platinum-stage0-approved-gates.md for user-approved reassignment of outstanding tests. All mandatory later-stage validation remains binding. Stage 0 exit conditional on permanent Build 52 recovery archive confirmation.

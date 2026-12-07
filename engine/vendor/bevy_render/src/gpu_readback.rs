@@ -173,10 +173,58 @@ impl ReadbackComplete {
 #[derive(Resource)]
 struct GpuReadbackMaxUnusedFrames(usize);
 
+type ReadbackSender = Sender<Option<Vec<u8>>>;
+type ReadbackReceiver = Receiver<Option<Vec<u8>>>;
+
+#[cfg(target_os = "ios")]
+mod platinum_readbacks {
+    use super::*;
+    use std::sync::{Mutex, atomic::{AtomicU64, Ordering::Relaxed}};
+    // Pool hit/miss, completed buffer count/bytes, completed texture count/bytes, completions/failures.
+    pub(super) static COUNTERS: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
+    // Bounded source census: no unbounded per-entity tables or per-frame log strings.
+    static SOURCES: Mutex<Vec<(u64, String, bool, u64, u64)>> = Mutex::new(Vec::new());
+    static OVERFLOW: AtomicU64 = AtomicU64::new(0);
+    pub(super) fn note(world: &World, entity: Entity, texture: bool, bytes: u64) {
+        let kind = if texture { 4 } else { 2 };
+        COUNTERS[kind].fetch_add(1, Relaxed);
+        COUNTERS[kind + 1].fetch_add(bytes, Relaxed);
+        let Ok(mut rows) = SOURCES.try_lock() else { OVERFLOW.fetch_add(1, Relaxed); return; };
+        let id = entity.to_bits();
+        if let Some(row) = rows.iter_mut().find(|row| row.0 == id && row.2 == texture) {
+            row.3 = row.3.saturating_add(1);
+            row.4 = row.4.saturating_add(bytes);
+        } else if rows.len() < 24 {
+            let name: String = world.get::<bevy_ecs::name::Name>(entity)
+                .map(|n| n.as_str().chars().take(96).collect())
+                .unwrap_or_else(|| "(unnamed)".into());
+            rows.push((id, name, texture, 1, bytes));
+        } else {
+            OVERFLOW.fetch_add(1, Relaxed);
+        }
+    }
+    pub(super) fn snapshot() -> ([u64; 8], Vec<(u64, String, bool, u64, u64)>, u64) {
+        let counters = core::array::from_fn(|i| COUNTERS[i].load(Relaxed));
+        let rows = SOURCES.lock().map(|rows| rows.clone()).unwrap_or_default();
+        (counters, rows, OVERFLOW.load(Relaxed))
+    }
+}
+
+/// iOS readback pool, completed-transfer census and bounded source identities.
+/// Bytes represent completed staging-buffer payload, not measured memory traffic.
+#[cfg(target_os = "ios")]
+pub fn platinum_readback_totals() -> ([u64; 8], Vec<(u64, String, bool, u64, u64)>, u64) {
+    platinum_readbacks::snapshot()
+}
+
 struct GpuReadbackBuffer {
     buffer: Buffer,
     taken: bool,
     frames_unused: usize,
+    // Each staging buffer is exclusively taken until its callback has sent a
+    // result and the receiver has consumed it. The empty channel can be reused.
+    #[cfg(target_os = "ios")]
+    completion: (ReadbackSender, ReadbackReceiver),
 }
 
 #[derive(Resource, Default)]
@@ -190,14 +238,22 @@ struct GpuReadbackBufferPool {
 }
 
 impl GpuReadbackBufferPool {
-    fn get(&mut self, render_device: &RenderDevice, size: u64) -> Buffer {
+    fn get(&mut self, render_device: &RenderDevice, size: u64) -> (Buffer, ReadbackSender, ReadbackReceiver) {
         let buffers = self.buffers.entry(size).or_default();
 
         // find an untaken buffer for this size
         if let Some(buf) = buffers.iter_mut().find(|x| !x.taken) {
             buf.taken = true;
             buf.frames_unused = 0;
-            return buf.buffer.clone();
+            #[cfg(target_os = "ios")]
+            let (tx, rx) = {
+                platinum_readbacks::COUNTERS[0].fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+                debug_assert!(buf.completion.1.is_empty());
+                (buf.completion.0.clone(), buf.completion.1.clone())
+            };
+            #[cfg(not(target_os = "ios"))]
+            let (tx, rx) = async_channel::bounded(1);
+            return (buf.buffer.clone(), tx, rx);
         }
 
         let buffer = render_device.create_buffer(&wgpu::BufferDescriptor {
@@ -206,12 +262,17 @@ impl GpuReadbackBufferPool {
             usage: BufferUsages::COPY_DST | BufferUsages::MAP_READ,
             mapped_at_creation: false,
         });
+        let (tx, rx) = async_channel::bounded(1);
+        #[cfg(target_os = "ios")]
+        platinum_readbacks::COUNTERS[1].fetch_add(1, core::sync::atomic::Ordering::Relaxed);
         buffers.push(GpuReadbackBuffer {
             buffer: buffer.clone(),
             taken: true,
             frames_unused: 0,
+            #[cfg(target_os = "ios")]
+            completion: (tx.clone(), rx.clone()),
         });
-        buffer
+        (buffer, tx, rx)
     }
 
     // Returns the buffer to the pool so it can be used in a future frame
@@ -287,10 +348,20 @@ fn sync_readbacks(
     readbacks.mapped.retain(|readback| {
         match readback.rx.try_recv() {
             Ok(Some(data)) => {
+                #[cfg(target_os = "ios")]
+                {
+                    platinum_readbacks::COUNTERS[6].fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+                    platinum_readbacks::note(&main_world, readback.entity,
+                        matches!(&readback.src, ReadbackSource::Texture { .. }), data.len() as u64);
+                }
                 main_world.trigger(ReadbackComplete { data, entity: readback.entity });
                 buffer_pool.return_buffer(&readback.buffer);
             }
-            Ok(None) => buffer_pool.retire_buffer(&readback.buffer),
+            Ok(None) => {
+                #[cfg(target_os = "ios")]
+                platinum_readbacks::COUNTERS[7].fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+                buffer_pool.retire_buffer(&readback.buffer);
+            },
             Err(_) => return true,
         }
         false
@@ -317,12 +388,11 @@ fn prepare_buffers(
                         gpu_image.texture_descriptor.size,
                         gpu_image.texture_descriptor.format,
                     );
-                    let buffer = buffer_pool.get(
+                    let (buffer, tx, rx) = buffer_pool.get(
                         &render_device,
                         get_aligned_size(gpu_image.texture_descriptor.size, pixel_size as u32)
                             as u64,
                     );
-                    let (tx, rx) = async_channel::bounded(1);
                     readbacks.requested.push(GpuReadback {
                         entity: entity.id(),
                         src: ReadbackSource::Texture {
@@ -354,8 +424,7 @@ fn prepare_buffers(
                             size
                         })
                         .unwrap_or(full_size);
-                    let buffer = buffer_pool.get(&render_device, size);
-                    let (tx, rx) = async_channel::bounded(1);
+                    let (buffer, tx, rx) = buffer_pool.get(&render_device, size);
                     readbacks.requested.push(GpuReadback {
                         entity: entity.id(),
                         src: ReadbackSource::Buffer {

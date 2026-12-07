@@ -153,4 +153,19 @@ assert "vertex_buffers.resize(max_vertex_buffers, None)" in draw_state
 assert "dynamic_indices == current_bind_group.1.as_slice()" in draw_state
 assert "any_view_candidate_groups_not_actual_draws" in ios_source
 assert "visible_mesh_material_pairs.len()<8192" in ios_source
-print(f"Platinum Engine {version}: profile, cache, packaging, shader, visibility, draw state and sparse histogram coverage checks passed.")
+transmission = read("engine/vendor/bevy_pbr/src/transmission/texture.rs")
+assert "shared_sampler.get_or_insert_with(create_sampler).clone()" in transmission
+blur = read("engine/nvforever/src/imagespace.rs")
+assert "blur_resource_reuse()" in blur and "layout.id()" in blur
+assert "uniforms.uniforms().buffer()" in blur and "index.index()" in blur
+upscale = read("engine/vendor/bevy_core_pipeline/src/upscaling/node.rs")
+assert upscale.index("let Some(pipeline) = pipeline else") < upscale.index("let main_texture_view = target.main_texture_view()")
+metal = read("engine/vendor/wgpu-hal/src/metal/mod.rs")
+for role in ("commit(0, command_buffers.len() as u64)", "commit(1, 1)", "commit(2, 1)", "commit(3, 1)", "commit(4, 1)"):
+    assert role in metal
+metal_command = read("engine/vendor/wgpu-hal/src/metal/command.rs")
+assert "record_attachment(at.ops, at.resolve_target.is_some())" in metal_command
+assert "record_attachment(at.depth_ops, false)" in metal_command
+assert "record_attachment(at.stencil_ops, false)" in metal_command
+assert "platinum_gpu::attachments(actions)" in metal_command
+print(f"Platinum Engine {version}: profile, cache, packaging, shader, visibility, Metal and sparse histogram coverage checks passed.")

@@ -698,6 +698,22 @@ mod platinum_gpu {
     // [nonempty submits, sampled submits, sampled CBs skipped].
     static SUBMITS: [atomic::AtomicU64; 4] = [const { atomic::AtomicU64::new(0) }; 4];
     static BUFFERS: [atomic::AtomicU64; 4] = [const { atomic::AtomicU64::new(0) }; 4];
+    // [user commits, internal waits, empty-submit signals, present commits, idle waits].
+    static COMMITS: [atomic::AtomicU64; 5] = [const { atomic::AtomicU64::new(0) }; 5];
+    // [render pass begins, attachment load, clear, dontcare, store, discard, resolve].
+    static ATTACHMENTS: [atomic::AtomicU64; 7] = [const { atomic::AtomicU64::new(0) }; 7];
+    pub(super) fn commit(kind: usize, count: u64) {
+        COMMITS[kind].fetch_add(count, Relaxed);
+    }
+    pub(super) fn attachments(counts: [u64; 7]) {
+        for (counter, count) in ATTACHMENTS.iter().zip(counts) {
+            if count != 0 { counter.fetch_add(count, Relaxed); }
+        }
+    }
+    pub(super) fn operations() -> ([u64; 5], [u64; 7]) {
+        (core::array::from_fn(|i| COMMITS[i].load(Relaxed)),
+         core::array::from_fn(|i| ATTACHMENTS[i].load(Relaxed)))
+    }
     // Bound label cardinality. Indices are stable for the lifetime of the process.
     // [valid, invalid, sum us, max us, pending].
     static LABELS: Mutex<Vec<(String, [u64; 5])>> = Mutex::new(Vec::new());
@@ -817,6 +833,12 @@ pub fn platinum_gpu_totals() -> ([[u64; 3]; 4], [[[u64; 5]; 4]; 4]) {
     platinum_gpu::snapshot()
 }
 
+/// Cumulative actual commit calls and render attachment actions, not memory traffic.
+#[cfg(target_os = "ios")]
+pub fn platinum_metal_operations() -> ([u64; 5], [u64; 7]) {
+    platinum_gpu::operations()
+}
+
 /// Actual user command buffer counts by submit scope and bounded sampled graph labels.
 #[cfg(target_os = "ios")]
 pub fn platinum_gpu_labels() -> ([u64; 4], Vec<(String, [u64; 5])>, u64) {
@@ -879,6 +901,8 @@ impl crate::Queue for Queue {
                         wait_cb.encodeSignalEvent_value(relay.event.as_ref(), release);
                     }
                     wait_cb.commit();
+                    #[cfg(target_os = "ios")]
+                    platinum_gpu::commit(1, 1);
                 }
             }
 
@@ -944,8 +968,12 @@ impl crate::Queue for Queue {
                 debug_assert!(previous > 0);
             }
 
+            #[cfg(target_os = "ios")]
+            if !command_buffers.is_empty() { platinum_gpu::commit(0, command_buffers.len() as u64); }
             if let Some(raw) = extra_command_buffer {
                 raw.commit();
+                #[cfg(target_os = "ios")]
+                platinum_gpu::commit(2, 1);
             }
             Ok(())
         })
@@ -967,6 +995,8 @@ impl crate::Queue for Queue {
             }
 
             command_buffer.commit();
+            #[cfg(target_os = "ios")]
+            platinum_gpu::commit(3, 1);
 
             if texture.present_with_transaction {
                 command_buffer.waitUntilScheduled();
@@ -985,6 +1015,8 @@ impl crate::Queue for Queue {
             let command_buffer = self.shared.raw.commandBuffer().unwrap();
             command_buffer.setLabel(Some(ns_string!("(wgpu internal) wait_for_idle")));
             command_buffer.commit();
+            #[cfg(target_os = "ios")]
+            platinum_gpu::commit(4, 1);
             command_buffer.waitUntilCompleted();
         });
         Ok(())

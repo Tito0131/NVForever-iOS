@@ -52,28 +52,6 @@ pub fn upscaling(
     };
     let converted_clear_color = clear_color.map(Into::into);
 
-    // texture to be upscaled to the output texture
-    let main_texture_view = target.main_texture_view();
-
-    #[cfg(target_os = "ios")]
-    let bind_group = cache.cached.get_or_insert((main_texture_view.id(), blit_pipeline.sampler.id(), blit_pipeline.nvf_hdr_scale.id()), || {
-        blit_pipeline.create_bind_group(ctx.render_device(), main_texture_view, &pipeline_cache)
-    });
-    #[cfg(not(target_os = "ios"))]
-    let bind_group = match &mut cache.cached {
-        Some((id, bind_group)) if main_texture_view.id() == *id => bind_group,
-        cached => {
-            let bind_group = blit_pipeline.create_bind_group(
-                ctx.render_device(),
-                main_texture_view,
-                &pipeline_cache,
-            );
-
-            let (_, bind_group) = cached.insert((main_texture_view.id(), bind_group));
-            bind_group
-        }
-    };
-
     let Some(mut out_attachment) = target.out_texture_color_attachment(converted_clear_color)
     else {
         return;
@@ -106,6 +84,28 @@ pub fn upscaling(
         #[cfg(any(target_os = "macos", target_os = "ios"))]
         ctx.command_encoder().begin_render_pass(&pass_descriptor);
         return;
+    };
+
+    // texture to be upscaled to the output texture
+    let main_texture_view = target.main_texture_view();
+
+    #[cfg(target_os = "ios")]
+    let bind_group = cache.cached.get_or_insert((main_texture_view.id(), blit_pipeline.sampler.id(), blit_pipeline.nvf_hdr_scale.id()), || {
+        blit_pipeline.create_bind_group(ctx.render_device(), main_texture_view, &pipeline_cache)
+    });
+    #[cfg(not(target_os = "ios"))]
+    let bind_group = match &mut cache.cached {
+        Some((id, bind_group)) if main_texture_view.id() == *id => bind_group,
+        cached => {
+            let bind_group = blit_pipeline.create_bind_group(
+                ctx.render_device(),
+                main_texture_view,
+                &pipeline_cache,
+            );
+
+            let (_, bind_group) = cached.insert((main_texture_view.id(), bind_group));
+            bind_group
+        }
     };
 
     let diagnostics = ctx.diagnostic_recorder();

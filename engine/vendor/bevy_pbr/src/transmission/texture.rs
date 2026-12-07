@@ -2,7 +2,7 @@ use bevy_core_pipeline::core_3d::{AlphaMask3d, Opaque3d, Transparent3d};
 use bevy_ecs::{
     component::Component,
     entity::Entity,
-    system::{Commands, Query, Res, ResMut},
+    system::{Commands, Local, Query, Res, ResMut},
 };
 use bevy_image::ToExtents;
 use bevy_platform::collections::HashMap;
@@ -31,6 +31,7 @@ pub fn prepare_core_3d_transmission_textures(
     mut commands: Commands,
     mut texture_cache: ResMut<TextureCache>,
     render_device: Res<RenderDevice>,
+    #[cfg(target_os = "ios")] mut shared_sampler: Local<Option<Sampler>>,
     opaque_3d_phases: Res<ViewBinnedRenderPhases<Opaque3d>>,
     alpha_mask_3d_phases: Res<ViewBinnedRenderPhases<AlphaMask3d>>,
     transmissive_3d_phases: Res<ViewSortedRenderPhases<Transmissive3d>>,
@@ -95,12 +96,18 @@ pub fn prepare_core_3d_transmission_textures(
             })
             .clone();
 
-        let sampler = render_device.create_sampler(&SamplerDescriptor {
+        let create_sampler = || render_device.create_sampler(&SamplerDescriptor {
             label: Some("view_transmission_sampler"),
             mag_filter: FilterMode::Linear,
             min_filter: FilterMode::Linear,
             ..Default::default()
         });
+        // Immutable descriptor shared by all transmission views. Stable sampler
+        // identity also avoids invalidating dependent view bindings unnecessarily.
+        #[cfg(target_os = "ios")]
+        let sampler = shared_sampler.get_or_insert_with(create_sampler).clone();
+        #[cfg(not(target_os = "ios"))]
+        let sampler = create_sampler();
 
         commands.entity(entity).insert(ViewTransmissionTexture {
             texture: cached_texture.texture,

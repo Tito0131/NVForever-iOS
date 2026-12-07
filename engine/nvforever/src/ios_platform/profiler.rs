@@ -227,6 +227,9 @@ pub(super) fn report(line:&mut String, previous_swap:&mut Option<(u64,u64,u64,u6
     let _=writeln!(line,"gpu_queue_probe pending={} issued_main_id={} completed_main_id={} meaning=callback_delay_not_gpu_execution",QUEUE_PENDING.load(Relaxed),QUEUE_ISSUED_FRAME.load(Relaxed),QUEUE_COMPLETED_FRAME.load(Relaxed));
     let _=writeln!(line,"gpu_preprocessing_capability={} meaning=maximum_supported_mode_not_proof_occlusion_executed",match GPU_CULL_CAPABILITY.load(Relaxed){1=>"cpu_only",2=>"preprocessing_only",3=>"culling_supported",_=>"unavailable"});
     let _=writeln!(line,"gpu_bracket disabled=true reason=replaced_by_native_metal");
+    let (commits,attachments)=wgpu::hal::metal::platinum_metal_operations();
+    let _=writeln!(line,"native_metal_commits cumulative_user={} wait={} empty_signal={} present={} idle={} meaning=actual_commit_calls_in_queue_paths",commits[0],commits[1],commits[2],commits[3],commits[4]);
+    let _=writeln!(line,"native_metal_attachments cumulative_render_pass_begins={} load={} clear={} dontcare={} store={} discard={} resolve={} meaning=attachment_actions_not_measured_bandwidth",attachments[0],attachments[1],attachments[2],attachments[3],attachments[4],attachments[5],attachments[6]);
     let (submits,roles)=wgpu::hal::metal::platinum_gpu_totals();
     let _=writeln!(line,"native_metal_schema=2 sampling=per_submission_scope role=original_encoder_label");
     for (i,name) in ["untagged","render_graph","late_copy","finalization"].into_iter().enumerate() {

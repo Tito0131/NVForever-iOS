@@ -497,6 +497,7 @@ impl crate::CommandEncoder for super::CommandEncoder {
                  to avoid exhausting Metal's command buffer budget.",
                 adapter::MAX_COMMAND_BUFFERS
             );
+            self.queue_shared.command_buffer_created_not_submitted.fetch_sub(1, atomic::Ordering::AcqRel);
             return Err(crate::DeviceError::Lost);
         }
 
@@ -904,8 +905,22 @@ impl crate::CommandEncoder for super::CommandEncoder {
         autoreleasepool(|_| {
             let descriptor = MTLRenderPassDescriptor::new();
 
+            #[cfg(target_os = "ios")]
+            let mut actions = [1u64, 0, 0, 0, 0, 0, 0];
+            #[cfg(target_os = "ios")]
+            let mut record_attachment = |ops: crate::AttachmentOps, resolves: bool| {
+                if ops.contains(crate::AttachmentOps::LOAD) { actions[1] += 1; }
+                else if ops.contains(crate::AttachmentOps::LOAD_CLEAR) { actions[2] += 1; }
+                else if ops.contains(crate::AttachmentOps::LOAD_DONT_CARE) { actions[3] += 1; }
+                if ops.contains(crate::AttachmentOps::STORE) { actions[4] += 1; }
+                else { actions[5] += 1; }
+                if resolves { actions[6] += 1; }
+            };
+
             for (i, at) in desc.color_attachments.iter().enumerate() {
                 if let Some(at) = at.as_ref() {
+                    #[cfg(target_os = "ios")]
+                    record_attachment(at.ops, at.resolve_target.is_some());
                     let at_descriptor =
                         unsafe { descriptor.colorAttachments().objectAtIndexedSubscript(i) };
                     at_descriptor.setTexture(Some(&at.target.view.raw));
@@ -937,6 +952,8 @@ impl crate::CommandEncoder for super::CommandEncoder {
 
             if let Some(ref at) = desc.depth_stencil_attachment {
                 if at.target.view.aspects.contains(crate::FormatAspects::DEPTH) {
+                    #[cfg(target_os = "ios")]
+                    record_attachment(at.depth_ops, false);
                     let at_descriptor = descriptor.depthAttachment();
                     at_descriptor.setTexture(Some(&at.target.view.raw));
 
@@ -964,6 +981,8 @@ impl crate::CommandEncoder for super::CommandEncoder {
                     .aspects
                     .contains(crate::FormatAspects::STENCIL)
                 {
+                    #[cfg(target_os = "ios")]
+                    record_attachment(at.stencil_ops, false);
                     let at_descriptor = descriptor.stencilAttachment();
                     at_descriptor.setTexture(Some(&at.target.view.raw));
 
@@ -989,6 +1008,9 @@ impl crate::CommandEncoder for super::CommandEncoder {
                     at_descriptor.setStoreAction(store_action);
                 }
             }
+
+            #[cfg(target_os = "ios")]
+            super::platinum_gpu::attachments(actions);
 
             let mut sba_index = 0;
             let mut next_sba_descriptor = || {

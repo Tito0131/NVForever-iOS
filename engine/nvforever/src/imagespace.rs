@@ -944,12 +944,29 @@ fn prepare_blur(
 /// Smear the picture by its motion while a motion blur is on, draw photo mode's lens blur
 /// while its Blur is up, then blur it across and down while a modifier blurs or a depth of
 /// field is on (a view without a depth prepass is not blurred).
+#[cfg(target_os = "ios")]
+type BlurBindingKey = (
+    bevy::render::render_resource::TextureViewId,
+    bevy::render::render_resource::TextureViewId,
+    bevy::render::render_resource::BufferId,
+    bevy::render::render_resource::SamplerId,
+    bevy::render::render_resource::BindGroupLayoutId,
+);
+
+#[cfg(target_os = "ios")]
+#[derive(Default)]
+pub(crate) struct BlurBindingCache {
+    slots: [Option<(BlurBindingKey, bevy::render::render_resource::BindGroup)>; 4],
+    next: usize,
+}
+
 pub(crate) fn blur_pass(
     view: ViewQuery<(&ViewTarget, &DynamicUniformIndex<ImageSpaceGrade>, &ImageSpaceGrade, &BlurPipelineIds, &ViewPrepassTextures)>,
     pipelines: Res<BlurPipelines>,
     cache: Res<PipelineCache>,
     uniforms: Res<ComponentUniforms<ImageSpaceGrade>>,
     device: Res<RenderDevice>,
+    #[cfg(target_os = "ios")] mut bindings: Local<BlurBindingCache>,
     mut ctx: RenderContext,
 ) {
     let (target, index, grade, ids, prepass) = view.into_inner();
@@ -975,7 +992,26 @@ pub(crate) fn blur_pass(
     let span = bevy::render::diagnostic::RecordDiagnostics::time_span(&diagnostics, ctx.command_encoder(), "nvf_imagespace_blur");
     for pipeline in passes.into_iter().flatten() {
         let post = target.post_process_write();
-        let bind_group = device.create_bind_group("imagespace_blur_bind_group", &layout, &BindGroupEntries::sequential((post.source, &pipelines.sampler, binding.clone(), depth)));
+        let create_binding = || device.create_bind_group("imagespace_blur_bind_group", &layout, &BindGroupEntries::sequential((post.source, &pipelines.sampler, binding.clone(), depth)));
+        #[cfg(not(target_os = "ios"))]
+        let bind_group = create_binding();
+        #[cfg(target_os = "ios")]
+        let bind_group = if crate::ios_platform::blur_resource_reuse() {
+            // Dynamic view offsets still go to set_bind_group below. Cache the
+            // underlying buffer, not its contents or a particular dynamic offset.
+            let key = (post.source.id(), depth.id(), uniforms.uniforms().buffer().expect("blur uniform binding exists").id(), pipelines.sampler.id(), layout.id());
+            if let Some((_, group)) = bindings.slots.iter().flatten().find(|(k, _)| *k == key) {
+                group.clone()
+            } else {
+                let group = create_binding();
+                let i = bindings.next;
+                bindings.slots[i] = Some((key, group.clone()));
+                bindings.next = (i + 1) % bindings.slots.len();
+                group
+            }
+        } else {
+            create_binding()
+        };
         let mut pass = ctx.command_encoder().begin_render_pass(&RenderPassDescriptor {
             label: Some("imagespace_blur_pass"),
             color_attachments: &[Some(RenderPassColorAttachment { view: post.destination, depth_slice: None, resolve_target: None, ops: Operations::default() })],

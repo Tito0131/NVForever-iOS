@@ -232,6 +232,22 @@ pub(super) fn report(line:&mut String, previous_swap:&mut Option<(u64,u64,u64,u6
                 r[0],r[1],r[2],r[3],r[4],r[2].checked_div(r[0]));
         }
     }
+    let (cpu_only,query)=bevy::render::diagnostic::platinum_diagnostic_totals();
+    let _=writeln!(line,"legacy_render_diagnostics cpu_only_frames_total={cpu_only} gpu_result_frames_total={query} empty_query_copies_and_maps_avoided=true");
+    let (rb,mut sources,overflow)=bevy::render::gpu_readback::platinum_readback_totals();
+    let _=writeln!(line,"gpu_readback pool_hits={} pool_misses={} completed_buffers={} buffer_bytes={} completed_textures={} texture_bytes={} completed_total={} mapping_failures={} source_overflow={overflow}",
+        rb[0],rb[1],rb[2],rb[3],rb[4],rb[5],rb[6],rb[7]);
+    sources.sort_unstable_by_key(|r|std::cmp::Reverse(r.3));
+    for (entity,name,texture,count,bytes) in sources.into_iter().take(8) {
+        let _=writeln!(line,"gpu_readback_source entity={entity} name={name:?} texture={texture} completed={count} staging_bytes={bytes}");
+    }
+    let (buffers,mut labels,overflow)=wgpu::hal::metal::platinum_gpu_labels();
+    let _=writeln!(line,"native_metal_user_buffers totals_untagged_graph_copy_finalization={buffers:?} untracked_label_samples={overflow}");
+    labels.sort_unstable_by_key(|(_,r)|std::cmp::Reverse(r[2]));
+    for (label,r) in labels.into_iter().take(12) {
+        let _=writeln!(line,"native_metal_graph_label label={label:?} valid_cb={} invalid_cb={} sum_us={} max_us={} pending_cb={} mean_us={:?} meaning=sampled_encoder_not_exclusive_pass",
+            r[0],r[1],r[2],r[3],r[4],r[2].checked_div(r[0]));
+    }
     let (empty,full)=bevy::render::renderer::platinum_finalization_totals();
     let _=writeln!(line,"frame_finalization dummy_encoders_avoided_total={empty} work_path_total={full} queue_flush_preserved=true");
     let (payload,unknown)=bevy::render::view::platinum_copy_payload_totals();

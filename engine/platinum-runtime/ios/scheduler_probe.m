@@ -16,6 +16,9 @@ _Static_assert(sizeof(BenchJob)==40,"job ABI");
 _Static_assert(sizeof(BenchStats)==208,"stats ABI");
 extern BenchJob platinum_bench_job(uint64_t,uint32_t,uint64_t);
 extern BenchStats platinum_bench_pool(uint32_t,uint32_t,uint32_t,uint32_t);
+typedef struct {int32_t status;uint32_t passed;uint64_t idle_elapsed_ns,idle_process_cpu_ns,idle_waits,idle_returns,idle_claims,frame_claims,stream_claims,slot_bytes,cancellation_ns,stale_rejections;} Reliability;
+_Static_assert(sizeof(Reliability)==88,"reliability ABI");
+extern Reliability platinum_bench_reliability(void);
 static atomic_bool Cancelled=ATOMIC_VAR_INIT(false);
 static atomic_bool Running=ATOMIC_VAR_INIT(false);
 static const uint64_t Bins[12]={1000,5000,10000,25000,50000,100000,250000,500000,1000000,2000000,5000000,10000000};
@@ -27,6 +30,7 @@ static uint64_t ns(clockid_t clock){
 }
 uint64_t platinum_bench_wall_ns(void){return ns(CLOCK_MONOTONIC);}
 uint64_t platinum_bench_cpu_ns(void){return ns(CLOCK_THREAD_CPUTIME_ID);}
+uint64_t platinum_bench_process_cpu_ns(void){return ns(CLOCK_PROCESS_CPUTIME_ID);}
 int32_t platinum_bench_thermal_guard(void){return NSProcessInfo.processInfo.thermalState>=NSProcessInfoThermalStateSerious?1:0;}
 int32_t platinum_bench_cancelled(void){return atomic_load_explicit(&Cancelled,memory_order_acquire)?1:0;}
 static uint64_t elapsed(uint64_t a,uint64_t b){return a==UINT64_MAX||b==UINT64_MAX||b<a?UINT64_MAX:b-a;}
@@ -121,9 +125,20 @@ static uint64_t digestFor(uint32_t count,uint32_t iterations,uint32_t batches){
             NSMutableArray *bins=[NSMutableArray arrayWithCapacity:12];
             for(size_t i=0;i<12;++i)[bins addObject:@(Bins[i])];
             NSString *stop=@"complete";const uint32_t batches=96;
+            Reliability rel={0};
+            if(platinum_bench_thermal_guard())stop=@"thermal_guard";
+            else{
+                rel=platinum_bench_reliability();
+                if(rel.status||rel.passed!=31)stop=rel.status==-1?@"cancelled":@"failed";
+            }
+            NSDictionary *reliability=@{@"status":@(rel.status),@"passed_mask":@(rel.passed),
+                @"idle_elapsed_ns":known(rel.idle_elapsed_ns),@"idle_process_cpu_ns":known(rel.idle_process_cpu_ns),
+                @"idle_wait_calls":@(rel.idle_waits),@"idle_wait_returns":@(rel.idle_returns),@"idle_claims":@(rel.idle_claims),
+                @"frame_claims":@(rel.frame_claims),@"stream_claims":@(rel.stream_claims),@"allocated_slot_bytes":@(rel.slot_bytes),
+                @"cancel_to_readmission_ns":known(rel.cancellation_ns),@"stale_rejections":@(rel.stale_rejections)};
             // Warm the common kernel, then rotate and reverse variant order.
             // Separate baseline digest is computed before trials for each size.
-            for(uint32_t size=0;size<2;++size){
+            for(uint32_t size=0;size<2&&[stop isEqualToString:@"complete"];++size){
                 uint32_t count=size?64:16,iterations=size?32768:8192;
                 uint64_t expectedDigest=digestFor(count,iterations,batches);
                 if(platinum_bench_cancelled()||platinum_bench_thermal_guard()){stop=platinum_bench_cancelled()?@"cancelled":@"thermal_guard";break;}
@@ -159,7 +174,7 @@ static uint64_t digestFor(uint32_t count,uint32_t iterations,uint32_t batches){
             }
             NSDictionary *log=@{@"stage":@"1.3",@"schema":@2,@"commit":commit,@"build":build,@"status":stop,@"clock":@"CLOCK_MONOTONIC",
                 @"thread_cpu_clock":@"CLOCK_THREAD_CPUTIME_ID",@"coordinator":@"background_user_initiated",
-                @"completion":@"condition_variable_with_10ms_timeout",@"queue_histogram_upper_ns":bins,@"rows":rows,
+                @"completion":@"condition_variable_with_10ms_timeout",@"queue_histogram_upper_ns":bins,@"rows":rows,@"reliability":reliability,
                 @"note":@"Synthetic integer kernel. Four rotated/reversed trials per size; eight longer equal-work stress rows. Process CPU/footprint/context-switch snapshots include unrelated probe activity and setup/teardown; not exclusive worker measures. Job and coordinator CPU overlap for dispatch. Queue delay includes earlier jobs in batch. No final thermal or game FPS claim."};
             NSError *error=nil;
             NSData *data=[NSJSONSerialization dataWithJSONObject:log options:NSJSONWritingPrettyPrinted|NSJSONWritingSortedKeys error:&error];

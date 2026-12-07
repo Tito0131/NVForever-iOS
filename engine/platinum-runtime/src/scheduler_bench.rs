@@ -107,3 +107,132 @@ pub extern "C" fn platinum_bench_pool(workers:u32,count:u32,iterations:u32,batch
     loop{match pool.try_join(){Ok(())=>break,Err(Error::Busy|Error::Pending) if Instant::now()<until=>thread::sleep(Duration::from_micros(100)),_=>{s.status=-4;return s;}}}
     s
 }
+
+#[repr(C)]
+#[derive(Default)]
+pub struct Reliability {
+    pub status:i32,pub passed:u32,
+    pub idle_elapsed_ns:u64,pub idle_process_cpu_ns:u64,
+    pub idle_waits:u64,pub idle_returns:u64,pub idle_claims:u64,
+    pub frame_claims:u64,pub stream_claims:u64,pub slot_bytes:u64,
+    pub cancellation_ns:u64,pub stale_rejections:u64,
+}
+extern "C"{fn platinum_bench_process_cpu_ns()->u64;}
+static HOLD_ENTERED:AtomicBool=AtomicBool::new(false);
+fn reliability_job(input:u64,flag:&AtomicBool)->Result<u64,JobError>{
+    if input==u64::MAX{
+        HOLD_ENTERED.store(true,Ordering::Release);
+        let until=Instant::now()+Duration::from_secs(2);
+        while Instant::now()<until{
+            if flag.load(Ordering::Acquire)||cancelled(){return Err(JobError::Cancelled);}
+            thread::sleep(Duration::from_millis(1));
+        }
+        return Err(JobError::Failed);
+    }
+    if flag.load(Ordering::Acquire)||cancelled(){return Err(JobError::Cancelled);}
+    Ok(input.wrapping_mul(17).wrapping_add(3))
+}
+fn retry_control<T>(mut f:impl FnMut()->Result<T,Error>)->Result<T,i32>{
+    let until=Instant::now()+Duration::from_secs(3);
+    loop{
+        if cancelled(){return Err(-1);}
+        match f(){
+            Ok(v)=>return Ok(v),
+            Err(Error::Busy|Error::Pending|Error::Full) if Instant::now()<until=>thread::sleep(Duration::from_micros(100)),
+            _=>return Err(-2),
+        }
+    }
+}
+fn reliability(pool:&mut Pool<u64,u64>,rt:&mut Runtime,out:&mut Reliability)->Result<(),i32>{
+    // Let initial thread startup settle before measuring a quiet interval.
+    let settle=Instant::now()+Duration::from_secs(2);
+    while pool.diagnostic_counts()[0]<4{
+        if cancelled(){return Err(-1);}if Instant::now()>=settle{return Err(-2);}
+        thread::sleep(Duration::from_millis(1));
+    }
+    out.slot_bytes=retry_control(||pool.diagnostic_slot_bytes())? as u64;
+    let a=pool.diagnostic_counts();let w0=wall();let c0=unsafe{platinum_bench_process_cpu_ns()};
+    for _ in 0..20{if cancelled(){return Err(-1);}thread::sleep(Duration::from_millis(100));}
+    let c1=unsafe{platinum_bench_process_cpu_ns()};let w1=wall();let b=pool.diagnostic_counts();
+    out.idle_elapsed_ns=delta(w0,w1);out.idle_process_cpu_ns=delta(c0,c1);
+    out.idle_waits=b[0].saturating_sub(a[0]);out.idle_returns=b[1].saturating_sub(a[1]);
+    out.idle_claims=b[2].saturating_sub(a[2])+b[3].saturating_sub(a[3]);
+    if out.idle_claims!=0{return Err(-2);}
+    out.passed|=1;
+    // Both lanes repeatedly saturated with independent inputs; validate all
+    // results and capacity, not real-time fairness under unequal job lengths.
+    let input:[u64;64]=std::array::from_fn(|i|i as u64);
+    let expected=input.map(|v|v*17+3);
+    let mut values=[0_u64;64];
+    for _ in 0..64{
+        let a=retry_control(||pool.try_submit(rt,Lane::Frame,&input))?;
+        let b=retry_control(||pool.try_submit(rt,Lane::Streaming,&input))?;
+        retry_control(||pool.wait_ready_background(a,Duration::from_millis(10)))?;
+        retry_control(||pool.try_take(rt,a,&mut values))?;
+        if values!=expected{return Err(-2);}
+        retry_control(||pool.wait_ready_background(b,Duration::from_millis(10)))?;
+        retry_control(||pool.try_take(rt,b,&mut values))?;
+        if values!=expected{return Err(-2);}
+    }
+    let counts=pool.diagnostic_counts();out.frame_claims=counts[2];out.stream_claims=counts[3];
+    if counts[2]!=4096||counts[3]!=4096{return Err(-2);}
+    out.passed|=2;
+    // Force claimed work to remain outstanding, then revoke its runtime epoch.
+    HOLD_ENTERED.store(false,Ordering::Release);
+    let h=retry_control(||pool.try_submit(rt,Lane::Frame,&[u64::MAX;4]))?;
+    let until=Instant::now()+Duration::from_secs(2);
+    while !HOLD_ENTERED.load(Ordering::Acquire){
+        if cancelled(){return Err(-1);}if Instant::now()>=until{return Err(-2);}
+        thread::sleep(Duration::from_millis(1));
+    }
+    let start=wall();
+    rt.transition(Event::ResignActive).map_err(|_|-2)?;
+    rt.transition(Event::EnterBackground).map_err(|_|-2)?;
+    rt.transition(Event::EnterForeground).map_err(|_|-2)?;
+    rt.transition(Event::BecomeActive).map_err(|_|-2)?;
+    let mut sentinel=[99;4];
+    // Stale rejection must never publish a partial batch.
+    loop{
+        match pool.try_take(rt,h,&mut sentinel){
+            Err(Error::Busy) if Instant::now()<until=>thread::yield_now(),
+            Err(Error::Stale)=>{out.stale_rejections+=1;break;},
+            _=>return Err(-2),
+        }
+    }
+    if sentinel!=[99;4]{return Err(-2);}
+    // New admission cannot reuse lane until previously claimed slots return.
+    let next=retry_control(||pool.try_submit(rt,Lane::Frame,&[1,2,3,4]))?;
+    out.cancellation_ns=delta(start,wall());
+    retry_control(||pool.wait_ready_background(next,Duration::from_millis(10)))?;
+    retry_control(||pool.try_take(rt,next,&mut sentinel))?;
+    if sentinel!=[20,37,54,71]{return Err(-2);}
+    out.passed|=4;
+    // Completed result must also be rejected after a same-phase world change.
+    let h=retry_control(||pool.try_submit(rt,Lane::Streaming,&[1,2,3,4]))?;
+    retry_control(||pool.wait_ready_background(h,Duration::from_millis(10)))?;
+    let tx=rt.begin_world_transition().map_err(|_|-2)?;
+    rt.finish_world_transition(&tx).map_err(|_|-2)?;
+    sentinel=[99;4];
+    loop{
+        match pool.try_take(rt,h,&mut sentinel){
+            Err(Error::Busy) if Instant::now()<until=>thread::yield_now(),
+            Err(Error::Stale)=>{out.stale_rejections+=1;break;},
+            _=>return Err(-2),
+        }
+    }
+    if sentinel!=[99;4]{return Err(-2);}
+    out.passed|=8;Ok(())
+}
+#[no_mangle]
+pub extern "C" fn platinum_bench_reliability()->Reliability{
+    let mut out=Reliability::default();
+    let Ok(mut rt)=Runtime::new()else{out.status=-2;return out;};
+    if rt.transition(Event::Ready).is_err()||rt.transition(Event::BecomeActive).is_err(){out.status=-2;return out;}
+    let Ok(mut pool)=Pool::new(4,64,64,reliability_job)else{out.status=-2;return out;};
+    out.status=reliability(&mut pool,&mut rt,&mut out).err().unwrap_or(0);
+    let _=rt.transition(Event::Stop);
+    let until=Instant::now()+Duration::from_secs(3);
+    loop{match pool.try_shutdown(){Ok(())=>break,Err(Error::Busy) if Instant::now()<until=>thread::sleep(Duration::from_millis(1)),_=>{out.status=-4;return out;}}}
+    loop{match pool.try_join(){Ok(())=>break,Err(Error::Busy|Error::Pending) if Instant::now()<until=>thread::sleep(Duration::from_millis(1)),_=>{out.status=-4;return out;}}}
+    out.passed|=16;out
+}

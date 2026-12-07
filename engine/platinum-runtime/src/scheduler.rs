@@ -95,6 +95,9 @@ struct Shared<I,O> {
     state: Mutex<State<I,O>>,
     wake: Condvar,
     completed: Condvar,
+    idle_waits: AtomicU64,
+    idle_returns: AtomicU64,
+    claims: [AtomicU64;2],
     cancel: [AtomicBool;2],
     kernel: Kernel<I,O>,
 }
@@ -118,11 +121,14 @@ fn worker<I:Copy+Send+'static,O:Copy+Send+'static>(shared: Arc<Shared<I,O>>) {
                     let b=&mut state.lanes[lane];
                     let index=b.next;
                     b.next+=1;
+                    shared.claims[lane].fetch_add(1,Ordering::Relaxed);
                     break (lane,index,b.entries[index].input);
                 }
                 // Wait with the same mutex used for admission/stop, preventing
                 // lost notifications. No polling or active spin when idle.
+                shared.idle_waits.fetch_add(1,Ordering::Relaxed);
                 state=match shared.wake.wait(state) { Ok(s)=>s,Err(_)=>return };
+                shared.idle_returns.fetch_add(1,Ordering::Relaxed);
             }
         };
         let flag=&shared.cancel[lane];
@@ -150,7 +156,7 @@ impl<I:Copy+Send+'static,O:Copy+Send+'static> Pool<I,O> {
         let id=NEXT_POOL.try_update(Ordering::Relaxed,Ordering::Relaxed,|n| n.checked_add(1)).map_err(|_|Error::Overflow)?;
         let shared=Arc::new(Shared {
             state:Mutex::new(State { lanes:[Batch::new(frame_capacity)?,Batch::new(streaming_capacity)?],foreground_streak:0,closed:false }),
-            wake:Condvar::new(), completed:Condvar::new(), cancel:[AtomicBool::new(false),AtomicBool::new(false)],kernel,
+            wake:Condvar::new(), completed:Condvar::new(), idle_waits:AtomicU64::new(0), idle_returns:AtomicU64::new(0), claims:[AtomicU64::new(0),AtomicU64::new(0)], cancel:[AtomicBool::new(false),AtomicBool::new(false)],kernel,
         });
         let mut threads=Vec::new();
         threads.try_reserve_exact(workers).map_err(|_|Error::Allocation)?;
@@ -167,6 +173,16 @@ impl<I:Copy+Send+'static,O:Copy+Send+'static> Pool<I,O> {
             }
         }
         Ok(Self {shared,threads,id,next_id:1,_owner:PhantomData})
+    }
+    /// Diagnostic counters only. Relaxed independent snapshots, not a
+    /// transactional state view. Count condvar calls/returns, not OS wakeups.
+    pub fn diagnostic_counts(&self)->[u64;4]{
+        [self.shared.idle_waits.load(Ordering::Relaxed),self.shared.idle_returns.load(Ordering::Relaxed),
+         self.shared.claims[0].load(Ordering::Relaxed),self.shared.claims[1].load(Ordering::Relaxed)]
+    }
+    pub fn diagnostic_slot_bytes(&self)->Result<usize,Error>{
+        let s=self.lock()?;
+        Ok(s.lanes.iter().map(|b|b.entries.capacity()*std::mem::size_of::<Entry<I,O>>()).sum())
     }
     fn lock(&self) -> Result<MutexGuard<'_,State<I,O>>,Error> {
         match self.shared.state.try_lock() {

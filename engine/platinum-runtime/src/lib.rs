@@ -95,7 +95,7 @@ impl Runtime {
 }
 
 /// UIKit state snapshots are observations, not a queue of transition commands.
-/// Read current state at callback time. Activation requires explicit readiness.
+/// The platform translates ordered callbacks to their semantic state. Activation requires explicit readiness.
 /// A background launch stays gated until readiness and foreground are observed.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum AppState { Active, Inactive, Background }
@@ -105,7 +105,8 @@ impl LifecycleAdapter {
         Ok(Self { runtime: Runtime::new()?, observed: initial, ready: false })
     }
     pub fn runtime(&self) -> &Runtime { &self.runtime }
-    pub fn runtime_mut(&mut self) -> &mut Runtime { &mut self.runtime }
+    pub fn begin_world_transition(&mut self) -> Result<WorldTransaction, RuntimeError> { self.runtime.begin_world_transition() }
+    pub fn finish_world_transition(&mut self, token: &WorldTransaction) -> Result<(), RuntimeError> { self.runtime.finish_world_transition(token) }
     pub fn observe(&mut self, observed: AppState) -> Result<bool, RuntimeError> {
         self.observed = observed; self.reconcile()
     }

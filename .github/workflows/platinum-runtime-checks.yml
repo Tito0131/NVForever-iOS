@@ -49,4 +49,35 @@ jobs:
             -framework UIKit -framework Foundation -framework Security -framework SystemConfiguration -lresolv -liconv -o "$out/PlatinumProbe"
           lipo "$out/PlatinumProbe" -verify_arch arm64
           xcrun vtool -show-build "$out/PlatinumProbe"
-          # Link validation only; not a signed or launched iPhone app.
+          # Package a separate ad-hoc signed probe for the user's existing signing workflow.
+          app="probe-build/Payload/PlatinumProbe.app"
+          mkdir -p "$app"
+          cp "$out/PlatinumProbe" "$app/PlatinumProbe"
+          chmod 755 "$app/PlatinumProbe"
+          cp engine/platinum-runtime/ios/Info.plist "$app/Info.plist"
+          /usr/libexec/PlistBuddy -c "Set :CFBundleVersion ${GITHUB_RUN_NUMBER}.${GITHUB_RUN_ATTEMPT}" "$app/Info.plist"
+          plutil -lint "$app/Info.plist"
+          codesign --force --sign - "$app"
+          codesign --verify --strict --verbose=2 "$app"
+          (cd probe-build && ditto -c -k --keepParent Payload Platinum-Probe.ipa)
+          unzip -t probe-build/Platinum-Probe.ipa
+          shasum -a 256 probe-build/Platinum-Probe.ipa > probe-build/ipa-sha256.txt
+          python3 - <<'PY'
+          import plistlib, zipfile
+          with zipfile.ZipFile('probe-build/Platinum-Probe.ipa') as z:
+              prefix = 'Payload/PlatinumProbe.app/'
+              p = plistlib.loads(z.read(prefix + 'Info.plist'))
+              assert p['CFBundleIdentifier'] == 'com.illusionz131.platinumprobe'
+              assert p['CFBundleExecutable'] == 'PlatinumProbe'
+              assert not p['UIApplicationSceneManifest']['UIApplicationSupportsMultipleScenes']
+              assert prefix + 'PlatinumProbe' in z.namelist()
+              assert prefix + '_CodeSignature/CodeResources' in z.namelist()
+          PY
+      - name: Upload standalone lifecycle probe
+        uses: actions/upload-artifact@v4
+        with:
+          name: Platinum-Probe-Stage1.1-${{ github.run_number }}-${{ github.run_attempt }}
+          path: |
+            probe-build/Platinum-Probe.ipa
+            probe-build/ipa-sha256.txt
+          if-no-files-found: error

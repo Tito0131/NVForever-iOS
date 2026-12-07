@@ -44,3 +44,14 @@ pub extern "C" fn platinum_runtime_ready() -> i32 {
 pub extern "C" fn platinum_runtime_stop() -> i32 {
     with_owner(|slot| match slot.as_mut() { Some(a)=>a.stop().map(|_| phase(a)).unwrap_or(-5),None=>-4 })
 }
+
+/// Release only after a terminal stop; reconnection gets a distinct session.
+/// No worker references to OWNER are permitted.
+#[no_mangle]
+pub extern "C" fn platinum_runtime_release() -> i32 {
+    with_owner(|slot| match slot.as_ref() {
+        Some(a) if a.runtime().phase() == Phase::Stopped => { *slot = None; 0 },
+        Some(_) => -6,
+        None => -4,
+    })
+}

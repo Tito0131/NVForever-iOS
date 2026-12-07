@@ -8,4 +8,5 @@ int32_t platinum_runtime_init(int32_t observed);
 int32_t platinum_runtime_observe(int32_t observed);
 int32_t platinum_runtime_ready(void);
 int32_t platinum_runtime_stop(void);
+int32_t platinum_runtime_release(void);
 #endif

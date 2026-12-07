@@ -1,0 +1,84 @@
+{
+  "schema": 1,
+  "reference_commit": "2d3232436b301037a9dc022124746f54c568ca86",
+  "scope": "Stage 0 parity plan; no device or runtime pass inferred",
+  "checkpoints_seconds": [
+    5,
+    10,
+    20,
+    40,
+    60
+  ],
+  "cases": [
+    {
+      "id": "clock",
+      "tests": [
+        "crates/fnv-game/tests/game_clock.rs",
+        "crates/fnv-game/tests/first_person_menu_clock.rs",
+        "crates/fnv-game/tests/step_budget.rs"
+      ],
+      "required": [
+        "game clock while playing",
+        "pause/dialogue/loading semantics",
+        "step remainder",
+        "input edge once",
+        "no resume jump"
+      ]
+    },
+    {
+      "id": "interaction",
+      "tests": [
+        "crates/fnv-game/tests/jip_target_and_trigger_events.rs",
+        "crates/fnv-game/tests/npc_doors.rs",
+        "crates/fnv-game/tests/nellis_hangar_doors.rs"
+      ],
+      "required": [
+        "first and third person reach/LOS",
+        "touch target parity",
+        "locked doors",
+        "draw-only exclusion",
+        "logical hide"
+      ]
+    },
+    {
+      "id": "combat",
+      "tests": [
+        "crates/fnv-game/tests/friend_hit_condition.rs",
+        "crates/fnv-game/tests/hit_effects.rs"
+      ],
+      "required": [
+        "actor bounds",
+        "combat hit and damage",
+        "equipment/corpse/ragdoll",
+        "created actors"
+      ]
+    },
+    {
+      "id": "travel",
+      "tests": [
+        "crates/fnv-game/tests/jip_fast_travel_event.rs",
+        "crates/fnv-game/tests/jip_target_and_trigger_events.rs"
+      ],
+      "required": [
+        "exterior/interior travel",
+        "physics and visual readiness",
+        "OnLoad once",
+        "no simulation tied to GPU cull"
+      ]
+    },
+    {
+      "id": "save",
+      "tests": [
+        "crates/fnv-game/tests/save_pairs.rs",
+        "crates/fnv-game/tests/nvse_cosave_convert.rs"
+      ],
+      "required": [
+        "load and live reload",
+        "invalid save atomic refusal",
+        "load-order remap",
+        "inventory/quest/magazine/position",
+        "stale generations rejected"
+      ]
+    }
+  ]
+}

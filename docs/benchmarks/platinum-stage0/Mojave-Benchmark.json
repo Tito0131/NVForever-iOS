@@ -1,0 +1,6 @@
+{
+  "fixed_resolution": true,
+  "frame_cap": 60,
+  "drawable_latency": 2,
+  "late_drawable": false
+}

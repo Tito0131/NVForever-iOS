@@ -1,5 +1,7 @@
 //! Main-thread-only C ABI for isolated UIKit runtime and timing probe.
 #[path = "lib.rs"] pub mod runtime;
+#[cfg(target_os = "ios")]
+#[path = "scheduler_bench.rs"] mod scheduler_bench;
 use runtime::{AppState, LifecycleAdapter, Phase};
 use runtime::timing::{Clock, Cadence, Mode, SampleKind};
 use std::cell::RefCell;

@@ -3,6 +3,7 @@
 #import <QuartzCore/QuartzCore.h>
 #import <time.h>
 #import "platinum_runtime.h"
+#import "scheduler_probe.h"
 
 typedef struct {
     uint64_t samples, callbacks, worldSamples, menuSamples, rebases, blocked, first;
@@ -29,6 +30,8 @@ static const NSInteger Rates[] = {30,60,120};
 @property(nonatomic,strong) UIWindow *window;
 @property(nonatomic,strong) UILabel *status;
 @property(nonatomic,strong) UILabel *timingStatus;
+@property(nonatomic,strong) UILabel *schedulerStatus;
+@property(nonatomic,strong) PlatinumSchedulerProbe *schedulerProbe;
 @property(nonatomic,strong) NSMutableArray<NSString *> *history;
 @property(nonatomic,strong) CADisplayLink *displayLink;
 @property(nonatomic,strong) NSTimer *holdTimer;
@@ -186,10 +189,11 @@ static const NSInteger Rates[] = {30,60,120};
 }
 - (void)pauseDisplay {
     [self.holdTimer invalidate]; self.holdTimer=nil;
+    [self.schedulerProbe cancel];
     self.displayLink.paused=YES; _hasLastCallback=NO;
 }
 - (void)toggleMode {
-    if (!self.foregroundActive || self.failed) return;
+    if (!self.foregroundActive || self.failed || self.schedulerProbe.running) return;
     uint64_t now;
     if (!nowNS(&now)) { [self report:@"clock/error" phase:-9]; return; }
     // Sample old and new modes at the same boundary: no unaccounted menu edge.
@@ -199,12 +203,12 @@ static const NSInteger Rates[] = {30,60,120};
     [self refreshTimingStatus]; [self writeTiming];
 }
 - (void)cycleRate {
-    if (!self.foregroundActive || self.failed) return;
+    if (!self.foregroundActive || self.failed || self.schedulerProbe.running) return;
     self.rateIndex=(self.rateIndex+1)%3; ++self.rateChanges;
     [self applyRate]; [self refreshTimingStatus]; [self writeTiming];
 }
 - (void)holdCallbacks {
-    if (!self.foregroundActive || self.failed || self.holdTimer || !self.displayLink || self.menuMode) return;
+    if (!self.foregroundActive || self.failed || self.holdTimer || !self.displayLink || self.menuMode || self.schedulerProbe.running) return;
     if (![self sampleNow]) return;
     ++self.holdRequests;
     // Deliberately skip callbacks, never block the main thread or sleep the CPU.
@@ -220,6 +224,17 @@ static const NSInteger Rates[] = {30,60,120};
         }
     }];
 }
+- (void)runScheduler {
+    if (!self.foregroundActive || self.failed || self.schedulerProbe.running || self.holdTimer) return;
+    NSURL *output=[self document:@"Platinum-Scheduler.txt"];
+    if (!output) { self.schedulerStatus.text=@"Documents unavailable"; return; }
+    self.schedulerStatus.text=@"Scheduler benchmark running. Keep app foreground; avoid other tests.";
+    __weak PlatinumProbeScene *weakSelf=self;
+    if (![self.schedulerProbe startWithCommit:[self sourceCommit] build:[self buildNumber] output:output completion:^(NSString *message){
+        weakSelf.schedulerStatus.text=message;
+    }]) self.schedulerStatus.text=@"Scheduler already running";
+}
+- (void)cancelScheduler { [self.schedulerProbe cancel]; }
 - (void)exportTiming { [self refreshTimingStatus]; [self writeTiming]; }
 - (UIButton *)button:(NSString *)title action:(SEL)action {
     UIButton *b=[UIButton buttonWithType:UIButtonTypeSystem];
@@ -235,12 +250,16 @@ static const NSInteger Rates[] = {30,60,120};
     self.window=[[UIWindow alloc] initWithWindowScene:(UIWindowScene *)scene];
     UIViewController *vc=[UIViewController new]; vc.view.backgroundColor=UIColor.systemBackgroundColor;
     self.status=[UILabel new]; self.timingStatus=[UILabel new];
-    for (UILabel *label in @[self.status,self.timingStatus]) {
+    self.schedulerStatus=[UILabel new]; self.schedulerStatus.text=@"Stage 1.3 — CPU scheduler benchmark ready";
+    self.schedulerProbe=[PlatinumSchedulerProbe new];
+    for (UILabel *label in @[self.status,self.timingStatus,self.schedulerStatus]) {
         label.numberOfLines=0; label.font=[UIFont monospacedSystemFontOfSize:13 weight:UIFontWeightRegular];
     }
     UIScrollView *scroll=[UIScrollView new]; scroll.translatesAutoresizingMaskIntoConstraints=NO;
     [vc.view addSubview:scroll];
     UIStackView *stack=[[UIStackView alloc] initWithArrangedSubviews:@[
+        self.schedulerStatus,[self button:@"Run CPU scheduler benchmark" action:@selector(runScheduler)],
+        [self button:@"Cancel CPU benchmark" action:@selector(cancelScheduler)],
         self.timingStatus,[self button:@"Toggle World / Menu" action:@selector(toggleMode)],
         [self button:@"Cycle 30 / 60 / 120 Hz" action:@selector(cycleRate)],
         [self button:@"Hold callbacks 0.5 seconds" action:@selector(holdCallbacks)],
@@ -282,8 +301,9 @@ static const NSInteger Rates[] = {30,60,120};
         if (!self.foregroundActive) {
             self.foregroundActive=YES;
             if (![self sampleNow]) return;
+            [self startDisplay];
         }
-        [self startDisplay]; [self writeTiming];
+        [self writeTiming];
     }
 }
 - (void)sceneWillResignActive:(UIScene *)scene {

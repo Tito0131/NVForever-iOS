@@ -9,7 +9,7 @@
 <key>CFBundleIdentifier</key><string>com.illusionz131.platinumprobe</string>
 <key>CFBundlePackageType</key><string>APPL</string>
 <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
-<key>CFBundleShortVersionString</key><string>0.1.2</string>
+<key>CFBundleShortVersionString</key><string>0.1.3</string>
 <key>CFBundleVersion</key><string>1</string>
 <key>PlatinumSourceCommit</key><string>unbuilt</string>
 <key>CFBundleSupportedPlatforms</key><array><string>iPhoneOS</string></array>

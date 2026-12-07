@@ -14,6 +14,7 @@ pub const MAX_WORKERS: usize = 4;
 /// Provisional isolated pool inline slot budget, not total engine memory.
 pub const MAX_POOL_BYTES: usize = 256 * 1024;
 pub mod graph;
+pub mod workload;
 const FOREGROUND_BURST: u8 = 3;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

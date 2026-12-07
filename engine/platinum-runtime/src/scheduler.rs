@@ -17,6 +17,8 @@ pub mod graph;
 pub mod workload;
 pub mod policy;
 pub const MAX_CHUNK:usize=4;
+/// Compact inline descriptors only; bulk data belongs in Stage 1.4 buffers.
+pub const MAX_PAYLOAD_BYTES:usize=256;
 const FOREGROUND_BURST: u8 = 3;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -51,20 +53,22 @@ struct Batch<I,O> {
     next: usize,
     finished: usize,
     cancelled: bool,
+    lease:Option<(Arc<AtomicU64>,u64)>,
 }
 impl<I,O> Batch<I,O> {
     fn new(limit: usize) -> Result<Self,Error> {
         let mut entries=Vec::new();
         entries.try_reserve_exact(limit).map_err(|_|Error::Allocation)?;
-        Ok(Self { handle:None, entries, limit, next:0, finished:0, cancelled:false })
+        Ok(Self { handle:None, entries, limit, next:0, finished:0, cancelled:false, lease:None })
     }
+    fn abandoned(&self)->bool{self.lease.as_ref().is_some_and(|(epoch,id)|epoch.load(Ordering::Acquire)!=*id)}
     fn ready(&self) -> bool {
         self.handle.is_some() && !self.cancelled && self.next < self.entries.len()
     }
     fn done(&self) -> bool { self.finished == self.entries.len() }
     fn clear(&mut self) {
         debug_assert!(self.done());
-        self.handle=None; self.entries.clear(); self.next=0; self.finished=0; self.cancelled=false;
+        self.handle=None; self.lease=None; self.entries.clear(); self.next=0; self.finished=0; self.cancelled=false;
     }
     fn cancel(&mut self, flag: &AtomicBool) {
         if self.handle.is_none() || self.cancelled { return; }
@@ -82,8 +86,13 @@ struct State<I,O> {
     closed: bool,
     worker_limit:usize,
     chunk:usize,
+    thermal_limit:usize,
+    streaming_allowed:bool,
 }
 impl<I,O> State<I,O> {
+    fn reap_abandoned(&mut self,cancel:&[AtomicBool;2]){
+        for (i,b) in self.lanes.iter_mut().enumerate(){if b.abandoned(){b.cancel(&cancel[i]);if b.done(){b.clear();}}}
+    }
     fn choose(&mut self) -> Option<usize> {
         let frame=self.lanes[0].ready();
         let stream=self.lanes[1].ready();
@@ -97,7 +106,7 @@ impl<I,O> State<I,O> {
 }
 struct Shared<I,O> {
     state: Mutex<State<I,O>>,
-    wake: Condvar,
+    wake: [Condvar;MAX_WORKERS],
     completed: Condvar,
     diagnostics:bool,
     idle_waits: AtomicU64,
@@ -124,7 +133,8 @@ fn worker<I:Copy+Send+'static,O:Copy+Send+'static>(shared: Arc<Shared<I,O>>,work
             let Ok(mut state)=shared.state.lock() else { return; };
             loop {
                 if state.closed { return; }
-                if worker_index<state.worker_limit {
+                state.reap_abandoned(&shared.cancel);
+                if worker_index<state.worker_limit.min(state.thermal_limit) {
                     if let Some(lane)=state.choose() {
                         // Keep mixed-lane claims and streaming claims at one job:
                         // frame bursts retain the old fairness unit and newly
@@ -145,7 +155,7 @@ fn worker<I:Copy+Send+'static,O:Copy+Send+'static>(shared: Arc<Shared<I,O>>,work
                     }
                 }
                 if shared.diagnostics {shared.idle_waits.fetch_add(1,Ordering::Relaxed);}
-                state=match shared.wake.wait(state) { Ok(s)=>s,Err(_)=>return };
+                state=match shared.wake[worker_index].wait(state) { Ok(s)=>s,Err(_)=>return };
                 if shared.diagnostics {shared.idle_returns.fetch_add(1,Ordering::Relaxed);}
             }
         };
@@ -165,7 +175,9 @@ fn worker<I:Copy+Send+'static,O:Copy+Send+'static>(shared: Arc<Shared<I,O>>,work
             entry.result=Some(if b.cancelled{Err(JobError::Cancelled)}else{result.unwrap_or(Err(JobError::Failed))});
         }
         b.finished+=count;
-        if b.done() { drop(state); shared.completed.notify_all(); }
+        let done=b.done();
+        state.reap_abandoned(&shared.cancel);
+        if done { drop(state); shared.completed.notify_all(); }
     }
 }
 impl<I:Copy+Send+'static,O:Copy+Send+'static> Pool<I,O> {
@@ -178,11 +190,11 @@ impl<I:Copy+Send+'static,O:Copy+Send+'static> Pool<I,O> {
             !(1..=MAX_BATCH).contains(&frame_capacity) ||
             !(1..=MAX_BATCH).contains(&streaming_capacity) { return Err(Error::InvalidConfig); }
         let bytes=(frame_capacity+streaming_capacity).checked_mul(std::mem::size_of::<Entry<I,O>>()).ok_or(Error::Allocation)?;
-        if bytes>MAX_POOL_BYTES || std::mem::size_of::<I>()>4096 || std::mem::size_of::<O>()>4096 { return Err(Error::Allocation); }
+        if bytes>MAX_POOL_BYTES || std::mem::size_of::<I>()>MAX_PAYLOAD_BYTES || std::mem::size_of::<O>()>MAX_PAYLOAD_BYTES { return Err(Error::Allocation); }
         let id=NEXT_POOL.try_update(Ordering::Relaxed,Ordering::Relaxed,|n| n.checked_add(1)).map_err(|_|Error::Overflow)?;
         let shared=Arc::new(Shared {
-            state:Mutex::new(State { lanes:[Batch::new(frame_capacity)?,Batch::new(streaming_capacity)?],foreground_streak:0,closed:false,worker_limit:workers,chunk }),
-            wake:Condvar::new(), completed:Condvar::new(), diagnostics, claim_groups:AtomicU64::new(0), idle_waits:AtomicU64::new(0), idle_returns:AtomicU64::new(0), claims:[AtomicU64::new(0),AtomicU64::new(0)], cancel:[AtomicBool::new(false),AtomicBool::new(false)],kernel,
+            state:Mutex::new(State { lanes:[Batch::new(frame_capacity)?,Batch::new(streaming_capacity)?],foreground_streak:0,closed:false,worker_limit:workers,chunk,thermal_limit:workers,streaming_allowed:true }),
+            wake:std::array::from_fn(|_|Condvar::new()), completed:Condvar::new(), diagnostics, claim_groups:AtomicU64::new(0), idle_waits:AtomicU64::new(0), idle_returns:AtomicU64::new(0), claims:[AtomicU64::new(0),AtomicU64::new(0)], cancel:[AtomicBool::new(false),AtomicBool::new(false)],kernel,
         });
         let mut threads=Vec::new();
         threads.try_reserve_exact(workers).map_err(|_|Error::Allocation)?;
@@ -213,10 +225,26 @@ impl<I:Copy+Send+'static,O:Copy+Send+'static> Pool<I,O> {
         if worker_limit==0||worker_limit>self.threads.len()||!(1..=MAX_CHUNK).contains(&chunk){return Err(Error::InvalidConfig);}
         let mut s=self.lock()?;
         if s.closed{return Err(Error::Closed);}
+        s.reap_abandoned(&self.shared.cancel);
         if s.lanes.iter().any(|b|b.handle.is_some()){return Err(Error::Full);}
         s.worker_limit=worker_limit;s.chunk=chunk;
         // No wake necessary while idle: next submit wakes eligible workers.
         Ok(())
+    }
+    /// Apply independent admission restrictions even while batches are occupied.
+    /// Serious cancels streaming, critical cancels both; caller must retain
+    /// authoritative inputs for retry. Already claimed kernels cooperate.
+    pub fn try_set_thermal(&mut self,thermal:policy::Thermal)->Result<(),Error>{
+        let mut s=self.lock()?;
+        if s.closed{return Err(Error::Closed);}
+        let cap=match thermal{policy::Thermal::Nominal=>self.threads.len(),policy::Thermal::Fair|policy::Thermal::Serious=>2.min(self.threads.len()),policy::Thermal::Critical=>0};
+        s.thermal_limit=cap;s.streaming_allowed=matches!(thermal,policy::Thermal::Nominal|policy::Thermal::Fair);
+        if !s.streaming_allowed{s.lanes[1].cancel(&self.shared.cancel[1]);}
+        if cap==0{s.lanes[0].cancel(&self.shared.cancel[0]);}
+        let eligible=s.worker_limit.min(cap);
+        drop(s);
+        for wake in &self.shared.wake[..eligible]{wake.notify_one();}
+        self.shared.completed.notify_all();Ok(())
     }
     pub fn diagnostic_slot_bytes(&self)->Result<usize,Error>{
         let s=self.lock()?;
@@ -233,13 +261,14 @@ impl<I:Copy+Send+'static,O:Copy+Send+'static> Pool<I,O> {
         let mut s=shared.state.lock().unwrap_or_else(|p|p.into_inner());
         s.closed=true;
         for i in 0..2 { s.lanes[i].cancel(&shared.cancel[i]); }
-        drop(s); shared.wake.notify_all(); shared.completed.notify_all();
+        drop(s); for wake in &shared.wake{wake.notify_one();} shared.completed.notify_all();
     }
     /// Cancel stale work and reclaim only fully finished stale lanes. Called
     /// after lifecycle/world change and before admission/harvest each frame.
     /// A Busy return must be retried; harvest independently checks live tickets.
     pub fn try_reconcile(&mut self,runtime:&Runtime) -> Result<(),Error> {
         let mut s=self.lock()?;
+        s.reap_abandoned(&self.shared.cancel);
         for i in 0..2 {
             let b=&mut s.lanes[i];
             if b.handle.is_some_and(|h|!runtime.accepts(h.ticket)) {
@@ -253,14 +282,20 @@ impl<I:Copy+Send+'static,O:Copy+Send+'static> Pool<I,O> {
     /// on Busy/Full/Blocked the caller retains every input. One outstanding
     /// batch per lane keeps queue and result memory strictly bounded.
     pub fn try_submit(&mut self,runtime:&Runtime,lane:Lane,inputs:&[I]) -> Result<BatchHandle,Error> {
+        self.try_submit_leased(runtime,lane,inputs,None)
+    }
+    fn try_submit_leased(&mut self,runtime:&Runtime,lane:Lane,inputs:&[I],lease:Option<(Arc<AtomicU64>,u64)>)->Result<BatchHandle,Error>{
         let ticket=runtime.admit_work().ok_or(Error::Blocked)?;
         let id=self.next_id;
         let next=id.checked_add(1).ok_or(Error::Overflow)?;
         let i=lane.index();
         let h=BatchHandle {pool:self.id,id,ticket,lane};
-        {
+        let eligible={
             let mut s=self.lock()?;
             if s.closed { return Err(Error::Closed); }
+            s.reap_abandoned(&self.shared.cancel);
+            if s.thermal_limit==0|| (i==1&&!s.streaming_allowed){return Err(Error::Blocked);}
+            let eligible=s.worker_limit.min(s.thermal_limit);
             let b=&mut s.lanes[i];
             if inputs.is_empty() || inputs.len()>b.limit { return Err(Error::InvalidConfig); }
             if b.handle.is_some_and(|old|!runtime.accepts(old.ticket)) {
@@ -269,11 +304,12 @@ impl<I:Copy+Send+'static,O:Copy+Send+'static> Pool<I,O> {
             }
             if b.handle.is_some() { return Err(Error::Full); }
             self.shared.cancel[i].store(false,Ordering::Release);
-            b.handle=Some(h);
+            b.handle=Some(h);b.lease=lease;
             b.entries.extend(inputs.iter().copied().map(|input|Entry{input,result:None}));
-        }
+            eligible
+        };
         self.next_id=next;
-        self.shared.wake.notify_all();
+        for wake in &self.shared.wake[..eligible]{wake.notify_one();}
         Ok(h)
     }
     /// Explicit cancellation does not recycle running slots.
@@ -337,7 +373,7 @@ impl<I:Copy+Send+'static,O:Copy+Send+'static> Pool<I,O> {
         let mut s=self.lock()?;
         s.closed=true;
         for i in 0..2 { s.lanes[i].cancel(&self.shared.cancel[i]); }
-        drop(s); self.shared.wake.notify_all(); self.shared.completed.notify_all(); Ok(())
+        drop(s); for wake in &self.shared.wake{wake.notify_one();} self.shared.completed.notify_all(); Ok(())
     }
     /// Join only after all workers report finished, outside the frame loop.
     /// Until then returns Pending. An uncooperative kernel delays teardown.
@@ -448,7 +484,7 @@ mod tests {
     }
     #[test] fn fairness_when_both_lanes_ready() {
         let r=active();let t=r.admit_work().unwrap();
-        let mut s=State{lanes:[Batch::<u32,u32>::new(4).unwrap(),Batch::new(4).unwrap()],foreground_streak:0,closed:false,worker_limit:1,chunk:1};
+        let mut s=State{lanes:[Batch::<u32,u32>::new(4).unwrap(),Batch::new(4).unwrap()],foreground_streak:0,closed:false,worker_limit:1,chunk:1,thermal_limit:1,streaming_allowed:true};
         for (i,b) in s.lanes.iter_mut().enumerate(){
             b.handle=Some(BatchHandle{pool:1,id:i as u64+1,ticket:t,lane:if i==0{Lane::Frame}else{Lane::Streaming}});
             b.entries.extend((0..4).map(|input|Entry{input,result:None}));
@@ -507,6 +543,20 @@ mod tests {
         let h=retry(||p.try_submit(&r,Lane::Frame,&[1,999,2,3,4])).unwrap();
         let mut out=[99;5];assert_eq!(retry(||p.try_take(&r,h,&mut out)),Err(Error::Job(JobError::Failed)));
         assert_eq!(out,[99;5]);close(&mut p);
+    }
+    #[test] fn thermal_gate_blocks_and_recovers(){
+        let r=active();let mut p=Pool::configured(4,8,8,kernel,4,false).unwrap();
+        let stream=retry(||p.try_submit(&r,Lane::Streaming,&[1,2,3,4])).unwrap();
+        retry(||p.try_set_thermal(policy::Thermal::Serious)).unwrap();
+        assert_eq!(retry(||p.try_submit(&r,Lane::Streaming,&[1])),Err(Error::Blocked));
+        let mut out=[99;4];assert_eq!(retry(||p.try_take(&r,stream,&mut out)),Err(Error::Job(JobError::Cancelled)));assert_eq!(out,[99;4]);
+        let h=retry(||p.try_submit(&r,Lane::Frame,&[1,2,3,4])).unwrap();
+        retry(||p.try_set_thermal(policy::Thermal::Critical)).unwrap();
+        assert_eq!(retry(||p.try_submit(&r,Lane::Frame,&[1])),Err(Error::Blocked));
+        assert_eq!(retry(||p.try_take(&r,h,&mut out)),Err(Error::Job(JobError::Cancelled)));
+        retry(||p.try_set_thermal(policy::Thermal::Nominal)).unwrap();
+        let h=retry(||p.try_submit(&r,Lane::Frame,&[1,2,3,4])).unwrap();
+        retry(||p.try_take(&r,h,&mut out)).unwrap();assert_eq!(out,[20,37,54,71]);close(&mut p);
     }
     #[test] fn checked_batch_identity_exhaustion() {
         let r=active();let mut p=Pool::new(1,1,1,kernel).unwrap();

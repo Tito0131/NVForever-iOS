@@ -217,6 +217,7 @@ fn reliability(pool:&mut Pool<u64,u64>,rt:&mut Runtime,out:&mut Reliability)->Re
     let tx=rt.begin_world_transition().map_err(|_|-2)?;
     rt.finish_world_transition(&tx).map_err(|_|-2)?;
     sentinel=[99;4];
+    let until=Instant::now()+Duration::from_secs(2);
     loop{
         match pool.try_take(rt,h,&mut sentinel){
             Err(Error::Busy) if Instant::now()<until=>thread::yield_now(),

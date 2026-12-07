@@ -43,7 +43,7 @@ jobs:
           export IPHONEOS_DEPLOYMENT_TARGET=16.0
           out="$(mktemp -d)"
           trap 'rm -rf "$out"' EXIT
-          rustc +1.100.1 --edition=2021 --target aarch64-apple-ios -C target-cpu=apple-a11 -C opt-level=3 -C panic=abort --crate-type staticlib engine/platinum-runtime/src/ios_ffi.rs -o "$out/libplatinum_runtime.a"
+          rustc +1.100.1 --edition=2021 --target aarch64-apple-ios -C target-cpu=apple-a11 -C opt-level=3 -C panic=unwind --crate-type staticlib engine/platinum-runtime/src/ios_ffi.rs -o "$out/libplatinum_runtime.a"
           xcrun --sdk iphoneos clang -target arm64-apple-ios16.0 -fobjc-arc -O2 -Wall -Wextra \
             engine/platinum-runtime/ios/main.m engine/platinum-runtime/ios/scheduler_probe.m "$out/libplatinum_runtime.a" \
             -framework UIKit -framework Foundation -framework CoreGraphics -framework QuartzCore -framework Security -framework SystemConfiguration -lresolv -liconv -o "$out/PlatinumProbe"

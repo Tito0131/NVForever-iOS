@@ -3,7 +3,7 @@
 //! on a worker or exposes a partially completed graph to gameplay.
 use super::{Pool, Lane, BatchHandle, Error, JobError, MAX_BATCH};
 use super::super::{Runtime, WorkTicket};
-use std::{marker::PhantomData, rc::Rc};
+use std::{marker::PhantomData, rc::Rc,sync::{Arc,atomic::{AtomicU64,Ordering}}};
 
 pub const MAX_DEPS: usize = 8;
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -41,7 +41,7 @@ impl<I:Copy> Plan<I> {
     pub fn new(nodes:&[Node<I>])->Result<Self,GraphError> {
         let n=nodes.len();
         if n==0||n>MAX_BATCH { return Err(GraphError::InvalidNode); }
-        if std::mem::size_of::<I>()>4096 || n.checked_mul(std::mem::size_of::<Node<I>>()).is_none_or(|bytes|bytes>super::MAX_POOL_BYTES) { return Err(GraphError::Allocation); }
+        if std::mem::size_of::<I>()>super::MAX_PAYLOAD_BYTES || n.checked_mul(std::mem::size_of::<Node<I>>()).is_none_or(|bytes|bytes>super::MAX_POOL_BYTES) { return Err(GraphError::Allocation); }
         for (i,node) in nodes.iter().enumerate(){
             if node.dependencies().iter().any(|&d|usize::from(d)>=n||usize::from(d)==i) {
                 return Err(GraphError::InvalidDependency);
@@ -86,8 +86,8 @@ enum State{
     Cancelling{ticket:WorkTicket,pool:u64,batch:BatchHandle},
     Complete{ticket:WorkTicket,pool:u64},
 }
-/// Before dropping an active graph, cancel and drain it, or close its pool.
-/// Dropping the graph alone cannot revoke a batch already owned by a worker.
+/// Drop invalidates the lease without blocking. Pool admission/reconciliation
+/// and workers reclaim abandoned batches only after claimed work returns.
 #[must_use]
 pub struct Graph<I:Copy+Send+'static,O:Copy+Default+Send+'static> {
     plan:Plan<I>,
@@ -97,13 +97,15 @@ pub struct Graph<I:Copy+Send+'static,O:Copy+Default+Send+'static> {
     inputs:Vec<I>,
     scratch:Vec<O>,
     prepared:bool,
+    lease:Arc<AtomicU64>,
+    epoch:u64,
     _owner:PhantomData<Rc<()>>,
 }
 impl<I:Copy+Send+'static,O:Copy+Default+Send+'static> Graph<I,O> {
     pub fn new(plan:Plan<I>,build:Build<I,O>)->Result<Self,GraphError>{
         // This reference implementation bounds per-graph inline storage. No
         // heap owned through payloads is accepted by the Copy value contract.
-        if std::mem::size_of::<O>()>4096 {return Err(GraphError::Allocation);}
+        if std::mem::size_of::<O>()>super::MAX_PAYLOAD_BYTES {return Err(GraphError::Allocation);}
         let bytes=plan.nodes.len().checked_mul(std::mem::size_of::<Node<I>>() + std::mem::size_of::<Option<O>>() + 2*std::mem::size_of::<usize>())
             .and_then(|n|n.checked_add(plan.max_wave.checked_mul(std::mem::size_of::<I>())?))
             .and_then(|n|n.checked_add(plan.max_wave.checked_mul(std::mem::size_of::<O>())?))
@@ -114,7 +116,7 @@ impl<I:Copy+Send+'static,O:Copy+Default+Send+'static> Graph<I,O> {
         inputs.try_reserve_exact(plan.max_wave).map_err(|_|GraphError::Allocation)?;
         scratch.try_reserve_exact(plan.max_wave).map_err(|_|GraphError::Allocation)?;
         values.resize(plan.nodes.len(),None);
-        Ok(Self{plan,build,state:State::Idle,values,inputs,scratch,prepared:false,_owner:PhantomData})
+        Ok(Self{plan,build,state:State::Idle,values,inputs,scratch,prepared:false,lease:Arc::new(AtomicU64::new(0)),epoch:0,_owner:PhantomData})
     }
     pub fn start(&mut self,pool:&Pool<I,O>,runtime:&Runtime,lane:Lane)->Result<(),GraphError>{
         if !matches!(self.state,State::Idle){return Err(GraphError::AlreadyRunning);}
@@ -124,10 +126,13 @@ impl<I:Copy+Send+'static,O:Copy+Default+Send+'static> Graph<I,O> {
             if s.closed {return Err(GraphError::Pool(Error::Closed));}
             if self.plan.max_wave>s.lanes[lane.index()].limit {return Err(GraphError::Pool(Error::InvalidConfig));}
         }
+        self.epoch=self.epoch.checked_add(1).ok_or(GraphError::Pool(Error::Overflow))?;
+        self.lease.store(self.epoch,Ordering::Release);
         self.values.fill(None);self.inputs.clear();self.scratch.clear();self.prepared=false;
         self.state=State::Running{ticket,pool:pool.id,lane,wave:0,batch:None};Ok(())
     }
     fn reset(&mut self){
+        self.lease.store(0,Ordering::Release);
         self.state=State::Idle;self.prepared=false;self.inputs.clear();self.scratch.clear();
         self.values.fill(None);
     }
@@ -193,7 +198,7 @@ impl<I:Copy+Send+'static,O:Copy+Default+Send+'static> Graph<I,O> {
                                 };
                                 deps[i]=value;
                             }
-                            match (self.build)(node.input,&deps[..node.len]){
+                            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(||(self.build)(node.input,&deps[..node.len]))).unwrap_or(Err(JobError::Panicked)){
                                 Ok(input)=>self.inputs.push(input),
                                 Err(e)=>{self.reset();return Err(GraphError::Build(e));}
                             }
@@ -201,7 +206,7 @@ impl<I:Copy+Send+'static,O:Copy+Default+Send+'static> Graph<I,O> {
                         self.scratch.resize(self.inputs.len(),O::default());
                         self.prepared=true;
                     }
-                    match pool.try_submit(runtime,lane,&self.inputs){
+                    match pool.try_submit_leased(runtime,lane,&self.inputs,Some((Arc::clone(&self.lease),self.epoch))){
                         Ok(h)=>{
                             self.state=State::Running{ticket,pool:id,lane,wave,batch:Some(h)};
                             Ok(Progress::Pending)
@@ -246,6 +251,9 @@ impl<I:Copy+Send+'static,O:Copy+Default+Send+'static> Graph<I,O> {
     }
 }
 
+impl<I:Copy+Send+'static,O:Copy+Default+Send+'static> Drop for Graph<I,O>{
+    fn drop(&mut self){self.lease.store(0,Ordering::Release);}
+}
 #[cfg(test)]
 mod tests{
     use super::*;
@@ -314,6 +322,19 @@ mod tests{
     #[test] fn rejects_wave_larger_than_lane_before_start(){
         let r=runtime();let p=Pool::new(1,1,1,kernel).unwrap();let mut g=Graph::new(plan(),build).unwrap();
         assert_eq!(retry(||g.start(&p,&r,Lane::Frame)),Err(GraphError::Pool(Error::InvalidConfig)));
+    }
+    #[test] fn abandoned_graph_does_not_wedge_lane(){
+        let r=runtime();let mut p=Pool::new(2,4,4,kernel).unwrap();
+        let mut g=Graph::new(plan(),build).unwrap();
+        retry(||g.start(&p,&r,Lane::Frame)).unwrap();
+        retry(||g.advance(&mut p,&r)).unwrap();drop(g);
+        let until=Instant::now()+Duration::from_secs(3);
+        let h=loop{match p.try_submit(&r,Lane::Frame,&[7]){
+            Ok(h)=>break h,Err(Error::Busy|Error::Full) if Instant::now()<until=>thread::yield_now(),e=>panic!("admission {e:?}")
+        }};
+        let mut out=[0];loop{match p.try_take(&r,h,&mut out){
+            Ok(())=>break,Err(Error::Busy|Error::Pending) if Instant::now()<until=>thread::yield_now(),e=>panic!("take {e:?}")
+        }}assert_eq!(out,[14]);
     }
     #[test] fn build_error_discards_earlier_waves(){
         fn bad(x:u32,p:&[u32])->Result<u32,JobError>{if !p.is_empty(){Err(JobError::Failed)}else{Ok(x)}}

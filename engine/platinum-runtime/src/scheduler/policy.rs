@@ -35,14 +35,35 @@ pub fn execute_direct<I:Copy,O:Copy>(
     use std::sync::atomic::Ordering;
     if request.jobs!=inputs.len()||scratch.len()!=inputs.len()||out.len()!=inputs.len(){return Err(Error::OutputSize);}
     if choose(request)!=Choice::Direct{return Err(Error::Blocked);}
+    if std::mem::size_of::<I>()>super::MAX_PAYLOAD_BYTES||std::mem::size_of::<O>()>super::MAX_PAYLOAD_BYTES{return Err(Error::Allocation);}
     let ticket=runtime.admit_work().ok_or(Error::Blocked)?;
     for (&input,slot) in inputs.iter().zip(scratch.iter_mut()){
         if cancel.load(Ordering::Acquire){return Err(Error::Job(JobError::Cancelled));}
-        *slot=kernel(input,cancel).map_err(Error::Job)?;
+        *slot=std::panic::catch_unwind(std::panic::AssertUnwindSafe(||kernel(input,cancel))).unwrap_or(Err(JobError::Panicked)).map_err(Error::Job)?;
     }
     if cancel.load(Ordering::Acquire){return Err(Error::Job(JobError::Cancelled));}
     if !runtime.accepts(ticket){return Err(Error::Stale);}
     out.copy_from_slice(scratch);Ok(())
+}
+/// One instance per stable workload class, including size and thermal band.
+/// Update only from successful, comparable batches; owner supplies samples.
+#[derive(Clone,Copy,Default,Debug)]
+pub struct CostHistory{balanced_ns:Option<u64>}
+impl CostHistory{
+    pub fn record_balanced(&mut self,elapsed_ns:u64){
+        if elapsed_ns==0||elapsed_ns==u64::MAX{return;}
+        self.balanced_ns=Some(match self.balanced_ns{None=>elapsed_ns,Some(old)=>((u128::from(old)*3+u128::from(elapsed_ns))/4) as u64});
+    }
+    pub fn balanced_ns(&self)->Option<u64>{self.balanced_ns}
+    pub fn choose(&self,r:Request)->Choice{
+        let selected=choose(r);
+        if let Choice::Pool{chunk,..}=selected{
+            if r.frame_critical&&r.thermal==Thermal::Nominal&&r.spare_workers>=4&&r.jobs>=4{
+                if let Some(cost)=self.balanced_ns{return Choice::Pool{workers:if cost>r.deadline_ns{4}else{2},chunk};}
+            }
+        }
+        selected
+    }
 }
 #[cfg(test)]
 mod tests{
@@ -65,6 +86,13 @@ mod tests{
         assert_eq!(execute_direct(&rt,req,kernel,&[3,4],&mut scratch,&mut out,&flag),Err(Error::Job(JobError::Cancelled)));assert_eq!(out,[2,4]);
         rt.transition(Event::ResignActive).unwrap();
         assert_eq!(execute_direct(&rt,req,kernel,&[3,4],&mut scratch,&mut out,&flag),Err(Error::Blocked));
+    }
+    #[test] fn history_is_bounded_and_respects_thermal_caps(){
+        let mut h=CostHistory::default();let mut r=request();r.deadline_ns=1_000_000;
+        h.record_balanced(800_000);assert_eq!(h.choose(r),Choice::Pool{workers:2,chunk:4});
+        h.record_balanced(2_000_000);assert_eq!(h.balanced_ns(),Some(1_100_000));assert_eq!(h.choose(r),Choice::Pool{workers:4,chunk:4});
+        h.record_balanced(u64::MAX);assert_eq!(h.balanced_ns(),Some(1_100_000));
+        r.thermal=Thermal::Fair;assert_eq!(h.choose(r),Choice::Pool{workers:2,chunk:4});
     }
     #[test] fn budget_and_unknown_cost(){let mut r=request();r.spare_workers=0;assert_eq!(choose(r),Choice::Defer);r.estimated_serial_ns=0;assert_eq!(choose(r),Choice::Defer);r.jobs=0;assert_eq!(choose(r),Choice::Defer);}
 }

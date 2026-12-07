@@ -106,11 +106,10 @@ fn compute_histogram(
     // A rotating 2x2 phase samples one quarter of pixels on iOS. Every phase
     // spans the entire image; the four phases cover all pixels across frames.
     // The averaging/adaptation pass still runs every frame with its real dt.
+    var pixel = global_invocation_id.xy;
     @if(PLATINUM_IOS_SPARSE_HISTOGRAM) {
         let phase = vec2<u32>(globals.frame_count & 1u, (globals.frame_count >> 1u) & 1u);
-        let pixel = global_invocation_id.xy * 2u + phase;
-    } @else {
-        let pixel = global_invocation_id.xy;
+        pixel = pixel * 2u + phase;
     }
     let uv = vec2<f32>(pixel) / vec2<f32>(dim);
 

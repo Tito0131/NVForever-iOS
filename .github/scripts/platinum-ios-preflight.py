@@ -151,6 +151,8 @@ assert "SmallVec<[u32; 4]>" in draw_state
 assert "bind_groups.resize(max_bind_groups" in draw_state
 assert "vertex_buffers.resize(max_vertex_buffers, None)" in draw_state
 assert "dynamic_indices == current_bind_group.1.as_slice()" in draw_state
+assert "group.1.extend(dynamic_indices.iter().copied());" in draw_state
+assert "group.1.extend(dynamic_indices);" not in draw_state
 assert "any_view_candidate_groups_not_actual_draws" in ios_source
 assert "visible_mesh_material_pairs.len()<8192" in ios_source
 transmission = read("engine/vendor/bevy_pbr/src/transmission/texture.rs")

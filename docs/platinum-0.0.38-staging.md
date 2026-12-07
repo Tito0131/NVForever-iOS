@@ -31,3 +31,7 @@ Cache the wanted grid by exact centre/radius on iOS; dynamic loaded/spawning/fad
 ## Stage 7: audit corrections
 
 Reset TAA if the selected read texture differs from the actual previous write even at the same size; invalidate stale cached bindings when history pairs or other resources change. Preserve clamped center-neighborhood behavior for out-of-range coordinates and the original neutral grade pre-VATS clamp. Release inactive blur bindings and purge obsolete resource generations on cache misses. Add `metal_attachment_diagnostics:false` to isolate the new per-pass accounting cost; native queue commit counters remain enabled. Avoid the duplicate mesh census traversal and use the common SmallVec resize API. The Rust host tests and complete iOS build are not yet executed. No speculative pass fusion, global store/discard changes or native submission reordering.
+
+## Build 51 repair
+
+Build 51 failed at bevy_render draw_state.rs:72 with E0271 (SmallVec Extend expects u32, received &u32). Copy the slice iterator's values explicitly; retains exact offset order and values for both Vec and SmallVec. Added preflight guard. The runner passed all 11 host policy tests, restored Build 50 cache, and saved 1063271603 bytes of partial Build 51 artifacts. No IPA was produced. Repair is staged; new compilation requires approval. Later crates have not yet been compiled with these changes.

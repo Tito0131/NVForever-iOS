@@ -69,7 +69,8 @@ impl DrawState {
         let group = &mut self.bind_groups[index];
         group.0 = Some(bind_group);
         group.1.clear();
-        group.1.extend(dynamic_indices);
+        // SmallVec's Extend expects owned u32 values, not references.
+        group.1.extend(dynamic_indices.iter().copied());
         self.stores_state = true;
     }
 

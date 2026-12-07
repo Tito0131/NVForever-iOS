@@ -625,15 +625,25 @@ impl FrameData {
         let Some(read_buffer) = read_buffer else {
             // we still have cpu timings, so let's use them
 
-            let mut diagnostics = Vec::new();
+            let mut diagnostics: Vec<RenderDiagnostic> = Vec::new();
+            // Match the normal GPU-backed recorder's same-path summation, including
+            // auxiliary and main camera passes, in the new CPU-only path.
+            #[cfg(target_os = "ios")]
+            let mut sum_index = std::collections::HashMap::<DiagnosticPath, usize>::new();
 
             for span in &self.closed_spans {
                 if let (Some(begin), Some(end)) = (span.begin_instant, span.end_instant) {
-                    diagnostics.push(RenderDiagnostic {
-                        path: self.diagnostic_path(&span.path_range, "elapsed_cpu"),
-                        suffix: "ms",
-                        value: (end - begin).as_secs_f64() * 1000.0,
-                    });
+                    let path = self.diagnostic_path(&span.path_range, "elapsed_cpu");
+                    let value = (end - begin).as_secs_f64() * 1000.0;
+                    #[cfg(target_os = "ios")]
+                    {
+                        if let Some(&idx) = sum_index.get(&path) {
+                            diagnostics[idx].value += value;
+                            continue;
+                        }
+                        sum_index.insert(path.clone(), diagnostics.len());
+                    }
+                    diagnostics.push(RenderDiagnostic { path, suffix: "ms", value });
                 }
             }
 

@@ -28,6 +28,8 @@ use crate::{
 use self::internal::{sync_diagnostics, Pass, RenderDiagnosticsMutex, WriteTimestamp};
 // NVForever recorded instant.
 pub use self::internal::RenderDiagnosticsRecorded;
+#[cfg(target_os = "ios")]
+pub use self::internal::platinum_diagnostic_totals;
 pub use self::{
     erased_render_asset_diagnostic_plugin::ErasedRenderAssetDiagnosticPlugin,
     internal::DiagnosticsRecorder, mesh_allocator_diagnostic_plugin::MeshAllocatorDiagnosticPlugin,
@@ -127,6 +129,8 @@ pub fn resolve_encoder(
 ) {
     // NVForever recorder gate (begin_diagnostics_frame).
     let Some(mut recorder) = recorder else { return };
+    #[cfg(target_os = "ios")]
+    if !recorder.platinum_needs_resolve() { return; }
     let mut encoder =
         render_device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
     recorder.resolve(&mut encoder);

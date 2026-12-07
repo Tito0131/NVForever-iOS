@@ -24,7 +24,12 @@ for path in ("engine/target/aarch64-apple-ios/ios-performance",
     assert workflow.count(path) >= 2, f"Missing restore/save path: {path}"
 assert "--profile ios-performance" in workflow
 assert workflow.count("engine/target/aarch64-apple-ios/ios-performance/mojave-ios") == 2
-assert workflow.count("platinum-ios-perf-v1-") >= 4
+assert workflow.count("platinum-ios-perf-a11-v1-") >= 4
+assert "CARGO_TARGET_AARCH64_APPLE_IOS_RUSTFLAGS: '-C target-cpu=apple-a11'" in workflow
+assert "rustc --print target-cpus --target aarch64-apple-ios" in workflow
+assert 'target_feature="neon"' in workflow
+assert 'lipo "$PROBE/probe.o" -verify_arch arm64' in workflow
+assert workflow.index("Validate Apple CPU target and SIMD") < workflow.index("Restore optimized iOS artifacts")
 assert "android-dev" not in workflow
 assert "mojave-native-v2-" not in workflow
 assert "mojave-native-v3-" not in workflow

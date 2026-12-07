@@ -215,4 +215,16 @@ assert "e.solid_core.is_none()" in particle_source
 assert "platinum_particle_center(&mesh)" in read("engine/vendor/bevy_render/src/mesh/mod.rs")
 assert "PLATINUM_PARTICLE_SKIPS.fetch_add" in pbr_mesh
 assert "cumulative_guard_skips" in read("engine/nvforever/src/ios_platform/profiler.rs")
-print(f"Platinum Engine {version}: profile, cache, packaging, shader, visibility, Metal, streaming, lifetime, workload and particle guards passed.")
+# Stage 3: scope guards, launch configuration and explicit-gradient shader path.
+terrain_rust=read("engine/nvforever/src/terrain.rs")
+terrain_shader=read("engine/nvforever/src/terrain.wesl")
+terrain_weights=read("engine/nvforever/src/terrain_weights.wesl")
+assert "terrain_mobile_mode:u8" in ios_source and "b.terrain_mobile_mode<=2" in ios_source
+assert "key.surface_bake || key.height_blend || key.parallax || key.anti_tiling" in terrain_rust
+assert "PLATINUM_TERRAIN_ORDERED" in terrain_rust and "PLATINUM_TERRAIN_NORMAL_LOD" in terrain_rust
+assert "if mobile_remaining == 0.0" in terrain_shader
+assert "if mobile_detail > 0.0 && (counts.y" in terrain_shader
+assert "colour = mobile_colour + mobile_remaining * colour;" in terrain_shader
+assert "normal = mix(plain, mobile_unit, mobile_detail);" in terrain_shader
+assert "smoothstep(4194304.0, 16777216.0, distance_squared)" in terrain_weights
+print(f"Platinum Engine {version}: profile, cache, packaging, shader, visibility, Metal, streaming, lifetime, workload, particle and terrain guards passed.")

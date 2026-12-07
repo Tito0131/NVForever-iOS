@@ -232,6 +232,7 @@ pub(super) fn report(line:&mut String, previous_swap:&mut Option<(u64,u64,u64,u6
         let [draws,instances,skips]=bevy::pbr::platinum_particle_draw_totals();
         let _=writeln!(line,"platinum_particle_draws cumulative_draws={draws} cumulative_instances={instances} cumulative_guard_skips={skips} meaning=encoded_draws_all_views");
     }
+    let _=writeln!(line,"platinum_terrain requested_mobile_mode={} scope=plain_folded_main_pass meaning=request_not_execution_proof",super::terrain_mobile_mode());
     let (native,regular,effect,transparent)=super::workload_config();
     let _=writeln!(line,"platinum_workload native_draw_counts={} hide_regular_particles={} hide_effect_particles={} skip_non_oit_transparent_3d={}",native,regular,effect,transparent);
     if native {

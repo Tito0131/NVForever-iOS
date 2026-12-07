@@ -19,7 +19,7 @@ const BUILD_ID: &str = match option_env!("MOJAVE_BUILD_ID") { Some(id)=>id, None
 // Never changes saved graphics settings or overrides the thermal safety cap.
 #[derive(serde::Deserialize,Default)]
 #[serde(default,deny_unknown_fields)]
-struct Benchmark { drawable_latency:Option<u32>, fixed_resolution:bool, frame_cap:Option<u32>, late_drawable:Option<bool>, baseline_cpu_pools:bool, parallel_update:bool, full_render_diagnostics:bool, gpu_occlusion:Option<bool>, taa_resource_reuse:Option<bool>, indexed_first_person_culling:Option<bool>, blur_resource_reuse:Option<bool>, stream_scratch_reuse:Option<bool>, metal_attachment_diagnostics:Option<bool>, native_draw_counts:bool, hide_regular_particles:bool, hide_effect_particles:bool, skip_transparent_3d:bool, particle_direct_views:bool, particle_instancing:bool }
+struct Benchmark { drawable_latency:Option<u32>, fixed_resolution:bool, frame_cap:Option<u32>, late_drawable:Option<bool>, baseline_cpu_pools:bool, parallel_update:bool, full_render_diagnostics:bool, gpu_occlusion:Option<bool>, taa_resource_reuse:Option<bool>, indexed_first_person_culling:Option<bool>, blur_resource_reuse:Option<bool>, stream_scratch_reuse:Option<bool>, metal_attachment_diagnostics:Option<bool>, native_draw_counts:bool, hide_regular_particles:bool, hide_effect_particles:bool, skip_transparent_3d:bool, particle_direct_views:bool, particle_instancing:bool, terrain_mobile_mode:u8 }
 static BENCHMARK: std::sync::OnceLock<Benchmark> = std::sync::OnceLock::new();
 static PARTICLE_DIRECT_READY:std::sync::atomic::AtomicBool=std::sync::atomic::AtomicBool::new(false);
 pub(crate) fn particle_direct_ready()->bool { PARTICLE_DIRECT_READY.load(std::sync::atomic::Ordering::Relaxed) }
@@ -49,6 +49,8 @@ pub(crate) fn metal_attachment_diagnostics()->bool { BENCHMARK.get().and_then(|b
 pub(crate) fn hide_regular_particles()->bool { BENCHMARK.get().is_some_and(|b|b.hide_regular_particles) }
 pub(crate) fn hide_effect_particles()->bool { BENCHMARK.get().is_some_and(|b|b.hide_effect_particles) }
 pub(crate) fn workload_config()->(bool,bool,bool,bool) { BENCHMARK.get().map_or((false,false,false,false),|b|(b.native_draw_counts,b.hide_regular_particles,b.hide_effect_particles,b.skip_transparent_3d)) }
+/// Launch-fixed experimental terrain shader variants; 0 is the original path.
+pub(crate) fn terrain_mobile_mode()->u8 { BENCHMARK.get().map_or(0,|b|b.terrain_mobile_mode) }
 fn benchmark_setup(doc:&Path)->String {
     // Config B: three drawables, direct output. Retain the previous path on other hardware.
     // Hardware selection is independent of the benchmark CPU-pool override.
@@ -64,7 +66,7 @@ fn benchmark_setup(doc:&Path)->String {
     if !path.exists(){return format!("benchmark=off drawable_latency=2 late_drawable_requested={default_late} gpu_occlusion_override=None taa_resource_reuse=true indexed_first_person_culling=true blur_resource_reuse=true stream_scratch_reuse=true metal_attachment_diagnostics=true cpu_only_render_publish_stride=4");}
     let value=fs::metadata(&path).ok().filter(|m|m.len()<=4096).and_then(|_|fs::read(&path).ok())
         .and_then(|data|serde_json::from_slice::<Benchmark>(&data).ok())
-        .filter(|b|b.drawable_latency.is_none_or(|n|matches!(n,1|2)) && b.frame_cap.is_none_or(|n|matches!(n,30|60|90|120)));
+        .filter(|b|b.drawable_latency.is_none_or(|n|matches!(n,1|2)) && b.frame_cap.is_none_or(|n|matches!(n,30|60|90|120)) && b.terrain_mobile_mode<=2);
     let Some(b)=value else {return format!("benchmark=invalid_config_ignored drawable_latency=2 late_drawable_requested={default_late} gpu_occlusion_override=None taa_resource_reuse=true indexed_first_person_culling=true blur_resource_reuse=true stream_scratch_reuse=true metal_attachment_diagnostics=true cpu_only_render_publish_stride=4");};
     if let Some(n)=b.drawable_latency { std::env::set_var("NVF_SWAPCHAIN_LATENCY",n.to_string()); }
     let late=b.late_drawable.unwrap_or(default_late);

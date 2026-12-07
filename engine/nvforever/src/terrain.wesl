@@ -59,6 +59,7 @@ import bevy_pbr::{
     render::pbr_types::StandardMaterial,
 };
 @if(SURFACE_BAKE) import nvforever::terrain_surface::surface_bake;
+@if(PLATINUM_TERRAIN_NORMAL_LOD) import nvforever::terrain_weights::platinum_terrain_normal_detail;
 @if(VISIBILITY_RANGE_DITHER) import bevy_pbr::render::pbr_functions::visibility_range_dither;
 @if(BINDLESS) import bevy_render::bindless::{bindless_textures_2d, bindless_samplers_filtering};
 @if(BINDLESS) import bevy_pbr::render::pbr_bindings::{material_indices, material_array};
@@ -766,6 +767,47 @@ fn fragment(
             @if(!TERRAIN_PARALLAX) let bias_scale = exp2(view.mip_bias);
             @if(!TERRAIN_PARALLAX) let uv_dx = dpdx(uv) * bias_scale;
             @if(!TERRAIN_PARALLAX) let uv_dy = dpdy(uv) * bias_scale;
+            @if(PLATINUM_TERRAIN_ORDERED && !TERRAIN_PARALLAX) {
+                // Reverse the ordered alpha blend into its equivalent weighted sum.
+                // Fully covered earlier layers and zero-share layers are never sampled.
+                // Explicit gradients were evaluated above, before divergent control flow.
+                var mobile_detail = 1.0;
+                @if(PLATINUM_TERRAIN_NORMAL_LOD) {
+                    let mobile_delta = view.world_position - in.world_position.xyz;
+                    mobile_detail = platinum_terrain_normal_detail(dot(mobile_delta, mobile_delta));
+                }
+                var mobile_remaining = 1.0;
+                var mobile_colour = vec3(0.0);
+                var mobile_normal = vec3(0.0);
+                for (var mobile_i = i32(min(counts.x, 6u)) - 1; mobile_i >= 0; mobile_i -= 1) {
+                    if mobile_remaining == 0.0 {
+                        break;
+                    }
+                    let k = u32(mobile_i);
+                    let a = saturate(opacity[k]);
+                    let w = a * mobile_remaining;
+                    if w > 0.0 {
+                        let texel = layer_diffuse_grad(k, in.instance_index, uv, uv_dx, uv_dy);
+                        var ln = plain;
+                        @if(VERTEX_TANGENTS) if mobile_detail > 0.0 && (counts.y & (1u << k)) != 0u {
+                            ln = apply_normal_mapping(standard.flags, tbn, false, is_front, layer_normal_grad(k, in.instance_index, uv, uv_dx, uv_dy));
+                        }
+                        mobile_colour += w * (texel.rgb * tint * standard.base_color.rgb);
+                        mobile_normal += w * ln;
+                    }
+                    mobile_remaining *= 1.0 - a;
+                }
+                colour = mobile_colour + mobile_remaining * colour;
+                normal = mobile_normal + mobile_remaining * normal;
+                @if(PLATINUM_TERRAIN_NORMAL_LOD) {
+                    if mobile_detail < 1.0 {
+                        // Fade the whole blended normal, not its texture colours.
+                        let mobile_unit = select(plain, normalize(normal), dot(normal, normal) > 1e-12);
+                        normal = mix(plain, mobile_unit, mobile_detail);
+                    }
+                }
+            }
+            @if(!PLATINUM_TERRAIN_ORDERED) {
             for (var k = 0u; k < min(counts.x, 6u); k += 1u) {
                 @if(!TERRAIN_PARALLAX) {
                     // A layer of opacity 0 here has a share of 0, which leaves the colour and
@@ -795,6 +837,7 @@ fn fragment(
                         normal = mix(normal, layer_n, share);
                     }
                 }
+            }
             }
             pbr_input.material.base_color = vec4(colour, 1.0);
             pbr_input.N = normalize(normal);

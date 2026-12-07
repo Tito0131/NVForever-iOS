@@ -653,6 +653,21 @@ fn parallax_def(descriptor: &mut RenderPipelineDescriptor, key: TerrainLayersKey
     }
 }
 
+/// Launch-fixed mobile shader variants. Bakes, prepasses and enhanced terrain paths
+/// retain the original material pipeline and may coexist with these shaders.
+fn mobile_terrain_defs(descriptor: &mut RenderPipelineDescriptor, key: TerrainLayersKey, mode: u8) {
+    if !matches!(mode, 1 | 2) || key.surface_bake || key.height_blend || key.parallax || key.anti_tiling
+        || descriptor.vertex.shader_defs.contains(&bevy::shader::ShaderDefVal::from("PREPASS_PIPELINE")) {
+        return;
+    }
+    if let Some(fragment) = descriptor.fragment.as_mut() {
+        fragment.shader_defs.push("PLATINUM_TERRAIN_ORDERED".into());
+        if mode == 2 {
+            fragment.shader_defs.push("PLATINUM_TERRAIN_NORMAL_LOD".into());
+        }
+    }
+}
+
 impl MaterialExtension for TerrainLayers {
     fn fragment_shader() -> ShaderRef {
         SHADER.into()
@@ -673,6 +688,8 @@ impl MaterialExtension for TerrainLayers {
         nvf_assets::depth_equal(descriptor, key.mesh_key);
         height_blend_def(descriptor, key.bind_group_data);
         parallax_def(descriptor, key.bind_group_data);
+        #[cfg(target_os = "ios")]
+        mobile_terrain_defs(descriptor, key.bind_group_data, crate::ios_platform::terrain_mobile_mode());
         if key.bind_group_data.anti_tiling {
             nvf_assets::terrain_sampling::anti_tiling_defs(descriptor, false);
         }

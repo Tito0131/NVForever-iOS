@@ -71,3 +71,10 @@ fn terrain_height_weights(w: array<f32, 7>, h: array<f32, 7>, depth: f32) -> arr
     }
     return q;
 }
+
+
+// iOS experimental normal LOD: game-to-render transform preserves game units.
+// Squared distances avoid a per-fragment square root. Half a cell to one cell.
+fn platinum_terrain_normal_detail(distance_squared: f32) -> f32 {
+    return 1.0 - smoothstep(4194304.0, 16777216.0, distance_squared);
+}

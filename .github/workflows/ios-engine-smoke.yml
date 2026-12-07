@@ -27,6 +27,7 @@ on:
       - 'engine/nvforever/src/ios_environment.rs'
       - 'engine/nvforever/src/ios_actors.rs'
       - '.github/scripts/mojave-cache.py'
+      - '.github/scripts/platinum-ios-preflight.py'
       - 'engine/vendor/**'
       - 'engine/nvforever/src/bin/mojave_ios.rs'
       - 'engine/mojave-ios/**'
@@ -53,6 +54,9 @@ jobs:
         uses: actions/checkout@v4
         with:
           submodules: recursive
+
+      - name: Preflight optimized profile and shader dispatch
+        run: python3 .github/scripts/platinum-ios-preflight.py
 
       - name: Select Xcode 26.3
         run: sudo xcode-select -s /Applications/Xcode_26.3.app
@@ -90,6 +94,7 @@ jobs:
           xcodebuild -version
           xcrun --sdk iphoneos --show-sdk-path
           df -h
+          python3 --version
 
       - name: Compile native ARM64 engine
         id: native-compile
@@ -114,7 +119,10 @@ jobs:
         id: source-mtimes
         # Preserve completed dependencies even when a later crate fails.
         if: ${{ !cancelled() && !inputs.clean_validation && (steps.native-compile.outcome == 'success' || steps.native-compile.outcome == 'failure') }}
-        run: python3 .github/scripts/mojave-cache.py save
+        run: |
+          python3 .github/scripts/mojave-cache.py save
+          du -sh engine/target/aarch64-apple-ios/ios-performance engine/target/ios-performance 2>/dev/null || true
+          df -h
 
       - name: Save optimized iOS compilation checkpoint
         if: ${{ !cancelled() && !inputs.clean_validation && steps.source-mtimes.outcome == 'success' && steps.native-cache.outputs.cache-hit != 'true' }}

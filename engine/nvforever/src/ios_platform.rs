@@ -12,7 +12,7 @@ const BUILD_ID: &str = match option_env!("MOJAVE_BUILD_ID") { Some(id)=>id, None
 // Never changes saved graphics settings or overrides the thermal safety cap.
 #[derive(serde::Deserialize,Default)]
 #[serde(default,deny_unknown_fields)]
-struct Benchmark { drawable_latency:Option<u32>, fixed_resolution:bool, frame_cap:Option<u32>, late_drawable:Option<bool>, baseline_cpu_pools:bool, parallel_update:bool, full_render_diagnostics:bool, gpu_occlusion:Option<bool>, taa_resource_reuse:Option<bool> }
+struct Benchmark { drawable_latency:Option<u32>, fixed_resolution:bool, frame_cap:Option<u32>, late_drawable:Option<bool>, baseline_cpu_pools:bool, parallel_update:bool, full_render_diagnostics:bool, gpu_occlusion:Option<bool>, taa_resource_reuse:Option<bool>, indexed_first_person_culling:Option<bool> }
 static BENCHMARK: std::sync::OnceLock<Benchmark> = std::sync::OnceLock::new();
 // fixed_resolution remains accepted for older benchmark files; resolution is now always manual.
 pub(crate) fn benchmark_parallel_update()->bool { BENCHMARK.get().is_some_and(|b|b.parallel_update) }
@@ -32,6 +32,7 @@ pub(crate) fn benchmark_cap(requested:u32)->u32 { BENCHMARK.get().and_then(|b|b.
 pub(crate) fn benchmark_active()->bool { BENCHMARK.get().is_some() }
 // Independent rollback of TAA allocation/binding reuse without a new IPA.
 pub(crate) fn taa_resource_reuse()->bool { BENCHMARK.get().and_then(|b|b.taa_resource_reuse).unwrap_or(true) }
+pub(crate) fn indexed_first_person_culling()->bool { BENCHMARK.get().and_then(|b|b.indexed_first_person_culling).unwrap_or(true) }
 fn benchmark_setup(doc:&Path)->String {
     // Config B: three drawables, direct output. Retain the previous path on other hardware.
     // Hardware selection is independent of the benchmark CPU-pool override.
@@ -41,18 +42,18 @@ fn benchmark_setup(doc:&Path)->String {
     std::env::set_var("NVF_IOS_LATE_DRAWABLE",if default_late {"1"} else {"0"});
     std::env::set_var("NVF_IOS_CPU_DIAGNOSTIC_STRIDE","4");
     let path=doc.join("Mojave-Benchmark.json");
-    if !path.exists(){return format!("benchmark=off drawable_latency=2 late_drawable_requested={default_late} gpu_occlusion_override=None taa_resource_reuse=true cpu_only_render_publish_stride=4");}
+    if !path.exists(){return format!("benchmark=off drawable_latency=2 late_drawable_requested={default_late} gpu_occlusion_override=None taa_resource_reuse=true indexed_first_person_culling=true cpu_only_render_publish_stride=4");}
     let value=fs::metadata(&path).ok().filter(|m|m.len()<=4096).and_then(|_|fs::read(&path).ok())
         .and_then(|data|serde_json::from_slice::<Benchmark>(&data).ok())
         .filter(|b|b.drawable_latency.is_none_or(|n|matches!(n,1|2)) && b.frame_cap.is_none_or(|n|matches!(n,30|60|90|120)));
-    let Some(b)=value else {return format!("benchmark=invalid_config_ignored drawable_latency=2 late_drawable_requested={default_late} gpu_occlusion_override=None taa_resource_reuse=true cpu_only_render_publish_stride=4");};
+    let Some(b)=value else {return format!("benchmark=invalid_config_ignored drawable_latency=2 late_drawable_requested={default_late} gpu_occlusion_override=None taa_resource_reuse=true indexed_first_person_culling=true cpu_only_render_publish_stride=4");};
     if let Some(n)=b.drawable_latency { std::env::set_var("NVF_SWAPCHAIN_LATENCY",n.to_string()); }
     let late=b.late_drawable.unwrap_or(default_late);
     if let Some(on)=b.gpu_occlusion { std::env::set_var("NVF_OCCLUSION_CULLING",if on {"1"} else {"0"}); }
     std::env::set_var("NVF_IOS_LATE_DRAWABLE",if late {"1"} else {"0"});
     let stride=if b.full_render_diagnostics {1} else {4};
     std::env::set_var("NVF_IOS_CPU_DIAGNOSTIC_STRIDE",stride.to_string());
-    let report=format!("benchmark=on drawable_latency={:?} fixed_resolution={} requested_cap_override={:?} late_drawable_requested={} thermal_protection=active baseline_cpu_pools={} parallel_update={} cpu_only_render_publish_stride={stride} gpu_occlusion_override={:?} taa_resource_reuse={}",b.drawable_latency.or(Some(2)),b.fixed_resolution,b.frame_cap,late,b.baseline_cpu_pools,b.parallel_update,b.gpu_occlusion,b.taa_resource_reuse.unwrap_or(true));
+    let report=format!("benchmark=on drawable_latency={:?} fixed_resolution={} requested_cap_override={:?} late_drawable_requested={} thermal_protection=active baseline_cpu_pools={} parallel_update={} cpu_only_render_publish_stride={stride} gpu_occlusion_override={:?} taa_resource_reuse={} indexed_first_person_culling={}",b.drawable_latency.or(Some(2)),b.fixed_resolution,b.frame_cap,late,b.baseline_cpu_pools,b.parallel_update,b.gpu_occlusion,b.taa_resource_reuse.unwrap_or(true),b.indexed_first_person_culling.unwrap_or(true));
     let _=BENCHMARK.set(b);
     report
 }
@@ -159,6 +160,7 @@ pub(crate) struct PerformanceSample {
     swap_totals:Option<(u64,u64,u64,u64)>,
     state_changes:u32,
     camera_samples:u32, skyward_frames:u32, camera_forward_y_bounds:Option<(f32,f32)>,
+    visible_mesh_material_pairs:std::collections::HashSet<(bevy::asset::AssetId<Mesh>,bevy::asset::AssetId<nvf_assets::NifMaterial>)>,
     state: Option<nvf_play::PlayState>, thermal: Option<usize>,
 }
 #[derive(Resource,Default)]
@@ -218,7 +220,7 @@ pub(crate) fn sample_performance(
     thermal_runtime:Option<Res<crate::mobile_performance::ThermalRuntime>>,
     cameras:Query<(&Camera,Option<&GlobalTransform>,Has<crate::fly::FlyCam>,Has<bevy::render::occlusion_culling::OcclusionCulling>,Has<crate::taa::TemporalAa>),With<Camera3d>>,
     skins:Query<Option<&bevy::camera::visibility::ViewVisibility>,With<bevy::mesh::skinning::SkinnedMesh>>,
-    (streamer,meshes,refresh): (Option<Res<crate::world::Streamer>>, Query<Option<&bevy::camera::visibility::ViewVisibility>,With<Mesh3d>>, Option<Res<crate::frame_pace::Refresh>>),
+    (streamer,meshes,refresh): (Option<Res<crate::world::Streamer>>, Query<(&Mesh3d,Option<&bevy::camera::visibility::ViewVisibility>,Option<&MeshMaterial3d<nvf_assets::NifMaterial>>,Has<bevy::render::batching::NoAutomaticBatching>,Has<bevy::mesh::skinning::SkinnedMesh>),With<Mesh3d>>, Option<Res<crate::frame_pace::Refresh>>),
 ) {
     use std::fmt::Write as _;
     let Ok(w)=windows.single() else {return;};
@@ -281,7 +283,26 @@ pub(crate) fn sample_performance(
         cameras.iter().filter(|(c,_,_,_,_)|c.is_active).count(),skins.iter().count(),skins.iter().filter(|v|v.is_some_and(|v|v.get())).count(),meshes.iter().count(),refresh.as_ref().and_then(|r|r.millihertz),pace.as_ref().map(|p|p.sync));
     let pitch_bounds=s.camera_forward_y_bounds.map(|(lo,hi)|(lo.asin().to_degrees(),hi.asin().to_degrees()));
     let _=writeln!(line,"camera_window pitch_degrees_min_max={pitch_bounds:?} skyward_frames={} camera_samples={} skyward_threshold_deg=60 meaning=main_camera_transform_samples",s.skyward_frames,s.camera_samples);
-    let _=writeln!(line,"visibility_snapshot mesh_entities_visible_any_view={} main_camera_occlusion_component={:?} main_camera_taa_component={:?} meaning=ecs_visibility_not_gpu_draw_count",meshes.iter().filter(|v|v.is_some_and(|v|v.get())).count(),world_camera.map(|(_,_,_,occlusion,_)|occlusion),world_camera.map(|(_,_,_,_,taa)|taa));
+    // One census per existing five-second report, not per frame. Reuse the set's
+    // capacity and bound the number of stored distinct pairs. These are candidate
+    // groups, not actual batches; pipeline, lighting, and phase constraints still apply.
+    s.visible_mesh_material_pairs.clear();
+    let (mut total,mut visible,mut blocked,mut candidates,mut overflow)=(0usize,0usize,0usize,0usize,false);
+    for (mesh,visibility,material,no_batch,skinned) in &meshes {
+        total+=1;
+        if !visibility.is_some_and(|v|v.get()) {continue;}
+        visible+=1;
+        if no_batch {blocked+=1;}
+        if let Some(material)=material.filter(|_|!no_batch && !skinned) {
+            candidates+=1;
+            let pair=(mesh.id(),material.id());
+            if s.visible_mesh_material_pairs.len()<8192 || s.visible_mesh_material_pairs.contains(&pair) {
+                s.visible_mesh_material_pairs.insert(pair);
+            } else {overflow=true;}
+        }
+    }
+    let _=writeln!(line,"visibility_snapshot mesh_entities_visible_any_view={} main_camera_occlusion_component={:?} main_camera_taa_component={:?} meaning=ecs_visibility_not_gpu_draw_count",visible,world_camera.map(|(_,_,_,occlusion,_)|occlusion),world_camera.map(|(_,_,_,_,taa)|taa));
+    let _=writeln!(line,"geometry_census total_meshes={total} visible_no_automatic_batching={blocked} visible_unskinned_nif_batch_candidates={candidates} distinct_mesh_material_pairs={} pair_limit_reached={overflow} meaning=any_view_candidate_groups_not_actual_draws",s.visible_mesh_material_pairs.len());
     let _=writeln!(line,"graphics_requested_snapshot={:?} requested_drawable_latency={:?}",graphics.as_deref(),w.desired_maximum_frame_latency);
     let (taa_hits,taa_misses,taa_uncached)=crate::taa::ios_binding_totals();
     let _=writeln!(line,"taa_bindings cumulative_hits={taa_hits} cumulative_misses={taa_misses} cumulative_uncached={taa_uncached} reuse_enabled={}",taa_resource_reuse());

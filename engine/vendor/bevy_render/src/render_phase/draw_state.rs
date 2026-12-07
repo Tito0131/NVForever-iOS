@@ -16,6 +16,21 @@ use bevy_log::trace;
 
 type BufferSliceKey = (BufferId, wgpu::BufferAddress, wgpu::BufferAddress);
 
+// Common iOS limits fit inline; SmallVec spills safely for larger limits or
+// unusual dynamic-offset lists. Desktop retains its existing storage types.
+#[cfg(target_os = "ios")]
+type DynamicOffsets = smallvec::SmallVec<[u32; 4]>;
+#[cfg(not(target_os = "ios"))]
+type DynamicOffsets = Vec<u32>;
+#[cfg(target_os = "ios")]
+type BindGroupState = smallvec::SmallVec<[(Option<BindGroupId>, DynamicOffsets); 8]>;
+#[cfg(not(target_os = "ios"))]
+type BindGroupState = Vec<(Option<BindGroupId>, DynamicOffsets)>;
+#[cfg(target_os = "ios")]
+type VertexBufferState = smallvec::SmallVec<[Option<BufferSliceKey>; 8]>;
+#[cfg(not(target_os = "ios"))]
+type VertexBufferState = Vec<Option<BufferSliceKey>>;
+
 /// Tracks the state of a [`TrackedRenderPass`].
 ///
 /// This is used to skip redundant operations on the [`TrackedRenderPass`] (e.g. setting an already
@@ -24,9 +39,9 @@ type BufferSliceKey = (BufferId, wgpu::BufferAddress, wgpu::BufferAddress);
 #[derive(Debug, Default)]
 struct DrawState {
     pipeline: Option<RenderPipelineId>,
-    bind_groups: Vec<(Option<BindGroupId>, Vec<u32>)>,
+    bind_groups: BindGroupState,
     /// List of vertex buffers by [`BufferId`], offset, and size. See [`DrawState::buffer_slice_key`]
-    vertex_buffers: Vec<Option<BufferSliceKey>>,
+    vertex_buffers: VertexBufferState,
     index_buffer: Option<(BufferSliceKey, IndexFormat)>,
 
     /// Stores whether this state is populated or empty for quick state invalidation
@@ -66,7 +81,7 @@ impl DrawState {
         dynamic_indices: &[u32],
     ) -> bool {
         if let Some(current_bind_group) = self.bind_groups.get(index) {
-            current_bind_group.0 == Some(bind_group) && dynamic_indices == current_bind_group.1
+            current_bind_group.0 == Some(bind_group) && dynamic_indices == current_bind_group.1.as_slice()
         } else {
             false
         }
@@ -140,10 +155,14 @@ impl<'a> TrackedRenderPass<'a> {
         let limits = device.limits();
         let max_bind_groups = limits.max_bind_groups as usize;
         let max_vertex_buffers = limits.max_vertex_buffers as usize;
+        let mut bind_groups = BindGroupState::new();
+        bind_groups.resize_with(max_bind_groups, || (None, DynamicOffsets::new()));
+        let mut vertex_buffers = VertexBufferState::new();
+        vertex_buffers.resize(max_vertex_buffers, None);
         Self {
             state: DrawState {
-                bind_groups: vec![(None, Vec::new()); max_bind_groups],
-                vertex_buffers: vec![None; max_vertex_buffers],
+                bind_groups,
+                vertex_buffers,
                 ..default()
             },
             pass,

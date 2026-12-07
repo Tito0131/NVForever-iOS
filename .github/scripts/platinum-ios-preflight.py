@@ -141,4 +141,16 @@ assert "if frame.supports_timestamps_inside_encoders { return None; }" in record
 schedule = read("engine/vendor/bevy_core_pipeline/src/schedule.rs")
 assert "diagnostics_enabled && cpu_auxiliary_span.is_none()" in schedule
 assert "platinum_end_cpu_span(id)" in schedule
-print(f"Platinum Engine {version}: profile, cache, packaging, shader invariants and sparse histogram coverage checks passed.")
+occlusion = read("engine/nvforever/src/gpu_occlusion.rs")
+assert "Added<Mesh3d>, Changed<RenderLayers>" in occlusion
+assert "RemovedComponents<NoFrustumCulling>" in occlusion
+assert "indexed_first_person_culling()" in occlusion
+assert "for (e, layers) in &meshes" in occlusion
+draw_state = read("engine/vendor/bevy_render/src/render_phase/draw_state.rs")
+assert "SmallVec<[u32; 4]>" in draw_state
+assert "bind_groups.resize_with(max_bind_groups" in draw_state
+assert "vertex_buffers.resize(max_vertex_buffers, None)" in draw_state
+assert "dynamic_indices == current_bind_group.1.as_slice()" in draw_state
+assert "any_view_candidate_groups_not_actual_draws" in ios_source
+assert "visible_mesh_material_pairs.len()<8192" in ios_source
+print(f"Platinum Engine {version}: profile, cache, packaging, shader, visibility, draw state and sparse histogram coverage checks passed.")

@@ -115,11 +115,42 @@ fn add_to_main_camera(mut commands: Commands, cams: Query<Entity, UnculledCamera
 
 /// Every mesh on the first-person layers keeps `NoFrustumCulling` (re-added when the
 /// warm-pose code takes its own off, player_body.rs `WarmUnculled`).
+#[cfg(not(target_os = "ios"))]
 fn keep_first_person_unculled(mut commands: Commands, meshes: Query<(Entity, &RenderLayers), CulledMesh>) {
     let first_person = RenderLayers::from_layers(&[crate::sky::ARMS_LAYER, crate::sky::BODY_LAYER]);
     for (e, layers) in &meshes {
         if layers.intersects(&first_person) {
             commands.entity(e).try_insert(NoFrustumCulling);
+        }
+    }
+}
+
+// Only check newly added meshes, changed layers, and removed exemptions on iOS.
+// A marker removed by WarmUnculled still receives the same protection as before.
+// Keep the old complete scan available for an independent benchmark comparison.
+#[cfg(target_os = "ios")]
+fn keep_first_person_unculled(
+    mut commands: Commands,
+    meshes: Query<(Entity, &RenderLayers), CulledMesh>,
+    changed: Query<(Entity, &RenderLayers), (CulledMesh, Or<(Added<Mesh3d>, Changed<RenderLayers>)>)>,
+    mut removed: RemovedComponents<NoFrustumCulling>,
+    mut first: Local<bool>,
+) {
+    let first_person = RenderLayers::from_layers(&[crate::sky::ARMS_LAYER, crate::sky::BODY_LAYER]);
+    let mut protect = |e: Entity, layers: &RenderLayers| {
+        if layers.intersects(&first_person) {
+            commands.entity(e).try_insert(NoFrustumCulling);
+        }
+    };
+    if !*first || !crate::ios_platform::indexed_first_person_culling() {
+        for (e, layers) in &meshes { protect(e, layers); }
+        *first = true;
+        // Advance the removal reader, including when the legacy scan is selected.
+        for _ in removed.read() {}
+    } else {
+        for (e, layers) in &changed { protect(e, layers); }
+        for e in removed.read() {
+            if let Ok((_, layers)) = meshes.get(e) { protect(e, layers); }
         }
     }
 }

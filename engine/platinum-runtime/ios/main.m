@@ -234,6 +234,16 @@ static const NSInteger Rates[] = {30,60,120};
         weakSelf.schedulerStatus.text=message;
     }]) self.schedulerStatus.text=@"Scheduler already running";
 }
+- (void)runHardening {
+    if (!self.foregroundActive || self.failed || self.schedulerProbe.running || self.holdTimer) return;
+    NSURL *output=[self document:@"Platinum-Hardening.txt"];
+    if (!output) { self.schedulerStatus.text=@"Documents unavailable"; return; }
+    self.schedulerStatus.text=@"Running final hardening checks.";
+    __weak PlatinumProbeScene *weakSelf=self;
+    if (![self.schedulerProbe startHardeningWithCommit:[self sourceCommit] build:[self buildNumber] output:output completion:^(NSString *message){
+        weakSelf.schedulerStatus.text=message;
+    }]) self.schedulerStatus.text=@"Scheduler already running";
+}
 - (void)cancelScheduler { [self.schedulerProbe cancel]; }
 - (void)exportTiming { [self refreshTimingStatus]; [self writeTiming]; }
 - (UIButton *)button:(NSString *)title action:(SEL)action {
@@ -259,6 +269,7 @@ static const NSInteger Rates[] = {30,60,120};
     [vc.view addSubview:scroll];
     UIStackView *stack=[[UIStackView alloc] initWithArrangedSubviews:@[
         self.schedulerStatus,[self button:@"Run CPU scheduler benchmark" action:@selector(runScheduler)],
+        [self button:@"Run final hardening checks" action:@selector(runHardening)],
         [self button:@"Cancel CPU benchmark" action:@selector(cancelScheduler)],
         self.timingStatus,[self button:@"Toggle World / Menu" action:@selector(toggleMode)],
         [self button:@"Cycle 30 / 60 / 120 Hz" action:@selector(cycleRate)],

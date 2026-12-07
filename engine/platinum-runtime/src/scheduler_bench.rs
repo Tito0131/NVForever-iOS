@@ -357,3 +357,123 @@ pub extern "C" fn platinum_bench_adaptive()->AdaptiveReport{
     loop{match pool.try_join(){Ok(())=>break,Err(Error::Busy|Error::Pending) if Instant::now()<until=>thread::sleep(Duration::from_millis(1)),_=>{out.status=-4;return out;}}}
     out
 }
+
+use super::runtime::scheduler::graph::{Graph,Plan,Node,GraphError};
+const API_BINS:[u64;9]=[1000,5000,10000,25000,50000,100000,250000,500000,1000000];
+#[repr(C)]
+#[derive(Default)]
+pub struct HardeningReport{
+    pub status:i32,pub passed:u32,
+    pub samples:[u64;3],pub max_ns:[u64;3],pub histogram:[[u64;10];3],
+    pub balanced_ns:u64,pub abandonment_ns:u64,
+}
+fn hardening_job(x:u64,flag:&AtomicBool)->Result<u64,JobError>{
+    if x==u64::MAX-1{panic!("intentional isolated probe worker panic");}
+    reliability_job(x,flag)
+}
+fn timed_retry<T>(out:&mut HardeningReport,kind:usize,mut f:impl FnMut()->Result<T,Error>)->Result<T,i32>{
+    let until=Instant::now()+Duration::from_secs(3);
+    loop{
+        if cancelled(){return Err(-1);}
+        let start=wall();let result=f();let dt=delta(start,wall());
+        if dt==u64::MAX{return Err(-2);}
+        out.samples[kind]+=1;out.max_ns[kind]=out.max_ns[kind].max(dt);
+        let bin=API_BINS.iter().position(|&b|dt<=b).unwrap_or(9);
+        out.histogram[kind][bin]+=1;
+        match result{Ok(v)=>return Ok(v),Err(Error::Busy|Error::Pending|Error::Full) if Instant::now()<until=>thread::yield_now(),_=>return Err(-2)}
+    }
+}
+fn expected_failure(pool:&mut Pool<u64,u64>,rt:&Runtime,h:super::runtime::scheduler::BatchHandle,expected:JobError)->Result<(),i32>{
+    retry_control(||pool.wait_ready_background(h,Duration::from_millis(10)))?;
+    let mut sentinel=[99];
+    let until=Instant::now()+Duration::from_secs(2);
+    loop{match pool.try_take(rt,h,&mut sentinel){
+        Err(Error::Busy) if Instant::now()<until=>thread::yield_now(),
+        Err(Error::Job(e)) if e==expected&&sentinel==[99]=>return Ok(()),
+        _=>return Err(-2),
+    }}
+}
+fn wait_held()->Result<(),i32>{
+    let until=Instant::now()+Duration::from_secs(2);
+    while !HOLD_ENTERED.load(Ordering::Acquire){
+        if cancelled(){return Err(-1);}if Instant::now()>=until{return Err(-2);}
+        thread::sleep(Duration::from_millis(1));
+    }Ok(())
+}
+fn hardening(pool:&mut Pool<u64,u64>,rt:&Runtime,out:&mut HardeningReport)->Result<(),i32>{
+    if cancelled(){return Err(-1);}
+    if unsafe{platinum_bench_thermal_guard()}!=0{return Err(-5);}
+    // Actual native unwind, no partial result; then reuse the same pool.
+    let h=retry_control(||pool.try_submit(rt,Lane::Frame,&[u64::MAX-1]))?;
+    expected_failure(pool,rt,h,JobError::Panicked)?;
+    let h=retry_control(||pool.try_submit(rt,Lane::Frame,&[1]))?;
+    let mut values=[99];retry_control(||pool.try_take(rt,h,&mut values))?;
+    if values!=[20]{return Err(-2);}out.passed|=1;
+    // Abandon a graph while its kernel is demonstrably in flight.
+    HOLD_ENTERED.store(false,Ordering::Release);
+    let plan=Plan::new(&[Node::new(u64::MAX,&[]).map_err(|_|-2)?]).map_err(|_|-2)?;
+    let mut graph=Graph::new(plan,|x,_|Ok(x)).map_err(|_|-2)?;
+    let until=Instant::now()+Duration::from_secs(2);
+    loop{match graph.start(pool,rt,Lane::Frame){
+        Ok(())=>break,Err(GraphError::Pool(Error::Busy)) if Instant::now()<until=>thread::yield_now(),_=>return Err(-2)
+    }}
+    loop{match graph.advance(pool,rt){
+        Ok(_)=>break,Err(GraphError::Pool(Error::Busy|Error::Full)) if Instant::now()<until=>thread::yield_now(),_=>return Err(-2)
+    }}
+    wait_held()?;let start=wall();drop(graph);
+    retry_control(||pool.try_reconcile(rt))?;
+    let h=retry_control(||pool.try_submit(rt,Lane::Frame,&[2]))?;
+    out.abandonment_ns=delta(start,wall());
+    retry_control(||pool.try_take(rt,h,&mut values))?;
+    if values!=[37]||out.abandonment_ns==u64::MAX{return Err(-2);}out.passed|=2;
+    // Thermal changes while work is claimed; caller-owned inputs are retained.
+    HOLD_ENTERED.store(false,Ordering::Release);
+    let h=retry_control(||pool.try_submit(rt,Lane::Streaming,&[u64::MAX]))?;
+    wait_held()?;retry_control(||pool.try_set_thermal(Thermal::Serious))?;
+    if !matches!(retry_control(||match pool.try_submit(rt,Lane::Streaming,&[3]){Err(Error::Blocked)=>Ok(()),Err(Error::Busy)=>Err(Error::Busy),_=>Err(Error::Fault)}),Ok(())){return Err(-2);}
+    expected_failure(pool,rt,h,JobError::Cancelled)?;
+    HOLD_ENTERED.store(false,Ordering::Release);
+    let h=retry_control(||pool.try_submit(rt,Lane::Frame,&[u64::MAX]))?;
+    wait_held()?;retry_control(||pool.try_set_thermal(Thermal::Critical))?;
+    retry_control(||match pool.try_submit(rt,Lane::Frame,&[3]){Err(Error::Blocked)=>Ok(()),Err(Error::Busy)=>Err(Error::Busy),_=>Err(Error::Fault)})?;
+    expected_failure(pool,rt,h,JobError::Cancelled)?;
+    retry_control(||pool.try_set_thermal(Thermal::Nominal))?;out.passed|=4;
+    let input:[u64;64]=std::array::from_fn(|i|i as u64+1);
+    let expected=input.map(|v|v*17+3);let mut output=[0;64];
+    let mut history=policy::CostHistory::default();
+    for round in 0..128{
+        if unsafe{platinum_bench_thermal_guard()}!=0{return Err(-5);}
+        // Alternate limits; samples include individual API attempts, never wait time.
+        let workers=if round%2==0{2}else{4};
+        timed_retry(out,0,||pool.try_configure_idle(workers,if workers==2{1}else{4}))?;
+        let start=wall();
+        let h=timed_retry(out,1,||pool.try_submit(rt,Lane::Frame,&input))?;
+        retry_control(||pool.wait_ready_background(h,Duration::from_millis(10)))?;
+        timed_retry(out,2,||pool.try_take(rt,h,&mut output))?;
+        if output!=expected{return Err(-2);}
+        if workers==2{history.record_balanced(delta(start,wall()));}
+    }
+    let cost=history.balanced_ns().ok_or(-2)?;out.balanced_ns=cost;
+    let mut request=Request{jobs:64,estimated_serial_ns:1_000_000,deadline_ns:cost.saturating_mul(2),frame_critical:true,thermal:Thermal::Nominal,spare_workers:4};
+    if !matches!(history.choose(request),Choice::Pool{workers:2,..}){return Err(-2);}
+    request.deadline_ns=(cost/2).max(1);
+    if cost>1&&!matches!(history.choose(request),Choice::Pool{workers:4,..}){return Err(-2);}
+    request.thermal=Thermal::Fair;
+    if !matches!(history.choose(request),Choice::Pool{workers:2,..}){return Err(-2);}
+    out.passed|=8;
+    if out.samples.iter().any(|&n|n<128){return Err(-2);}
+    out.passed|=16;Ok(())
+}
+#[no_mangle]
+pub extern "C" fn platinum_bench_hardening()->HardeningReport{
+    let mut out=HardeningReport::default();
+    let Ok(mut rt)=Runtime::new()else{out.status=-2;return out;};
+    if rt.transition(Event::Ready).is_err()||rt.transition(Event::BecomeActive).is_err(){out.status=-2;return out;}
+    let Ok(mut pool)=Pool::configured(4,64,64,hardening_job,4,false)else{out.status=-2;return out;};
+    out.status=hardening(&mut pool,&rt,&mut out).err().unwrap_or(0);
+    let _=rt.transition(Event::Stop);
+    let until=Instant::now()+Duration::from_secs(3);
+    loop{match pool.try_shutdown(){Ok(())=>break,Err(Error::Busy) if Instant::now()<until=>thread::sleep(Duration::from_millis(1)),_=>{out.status=-4;return out;}}}
+    loop{match pool.try_join(){Ok(())=>break,Err(Error::Busy|Error::Pending) if Instant::now()<until=>thread::sleep(Duration::from_millis(1)),_=>{out.status=-4;return out;}}}
+    out.passed|=32;out
+}

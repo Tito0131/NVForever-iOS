@@ -25,6 +25,9 @@ typedef struct {int32_t status;uint32_t passed;uint64_t transitions,blocked_reco
 _Static_assert(sizeof(AdaptiveCase)==56,"adaptive case ABI");
 _Static_assert(sizeof(AdaptiveReport)==528,"adaptive report ABI");
 extern AdaptiveReport platinum_bench_adaptive(void);
+typedef struct {int32_t status;uint32_t passed;uint64_t samples[3],max_ns[3],histogram[3][10],balanced_ns,abandonment_ns;} HardeningReport;
+_Static_assert(sizeof(HardeningReport)==312,"hardening ABI");
+extern HardeningReport platinum_bench_hardening(void);
 static atomic_bool Cancelled=ATOMIC_VAR_INIT(false);
 static atomic_bool Running=ATOMIC_VAR_INIT(false);
 static const uint64_t Bins[12]={1000,5000,10000,25000,50000,100000,250000,500000,1000000,2000000,5000000,10000000};
@@ -132,6 +135,35 @@ static uint64_t digestFor(uint32_t count,uint32_t iterations,uint32_t batches){
 @implementation PlatinumSchedulerProbe
 - (BOOL)isRunning{return atomic_load_explicit(&Running,memory_order_acquire);}
 - (void)cancel{if(self.running)atomic_store_explicit(&Cancelled,true,memory_order_release);}
+- (BOOL)startHardeningWithCommit:(NSString *)commit build:(NSString *)build output:(NSURL *)output completion:(void (^)(NSString *))completion{
+    bool expected=false;
+    if(!atomic_compare_exchange_strong_explicit(&Running,&expected,true,memory_order_acq_rel,memory_order_acquire))return NO;
+    atomic_store_explicit(&Cancelled,false,memory_order_release);
+    dispatch_queue_t coordinator=dispatch_queue_create("platinum.hardening",dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL,QOS_CLASS_USER_INITIATED,0));
+    dispatch_async(coordinator,^{
+        @autoreleasepool{
+            NSInteger before=NSProcessInfo.processInfo.thermalState;
+            HardeningReport result=platinum_bench_hardening();
+            NSInteger after=NSProcessInfo.processInfo.thermalState;
+            NSString *status=result.status==-1?@"cancelled":result.status==-5?@"thermal_guard":result.status==0&&result.passed==63?@"complete":@"failed";
+            NSArray *names=@[@"configure",@"submit",@"harvest"];
+            NSMutableArray *operations=[NSMutableArray arrayWithCapacity:3];
+            for(size_t i=0;i<3;++i){
+                NSMutableArray *hist=[NSMutableArray arrayWithCapacity:10];
+                for(size_t j=0;j<10;++j)[hist addObject:@(result.histogram[i][j])];
+                [operations addObject:@{@"operation":names[i],@"samples":@(result.samples[i]),@"max_ns":@(result.max_ns[i]),@"histogram":hist}];
+            }
+            NSDictionary *log=@{@"stage":@"1.3",@"schema":@1,@"build":build,@"commit":commit,@"status":status,@"error":@(result.status),@"passed_mask":@(result.passed),
+                @"thermal_before":@(before),@"thermal_after":@(after),@"balanced_ewma_ns":known(result.balanced_ns),@"abandonment_to_readmission_ns":known(result.abandonment_ns),
+                @"operation_histogram_upper_ns":@[@1000,@5000,@10000,@25000,@50000,@100000,@250000,@500000,@1000000],@"operations":operations,
+                @"note":@"Intentional Rust panic caught inside isolated worker. Simulated thermal restrictions tested with claimed jobs; real serious thermal state stops test. Histograms count each API attempt, including Busy/Pending retries, excluding wait. Bitmask: 1 panic recovery, 2 graph abandonment, 4 thermal cancellation/recovery, 8 measured policy, 16 API samples, 32 shutdown/join."};
+            NSError *error=nil;NSData *data=[NSJSONSerialization dataWithJSONObject:log options:NSJSONWritingPrettyPrinted|NSJSONWritingSortedKeys error:&error];
+            BOOL written=data&&[data writeToURL:output options:NSDataWritingAtomic error:&error];
+            NSString *message=written?[NSString stringWithFormat:@"Hardening: %@ (mask %u). Export Platinum-Hardening.txt.",status,result.passed]:@"Hardening log export failed";
+            dispatch_async(dispatch_get_main_queue(),^{atomic_store_explicit(&Running,false,memory_order_release);completion(message);});
+        }
+    });return YES;
+}
 - (BOOL)startWithCommit:(NSString *)commit build:(NSString *)build output:(NSURL *)output completion:(void (^)(NSString *))completion{
     bool expected=false;
     if(!atomic_compare_exchange_strong_explicit(&Running,&expected,true,memory_order_acq_rel,memory_order_acquire))return NO;

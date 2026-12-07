@@ -13,7 +13,10 @@ use bevy_render::{
 
 #[derive(Default)]
 pub struct UpscalingBindGroupCache {
+    #[cfg(not(target_os = "ios"))]
     cached: Option<(TextureViewId, BindGroup)>,
+    #[cfg(target_os = "ios")]
+    cached: crate::platinum_cache::Cache<(TextureViewId, bevy_render::render_resource::SamplerId, bevy_render::render_resource::BufferId), BindGroup, 4>,
 }
 
 fn replaces_output(has_viewport: bool, blend: Option<BlendState>) -> bool {
@@ -52,6 +55,11 @@ pub fn upscaling(
     // texture to be upscaled to the output texture
     let main_texture_view = target.main_texture_view();
 
+    #[cfg(target_os = "ios")]
+    let bind_group = cache.cached.get_or_insert((main_texture_view.id(), blit_pipeline.sampler.id(), blit_pipeline.nvf_hdr_scale.id()), || {
+        blit_pipeline.create_bind_group(ctx.render_device(), main_texture_view, &pipeline_cache)
+    });
+    #[cfg(not(target_os = "ios"))]
     let bind_group = match &mut cache.cached {
         Some((id, bind_group)) if main_texture_view.id() == *id => bind_group,
         cached => {

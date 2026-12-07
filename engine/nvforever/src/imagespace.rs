@@ -959,11 +959,13 @@ pub(crate) fn blur_pass(
     }
     let Some(depth) = prepass.depth_only_view() else { return };
     let wanted = [smear, bokeh, bokeh, bokeh, blur, blur];
-    let mut passes = Vec::with_capacity(wanted.len());
-    for (id, on) in ids.0.iter().zip(wanted) {
+    // Fixed pass count: avoid allocating a Vec on every active blur frame.
+    // Resolve every enabled pipeline before swapping the postprocess target.
+    let mut passes = [None; BLUR_ENTRIES.len()];
+    for ((slot, id), on) in passes.iter_mut().zip(ids.0.iter()).zip(wanted) {
         if on {
             let Some(p) = cache.get_render_pipeline(*id) else { return };
-            passes.push(p);
+            *slot = Some(p);
         }
     }
     let Some(binding) = uniforms.uniforms().binding() else { return };
@@ -971,7 +973,7 @@ pub(crate) fn blur_pass(
     let diagnostics = ctx.diagnostic_recorder();
     let diagnostics = diagnostics.as_deref();
     let span = bevy::render::diagnostic::RecordDiagnostics::time_span(&diagnostics, ctx.command_encoder(), "nvf_imagespace_blur");
-    for pipeline in passes {
+    for pipeline in passes.into_iter().flatten() {
         let post = target.post_process_write();
         let bind_group = device.create_bind_group("imagespace_blur_bind_group", &layout, &BindGroupEntries::sequential((post.source, &pipelines.sampler, binding.clone(), depth)));
         let mut pass = ctx.command_encoder().begin_render_pass(&RenderPassDescriptor {

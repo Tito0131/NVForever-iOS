@@ -25,6 +25,8 @@ pub use fullscreen_vertex_shader::FullscreenShader;
 pub use schedule::{Core2d, Core2dSystems, Core3d, Core3dSystems};
 
 mod fullscreen_vertex_shader;
+#[cfg(any(target_os = "ios", test))]
+mod platinum_cache;
 
 use crate::schedule::{
     camera_driver, handle_uncovered_swap_chains, submit_pending_command_buffers,

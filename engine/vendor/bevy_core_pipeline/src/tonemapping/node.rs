@@ -19,8 +19,12 @@ use super::{get_lut_bindings, Tonemapping};
 /// Cached bind group state for tonemapping.
 #[derive(Default)]
 pub struct TonemappingBindGroupCache {
+    #[cfg(not(target_os = "ios"))]
     cached: Option<(BufferId, TextureViewId, TextureViewId, BindGroup)>,
+    #[cfg(not(target_os = "ios"))]
     last_tonemapping: Option<Tonemapping>,
+    #[cfg(target_os = "ios")]
+    cached: crate::platinum_cache::Cache<(BufferId, TextureViewId, TextureViewId, bevy_render::render_resource::SamplerId, bevy_render::render_resource::SamplerId), BindGroup, 4>,
 }
 
 pub fn tonemapping(
@@ -62,11 +66,26 @@ pub fn tonemapping(
     let source = post_process.source;
     let destination = post_process.destination;
 
+    // Look up the currently available LUT even on a cache hit, so loading or
+    // replacing the fallback image invalidates by actual texture/sampler identity.
+    #[cfg(target_os = "ios")]
+    let bind_group = {
+        let lut = get_lut_bindings(&gpu_images, &tonemapping_luts, tonemapping, &fallback_image);
+        let key = (view_uniforms_id, source.id(), lut.0.id(), lut.1.id(), tonemapping_pipeline.sampler.id());
+        cache.cached.get_or_insert(key, || ctx.render_device().create_bind_group(
+            None,
+            &pipeline_cache.get_bind_group_layout(&tonemapping_pipeline.texture_bind_group),
+            &BindGroupEntries::sequential((view_uniforms_buffer, source, &tonemapping_pipeline.sampler, lut.0, lut.1)),
+        ))
+    };
+    #[cfg(not(target_os = "ios"))]
     let tonemapping_changed = cache.last_tonemapping != Some(*tonemapping);
+    #[cfg(not(target_os = "ios"))]
     if tonemapping_changed {
         cache.last_tonemapping = Some(*tonemapping);
     }
 
+    #[cfg(not(target_os = "ios"))]
     let bind_group = match &mut cache.cached {
         Some((buffer_id, texture_id, lut_id, bind_group))
             if view_uniforms_id == *buffer_id

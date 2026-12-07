@@ -259,7 +259,7 @@ fn finish_sequential(
 
 /// Finishes pending command encoders in parallel on the [`ComputeTaskPool`],
 /// then reassembles the command buffers in their original order.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(not(target_arch = "wasm32"), not(target_os = "ios")))]
 fn finish_parallel(
     commands: impl Iterator<Item = PendingCommandBuffer>,
 ) -> impl Iterator<Item = CommandBuffer> {
@@ -296,6 +296,47 @@ fn finish_parallel(
     command_buffers
         .into_iter()
         .map(|(_, command_buffer)| command_buffer)
+}
+
+// On iOS many early finish slots are already ready by submission. Avoid entering
+// the task-pool scope (and sorting) in the all-ready case. For unfinished slots
+// use the existing parallel wait/finish strategy and restore original order.
+#[cfg(target_os = "ios")]
+fn finish_parallel(
+    commands: impl Iterator<Item = PendingCommandBuffer>,
+) -> impl Iterator<Item = CommandBuffer> {
+    let mut ready = Vec::with_capacity(commands.size_hint().0);
+    let mut pending = Vec::new();
+    for (index, command) in commands.enumerate() {
+        match command {
+            PendingCommandBuffer::Buffer(buffer) => ready.push((index, buffer)),
+            PendingCommandBuffer::Early(slot) => match slot.try_take() {
+                Some(buffer) => ready.push((index, buffer)),
+                None => pending.push((index, PendingCommandBuffer::Early(slot))),
+            },
+            other => pending.push((index, other)),
+        }
+    }
+    if !pending.is_empty() {
+        let mut completed = ComputeTaskPool::get().scope(|scope| {
+            for (index, command) in pending {
+                match command {
+                    PendingCommandBuffer::Early(slot) => scope.spawn(async move { (index, slot.wait()) }),
+                    PendingCommandBuffer::Encoder { encoder, #[cfg(feature = "trace")] name } => {
+                        scope.spawn(async move {
+                            #[cfg(feature = "trace")]
+                            let _span = info_span!("finish_command_buffer", system = name.as_ref()).entered();
+                            (index, encoder.finish())
+                        });
+                    }
+                    PendingCommandBuffer::Buffer(_) => unreachable!("finished buffers were collected"),
+                }
+            }
+        });
+        ready.append(&mut completed);
+        ready.sort_unstable_by_key(|(index, _)| *index);
+    }
+    ready.into_iter().map(|(_, buffer)| buffer)
 }
 
 #[derive(Default)]

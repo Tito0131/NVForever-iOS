@@ -89,6 +89,10 @@ fn execute(pool:&mut Pool<Input,BenchJob>,runtime:&Runtime,count:usize,iteration
 }
 #[no_mangle]
 pub extern "C" fn platinum_bench_pool(workers:u32,count:u32,iterations:u32,batches:u32)->BenchStats{
+    platinum_bench_pool_config(workers,count,iterations,batches,1,1)
+}
+#[no_mangle]
+pub extern "C" fn platinum_bench_pool_config(workers:u32,count:u32,iterations:u32,batches:u32,chunk:u32,diagnostics:u32)->BenchStats{
     let mut s=BenchStats::default();
     if !(1..=4).contains(&workers)||count==0||count as usize>MAX_JOBS||iterations==0||iterations>MAX_ITERATIONS||batches==0||batches>8192{
         s.status=-2;return s;
@@ -96,7 +100,7 @@ pub extern "C" fn platinum_bench_pool(workers:u32,count:u32,iterations:u32,batch
     if cancelled(){s.status=-1;return s;}
     let Ok(mut runtime)=Runtime::new()else{s.status=-2;return s;};
     if runtime.transition(Event::Ready).is_err()||runtime.transition(Event::BecomeActive).is_err(){s.status=-2;return s;}
-    let Ok(mut pool)=Pool::new(workers as usize,count as usize,1,run_job)else{s.status=-2;return s;};
+    let Ok(mut pool)=Pool::configured(workers as usize,count as usize,1,run_job,chunk as usize,diagnostics!=0)else{s.status=-2;return s;};
     // Excludes worker creation and teardown; identical job data to native dispatch.
     let start=wall();let c0=cpu();
     s.status=execute(&mut pool,&runtime,count as usize,iterations,batches,&mut s).err().unwrap_or(0);
@@ -228,7 +232,7 @@ pub extern "C" fn platinum_bench_reliability()->Reliability{
     let mut out=Reliability::default();
     let Ok(mut rt)=Runtime::new()else{out.status=-2;return out;};
     if rt.transition(Event::Ready).is_err()||rt.transition(Event::BecomeActive).is_err(){out.status=-2;return out;}
-    let Ok(mut pool)=Pool::new(4,64,64,reliability_job)else{out.status=-2;return out;};
+    let Ok(mut pool)=Pool::configured(4,64,64,reliability_job,4,true)else{out.status=-2;return out;};
     out.status=reliability(&mut pool,&mut rt,&mut out).err().unwrap_or(0);
     let _=rt.transition(Event::Stop);
     let until=Instant::now()+Duration::from_secs(3);

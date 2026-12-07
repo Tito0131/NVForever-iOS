@@ -16,6 +16,7 @@ _Static_assert(sizeof(BenchJob)==40,"job ABI");
 _Static_assert(sizeof(BenchStats)==208,"stats ABI");
 extern BenchJob platinum_bench_job(uint64_t,uint32_t,uint64_t);
 extern BenchStats platinum_bench_pool(uint32_t,uint32_t,uint32_t,uint32_t);
+extern BenchStats platinum_bench_pool_config(uint32_t,uint32_t,uint32_t,uint32_t,uint32_t,uint32_t);
 typedef struct {int32_t status;uint32_t passed;uint64_t idle_elapsed_ns,idle_process_cpu_ns,idle_waits,idle_returns,idle_claims,frame_claims,stream_claims,slot_bytes,cancellation_ns,stale_rejections;} Reliability;
 _Static_assert(sizeof(Reliability)==88,"reliability ABI");
 extern Reliability platinum_bench_reliability(void);
@@ -107,6 +108,18 @@ static NSDictionary *measuredRow(uint32_t variant,uint32_t count,uint32_t iterat
     result[@"trial"]=@(trial);result[@"kind"]=kind;result[@"process_before"]=pre;result[@"process_after"]=post;
     return result;
 }
+static NSDictionary *chunkRow(uint32_t workers,uint32_t chunk,BOOL counters,uint32_t count,uint32_t iterations,uint32_t batches,NSUInteger trial,NSString *kind,uint64_t expectedDigest){
+    NSInteger before=NSProcessInfo.processInfo.thermalState;
+    NSDictionary *pre=processSample();
+    BenchStats s=platinum_bench_pool_config(workers,count,iterations,batches,chunk,counters?1:0);
+    NSDictionary *post=processSample();
+    NSInteger after=NSProcessInfo.processInfo.thermalState;
+    BOOL parity=s.status==0&&s.batches==batches&&s.jobs==(uint64_t)batches*count&&s.digest==expectedDigest;
+    NSMutableDictionary *result=[row(@"persistent",workers,@"os_managed",count,iterations,batches,s,before,after,parity) mutableCopy];
+    result[@"trial"]=@(trial);result[@"kind"]=kind;result[@"chunk"]=@(chunk);result[@"diagnostic_counters"]=@(counters);
+    result[@"process_before"]=pre;result[@"process_after"]=post;
+    return result;
+}
 static uint64_t digestFor(uint32_t count,uint32_t iterations,uint32_t batches){
     BenchStats s=native(0,QOS_CLASS_USER_INITIATED,count,iterations,batches);
     return s.status==0?s.digest:0;
@@ -121,7 +134,7 @@ static uint64_t digestFor(uint32_t count,uint32_t iterations,uint32_t batches){
     dispatch_queue_t coordinator=dispatch_queue_create("platinum.bench.coordinator",dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL,QOS_CLASS_USER_INITIATED,0));
     dispatch_async(coordinator,^{
         @autoreleasepool {
-            NSMutableArray *rows=[NSMutableArray arrayWithCapacity:120];
+            NSMutableArray *rows=[NSMutableArray arrayWithCapacity:88];
             NSMutableArray *bins=[NSMutableArray arrayWithCapacity:12];
             for(size_t i=0;i<12;++i)[bins addObject:@(Bins[i])];
             NSString *stop=@"complete";const uint32_t batches=96;
@@ -136,50 +149,47 @@ static uint64_t digestFor(uint32_t count,uint32_t iterations,uint32_t batches){
                 @"idle_wait_calls":@(rel.idle_waits),@"idle_wait_returns":@(rel.idle_returns),@"idle_claims":@(rel.idle_claims),
                 @"frame_claims":@(rel.frame_claims),@"stream_claims":@(rel.stream_claims),@"allocated_slot_bytes":@(rel.slot_bytes),
                 @"cancel_to_readmission_ns":known(rel.cancellation_ns),@"stale_rejections":@(rel.stale_rejections)};
-            // Warm the common kernel, then rotate and reverse variant order.
-            // Separate baseline digest is computed before trials for each size.
+            // Match chunk 1 against 2 and 4, counters off for all, and
+            // chunk 1 counters on as a separate diagnostic-cost control.
+            // Both 2 and 4 workers, light and heavy workloads, four trials.
+            const uint32_t chunks[4]={1,2,4,1};
             for(uint32_t size=0;size<2&&[stop isEqualToString:@"complete"];++size){
                 uint32_t count=size?64:16,iterations=size?32768:8192;
                 uint64_t expectedDigest=digestFor(count,iterations,batches);
-                if(platinum_bench_cancelled()||platinum_bench_thermal_guard()){stop=platinum_bench_cancelled()?@"cancelled":@"thermal_guard";break;}
-                for(uint32_t trial=0;trial<4;++trial){
-                    for(uint32_t slot=0;slot<13;++slot){
+                for(uint32_t trial=0;trial<4&&[stop isEqualToString:@"complete"];++trial){
+                    for(uint32_t slot=0;slot<10;++slot){
                         if(platinum_bench_cancelled()||platinum_bench_thermal_guard()){stop=platinum_bench_cancelled()?@"cancelled":@"thermal_guard";break;}
-                        uint32_t variant=(trial*3+(trial%2?12-slot:slot))%13;
-                        NSDictionary *r=measuredRow(variant,count,iterations,batches,trial,@"repeat",expectedDigest);
-                        [rows addObject:r];
-                        int status=[r[@"status"] intValue];
-                        if(status||![r[@"serial_parity"] boolValue]){stop=status==-1?@"cancelled":status==-5?@"thermal_guard":@"failed";break;}
-                    }
-                    if(![stop isEqualToString:@"complete"])break;
-                }
-                if(![stop isEqualToString:@"complete"])break;
-            }
-            // Bounded equal-work longer runs. Each candidate executes 8192
-            // batches with the same seeds and digest. Rotate order across rounds.
-            // These are longer stress runs, NOT a guaranteed 30-minute thermal test.
-            if([stop isEqualToString:@"complete"]){
-                const uint32_t variants[4]={2,4,6,8};
-                const uint32_t stressBatches=8192;
-                uint64_t expectedDigest=digestFor(64,32768,stressBatches);
-                if(platinum_bench_cancelled()||platinum_bench_thermal_guard())stop=platinum_bench_cancelled()?@"cancelled":@"thermal_guard";
-                for(uint32_t trial=0;trial<2&&[stop isEqualToString:@"complete"];++trial){
-                    for(uint32_t slot=0;slot<4;++slot){
-                        if(platinum_bench_cancelled()||platinum_bench_thermal_guard()){stop=platinum_bench_cancelled()?@"cancelled":@"thermal_guard";break;}
-                        NSDictionary *r=measuredRow(variants[trial?3-slot:slot],64,32768,stressBatches,trial,@"stress",expectedDigest);
+                        uint32_t v=(trial*3+(trial%2?9-slot:slot))%10;
+                        NSDictionary *r=v<8?chunkRow(v<4?2:4,chunks[v%4],v%4==3,count,iterations,batches,trial,@"chunk_repeat",expectedDigest):
+                            measuredRow(v==8?6:8,count,iterations,batches,trial,@"dispatch_repeat",expectedDigest);
                         [rows addObject:r];int status=[r[@"status"] intValue];
                         if(status||![r[@"serial_parity"] boolValue]){stop=status==-1?@"cancelled":status==-5?@"thermal_guard":@"failed";break;}
                     }
                 }
             }
-            NSDictionary *log=@{@"stage":@"1.3",@"schema":@2,@"commit":commit,@"build":build,@"status":stop,@"clock":@"CLOCK_MONOTONIC",
+            // Matched equal-work stress: baseline and chunked, same jobs,
+            // same counter setting and worker count, reversed order.
+            if([stop isEqualToString:@"complete"]){
+                const uint32_t stressBatches=4096;
+                uint64_t expectedDigest=digestFor(64,32768,stressBatches);
+                for(uint32_t trial=0;trial<2&&[stop isEqualToString:@"complete"];++trial){
+                    for(uint32_t slot=0;slot<4;++slot){
+                        if(platinum_bench_cancelled()||platinum_bench_thermal_guard()){stop=platinum_bench_cancelled()?@"cancelled":@"thermal_guard";break;}
+                        uint32_t v=trial?3-slot:slot;
+                        NSDictionary *r=chunkRow(v<2?2:4,v%2?4:1,NO,64,32768,stressBatches,trial,@"chunk_stress",expectedDigest);
+                        [rows addObject:r];int status=[r[@"status"] intValue];
+                        if(status||![r[@"serial_parity"] boolValue]){stop=status==-1?@"cancelled":status==-5?@"thermal_guard":@"failed";break;}
+                    }
+                }
+            }
+            NSDictionary *log=@{@"stage":@"1.3",@"schema":@3,@"commit":commit,@"build":build,@"status":stop,@"clock":@"CLOCK_MONOTONIC",
                 @"thread_cpu_clock":@"CLOCK_THREAD_CPUTIME_ID",@"coordinator":@"background_user_initiated",
                 @"completion":@"condition_variable_with_10ms_timeout",@"queue_histogram_upper_ns":bins,@"rows":rows,@"reliability":reliability,
-                @"note":@"Synthetic integer kernel. Four rotated/reversed trials per size; eight longer equal-work stress rows. Process CPU/footprint/context-switch snapshots include unrelated probe activity and setup/teardown; not exclusive worker measures. Job and coordinator CPU overlap for dispatch. Queue delay includes earlier jobs in batch. No final thermal or game FPS claim."};
+                @"note":@"Synthetic integer kernel. Four rotated/reversed trials per size, chunk 1/2/4 and diagnostic counter control plus GCD comparators; eight equal-work stress rows. Reliability uses chunk 4. Process CPU/footprint/context-switch snapshots include unrelated probe activity and setup/teardown; not exclusive worker measures. Job and coordinator CPU overlap for dispatch. Queue delay includes earlier jobs in batch. No final thermal or game FPS claim."};
             NSError *error=nil;
             NSData *data=[NSJSONSerialization dataWithJSONObject:log options:NSJSONWritingPrettyPrinted|NSJSONWritingSortedKeys error:&error];
             BOOL written=data&&[data writeToURL:output options:NSDataWritingAtomic error:&error];
-            NSString *message=written?[NSString stringWithFormat:@"Scheduler: %@ (%lu/112 rows). Export Platinum-Scheduler.txt.",stop,(unsigned long)rows.count]:@"Scheduler log export failed";
+            NSString *message=written?[NSString stringWithFormat:@"Scheduler: %@ (%lu/88 rows). Export Platinum-Scheduler.txt.",stop,(unsigned long)rows.count]:@"Scheduler log export failed";
             dispatch_async(dispatch_get_main_queue(),^{
                 atomic_store_explicit(&Running,false,memory_order_release);
                 completion(message);

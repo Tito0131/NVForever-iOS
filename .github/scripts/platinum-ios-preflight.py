@@ -5,6 +5,44 @@ This does not replace Rust/WESL compilation or device testing.
 """
 from pathlib import Path
 import re
+import struct
+import sys
+def check_mach_o(path):
+    # Read only the load commands. rustc --emit=obj and the final executable
+    # both use thin, little-endian ARM64 Mach-O files; vtool supports only the latter.
+    with Path(path).open("rb") as binary:
+        header = binary.read(32)
+        assert len(header) == 32, "Truncated Mach-O header"
+        magic, cpu, _, filetype, ncmds, sizeofcmds, _, _ = struct.unpack("<8I", header)
+        assert magic == 0xfeedfacf and cpu == 0x0100000c, "Not a thin ARM64 Mach-O"
+        assert filetype in (1, 2), "Expected object or executable"
+        assert 0 < sizeofcmds <= 16 * 1024 * 1024 and ncmds <= sizeofcmds // 8
+        commands = binary.read(sizeofcmds)
+    assert len(commands) == sizeofcmds, "Truncated Mach-O load commands"
+    offset = 0
+    versions = []
+    for _ in range(ncmds):
+        assert offset + 8 <= len(commands)
+        cmd, size = struct.unpack_from("<II", commands, offset)
+        assert size >= 8 and size % 4 == 0 and offset + size <= len(commands)
+        if cmd == 0x32:  # LC_BUILD_VERSION
+            assert size >= 24
+            platform, minimum = struct.unpack_from("<II", commands, offset + 8)
+            assert platform == 2, f"Expected physical iOS platform 2, got {platform}"
+            versions.append(minimum)
+        elif cmd == 0x25:  # LC_VERSION_MIN_IPHONEOS (legacy form)
+            assert size >= 16
+            versions.append(struct.unpack_from("<I", commands, offset + 8)[0])
+        offset += size
+    assert offset == len(commands), "Inconsistent load command size"
+    assert versions and all(v == 0x00100000 for v in versions), f"Expected iOS 16.0, got {versions}"
+    print(f"Verified ARM64 iOS 16.0 Mach-O (filetype={filetype}): {path}")
+
+if len(sys.argv) == 3 and sys.argv[1] == "--mach-o":
+    check_mach_o(sys.argv[2])
+    sys.exit(0)
+assert len(sys.argv) == 1, "Expected no arguments or --mach-o PATH"
+
 root = Path(__file__).resolve().parents[2]
 def read(p):
     return (root / p).read_text(encoding="utf-8")
@@ -24,7 +62,11 @@ for path in ("engine/target/aarch64-apple-ios/ios-performance",
     assert workflow.count(path) >= 2, f"Missing restore/save path: {path}"
 assert "--profile ios-performance" in workflow
 assert workflow.count("engine/target/aarch64-apple-ios/ios-performance/mojave-ios") == 2
-assert workflow.count("platinum-ios-perf-a11-v1-") >= 4
+assert workflow.count("platinum-ios-perf-a11-ios16-v1-") >= 4
+assert "IPHONEOS_DEPLOYMENT_TARGET: '16.0'" in workflow
+assert '--mach-o "$PROBE/probe.o"' in workflow
+assert '--mach-o "$BIN"' in workflow
+assert "grep -Fx 'release: 1.100.1'" in workflow
 assert "CARGO_TARGET_AARCH64_APPLE_IOS_RUSTFLAGS: '-C target-cpu=apple-a11'" in workflow
 assert "rustc --print target-cpus --target aarch64-apple-ios" in workflow
 assert 'target_feature="neon"' in workflow

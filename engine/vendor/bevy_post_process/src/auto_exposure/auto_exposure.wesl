@@ -103,10 +103,19 @@ fn compute_histogram(
     workgroupBarrier();
 
     let dim = vec2<u32>(textureDimensions(tex_color));
-    let uv = vec2<f32>(global_invocation_id.xy) / vec2<f32>(dim);
+    // A rotating 2x2 phase samples one quarter of pixels on iOS. Every phase
+    // spans the entire image; the four phases cover all pixels across frames.
+    // The averaging/adaptation pass still runs every frame with its real dt.
+    @if(PLATINUM_IOS_SPARSE_HISTOGRAM) {
+        let phase = vec2<u32>(globals.frame_count & 1u, (globals.frame_count >> 1u) & 1u);
+        let pixel = global_invocation_id.xy * 2u + phase;
+    } @else {
+        let pixel = global_invocation_id.xy;
+    }
+    let uv = vec2<f32>(pixel) / vec2<f32>(dim);
 
-    if global_invocation_id.x < dim.x && global_invocation_id.y < dim.y {
-        let col = textureLoad(tex_color, vec2<i32>(global_invocation_id.xy), 0).rgb;
+    if pixel.x < dim.x && pixel.y < dim.y {
+        let col = textureLoad(tex_color, vec2<i32>(pixel), 0).rgb;
         let index = color_to_bin(col);
         let weight = metering_weight(uv);
 

@@ -5,17 +5,18 @@ This does not replace Rust/WESL compilation or device testing.
 """
 from pathlib import Path
 import re
-import tomllib
-
 root = Path(__file__).resolve().parents[2]
 def read(p):
     return (root / p).read_text(encoding="utf-8")
 
-profile = tomllib.loads(read("engine/Cargo.toml"))["profile"]["ios-performance"]
-assert profile["inherits"] == "release"
-assert profile["opt-level"] == 3 and profile["lto"] == "thin"
-assert profile["incremental"] is False and profile["codegen-units"] == 16
-assert profile["debug"] == 0
+# Cargo metadata checks the actual manifest parser later. Check the exact
+# profile here without requiring Python 3.11's tomllib on every runner.
+manifest = read("engine/Cargo.toml")
+profile = re.search(r'(?ms)^\[profile\.ios-performance\]\s*\n(.*?)(?=^\[|\Z)', manifest)
+assert profile is not None, "Missing iOS performance profile"
+for setting in ('inherits = "release"', 'opt-level = 3', 'lto = "thin"',
+                'incremental = false', 'codegen-units = 16', 'debug = 0'):
+    assert setting in profile.group(1).splitlines(), setting
 
 workflow = read(".github/workflows/ios-engine-smoke.yml")
 for path in ("engine/target/aarch64-apple-ios/ios-performance",

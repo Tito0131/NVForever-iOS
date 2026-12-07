@@ -10,3 +10,6 @@
 - Cache inventory unavailable through connector; exact live cache identity/retention remains unknown. Preserve source, lockfiles and build recipe; record resolved keys and cache hits in subsequent builds. No claim that a future clean rebuild is bit-identical.
 - Recovery condition remains open: verified GitHub Actions Build 52 success and artifacts 16093643940 (IPA archive), 16095585821 (diagnostics), unexpired until 2027-03-07T17:55:26Z. User must save permanent copy outside expiring Actions storage, preferably iPhone Files/iCloud Drive. Source recovery SHA 2d3232436b301037a9dc022124746f54c568ca86. Connector cannot download binary archives. Do not claim local backup from user's agreement.
 - Stage 0 technical audit approved under revised measurement scope; formal exit and Stage 1 implementation conditional on backup confirmation. Stage 1 design may be prepared, not promoted. No runtime edits or new compile.
+
+## Recovery confirmation
+User stated possession of a fallback IPA. Accepted as user-attested fallback for development; specific Build 52 identity, archive checksum, and local diagnostic archive are not independently confirmed. Stage 0 closed under revised scope. Stage 1.1 may begin; no later validation gate waived.

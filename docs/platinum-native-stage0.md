@@ -82,3 +82,6 @@ See docs/platinum-native-stage0-final-audit.md. Source/checkpoints and both full
 
 ## User approval
 Revised validation scope approved; see docs/platinum-stage0-approved-gates.md. Permanent local Build 52 IPA/diagnostics recovery still requires confirmation. Stage 1 source implementation not started.
+
+## Closure and Stage 1 transition
+User confirmed possession of fallback IPA. Accept as user-attested recovery copy for development; exact build/checksum and local diagnostics archive unverified. Stage 0 closed under approved revised scope, with deferred mandatory gates unchanged. Stage 1.1 initial isolated runtime foundation opened; see docs/platinum-native-stage1-1.md.

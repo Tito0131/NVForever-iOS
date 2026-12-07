@@ -109,7 +109,7 @@ fn fragment(in: FullscreenVertexOutput) -> Out {
             let q = clamp(p + vec2(x, y), vec2(0), dims - 1);
             var rgb = here.rgb;
             var d = own;
-            if x != 0 || y != 0 {
+            if x != 0 || y != 0 || any(q != p) {
                 rgb = textureLoad(current, q, 0).rgb;
                 d = textureLoad(depth, q, 0);
             }

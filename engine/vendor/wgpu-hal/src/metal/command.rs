@@ -908,7 +908,10 @@ impl crate::CommandEncoder for super::CommandEncoder {
             #[cfg(target_os = "ios")]
             let mut actions = [1u64, 0, 0, 0, 0, 0, 0];
             #[cfg(target_os = "ios")]
+            let count_attachments = super::platinum_gpu::attachments_enabled();
+            #[cfg(target_os = "ios")]
             let mut record_attachment = |ops: crate::AttachmentOps, resolves: bool| {
+                if !count_attachments { return; }
                 if ops.contains(crate::AttachmentOps::LOAD) { actions[1] += 1; }
                 else if ops.contains(crate::AttachmentOps::LOAD_CLEAR) { actions[2] += 1; }
                 else if ops.contains(crate::AttachmentOps::LOAD_DONT_CARE) { actions[3] += 1; }
@@ -1010,7 +1013,7 @@ impl crate::CommandEncoder for super::CommandEncoder {
             }
 
             #[cfg(target_os = "ios")]
-            super::platinum_gpu::attachments(actions);
+            if count_attachments { super::platinum_gpu::attachments(actions); }
 
             let mut sba_index = 0;
             let mut next_sba_descriptor = || {

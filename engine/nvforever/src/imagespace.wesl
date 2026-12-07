@@ -159,6 +159,10 @@ fn fragment(in: FullscreenVertexOutput) -> @location(0) vec4<f32> {
             excess = max(excess * grade.brightness, vec3(0.0));
         }
     }
+    if !marked && neutral_grade {
+        // Preserve the original pre-VATS clamp even on the neutral path.
+        c = clamp(c, vec3(0.0), vec3(1.0));
+    }
     // VATS mode: the amber grade left of the swipe's edge, the band riding the edge, the
     // wash over the whole screen.
     let vats = grade.vats;

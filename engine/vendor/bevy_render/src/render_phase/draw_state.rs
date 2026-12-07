@@ -156,7 +156,7 @@ impl<'a> TrackedRenderPass<'a> {
         let max_bind_groups = limits.max_bind_groups as usize;
         let max_vertex_buffers = limits.max_vertex_buffers as usize;
         let mut bind_groups = BindGroupState::new();
-        bind_groups.resize_with(max_bind_groups, || (None, DynamicOffsets::new()));
+        bind_groups.resize(max_bind_groups, (None, DynamicOffsets::new()));
         let mut vertex_buffers = VertexBufferState::new();
         vertex_buffers.resize(max_vertex_buffers, None);
         Self {

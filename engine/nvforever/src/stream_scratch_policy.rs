@@ -58,7 +58,7 @@ mod tests {
     fn event_dedup_preserves_order_at_threshold_and_after_clear() {
         let mut events=UniqueEvents::default();
         for i in (0..96).rev() { events.push(i);events.push(i); }
-        assert_eq!(events.values(),&(0..96).rev().collect::<Vec<_>>());
+        assert_eq!(events.values(),(0..96).rev().collect::<Vec<_>>().as_slice());
         events.clear();
         assert!(events.values().is_empty());
         for i in [2,1,2,3,1] { events.push(i); }
@@ -66,6 +66,6 @@ mod tests {
         events.clear();
         for i in 0..32 {events.push(i);}
         events.push(0); events.push(32); events.push(31);
-        assert_eq!(events.values(),&(0..33).collect::<Vec<_>>());
+        assert_eq!(events.values(),(0..33).collect::<Vec<_>>().as_slice());
     }
 }

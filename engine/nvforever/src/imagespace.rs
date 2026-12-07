@@ -972,9 +972,15 @@ pub(crate) fn blur_pass(
     let (target, index, grade, ids, prepass) = view.into_inner();
     let (smear, bokeh, blur) = (grade.motion.x > 0.0, grade.bokeh.x > 0.0, grade.blur > 0.0 || grade.dof.x != 0.0);
     if !(smear || bokeh || blur) || crate::ssao::depth_multisampled(prepass) != Some(ids.1) || !crate::ssao::format_matches(target, ids.2) {
+        #[cfg(target_os = "ios")]
+        { *bindings = Default::default(); }
         return;
     }
-    let Some(depth) = prepass.depth_only_view() else { return };
+    let Some(depth) = prepass.depth_only_view() else {
+        #[cfg(target_os = "ios")]
+        { *bindings = Default::default(); }
+        return;
+    };
     let wanted = [smear, bokeh, bokeh, bokeh, blur, blur];
     // Fixed pass count: avoid allocating a Vec on every active blur frame.
     // Resolve every enabled pipeline before swapping the postprocess target.
@@ -1003,8 +1009,15 @@ pub(crate) fn blur_pass(
             if let Some((_, group)) = bindings.slots.iter().flatten().find(|(k, _)| *k == key) {
                 group.clone()
             } else {
+                let other_source = post.destination.id();
+                for slot in &mut bindings.slots {
+                    if slot.as_ref().is_some_and(|(k, _)| {
+                        (k.0 != key.0 && k.0 != other_source)
+                            || k.1 != key.1 || k.2 != key.2 || k.3 != key.3 || k.4 != key.4
+                    }) { *slot = None; }
+                }
                 let group = create_binding();
-                let i = bindings.next;
+                let i = bindings.slots.iter().position(Option::is_none).unwrap_or(bindings.next);
                 bindings.slots[i] = Some((key, group.clone()));
                 bindings.next = (i + 1) % bindings.slots.len();
                 group

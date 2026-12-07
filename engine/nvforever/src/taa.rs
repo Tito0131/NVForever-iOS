@@ -329,7 +329,7 @@ fn prepare(
         let runs = cache.get_render_pipeline(pipeline).is_some() && *msaa == Msaa::Off && prepass.and_then(crate::ssao::depth_multisampled) == Some(false);
         let (reset, a_holds_last) = history_step(state, runs, taa.params.z > 0.5, size);
         let (read, write) = if a_holds_last { (a, b) } else { (b, a) };
-        let value = TaaUniform {
+        let mut value = TaaUniform {
             reproject: taa.reproject,
             params: taa.params.with_z(if reset { 1.0 } else { 0.0 }),
             blend: Vec4::new(BLEND, BLEND_MOVING, FAST, 0.0),
@@ -337,6 +337,21 @@ fn prepare(
         #[cfg(target_os = "ios")]
         if crate::ios_platform::taa_resource_reuse() {
             if let Some(mut old) = existing {
+                // TextureCache can replace a history texture even at the same
+                // dimensions. Only the previous frame's actual write is valid
+                // history. Reset rather than blending unrelated contents.
+                let read_id = read.default_view.id();
+                let write_id = write.default_view.id();
+                let previous_read = old.read.default_view.id();
+                let previous_write = old.write.default_view.id();
+                if read_id != previous_write || old.format != format {
+                    value.params.z = 1.0;
+                }
+                let same_pair = (read_id == previous_read && write_id == previous_write)
+                    || (read_id == previous_write && write_id == previous_read);
+                if !same_pair || old.format != format {
+                    *old.bindings.get_mut().unwrap_or_else(|e| e.into_inner()) = Default::default();
+                }
                 // Queue writes are ordered before the next submitted draws. Do not reuse
                 // a buffer across views; each view owns its uniform and cached bindings.
                 old.uniform.set(value);
@@ -404,8 +419,18 @@ pub(crate) fn taa_pass(
             group.clone()
         } else {
             TAA_BINDING_COUNTS[1].fetch_add(1,std::sync::atomic::Ordering::Relaxed);
+            // Purge references to replaced depth, uniform, layout or main targets.
+            // Keep both ping-pong source views and both valid history views.
+            let other_source = post.destination.id();
+            for slot in &mut bindings.slots {
+                if slot.as_ref().is_some_and(|(k, _)| {
+                    (k.0 != key.0 && k.0 != other_source)
+                        || (k.1 != key.1 && k.1 != taa.write.default_view.id())
+                        || k.2 != key.2 || k.3 != key.3 || k.4 != key.4 || k.5 != key.5
+                }) { *slot = None; }
+            }
             let group = make_bind_group();
-            let index = bindings.next;
+            let index = bindings.slots.iter().position(Option::is_none).unwrap_or(bindings.next);
             bindings.slots[index] = Some((key, group.clone()));
             bindings.next = (index + 1) % bindings.slots.len();
             group

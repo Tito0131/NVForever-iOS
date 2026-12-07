@@ -128,7 +128,7 @@ for dim in (1, 2, 15, 16, 17, 31, 32, 33, 89, 90, 127, 255, 256,
 taa = read("engine/nvforever/src/taa.wesl")
 assert taa.index("if taa.params.z > 0.5") < taa.index("let own = textureLoad(depth")
 assert "out.picture = here;" in taa and "out.history = vec4(here.rgb, 1.0);" in taa
-assert "if x != 0 || y != 0" in taa
+assert "if x != 0 || y != 0 || any(q != p)" in taa
 assert "m1 += c;" in taa and "m2 += c * c;" in taa
 grade = read("engine/nvforever/src/imagespace.wesl")
 assert "if !marked && !neutral_grade" in grade
@@ -148,7 +148,7 @@ assert "indexed_first_person_culling()" in occlusion
 assert "for (e, layers) in &meshes" in occlusion
 draw_state = read("engine/vendor/bevy_render/src/render_phase/draw_state.rs")
 assert "SmallVec<[u32; 4]>" in draw_state
-assert "bind_groups.resize_with(max_bind_groups" in draw_state
+assert "bind_groups.resize(max_bind_groups" in draw_state
 assert "vertex_buffers.resize(max_vertex_buffers, None)" in draw_state
 assert "dynamic_indices == current_bind_group.1.as_slice()" in draw_state
 assert "any_view_candidate_groups_not_actual_draws" in ios_source
@@ -178,4 +178,11 @@ assert "modified.values()" in mesh_sync
 assert "stream_scratch_reuse:Option<bool>" in ios_source
 assert ios_source.index("let (allocs,bytes,frees)=crate::crash::alloc_snapshot()") < ios_source.index("let _collection=profiler::span(24)")
 assert "stream_scratch_policy.rs" in read(".github/scripts/platinum-ios-policy-tests.rs")
-print(f"Platinum Engine {version}: profile, cache, packaging, shader, visibility, Metal, streaming and sparse histogram coverage checks passed.")
+taa_rust = read("engine/nvforever/src/taa.rs")
+assert "read_id != previous_write || old.format != format" in taa_rust
+assert "if !same_pair || old.format != format" in taa_rust
+assert "if !marked && neutral_grade" in grade
+assert "if count_attachments { super::platinum_gpu::attachments(actions); }" in metal_command
+assert "metal_attachment_diagnostics:Option<bool>" in ios_source
+assert "NVF_IOS_METAL_ATTACHMENT_DIAGNOSTICS" in metal
+print(f"Platinum Engine {version}: profile, cache, packaging, shader, visibility, Metal, streaming and lifetime guards passed.")

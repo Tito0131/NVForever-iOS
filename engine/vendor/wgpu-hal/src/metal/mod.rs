@@ -705,6 +705,10 @@ mod platinum_gpu {
     pub(super) fn commit(kind: usize, count: u64) {
         COMMITS[kind].fetch_add(count, Relaxed);
     }
+    pub(super) fn attachments_enabled() -> bool {
+        static ENABLED: OnceLock<bool> = OnceLock::new();
+        *ENABLED.get_or_init(|| std::env::var("NVF_IOS_METAL_ATTACHMENT_DIAGNOSTICS").ok().as_deref() != Some("0"))
+    }
     pub(super) fn attachments(counts: [u64; 7]) {
         for (counter, count) in ATTACHMENTS.iter().zip(counts) {
             if count != 0 { counter.fetch_add(count, Relaxed); }

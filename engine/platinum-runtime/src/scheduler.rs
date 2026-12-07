@@ -15,6 +15,8 @@ pub const MAX_WORKERS: usize = 4;
 pub const MAX_POOL_BYTES: usize = 256 * 1024;
 pub mod graph;
 pub mod workload;
+pub mod policy;
+pub const MAX_CHUNK:usize=4;
 const FOREGROUND_BURST: u8 = 3;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -78,6 +80,8 @@ struct State<I,O> {
     lanes: [Batch<I,O>;2],
     foreground_streak: u8,
     closed: bool,
+    worker_limit:usize,
+    chunk:usize,
 }
 impl<I,O> State<I,O> {
     fn choose(&mut self) -> Option<usize> {
@@ -95,9 +99,11 @@ struct Shared<I,O> {
     state: Mutex<State<I,O>>,
     wake: Condvar,
     completed: Condvar,
+    diagnostics:bool,
     idle_waits: AtomicU64,
     idle_returns: AtomicU64,
     claims: [AtomicU64;2],
+    claim_groups:AtomicU64,
     cancel: [AtomicBool;2],
     kernel: Kernel<I,O>,
 }
@@ -111,58 +117,78 @@ pub struct Pool<I:Copy+Send+'static,O:Copy+Send+'static> {
     _owner: PhantomData<Rc<()>>,
 }
 
-fn worker<I:Copy+Send+'static,O:Copy+Send+'static>(shared: Arc<Shared<I,O>>) {
+fn worker<I:Copy+Send+'static,O:Copy+Send+'static>(shared: Arc<Shared<I,O>>,worker_index:usize) {
     loop {
-        let (lane,index,input)={
+        let mut inputs:[Option<I>;MAX_CHUNK]=[None;MAX_CHUNK];
+        let (lane,start,count)={
             let Ok(mut state)=shared.state.lock() else { return; };
             loop {
                 if state.closed { return; }
-                if let Some(lane)=state.choose() {
-                    let b=&mut state.lanes[lane];
-                    let index=b.next;
-                    b.next+=1;
-                    shared.claims[lane].fetch_add(1,Ordering::Relaxed);
-                    break (lane,index,b.entries[index].input);
+                if worker_index<state.worker_limit {
+                    if let Some(lane)=state.choose() {
+                        // Keep mixed-lane claims and streaming claims at one job:
+                        // frame bursts retain the old fairness unit and newly
+                        // admitted frame work never waits behind a streaming chunk.
+                        let chunk=if lane==1||state.lanes[1].ready(){1}else{state.chunk};
+                        let b=&mut state.lanes[lane];
+                        let start=b.next;
+                        let count=chunk.min(b.entries.len()-start);
+                        for (dst,entry) in inputs[..count].iter_mut().zip(&b.entries[start..start+count]){
+                            *dst=Some(entry.input);
+                        }
+                        b.next+=count;
+                        if shared.diagnostics {
+                            shared.claims[lane].fetch_add(count as u64,Ordering::Relaxed);
+                            shared.claim_groups.fetch_add(1,Ordering::Relaxed);
+                        }
+                        break (lane,start,count);
+                    }
                 }
-                // Wait with the same mutex used for admission/stop, preventing
-                // lost notifications. No polling or active spin when idle.
-                shared.idle_waits.fetch_add(1,Ordering::Relaxed);
+                if shared.diagnostics {shared.idle_waits.fetch_add(1,Ordering::Relaxed);}
                 state=match shared.wake.wait(state) { Ok(s)=>s,Err(_)=>return };
-                shared.idle_returns.fetch_add(1,Ordering::Relaxed);
+                if shared.diagnostics {shared.idle_returns.fetch_add(1,Ordering::Relaxed);}
             }
         };
         let flag=&shared.cancel[lane];
-        let result=if flag.load(Ordering::Acquire) { Err(JobError::Cancelled) } else {
-            // Catches unwinding panics only. Abort/OOM cannot be recovered.
-            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| (shared.kernel)(input,flag)))
-                .unwrap_or(Err(JobError::Panicked))
-        };
+        let mut results:[Option<Result<O,JobError>>;MAX_CHUNK]=[None;MAX_CHUNK];
+        for (slot,input) in results[..count].iter_mut().zip(inputs[..count].iter().copied()){
+            *slot=Some(if flag.load(Ordering::Acquire) { Err(JobError::Cancelled) } else if let Some(input)=input{
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| (shared.kernel)(input,flag)))
+                    .unwrap_or(Err(JobError::Panicked))
+            }else{Err(JobError::Failed)});
+        }
         let Ok(mut state)=shared.state.lock() else { return; };
         let b=&mut state.lanes[lane];
-        // A lane cannot be reused before every claimed slot finishes.
-        debug_assert!(b.handle.is_some() && b.entries[index].result.is_none());
-        b.entries[index].result=Some(if b.cancelled { Err(JobError::Cancelled) } else { result });
-        b.finished+=1;
+        debug_assert!(b.handle.is_some());
+        for (entry,result) in b.entries[start..start+count].iter_mut().zip(results[..count].iter().copied()){
+            debug_assert!(entry.result.is_none());
+            entry.result=Some(if b.cancelled{Err(JobError::Cancelled)}else{result.unwrap_or(Err(JobError::Failed))});
+        }
+        b.finished+=count;
         if b.done() { drop(state); shared.completed.notify_all(); }
     }
 }
 impl<I:Copy+Send+'static,O:Copy+Send+'static> Pool<I,O> {
     pub fn new(workers: usize, frame_capacity: usize, streaming_capacity: usize, kernel: Kernel<I,O>) -> Result<Self,Error> {
-        if !(1..=MAX_WORKERS).contains(&workers) ||
+        Self::configured(workers,frame_capacity,streaming_capacity,kernel,1,true)
+    }
+    /// Chunk and counter settings are explicit; production can disable diagnostics.
+    pub fn configured(workers:usize,frame_capacity:usize,streaming_capacity:usize,kernel:Kernel<I,O>,chunk:usize,diagnostics:bool)->Result<Self,Error>{
+        if !(1..=MAX_CHUNK).contains(&chunk)|| !(1..=MAX_WORKERS).contains(&workers) ||
             !(1..=MAX_BATCH).contains(&frame_capacity) ||
             !(1..=MAX_BATCH).contains(&streaming_capacity) { return Err(Error::InvalidConfig); }
         let bytes=(frame_capacity+streaming_capacity).checked_mul(std::mem::size_of::<Entry<I,O>>()).ok_or(Error::Allocation)?;
         if bytes>MAX_POOL_BYTES || std::mem::size_of::<I>()>4096 || std::mem::size_of::<O>()>4096 { return Err(Error::Allocation); }
         let id=NEXT_POOL.try_update(Ordering::Relaxed,Ordering::Relaxed,|n| n.checked_add(1)).map_err(|_|Error::Overflow)?;
         let shared=Arc::new(Shared {
-            state:Mutex::new(State { lanes:[Batch::new(frame_capacity)?,Batch::new(streaming_capacity)?],foreground_streak:0,closed:false }),
-            wake:Condvar::new(), completed:Condvar::new(), idle_waits:AtomicU64::new(0), idle_returns:AtomicU64::new(0), claims:[AtomicU64::new(0),AtomicU64::new(0)], cancel:[AtomicBool::new(false),AtomicBool::new(false)],kernel,
+            state:Mutex::new(State { lanes:[Batch::new(frame_capacity)?,Batch::new(streaming_capacity)?],foreground_streak:0,closed:false,worker_limit:workers,chunk }),
+            wake:Condvar::new(), completed:Condvar::new(), diagnostics, claim_groups:AtomicU64::new(0), idle_waits:AtomicU64::new(0), idle_returns:AtomicU64::new(0), claims:[AtomicU64::new(0),AtomicU64::new(0)], cancel:[AtomicBool::new(false),AtomicBool::new(false)],kernel,
         });
         let mut threads=Vec::new();
         threads.try_reserve_exact(workers).map_err(|_|Error::Allocation)?;
         for n in 0..workers {
             let s=Arc::clone(&shared);
-            match thread::Builder::new().name(format!("platinum-{n}")).spawn(move || worker(s)) {
+            match thread::Builder::new().name(format!("platinum-{n}")).spawn(move || worker(s,n)) {
                 Ok(t)=>threads.push(t),
                 Err(_)=>{
                     // Startup only; no jobs have been admitted.
@@ -179,6 +205,18 @@ impl<I:Copy+Send+'static,O:Copy+Send+'static> Pool<I,O> {
     pub fn diagnostic_counts(&self)->[u64;4]{
         [self.shared.idle_waits.load(Ordering::Relaxed),self.shared.idle_returns.load(Ordering::Relaxed),
          self.shared.claims[0].load(Ordering::Relaxed),self.shared.claims[1].load(Ordering::Relaxed)]
+    }
+    pub fn diagnostic_claim_groups(&self)->u64{self.shared.claim_groups.load(Ordering::Relaxed)}
+    /// Reconfigure only at a drained boundary. No worker creation, teardown,
+    /// job cancellation, or policy mutation while either lane is occupied.
+    pub fn try_configure_idle(&mut self,worker_limit:usize,chunk:usize)->Result<(),Error>{
+        if worker_limit==0||worker_limit>self.threads.len()||!(1..=MAX_CHUNK).contains(&chunk){return Err(Error::InvalidConfig);}
+        let mut s=self.lock()?;
+        if s.closed{return Err(Error::Closed);}
+        if s.lanes.iter().any(|b|b.handle.is_some()){return Err(Error::Full);}
+        s.worker_limit=worker_limit;s.chunk=chunk;
+        // No wake necessary while idle: next submit wakes eligible workers.
+        Ok(())
     }
     pub fn diagnostic_slot_bytes(&self)->Result<usize,Error>{
         let s=self.lock()?;
@@ -410,7 +448,7 @@ mod tests {
     }
     #[test] fn fairness_when_both_lanes_ready() {
         let r=active();let t=r.admit_work().unwrap();
-        let mut s=State{lanes:[Batch::<u32,u32>::new(4).unwrap(),Batch::new(4).unwrap()],foreground_streak:0,closed:false};
+        let mut s=State{lanes:[Batch::<u32,u32>::new(4).unwrap(),Batch::new(4).unwrap()],foreground_streak:0,closed:false,worker_limit:1,chunk:1};
         for (i,b) in s.lanes.iter_mut().enumerate(){
             b.handle=Some(BatchHandle{pool:1,id:i as u64+1,ticket:t,lane:if i==0{Lane::Frame}else{Lane::Streaming}});
             b.entries.extend((0..4).map(|input|Entry{input,result:None}));
@@ -443,6 +481,33 @@ mod tests {
         }
         close(&mut p);
     }
+    #[test] fn chunked_remainders_and_diagnostics_switch(){
+        let r=active();
+        for chunk in 1..=MAX_CHUNK{
+            let mut p=Pool::configured(2,64,64,kernel,chunk,true).unwrap();
+            let input:[u32;17]=std::array::from_fn(|i|i as u32);
+            let h=retry(||p.try_submit(&r,Lane::Frame,&input)).unwrap();
+            assert_eq!(retry(||p.try_configure_idle(1,chunk)),Err(Error::Full));
+            let mut out=[0;17];retry(||p.try_take(&r,h,&mut out)).unwrap();
+            assert_eq!(out,input.map(|v|v*17+3));
+            assert_eq!(p.diagnostic_counts()[2],17);
+            assert_eq!(p.diagnostic_claim_groups(),17_usize.div_ceil(chunk) as u64);
+            retry(||p.try_configure_idle(1,chunk)).unwrap();
+            close(&mut p);
+        }
+        let mut p=Pool::configured(4,8,8,kernel,4,false).unwrap();
+        retry(||p.try_configure_idle(2,4)).unwrap();
+        let h=retry(||p.try_submit(&r,Lane::Frame,&[1,2,3,4,5])).unwrap();
+        let mut out=[0;5];retry(||p.try_take(&r,h,&mut out)).unwrap();
+        assert_eq!(out,[20,37,54,71,88]);assert_eq!(p.diagnostic_counts(),[0;4]);
+        assert_eq!(p.diagnostic_claim_groups(),0);close(&mut p);
+    }
+    #[test] fn chunk_failure_never_partially_publishes(){
+        let r=active();let mut p=Pool::configured(2,8,8,kernel,4,true).unwrap();
+        let h=retry(||p.try_submit(&r,Lane::Frame,&[1,999,2,3,4])).unwrap();
+        let mut out=[99;5];assert_eq!(retry(||p.try_take(&r,h,&mut out)),Err(Error::Job(JobError::Failed)));
+        assert_eq!(out,[99;5]);close(&mut p);
+    }
     #[test] fn checked_batch_identity_exhaustion() {
         let r=active();let mut p=Pool::new(1,1,1,kernel).unwrap();
         p.next_id=u64::MAX;
@@ -471,7 +536,7 @@ mod tests {
             }
             if c.load(Ordering::Acquire){Err(JobError::Cancelled)}else{Ok(x)}
         }
-        let r=active();let mut p=Pool::new(1,2,2,held).unwrap();
+        let r=active();let mut p=Pool::configured(1,2,2,held,4,true).unwrap();
         let h=retry(||p.try_submit(&r,Lane::Frame,&[42,7])).unwrap();
         let until=Instant::now()+Duration::from_secs(2);
         while ENTER.load(Ordering::Acquire)==0&&Instant::now()<until{thread::sleep(Duration::from_micros(100));}

@@ -1152,6 +1152,14 @@ impl PostProcessBindGroupCache {
     /// updated you need to do it manually
     pub fn should_update(&self, view_target: &ViewTarget) -> bool {
         let (texture_a, _) = &self.a;
+        // Both source bindings are already cached. On iOS the current/other
+        // roles can alternate without replacing either underlying texture.
+        #[cfg(target_os = "ios")]
+        if *texture_a == view_target.main_texture_other_view().id()
+            && self.b.0 == view_target.main_texture_view().id()
+        {
+            return false;
+        }
         if *texture_a != view_target.main_texture_view().id() {
             return true;
         }

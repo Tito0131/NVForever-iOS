@@ -144,10 +144,15 @@ fn fragment(in: FullscreenVertexOutput) -> @location(0) vec4<f32> {
         c = c * grade.brightness;
         c = mix(vec3(grade.contrast_avg_lum), c, grade.contrast);
         c = clamp(c, vec3(0.0), vec3(1.0));
-        let le = dot(excess, vec3(0.2125, 0.7154, 0.0721));
-        excess = mix(vec3(le), excess, grade.saturation);
-        excess = mix(excess, le * grade.tint.rgb, grade.tint.a);
-        excess = max(excess * grade.brightness, vec3(0.0));
+        // SDR pixels have exactly zero HDR excess. For finite grade uniforms,
+        // the following transforms map zero to zero; avoid that work on them.
+        // HDR pixels still execute the original calculations unchanged.
+        if any(excess > vec3(0.0)) {
+            let le = dot(excess, vec3(0.2125, 0.7154, 0.0721));
+            excess = mix(vec3(le), excess, grade.saturation);
+            excess = mix(excess, le * grade.tint.rgb, grade.tint.a);
+            excess = max(excess * grade.brightness, vec3(0.0));
+        }
     }
     // VATS mode: the amber grade left of the swipe's edge, the band riding the edge, the
     // wash over the whole screen.

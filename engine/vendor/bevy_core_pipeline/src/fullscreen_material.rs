@@ -229,6 +229,10 @@ fn prepare_fullscreen_material_pipelines<T: FullscreenMaterial>(
 #[derive(Component)]
 pub struct FullscreenMaterialBindGroup<T: FullscreenMaterial> {
     cache: PostProcessBindGroupCache,
+    #[cfg(target_os = "ios")]
+    uniform_buffer_id: bevy_render::render_resource::BufferId,
+    #[cfg(target_os = "ios")]
+    sampler_id: bevy_render::render_resource::SamplerId,
     // This is in case someone wants multiple `FullscreenMaterial` per camera
     _marker: PhantomData<T>,
 }
@@ -253,6 +257,12 @@ fn prepare_bind_groups<T: FullscreenMaterial>(
     let Some(settings_binding) = data_uniforms.uniforms().binding() else {
         return;
     };
+    #[cfg(target_os = "ios")]
+    let Some(uniform_buffer_id) = data_uniforms.uniforms().buffer().map(|b| b.id()) else {
+        return;
+    };
+    #[cfg(target_os = "ios")]
+    let sampler_id = fullscreen_pipeline.sampler.id();
 
     for (entity, view_target, mut maybe_bind_groups, material) in &mut view {
         if material.is_none() {
@@ -278,12 +288,25 @@ fn prepare_bind_groups<T: FullscreenMaterial>(
         });
 
         if let Some(bind_groups) = &mut maybe_bind_groups {
-            if bind_groups.cache.should_update(view_target) {
+            let needs_update = bind_groups.cache.should_update(view_target);
+            #[cfg(target_os = "ios")]
+            let needs_update = needs_update || bind_groups.uniform_buffer_id != uniform_buffer_id
+                || bind_groups.sampler_id != sampler_id;
+            if needs_update {
                 bind_groups.cache.update(view_target, builder);
+                #[cfg(target_os = "ios")]
+                {
+                    bind_groups.uniform_buffer_id = uniform_buffer_id;
+                    bind_groups.sampler_id = sampler_id;
+                }
             }
         } else {
             commands.entity(entity).insert(FullscreenMaterialBindGroup {
                 cache: builder.generate_bind_groups(view_target),
+                #[cfg(target_os = "ios")]
+                uniform_buffer_id,
+                #[cfg(target_os = "ios")]
+                sampler_id,
                 _marker: PhantomData::<T>,
             });
         }

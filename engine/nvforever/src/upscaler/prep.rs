@@ -288,6 +288,9 @@ pub(crate) struct PreparedUpscale {
     /// The depth the upscaler reads (render size, first-person depth unsqueezed); frame
     /// generation's prepare pass reads it too.
     pub(crate) depth: wgpu::Texture,
+    // The corrected depth allocation lives for this prepared view. Reuse its
+    // default view instead of allocating a fresh handle each SGSR frame.
+    pub(crate) depth_view: wgpu::TextureView,
     expanded_depth: wgpu::Texture,
     resolution: wgpu::Buffer,
     /// The upscaler reconstructed this frame (not the spatial fallback).
@@ -301,6 +304,7 @@ impl PreparedUpscale {
         let resolution_bytes: Vec<u8> = [render_size.x, render_size.y, output_size.x, output_size.y].into_iter().flat_map(u32::to_ne_bytes).collect();
         Self {
             render_size, output_size, camera, reset: true,
+            depth_view: depth.create_view(&default()),
             depth, expanded_depth,
             resolution: device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: Some("fsr_resolution"), contents: &resolution_bytes, usage: wgpu::BufferUsages::UNIFORM,

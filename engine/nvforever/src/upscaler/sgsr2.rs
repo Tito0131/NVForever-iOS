@@ -331,7 +331,7 @@ pub(crate) fn sgsr2_pass(
     let horizontal_fov = 2.0 * (1.0 / view.clip_from_view.x_axis.x).atan();
     let displacement = -jitter.offset;
     let flags = u32::from(reset) | (u32::from(same_camera) << 1);
-    let params: Vec<u8> = [
+    let words = [
         render_size.x,
         render_size.y,
         output_size.x,
@@ -342,9 +342,11 @@ pub(crate) fn sgsr2_pass(
         flags,
     ]
     .into_iter()
-    .chain(reproject.to_cols_array().map(f32::to_bits))
-    .flat_map(u32::to_le_bytes)
-    .collect();
+    .chain(reproject.to_cols_array().map(f32::to_bits));
+    let mut params = [0u8; PARAM_BYTES as usize];
+    for (bytes, word) in params.chunks_exact_mut(4).zip(words) {
+        bytes.copy_from_slice(&word.to_le_bytes());
+    }
     queue.write_buffer(&sgsr.params, 0, &params);
 
     let diagnostics = ctx.diagnostic_recorder();
@@ -352,7 +354,7 @@ pub(crate) fn sgsr2_pass(
     let diagnostics = diagnostics.as_deref();
     let span = diagnostics.time_span(encoder, "nvf_sgsr_2");
     common.corrected_depth(device, encoder, prepared, &depth.texture.texture);
-    let depth_view = prepared.depth.create_view(&default());
+    let depth_view = &prepared.depth_view;
     use wgpu::BindingResource::{Sampler, TextureView};
     convert.dispatch(
         device,
@@ -362,7 +364,7 @@ pub(crate) fn sgsr2_pass(
         [
             sgsr.params.as_entire_binding(),
             TextureView(target.main_texture_view()),
-            TextureView(&depth_view),
+            TextureView(depth_view),
             TextureView(&motion.texture.default_view),
             Sampler(&common.sampler),
             TextureView(&sgsr.guides),

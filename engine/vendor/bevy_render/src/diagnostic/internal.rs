@@ -35,6 +35,17 @@ fn pipeline_statistics_wanted() -> bool {
 static PLATINUM_CPU_ONLY_FRAMES: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 #[cfg(target_os = "ios")]
 static PLATINUM_QUERY_FRAMES: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+// Set at iOS startup before any rendering threads. The default for other
+// callers remains full detail; explicit tracing must never be decimated.
+#[cfg(target_os = "ios")]
+fn platinum_cpu_publish_stride() -> u64 {
+    static STRIDE: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *STRIDE.get_or_init(|| {
+        if cfg!(feature = "tracing-tracy") { return 1; }
+        std::env::var("NVF_IOS_CPU_DIAGNOSTIC_STRIDE").ok()
+            .and_then(|v| v.parse().ok()).filter(|&n| n == 1 || n == 4).unwrap_or(1)
+    })
+}
 /// Completed diagnostic frames which avoided a useless query resolve/map, and retained GPU frames.
 #[cfg(target_os = "ios")]
 pub fn platinum_diagnostic_totals() -> (u64, u64) {
@@ -50,6 +61,8 @@ struct DiagnosticsRecorderInternal {
     current_frame: Mutex<FrameData>,
     submitted_frames: Vec<FrameData>,
     finished_frames: Vec<FrameData>,
+    #[cfg(target_os = "ios")]
+    cpu_only_sequence: u64,
     #[cfg(feature = "tracing-tracy")]
     tracy_gpu_context: Option<tracy_client::GpuContext>,
 }
@@ -87,6 +100,8 @@ impl DiagnosticsRecorder {
                 )),
                 submitted_frames: Vec::new(),
                 finished_frames: Vec::new(),
+                #[cfg(target_os = "ios")]
+                cpu_only_sequence: 0,
                 #[cfg(feature = "tracing-tracy")]
                 tracy_gpu_context,
             },
@@ -148,6 +163,18 @@ impl DiagnosticsRecorder {
         let internal = &mut self.0;
         #[cfg(target_os = "ios")]
         let cpu_only = !internal.current_frame.get_mut().expect("lock poisoned").platinum_needs_gpu();
+        #[cfg(target_os = "ios")]
+        if cpu_only {
+            // This frame has no mapped values or query results. The next begin()
+            // clears its spans and retains the allocations. Skip only publication,
+            // not span recording, gameplay counters or any GPU result delivery.
+            let sequence = internal.cpu_only_sequence;
+            internal.cpu_only_sequence = sequence.wrapping_add(1);
+            if sequence % platinum_cpu_publish_stride() != 0 {
+                PLATINUM_CPU_ONLY_FRAMES.fetch_add(1, Ordering::Relaxed);
+                return;
+            }
+        }
         internal
             .current_frame
             .get_mut()

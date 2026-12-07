@@ -240,3 +240,119 @@ pub extern "C" fn platinum_bench_reliability()->Reliability{
     loop{match pool.try_join(){Ok(())=>break,Err(Error::Busy|Error::Pending) if Instant::now()<until=>thread::sleep(Duration::from_millis(1)),_=>{out.status=-4;return out;}}}
     out.passed|=16;out
 }
+
+use super::runtime::scheduler::policy::{self,Choice,Request,Thermal};
+use std::sync::atomic::AtomicUsize;
+static ACTIVE_JOBS:AtomicUsize=AtomicUsize::new(0);
+static PEAK_JOBS:AtomicUsize=AtomicUsize::new(0);
+fn observed_job(input:Input,flag:&AtomicBool)->Result<BenchJob,JobError>{
+    let active=ACTIVE_JOBS.fetch_add(1,Ordering::AcqRel)+1;
+    PEAK_JOBS.fetch_max(active,Ordering::Relaxed);
+    let result=run_job(input,flag);
+    ACTIVE_JOBS.fetch_sub(1,Ordering::AcqRel);
+    result
+}
+#[repr(C)]
+#[derive(Clone,Copy,Default)]
+pub struct AdaptiveCase{
+    pub status:i32,pub choice:u32,pub workers:u32,pub chunk:u32,
+    pub jobs:u32,pub completed:u32,pub peak:u32,pub reserved:u32,
+    pub digest:u64,pub elapsed_ns:u64,pub api_ns:u64,
+}
+#[repr(C)]
+#[derive(Default)]
+pub struct AdaptiveReport{
+    pub status:i32,pub passed:u32,pub transitions:u64,pub blocked_reconfig:u64,
+    pub cases:[AdaptiveCase;9],
+}
+fn adaptive_execute(pool:&mut Pool<Input,BenchJob>,rt:&Runtime,report:&mut AdaptiveReport)->Result<(),i32>{
+    // Synthetic estimates intentionally select each policy branch. They are
+    // not a fitted game workload model or measured hardware thermal states.
+    let fixtures=[
+        (2,256,20_000,100_000,true,Thermal::Nominal,4,1,0,0),
+        (16,8192,300_000,500_000,true,Thermal::Nominal,4,2,2,1),
+        (64,32768,3_500_000,1_000_000,true,Thermal::Nominal,4,2,4,4),
+        (64,32768,3_500_000,1_000_000,true,Thermal::Fair,4,2,2,4),
+        (64,32768,3_500_000,1_000_000,true,Thermal::Serious,4,2,2,4),
+        (16,8192,300_000,500_000,false,Thermal::Nominal,4,2,2,1),
+        (16,8192,300_000,500_000,false,Thermal::Serious,4,0,0,0),
+        (64,32768,3_500_000,1_000_000,true,Thermal::Critical,4,0,0,0),
+        (64,32768,3_500_000,1_000_000,true,Thermal::Nominal,0,0,0,0),
+    ];
+    let mut input=[Input::default();MAX_JOBS];let mut output=[BenchJob::default();MAX_JOBS];
+    let mut scratch=[BenchJob::default();MAX_JOBS];
+    let flag=AtomicBool::new(false);
+    // Reuse the same four persistent threads for all 16 rounds.
+    for round in 0..16{
+        for (i,&(count,iterations,estimate,deadline,frame,thermal,spare,expected,w,c)) in fixtures.iter().enumerate(){
+            if cancelled(){return Err(-1);}
+            if unsafe{platinum_bench_thermal_guard()}!=0{return Err(-5);}
+            let request=Request{jobs:count,estimated_serial_ns:estimate,deadline_ns:deadline,frame_critical:frame,thermal,spare_workers:spare};
+            let selected=policy::choose(request);
+            let (choice,workers,chunk)=match selected{Choice::Defer=>(0,0,0),Choice::Direct=>(1,0,0),Choice::Pool{workers,chunk}=>(2,workers,chunk),Choice::Dispatch{..}=>return Err(-2)};
+            let row=&mut report.cases[i];row.choice=choice;row.workers=workers as u32;row.chunk=chunk as u32;row.jobs=count as u32;
+            if (choice,workers,chunk)!=(expected,w,c){row.status=-2;return Err(-2);}
+            if ACTIVE_JOBS.load(Ordering::Acquire)!=0{return Err(-2);}
+            PEAK_JOBS.store(0,Ordering::Relaxed);
+            let start=wall();if start==u64::MAX{return Err(-2);}
+            for (j,v) in input[..count].iter_mut().enumerate(){*v=Input{seed:round*64+j as u64+1,iterations,enqueue:start};}
+            // Sentinel ensures deferred work leaves output untouched.
+            output[..count].fill(BenchJob{value:u64::MAX,..BenchJob::default()});
+            match selected{
+                Choice::Defer=>{
+                    if output[..count].iter().any(|j|j.value!=u64::MAX){return Err(-2);}
+                    if PEAK_JOBS.load(Ordering::Relaxed)!=0{return Err(-2);}
+                    row.completed+=1;continue;
+                }
+                Choice::Direct=>{
+                    policy::execute_direct(rt,request,observed_job,&input[..count],&mut scratch[..count],&mut output[..count],&flag).map_err(|_|if cancelled(){-1}else{-2})?;
+                }
+                Choice::Pool{workers,chunk}=>{
+                    let t=wall();retry_control(||pool.try_configure_idle(workers,chunk))?;
+                    row.api_ns=row.api_ns.saturating_add(delta(t,wall()));report.transitions+=1;
+                    let lane=if frame{Lane::Frame}else{Lane::Streaming};
+                    let t=wall();let h=retry_control(||pool.try_submit(rt,lane,&input[..count]))?;
+                    row.api_ns=row.api_ns.saturating_add(delta(t,wall()));
+                    // Even a completed but unharvested batch occupies the lane.
+                    let until=Instant::now()+Duration::from_secs(2);
+                    loop{match pool.try_configure_idle(1,1){
+                        Err(Error::Full)=>{report.blocked_reconfig+=1;break;}
+                        Err(Error::Busy) if Instant::now()<until=>thread::yield_now(),
+                        _=>return Err(-2),
+                    }}
+                    retry_control(||pool.wait_ready_background(h,Duration::from_millis(10)))?;
+                    let t=wall();retry_control(||pool.try_take(rt,h,&mut output[..count]))?;
+                    row.api_ns=row.api_ns.saturating_add(delta(t,wall()));
+                }
+                Choice::Dispatch{..}=>return Err(-2),
+            }
+            let elapsed=delta(start,wall());if elapsed==u64::MAX{return Err(-2);}
+            row.elapsed_ns+=elapsed;
+            let peak=PEAK_JOBS.load(Ordering::Relaxed) as u32;
+            row.peak=row.peak.max(peak);
+            if peak==0||peak>if choice==1{1}else{workers as u32}||ACTIVE_JOBS.load(Ordering::Acquire)!=0{return Err(-2);}
+            // Independent serial reference, outside the recorded execution span.
+            for (job,inp) in output[..count].iter().zip(&input[..count]){
+                let Some(reference)=compute(inp.seed,inp.iterations,cancelled)else{return Err(-1);};
+                if job.status!=0||job.value!=reference{return Err(-2);}
+                row.digest=fold(row.digest,job.value);
+            }
+            row.completed+=1;
+        }
+    }
+    if report.transitions!=80||report.blocked_reconfig!=80||report.cases.iter().any(|c|c.completed!=16){return Err(-2);}
+    report.passed=1;Ok(())
+}
+#[no_mangle]
+pub extern "C" fn platinum_bench_adaptive()->AdaptiveReport{
+    let mut out=AdaptiveReport::default();
+    let Ok(mut rt)=Runtime::new()else{out.status=-2;return out;};
+    if rt.transition(Event::Ready).is_err()||rt.transition(Event::BecomeActive).is_err(){out.status=-2;return out;}
+    let Ok(mut pool)=Pool::configured(4,64,64,observed_job,1,false)else{out.status=-2;return out;};
+    out.status=adaptive_execute(&mut pool,&rt,&mut out).err().unwrap_or(0);
+    let _=rt.transition(Event::Stop);
+    let until=Instant::now()+Duration::from_secs(3);
+    loop{match pool.try_shutdown(){Ok(())=>break,Err(Error::Busy) if Instant::now()<until=>thread::sleep(Duration::from_millis(1)),_=>{out.status=-4;return out;}}}
+    loop{match pool.try_join(){Ok(())=>break,Err(Error::Busy|Error::Pending) if Instant::now()<until=>thread::sleep(Duration::from_millis(1)),_=>{out.status=-4;return out;}}}
+    out
+}

@@ -20,6 +20,11 @@ extern BenchStats platinum_bench_pool_config(uint32_t,uint32_t,uint32_t,uint32_t
 typedef struct {int32_t status;uint32_t passed;uint64_t idle_elapsed_ns,idle_process_cpu_ns,idle_waits,idle_returns,idle_claims,frame_claims,stream_claims,slot_bytes,cancellation_ns,stale_rejections;} Reliability;
 _Static_assert(sizeof(Reliability)==88,"reliability ABI");
 extern Reliability platinum_bench_reliability(void);
+typedef struct {int32_t status;uint32_t choice,workers,chunk,jobs,completed,peak,reserved;uint64_t digest,elapsed_ns,api_ns;} AdaptiveCase;
+typedef struct {int32_t status;uint32_t passed;uint64_t transitions,blocked_reconfig;AdaptiveCase cases[9];} AdaptiveReport;
+_Static_assert(sizeof(AdaptiveCase)==56,"adaptive case ABI");
+_Static_assert(sizeof(AdaptiveReport)==528,"adaptive report ABI");
+extern AdaptiveReport platinum_bench_adaptive(void);
 static atomic_bool Cancelled=ATOMIC_VAR_INIT(false);
 static atomic_bool Running=ATOMIC_VAR_INIT(false);
 static const uint64_t Bins[12]={1000,5000,10000,25000,50000,100000,250000,500000,1000000,2000000,5000000,10000000};
@@ -149,6 +154,23 @@ static uint64_t digestFor(uint32_t count,uint32_t iterations,uint32_t batches){
                 @"idle_wait_calls":@(rel.idle_waits),@"idle_wait_returns":@(rel.idle_returns),@"idle_claims":@(rel.idle_claims),
                 @"frame_claims":@(rel.frame_claims),@"stream_claims":@(rel.stream_claims),@"allocated_slot_bytes":@(rel.slot_bytes),
                 @"cancel_to_readmission_ns":known(rel.cancellation_ns),@"stale_rejections":@(rel.stale_rejections)};
+            AdaptiveReport adaptive={0};
+            BOOL adaptiveRan=[stop isEqualToString:@"complete"];
+            if(adaptiveRan){
+                adaptive=platinum_bench_adaptive();
+                if(adaptive.status||adaptive.passed!=1)stop=adaptive.status==-1?@"cancelled":adaptive.status==-5?@"thermal_guard":@"failed";
+            }
+            NSArray *labels=@[@"direct_nominal",@"balanced_nominal",@"pressure_nominal",@"pressure_fair",@"pressure_serious",@"stream_nominal",@"stream_serious",@"critical",@"no_workers"];
+            NSMutableArray *cases=[NSMutableArray arrayWithCapacity:9];
+            if(adaptiveRan)for(size_t i=0;i<9;++i){
+                AdaptiveCase a=adaptive.cases[i];
+                [cases addObject:@{@"scenario":labels[i],@"status":@(a.status),@"choice":@(a.choice),@"worker_limit":@(a.workers),@"chunk":@(a.chunk),
+                    @"jobs_per_batch":@(a.jobs),@"completed_rounds":@(a.completed),@"observed_peak_jobs":@(a.peak),
+                    @"digest":[NSString stringWithFormat:@"%016llx",(unsigned long long)a.digest],@"elapsed_ns":known(a.elapsed_ns),@"api_ns":known(a.api_ns)}];
+            }
+            NSDictionary *adaptiveLog=@{@"ran":@(adaptiveRan),@"status":@(adaptive.status),@"passed":@(adaptive.passed),
+                @"configuration_applications":@(adaptive.transitions),@"occupied_reconfiguration_rejections":@(adaptive.blocked_reconfig),
+                @"cases":cases,@"note":@"Thermal inputs simulated; actual serious thermal state still stops test. Peak counts instrumented active kernels, not physical cores. Estimates synthetic, not calibrated. Defer preserves caller input. Direct and pool results verified against serial kernel."};
             // Match chunk 1 against 2 and 4, counters off for all, and
             // chunk 1 counters on as a separate diagnostic-cost control.
             // Both 2 and 4 workers, light and heavy workloads, four trials.
@@ -182,9 +204,9 @@ static uint64_t digestFor(uint32_t count,uint32_t iterations,uint32_t batches){
                     }
                 }
             }
-            NSDictionary *log=@{@"stage":@"1.3",@"schema":@3,@"commit":commit,@"build":build,@"status":stop,@"clock":@"CLOCK_MONOTONIC",
+            NSDictionary *log=@{@"stage":@"1.3",@"schema":@4,@"commit":commit,@"build":build,@"status":stop,@"clock":@"CLOCK_MONOTONIC",
                 @"thread_cpu_clock":@"CLOCK_THREAD_CPUTIME_ID",@"coordinator":@"background_user_initiated",
-                @"completion":@"condition_variable_with_10ms_timeout",@"queue_histogram_upper_ns":bins,@"rows":rows,@"reliability":reliability,
+                @"completion":@"condition_variable_with_10ms_timeout",@"queue_histogram_upper_ns":bins,@"rows":rows,@"reliability":reliability,@"adaptive":adaptiveLog,
                 @"note":@"Synthetic integer kernel. Four rotated/reversed trials per size, chunk 1/2/4 and diagnostic counter control plus GCD comparators; eight equal-work stress rows. Reliability uses chunk 4. Process CPU/footprint/context-switch snapshots include unrelated probe activity and setup/teardown; not exclusive worker measures. Job and coordinator CPU overlap for dispatch. Queue delay includes earlier jobs in batch. No final thermal or game FPS claim."};
             NSError *error=nil;
             NSData *data=[NSJSONSerialization dataWithJSONObject:log options:NSJSONWritingPrettyPrinted|NSJSONWritingSortedKeys error:&error];

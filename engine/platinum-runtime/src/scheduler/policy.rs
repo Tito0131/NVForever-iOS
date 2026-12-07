@@ -13,9 +13,9 @@ pub struct Request{
 /// Direct requires a bounded pure kernel and a caller-provided time budget.
 /// Defer means keep ownership/backpressure, never silently drop work.
 pub fn choose(r:Request)->Choice{
-    if r.jobs==0||r.deadline_ns==0||r.estimated_serial_ns==0||r.thermal==Thermal::Critical{return Choice::Defer;}
+    if r.jobs==0||r.jobs>super::MAX_BATCH||r.deadline_ns==0||r.estimated_serial_ns==0||r.thermal==Thermal::Critical{return Choice::Defer;}
     if !r.frame_critical&&r.thermal==Thermal::Serious{return Choice::Defer;}
-    if r.estimated_serial_ns<=50_000&&r.estimated_serial_ns<=r.deadline_ns{return Choice::Direct;}
+    if r.jobs<=4&&r.estimated_serial_ns<=50_000&&r.estimated_serial_ns<=r.deadline_ns{return Choice::Direct;}
     let cap=r.spare_workers.min(if r.thermal==Thermal::Nominal{4}else{2}).min(r.jobs);
     if cap==0{return Choice::Defer;}
     let balanced=cap.min(2);
@@ -24,11 +24,47 @@ pub fn choose(r:Request)->Choice{
     // and cancellation contracts. Keep the enum for matched native testing.
     Choice::Pool{workers,chunk:if r.frame_critical&&r.jobs>=32{4}else{1}}
 }
+/// Synchronous, bounded, owner-only execution for small pure tasks.
+/// Scratch may be modified on error; the published output never is.
+/// The estimate is an admission hint, not a guarantee of elapsed time.
+pub fn execute_direct<I:Copy,O:Copy>(
+    runtime:&super::super::Runtime,request:Request,kernel:super::Kernel<I,O>,
+    inputs:&[I],scratch:&mut [O],out:&mut [O],cancel:&std::sync::atomic::AtomicBool
+)->Result<(),super::Error>{
+    use super::{Error,JobError};
+    use std::sync::atomic::Ordering;
+    if request.jobs!=inputs.len()||scratch.len()!=inputs.len()||out.len()!=inputs.len(){return Err(Error::OutputSize);}
+    if choose(request)!=Choice::Direct{return Err(Error::Blocked);}
+    let ticket=runtime.admit_work().ok_or(Error::Blocked)?;
+    for (&input,slot) in inputs.iter().zip(scratch.iter_mut()){
+        if cancel.load(Ordering::Acquire){return Err(Error::Job(JobError::Cancelled));}
+        *slot=kernel(input,cancel).map_err(Error::Job)?;
+    }
+    if cancel.load(Ordering::Acquire){return Err(Error::Job(JobError::Cancelled));}
+    if !runtime.accepts(ticket){return Err(Error::Stale);}
+    out.copy_from_slice(scratch);Ok(())
+}
 #[cfg(test)]
 mod tests{
     use super::*;
     fn request()->Request{Request{jobs:64,estimated_serial_ns:3_500_000,deadline_ns:2_000_000,frame_critical:true,thermal:Thermal::Nominal,spare_workers:4}}
     #[test] fn balanced_and_pressure(){let mut r=request();assert_eq!(choose(r),Choice::Pool{workers:2,chunk:4});r.deadline_ns=1_000_000;assert_eq!(choose(r),Choice::Pool{workers:4,chunk:4});r.thermal=Thermal::Fair;assert_eq!(choose(r),Choice::Pool{workers:2,chunk:4});}
     #[test] fn direct_and_thermal_guard(){let mut r=request();r.estimated_serial_ns=20_000;r.jobs=1;assert_eq!(choose(r),Choice::Direct);r.thermal=Thermal::Critical;assert_eq!(choose(r),Choice::Defer);r.thermal=Thermal::Serious;r.frame_critical=false;assert_eq!(choose(r),Choice::Defer);}
+    #[test] fn direct_execution_preserves_atomic_output(){
+        use super::super::{Error,JobError};
+        use super::super::super::{Runtime,Event};
+        use std::sync::atomic::AtomicBool;
+        fn kernel(x:u32,_:&AtomicBool)->Result<u32,JobError>{if x==9{Err(JobError::Failed)}else{Ok(x*2)}}
+        let mut rt=Runtime::new().unwrap();rt.transition(Event::Ready).unwrap();rt.transition(Event::BecomeActive).unwrap();
+        let mut req=request();req.jobs=2;req.estimated_serial_ns=20_000;
+        let flag=AtomicBool::new(false);let mut scratch=[0;2];let mut out=[99;2];
+        assert_eq!(execute_direct(&rt,req,kernel,&[1,9],&mut scratch,&mut out,&flag),Err(Error::Job(JobError::Failed)));
+        assert_eq!(out,[99;2]);
+        execute_direct(&rt,req,kernel,&[1,2],&mut scratch,&mut out,&flag).unwrap();assert_eq!(out,[2,4]);
+        flag.store(true,std::sync::atomic::Ordering::Release);
+        assert_eq!(execute_direct(&rt,req,kernel,&[3,4],&mut scratch,&mut out,&flag),Err(Error::Job(JobError::Cancelled)));assert_eq!(out,[2,4]);
+        rt.transition(Event::ResignActive).unwrap();
+        assert_eq!(execute_direct(&rt,req,kernel,&[3,4],&mut scratch,&mut out,&flag),Err(Error::Blocked));
+    }
     #[test] fn budget_and_unknown_cost(){let mut r=request();r.spare_workers=0;assert_eq!(choose(r),Choice::Defer);r.estimated_serial_ns=0;assert_eq!(choose(r),Choice::Defer);r.jobs=0;assert_eq!(choose(r),Choice::Defer);}
 }

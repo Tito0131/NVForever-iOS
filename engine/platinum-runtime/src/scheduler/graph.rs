@@ -41,6 +41,7 @@ impl<I:Copy> Plan<I> {
     pub fn new(nodes:&[Node<I>])->Result<Self,GraphError> {
         let n=nodes.len();
         if n==0||n>MAX_BATCH { return Err(GraphError::InvalidNode); }
+        if std::mem::size_of::<I>()>4096 || n.checked_mul(std::mem::size_of::<Node<I>>()).is_none_or(|bytes|bytes>super::MAX_POOL_BYTES) { return Err(GraphError::Allocation); }
         for (i,node) in nodes.iter().enumerate(){
             if node.dependencies().iter().any(|&d|usize::from(d)>=n||usize::from(d)==i) {
                 return Err(GraphError::InvalidDependency);
@@ -85,6 +86,9 @@ enum State{
     Cancelling{ticket:WorkTicket,pool:u64,batch:BatchHandle},
     Complete{ticket:WorkTicket,pool:u64},
 }
+/// Before dropping an active graph, cancel and drain it, or close its pool.
+/// Dropping the graph alone cannot revoke a batch already owned by a worker.
+#[must_use]
 pub struct Graph<I:Copy+Send+'static,O:Copy+Default+Send+'static> {
     plan:Plan<I>,
     build:Build<I,O>,
@@ -99,7 +103,8 @@ impl<I:Copy+Send+'static,O:Copy+Default+Send+'static> Graph<I,O> {
     pub fn new(plan:Plan<I>,build:Build<I,O>)->Result<Self,GraphError>{
         // This reference implementation bounds per-graph inline storage. No
         // heap owned through payloads is accepted by the Copy value contract.
-        let bytes=plan.nodes.len().checked_mul(std::mem::size_of::<Option<O>>())
+        if std::mem::size_of::<O>()>4096 {return Err(GraphError::Allocation);}
+        let bytes=plan.nodes.len().checked_mul(std::mem::size_of::<Node<I>>() + std::mem::size_of::<Option<O>>() + 2*std::mem::size_of::<usize>())
             .and_then(|n|n.checked_add(plan.max_wave.checked_mul(std::mem::size_of::<I>())?))
             .and_then(|n|n.checked_add(plan.max_wave.checked_mul(std::mem::size_of::<O>())?))
             .ok_or(GraphError::Allocation)?;
@@ -114,6 +119,11 @@ impl<I:Copy+Send+'static,O:Copy+Default+Send+'static> Graph<I,O> {
     pub fn start(&mut self,pool:&Pool<I,O>,runtime:&Runtime,lane:Lane)->Result<(),GraphError>{
         if !matches!(self.state,State::Idle){return Err(GraphError::AlreadyRunning);}
         let ticket=runtime.admit_work().ok_or(GraphError::Pool(Error::Blocked))?;
+        {
+            let s=pool.lock().map_err(GraphError::Pool)?;
+            if s.closed {return Err(GraphError::Pool(Error::Closed));}
+            if self.plan.max_wave>s.lanes[lane.index()].limit {return Err(GraphError::Pool(Error::InvalidConfig));}
+        }
         self.values.fill(None);self.inputs.clear();self.scratch.clear();self.prepared=false;
         self.state=State::Running{ticket,pool:pool.id,lane,wave:0,batch:None};Ok(())
     }
@@ -135,6 +145,7 @@ impl<I:Copy+Send+'static,O:Copy+Default+Send+'static> Graph<I,O> {
             State::Complete{ticket,pool:id}=>{
                 if pool.id!=id{return Err(GraphError::WrongPool);}
                 if !runtime.accepts(ticket){return self.stale(pool,runtime);}
+                if pool.lock().map_err(GraphError::Pool)?.closed { self.reset();return Err(GraphError::Pool(Error::Closed)); }
                 Ok(Progress::Complete)
             }
             State::Cancelling{ticket,pool:id,batch}=>{
@@ -223,9 +234,11 @@ impl<I:Copy+Send+'static,O:Copy+Default+Send+'static> Graph<I,O> {
     }
     /// Only complete graphs publish, in original node order, while the
     /// original runtime ticket is still valid. Failure leaves out unchanged.
-    pub fn take(&mut self,runtime:&Runtime,out:&mut [O])->Result<(),GraphError>{
-        let State::Complete{ticket,..}=self.state else{return Err(GraphError::NotComplete);};
+    pub fn take(&mut self,pool:&Pool<I,O>,runtime:&Runtime,out:&mut [O])->Result<(),GraphError>{
+        let State::Complete{ticket,pool:id}=self.state else{return Err(GraphError::NotComplete);};
+        if pool.id!=id{return Err(GraphError::WrongPool);}
         if !runtime.accepts(ticket){self.reset();return Err(GraphError::Stale);}
+        if pool.lock().map_err(GraphError::Pool)?.closed {self.reset();return Err(GraphError::Pool(Error::Closed));}
         if out.len()!=self.values.len(){return Err(GraphError::OutputSize);}
         if self.values.iter().any(Option::is_none){self.reset();return Err(GraphError::Pool(Error::Fault));}
         for (dst,value) in out.iter_mut().zip(&self.values){if let Some(v)=value{*dst=*v;}}
@@ -252,6 +265,10 @@ mod tests{
             }
         }
     }
+    fn retry<T>(mut f:impl FnMut()->Result<T,GraphError>)->Result<T,GraphError>{
+        let until=Instant::now()+Duration::from_secs(5);
+        loop {match f(){Err(GraphError::Pool(Error::Busy)) if Instant::now()<until=>thread::sleep(Duration::from_micros(100)),v=>return v}}
+    }
     fn plan()->Plan<u32>{
         Plan::new(&[Node::new(1,&[1,2]).unwrap(),Node::new(2,&[3]).unwrap(),Node::new(3,&[]).unwrap(),Node::new(4,&[]).unwrap()]).unwrap()
     }
@@ -266,29 +283,42 @@ mod tests{
         let plan=plan();assert_eq!(plan.waves(),3);assert_eq!(plan.max_wave(),2);
         assert_eq!(plan.wave(0),&[2,3]);assert_eq!(plan.wave(1),&[1]);assert_eq!(plan.wave(2),&[0]);
         let mut g=Graph::new(plan,build).unwrap();let mut out=[99;4];
-        g.start(&p,&r,Lane::Frame).unwrap();assert_eq!(g.take(&r,&mut out),Err(GraphError::NotComplete));assert_eq!(out,[99;4]);
+        retry(||g.start(&p,&r,Lane::Frame)).unwrap();assert_eq!(retry(||g.take(&p,&r,&mut out)),Err(GraphError::NotComplete));assert_eq!(out,[99;4]);
         drive(&mut g,&mut p,&r).unwrap();
-        assert_eq!(g.take(&r,&mut out[..1]),Err(GraphError::OutputSize));
-        g.take(&r,&mut out).unwrap();assert_eq!(out,[54,20,6,8]);
-        assert_eq!(g.take(&r,&mut out),Err(GraphError::NotComplete));
-        g.start(&p,&r,Lane::Streaming).unwrap();drive(&mut g,&mut p,&r).unwrap();g.take(&r,&mut out).unwrap();assert_eq!(out,[54,20,6,8]);
+        assert_eq!(retry(||g.take(&p,&r,&mut out[..1])),Err(GraphError::OutputSize));
+        retry(||g.take(&p,&r,&mut out)).unwrap();assert_eq!(out,[54,20,6,8]);
+        assert_eq!(retry(||g.take(&p,&r,&mut out)),Err(GraphError::NotComplete));
+        retry(||g.start(&p,&r,Lane::Streaming)).unwrap();drive(&mut g,&mut p,&r).unwrap();retry(||g.take(&p,&r,&mut out)).unwrap();assert_eq!(out,[54,20,6,8]);
     }
     #[test] fn stale_complete_graph_never_publishes(){
         let mut r=runtime();let mut p=Pool::new(2,4,4,kernel).unwrap();let mut g=Graph::new(plan(),build).unwrap();
-        g.start(&p,&r,Lane::Frame).unwrap();drive(&mut g,&mut p,&r).unwrap();
+        retry(||g.start(&p,&r,Lane::Frame)).unwrap();drive(&mut g,&mut p,&r).unwrap();
         let t=r.begin_world_transition().unwrap();r.finish_world_transition(&t).unwrap();
-        let mut out=[99;4];assert_eq!(g.take(&r,&mut out),Err(GraphError::Stale));assert_eq!(out,[99;4]);
+        let mut out=[99;4];assert_eq!(retry(||g.take(&p,&r,&mut out)),Err(GraphError::Stale));assert_eq!(out,[99;4]);
     }
     #[test] fn wrong_pool_and_pre_admission_cancel(){
         let r=runtime();let mut p=Pool::new(1,4,4,kernel).unwrap();let mut q=Pool::new(1,4,4,kernel).unwrap();
-        let mut g=Graph::new(plan(),build).unwrap();g.start(&p,&r,Lane::Frame).unwrap();
+        let mut g=Graph::new(plan(),build).unwrap();retry(||g.start(&p,&r,Lane::Frame)).unwrap();
         assert_eq!(g.advance(&mut q,&r),Err(GraphError::WrongPool));
         g.cancel(&mut p).unwrap();assert_eq!(g.advance(&mut p,&r),Err(GraphError::NotRunning));
+    }
+    #[test] fn shutdown_blocks_completed_graph_publication(){
+        let r=runtime();let mut p=Pool::new(2,4,4,kernel).unwrap();
+        let mut g=Graph::new(plan(),build).unwrap();
+        retry(||g.start(&p,&r,Lane::Frame)).unwrap();drive(&mut g,&mut p,&r).unwrap();
+        retry(||p.try_shutdown().map_err(GraphError::Pool)).unwrap();
+        let mut out=[99;4];assert_eq!(retry(||g.take(&p,&r,&mut out)),Err(GraphError::Pool(Error::Closed)));
+        assert_eq!(out,[99;4]);
+        assert_eq!(retry(||g.start(&p,&r,Lane::Frame)),Err(GraphError::Pool(Error::Closed)));
+    }
+    #[test] fn rejects_wave_larger_than_lane_before_start(){
+        let r=runtime();let p=Pool::new(1,1,1,kernel).unwrap();let mut g=Graph::new(plan(),build).unwrap();
+        assert_eq!(retry(||g.start(&p,&r,Lane::Frame)),Err(GraphError::Pool(Error::InvalidConfig)));
     }
     #[test] fn build_error_discards_earlier_waves(){
         fn bad(x:u32,p:&[u32])->Result<u32,JobError>{if !p.is_empty(){Err(JobError::Failed)}else{Ok(x)}}
         let r=runtime();let mut p=Pool::new(2,4,4,kernel).unwrap();let mut g=Graph::new(plan(),bad).unwrap();
-        g.start(&p,&r,Lane::Frame).unwrap();assert_eq!(drive(&mut g,&mut p,&r),Err(GraphError::Build(JobError::Failed)));
-        let mut out=[99;4];assert_eq!(g.take(&r,&mut out),Err(GraphError::NotComplete));assert_eq!(out,[99;4]);
+        retry(||g.start(&p,&r,Lane::Frame)).unwrap();assert_eq!(drive(&mut g,&mut p,&r),Err(GraphError::Build(JobError::Failed)));
+        let mut out=[99;4];assert_eq!(retry(||g.take(&p,&r,&mut out)),Err(GraphError::NotComplete));assert_eq!(out,[99;4]);
     }
 }

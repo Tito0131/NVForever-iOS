@@ -432,7 +432,8 @@ mod tests {
         assert_eq!(retry(||p.try_submit(&r,Lane::Frame,&[1])),Err(Error::Full));
         let mut out=[99;2];
         // Do not use retry here: the intentionally held worker has not returned.
-        loop {match p.try_take(&r,h,&mut out){Err(Error::Busy)=>thread::yield_now(),r=>{assert_eq!(r,Err(Error::Pending));break;}}}
+        let until=Instant::now()+Duration::from_secs(2);
+        loop {match p.try_take(&r,h,&mut out){Err(Error::Busy) if Instant::now()<until=>thread::yield_now(),r=>{assert_eq!(r,Err(Error::Pending));break;}}}
         RELEASE.store(true,Ordering::Release);
         assert_eq!(retry(||p.try_take(&r,h,&mut out)),Err(Error::Job(JobError::Cancelled)));
         assert_eq!(out,[99;2]);

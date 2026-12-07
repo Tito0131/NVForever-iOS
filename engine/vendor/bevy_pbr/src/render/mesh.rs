@@ -3888,7 +3888,7 @@ impl SpecializedMeshPipeline for MeshPipeline {
                 shader: self.shader.clone(),
                 shader_defs: shader_defs.clone(),
                 buffers: vec![vertex_buffer_layout],
-                entry_point: platinum_particles.then(|| "platinum_particle_vertex".into()),
+                entry_point: if platinum_particles { Some("platinum_particle_vertex".into()) } else { VertexState::default().entry_point },
                 ..default()
             },
             fragment: Some(FragmentState {

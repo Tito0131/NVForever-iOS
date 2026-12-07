@@ -84,6 +84,14 @@ launch = re.search(r'let mut args=vec!\[(.*?)\];', ios_source, re.S)
 assert launch, "Missing iOS launch arguments"
 assert '"--upscaler".into(),"off".into()' in launch.group(1), "Expected native default"
 assert '"--upscaler-quality"' not in launch.group(1), "Off takes no quality argument"
+assert 'std::env::set_var("NVF_SWAPCHAIN_LATENCY","2")' in ios_source
+assert 'let default_late=!direct_default;' in ios_source
+assert 'gpu_occlusion:Option<bool>' in ios_source
+assert 'taa_resource_reuse:Option<bool>' in ios_source
+assert 'b.late_drawable.unwrap_or(default_late)' in ios_source
+assert 'b.gpu_occlusion' in ios_source
+assert 'NVF_OCCLUSION_CULLING' in ios_source
+assert 'old.uniform.write_buffer(&device, &queue)' in read("engine/nvforever/src/taa.rs")
 assert "Validate standalone runtime policies" in workflow
 assert workflow.index("Validate standalone runtime policies") < workflow.index("Restore optimized iOS artifacts")
 assert f"<string>{version}</string>" in workflow

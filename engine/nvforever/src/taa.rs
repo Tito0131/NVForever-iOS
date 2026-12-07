@@ -215,6 +215,21 @@ pub(crate) struct TaaView {
     read: CachedTexture,
     write: CachedTexture,
     uniform: UniformBuffer<TaaUniform>,
+    #[cfg(target_os = "ios")]
+    bindings: std::sync::Mutex<TaaBindingCache>,
+}
+
+#[cfg(target_os = "ios")]
+type TaaBindingKey = (bevy::render::render_resource::TextureViewId, bevy::render::render_resource::TextureViewId, bevy::render::render_resource::TextureViewId, bevy::render::render_resource::BufferId, bevy::render::render_resource::SamplerId, bevy::render::render_resource::BindGroupLayoutId);
+
+// Per-view, bounded cache: source/history ping-pong can have four combinations.
+// Dropped with the view or when TAA is disabled. Exact GPU resource IDs guard resize,
+// depth replacement, uniform reallocation, and pipeline layout changes.
+#[cfg(target_os = "ios")]
+#[derive(Default)]
+struct TaaBindingCache {
+    slots: [Option<(TaaBindingKey, bevy::render::render_resource::BindGroup)>; 4],
+    next: usize,
 }
 
 const HISTORY_FORMAT: TextureFormat = TextureFormat::Rgba16Float;
@@ -259,10 +274,10 @@ fn prepare(
     mut histories: ResMut<Histories>,
     device: Res<RenderDevice>,
     queue: Res<RenderQueue>,
-    views: Query<(Entity, &ExtractedView, &Msaa, &TemporalAa, Option<&ViewPrepassTextures>)>,
+    mut views: Query<(Entity, &ExtractedView, &Msaa, &TemporalAa, Option<&ViewPrepassTextures>, Option<&mut TaaView>)>,
 ) {
     let mut seen = Vec::new();
-    for (entity, view, msaa, taa, prepass) in &views {
+    for (entity, view, msaa, taa, prepass, existing) in &mut views {
         seen.push(entity);
         let format = view.target_format;
         let pipeline = match pipelines.by_format.get(&format) {
@@ -306,13 +321,34 @@ fn prepare(
         let runs = cache.get_render_pipeline(pipeline).is_some() && *msaa == Msaa::Off && prepass.and_then(crate::ssao::depth_multisampled) == Some(false);
         let (reset, a_holds_last) = history_step(state, runs, taa.params.z > 0.5, size);
         let (read, write) = if a_holds_last { (a, b) } else { (b, a) };
-        let mut uniform = UniformBuffer::from(TaaUniform {
+        let value = TaaUniform {
             reproject: taa.reproject,
             params: taa.params.with_z(if reset { 1.0 } else { 0.0 }),
             blend: Vec4::new(BLEND, BLEND_MOVING, FAST, 0.0),
-        });
+        };
+        #[cfg(target_os = "ios")]
+        if crate::ios_platform::taa_resource_reuse() {
+            if let Some(mut old) = existing {
+                // Queue writes are ordered before the next submitted draws. Do not reuse
+                // a buffer across views; each view owns its uniform and cached bindings.
+                old.uniform.set(value);
+                old.uniform.write_buffer(&device, &queue);
+                old.pipeline = pipeline;
+                old.format = format;
+                old.read = read;
+                old.write = write;
+                continue;
+            }
+        }
+        #[cfg(not(target_os = "ios"))]
+        let _ = existing;
+        let mut uniform = UniformBuffer::from(value);
         uniform.write_buffer(&device, &queue);
-        commands.entity(entity).insert(TaaView { pipeline, format, read, write, uniform });
+        commands.entity(entity).insert(TaaView {
+            pipeline, format, read, write, uniform,
+            #[cfg(target_os = "ios")]
+            bindings: Default::default(),
+        });
     }
     histories.0.retain(|e, _| seen.contains(e));
 }
@@ -342,11 +378,31 @@ pub(crate) fn taa_pass(
     let span = diagnostics.time_span(ctx.command_encoder(), "nvf_taa");
     let post = target.post_process_write();
     let layout = cache.get_bind_group_layout(&pipelines.layout);
-    let bind_group = device.create_bind_group(
+    let make_bind_group = || device.create_bind_group(
         "taa_bind_group",
         &layout,
         &BindGroupEntries::sequential((post.source, &taa.read.default_view, depth, &pipelines.sampler, uniform)),
     );
+    #[cfg(not(target_os = "ios"))]
+    let bind_group = make_bind_group();
+    #[cfg(target_os = "ios")]
+    let bind_group = if crate::ios_platform::taa_resource_reuse() {
+        // binding() above established that the backing buffer exists.
+        let key = (post.source.id(), taa.read.default_view.id(), depth.id(),
+            taa.uniform.buffer().expect("TAA uniform binding exists").id(), pipelines.sampler.id(), layout.id());
+        let mut bindings = taa.bindings.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((_, group)) = bindings.slots.iter().flatten().find(|(k, _)| *k == key) {
+            group.clone()
+        } else {
+            let group = make_bind_group();
+            let index = bindings.next;
+            bindings.slots[index] = Some((key, group.clone()));
+            bindings.next = (index + 1) % bindings.slots.len();
+            group
+        }
+    } else {
+        make_bind_group()
+    };
     let attachment = |view| Some(RenderPassColorAttachment { view, depth_slice: None, resolve_target: None, ops: Operations::default() });
     let mut pass = ctx.command_encoder().begin_render_pass(&RenderPassDescriptor {
         label: Some("taa_pass"),

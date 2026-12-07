@@ -1,0 +1,63 @@
+#!/usr/bin/env python3
+"""Fast source-level checks before the expensive ARM64 optimized compilation.
+
+This does not replace Rust/WESL compilation or device testing.
+"""
+from pathlib import Path
+import re
+import tomllib
+
+root = Path(__file__).resolve().parents[2]
+def read(p):
+    return (root / p).read_text(encoding="utf-8")
+
+profile = tomllib.loads(read("engine/Cargo.toml"))["profile"]["ios-performance"]
+assert profile["inherits"] == "release"
+assert profile["opt-level"] == 3 and profile["lto"] == "thin"
+assert profile["incremental"] is False and profile["codegen-units"] == 16
+assert profile["debug"] == 0
+
+workflow = read(".github/workflows/ios-engine-smoke.yml")
+for path in ("engine/target/aarch64-apple-ios/ios-performance",
+             "engine/target/ios-performance"):
+    assert workflow.count(path) >= 2, f"Missing restore/save path: {path}"
+assert "--profile ios-performance" in workflow
+assert workflow.count("engine/target/aarch64-apple-ios/ios-performance/mojave-ios") == 2
+assert workflow.count("platinum-ios-perf-v1-") >= 4
+assert "android-dev" not in workflow
+assert "mojave-native-v2-" not in workflow
+assert "mojave-native-v3-" not in workflow
+assert "CARGO_INCREMENTAL: '0'" in workflow
+assert "CARGO_BUILD_JOBS: '3'" in workflow
+version = re.search(r'const VERSION: &str = "([^"]+)";',
+                    read("engine/nvforever/src/ios_platform.rs")).group(1)
+assert f"<string>{version}</string>" in workflow
+assert f"Platinum-Engine-{version}" in workflow
+assert f"p['CFBundleShortVersionString'] == '{version}'" in workflow
+assert "com.illusionz131.mojave" in workflow
+
+base = "engine/vendor/bevy_post_process/src/auto_exposure/"
+assert 'PLATINUM_IOS_SPARSE_HISTOGRAM' in read(base + "pipeline.rs")
+shader = read(base + "auto_exposure.wesl")
+assert '@if(PLATINUM_IOS_SPARSE_HISTOGRAM)' in shader
+assert 'pixel = pixel * 2u + phase;' in shader
+assert 'globals.frame_count & 1u' in shader
+assert 'pixel.x < dim.x && pixel.y < dim.y' in shader
+dispatch = read(base + "mod.rs")
+assert 'let coverage = if cfg!(target_os = "ios") { 32 } else { 16 };' in dispatch
+assert 'viewport.z.div_ceil(coverage)' in dispatch
+assert 'viewport.w.div_ceil(coverage)' in dispatch
+# Model the shader's coordinates, bounds check, and dispatch sizes on small,
+# odd/even and representative dimension ranges. Independent x/y coverage
+# implies rectangular coverage without a huge Cartesian-product allocation.
+for dim in (1, 2, 15, 16, 17, 31, 32, 33, 89, 90, 127, 255, 256,
+            660, 792, 880, 1320, 1434, 1721, 1912, 2868):
+    groups = (dim + 31) // 32
+    phases = []
+    for phase in (0, 1):
+        pixels = [i * 2 + phase for i in range(groups * 16)
+                  if i * 2 + phase < dim]
+        assert pixels == list(range(phase, dim, 2)), (dim, phase)
+        phases.extend(pixels)
+    assert sorted(phases) == list(range(dim)), dim
+print(f"Platinum Engine {version}: profile, cache, packaging, and sparse histogram coverage checks passed.")

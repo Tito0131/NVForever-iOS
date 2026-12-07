@@ -97,7 +97,7 @@ fn mark_3d_meshes_as_changed_indexed(
     mut removed: RemovedComponents<Mesh3d>,
     mut mesh_events: MessageReader<AssetEvent<Mesh>>,
     mut index: Local<MeshAssetIndex>,
-    mut modified: Local<Vec<AssetId<Mesh>>>,
+    mut modified: Local<crate::world::scratch_policy::UniqueEvents<AssetId<Mesh>>>,
     mut stale: Local<Vec<Entity>>,
 ) {
     if !index.initialized {
@@ -118,18 +118,16 @@ fn mark_3d_meshes_as_changed_indexed(
     modified.clear();
     for event in mesh_events.read() {
         if let AssetEvent::Modified { id } = event {
-            if !modified.contains(id) {
-                modified.push(*id);
-            }
+            modified.push(*id);
         }
     }
-    if modified.is_empty() {
+    if modified.values().is_empty() {
         return;
     }
 
     let mut all_meshes = queries.p2();
     stale.clear();
-    for &mesh_id in modified.iter() {
+    for &mesh_id in modified.values() {
         if let Some(entities) = index.by_mesh.get(&mesh_id) {
             for &entity in entities {
                 if let Ok(mut mesh_3d) = all_meshes.get_mut(entity) {

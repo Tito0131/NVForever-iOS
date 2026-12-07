@@ -12,7 +12,7 @@ const BUILD_ID: &str = match option_env!("MOJAVE_BUILD_ID") { Some(id)=>id, None
 // Never changes saved graphics settings or overrides the thermal safety cap.
 #[derive(serde::Deserialize,Default)]
 #[serde(default,deny_unknown_fields)]
-struct Benchmark { drawable_latency:Option<u32>, fixed_resolution:bool, frame_cap:Option<u32>, late_drawable:Option<bool>, baseline_cpu_pools:bool, parallel_update:bool, full_render_diagnostics:bool, gpu_occlusion:Option<bool>, taa_resource_reuse:Option<bool>, indexed_first_person_culling:Option<bool>, blur_resource_reuse:Option<bool> }
+struct Benchmark { drawable_latency:Option<u32>, fixed_resolution:bool, frame_cap:Option<u32>, late_drawable:Option<bool>, baseline_cpu_pools:bool, parallel_update:bool, full_render_diagnostics:bool, gpu_occlusion:Option<bool>, taa_resource_reuse:Option<bool>, indexed_first_person_culling:Option<bool>, blur_resource_reuse:Option<bool>, stream_scratch_reuse:Option<bool> }
 static BENCHMARK: std::sync::OnceLock<Benchmark> = std::sync::OnceLock::new();
 // fixed_resolution remains accepted for older benchmark files; resolution is now always manual.
 pub(crate) fn benchmark_parallel_update()->bool { BENCHMARK.get().is_some_and(|b|b.parallel_update) }
@@ -34,6 +34,7 @@ pub(crate) fn benchmark_active()->bool { BENCHMARK.get().is_some() }
 pub(crate) fn taa_resource_reuse()->bool { BENCHMARK.get().and_then(|b|b.taa_resource_reuse).unwrap_or(true) }
 pub(crate) fn indexed_first_person_culling()->bool { BENCHMARK.get().and_then(|b|b.indexed_first_person_culling).unwrap_or(true) }
 pub(crate) fn blur_resource_reuse()->bool { BENCHMARK.get().and_then(|b|b.blur_resource_reuse).unwrap_or(true) }
+pub(crate) fn stream_scratch_reuse()->bool { BENCHMARK.get().and_then(|b|b.stream_scratch_reuse).unwrap_or(true) }
 fn benchmark_setup(doc:&Path)->String {
     // Config B: three drawables, direct output. Retain the previous path on other hardware.
     // Hardware selection is independent of the benchmark CPU-pool override.
@@ -43,18 +44,18 @@ fn benchmark_setup(doc:&Path)->String {
     std::env::set_var("NVF_IOS_LATE_DRAWABLE",if default_late {"1"} else {"0"});
     std::env::set_var("NVF_IOS_CPU_DIAGNOSTIC_STRIDE","4");
     let path=doc.join("Mojave-Benchmark.json");
-    if !path.exists(){return format!("benchmark=off drawable_latency=2 late_drawable_requested={default_late} gpu_occlusion_override=None taa_resource_reuse=true indexed_first_person_culling=true blur_resource_reuse=true cpu_only_render_publish_stride=4");}
+    if !path.exists(){return format!("benchmark=off drawable_latency=2 late_drawable_requested={default_late} gpu_occlusion_override=None taa_resource_reuse=true indexed_first_person_culling=true blur_resource_reuse=true stream_scratch_reuse=true cpu_only_render_publish_stride=4");}
     let value=fs::metadata(&path).ok().filter(|m|m.len()<=4096).and_then(|_|fs::read(&path).ok())
         .and_then(|data|serde_json::from_slice::<Benchmark>(&data).ok())
         .filter(|b|b.drawable_latency.is_none_or(|n|matches!(n,1|2)) && b.frame_cap.is_none_or(|n|matches!(n,30|60|90|120)));
-    let Some(b)=value else {return format!("benchmark=invalid_config_ignored drawable_latency=2 late_drawable_requested={default_late} gpu_occlusion_override=None taa_resource_reuse=true indexed_first_person_culling=true blur_resource_reuse=true cpu_only_render_publish_stride=4");};
+    let Some(b)=value else {return format!("benchmark=invalid_config_ignored drawable_latency=2 late_drawable_requested={default_late} gpu_occlusion_override=None taa_resource_reuse=true indexed_first_person_culling=true blur_resource_reuse=true stream_scratch_reuse=true cpu_only_render_publish_stride=4");};
     if let Some(n)=b.drawable_latency { std::env::set_var("NVF_SWAPCHAIN_LATENCY",n.to_string()); }
     let late=b.late_drawable.unwrap_or(default_late);
     if let Some(on)=b.gpu_occlusion { std::env::set_var("NVF_OCCLUSION_CULLING",if on {"1"} else {"0"}); }
     std::env::set_var("NVF_IOS_LATE_DRAWABLE",if late {"1"} else {"0"});
     let stride=if b.full_render_diagnostics {1} else {4};
     std::env::set_var("NVF_IOS_CPU_DIAGNOSTIC_STRIDE",stride.to_string());
-    let report=format!("benchmark=on drawable_latency={:?} fixed_resolution={} requested_cap_override={:?} late_drawable_requested={} thermal_protection=active baseline_cpu_pools={} parallel_update={} cpu_only_render_publish_stride={stride} gpu_occlusion_override={:?} taa_resource_reuse={} indexed_first_person_culling={} blur_resource_reuse={}",b.drawable_latency.or(Some(2)),b.fixed_resolution,b.frame_cap,late,b.baseline_cpu_pools,b.parallel_update,b.gpu_occlusion,b.taa_resource_reuse.unwrap_or(true),b.indexed_first_person_culling.unwrap_or(true),b.blur_resource_reuse.unwrap_or(true));
+    let report=format!("benchmark=on drawable_latency={:?} fixed_resolution={} requested_cap_override={:?} late_drawable_requested={} thermal_protection=active baseline_cpu_pools={} parallel_update={} cpu_only_render_publish_stride={stride} gpu_occlusion_override={:?} taa_resource_reuse={} indexed_first_person_culling={} blur_resource_reuse={} stream_scratch_reuse={}",b.drawable_latency.or(Some(2)),b.fixed_resolution,b.frame_cap,late,b.baseline_cpu_pools,b.parallel_update,b.gpu_occlusion,b.taa_resource_reuse.unwrap_or(true),b.indexed_first_person_culling.unwrap_or(true),b.blur_resource_reuse.unwrap_or(true),b.stream_scratch_reuse.unwrap_or(true));
     let _=BENCHMARK.set(b);
     report
 }
@@ -253,6 +254,8 @@ pub(crate) fn sample_performance(
     }
     if s.samples%6==0 && s.elapsed>=4.0 {crate::crash::alloc_sample(true);}
     if s.elapsed<5.0 {return;}
+    // End allocation sampling before report formatting and census allocations.
+    let (allocs,bytes,frees)=crate::crash::alloc_snapshot();
     let _collection=profiler::span(24);
     extern "C" {fn os_proc_available_memory()->usize;}
     let available=unsafe{os_proc_available_memory()}/(1024*1024);
@@ -315,7 +318,6 @@ pub(crate) fn sample_performance(
     let n=phases.frames.max(1) as f64;
     let _=writeln!(line,"Update schedule wall segments (include concurrent work, not exclusive CPU): {:?} ms/frame [input,physics,activation,scripts,UI,sync]",phases.sums.map(|v|v*1000.0/n));
     phases.sums=[0.0;6];phases.frames=0;
-    let (allocs,bytes,frees)=crate::crash::alloc_snapshot();
     if s.samples%6==0 {let _=writeln!(line,"Allocator activity (final ~1s every 30s; requested bytes, not resident memory): {} alloc/realloc calls, {} bytes, {} frees",allocs,bytes,frees);}
     let _=writeln!(line,"renderer requested={:?} effective={:?} render_world={:?}",graphics.as_deref().map(|g|g.upscaler),status.as_deref().map(|v|v.effective()),drawn.as_deref().and_then(|v|v.get()));
     if let (Some(g),Some(v))=(graphics.as_deref(),status.as_deref()) {let _=writeln!(line,"upscaler_status={}",v.describe(g.upscaler));}

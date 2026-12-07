@@ -168,4 +168,14 @@ assert "record_attachment(at.ops, at.resolve_target.is_some())" in metal_command
 assert "record_attachment(at.depth_ops, false)" in metal_command
 assert "record_attachment(at.stencil_ops, false)" in metal_command
 assert "platinum_gpu::attachments(actions)" in metal_command
-print(f"Platinum Engine {version}: profile, cache, packaging, shader, visibility, Metal and sparse histogram coverage checks passed.")
+stream = read("engine/nvforever/src/world.rs")
+assert "want.refresh(centre,r,reuse)" in stream
+assert "far_scratch.drain(..)" in stream and "done.drain(..)" in stream
+assert "world.grid_cell(c)" in stream and "check_ready(task)" in stream
+mesh_sync = read("engine/nvforever/src/mesh_asset_sync.rs")
+assert "UniqueEvents<AssetId<Mesh>>" in mesh_sync
+assert "modified.values()" in mesh_sync
+assert "stream_scratch_reuse:Option<bool>" in ios_source
+assert ios_source.index("let (allocs,bytes,frees)=crate::crash::alloc_snapshot()") < ios_source.index("let _collection=profiler::span(24)")
+assert "stream_scratch_policy.rs" in read(".github/scripts/platinum-ios-policy-tests.rs")
+print(f"Platinum Engine {version}: profile, cache, packaging, shader, visibility, Metal, streaming and sparse histogram coverage checks passed.")

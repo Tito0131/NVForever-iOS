@@ -5,3 +5,6 @@ mod thermal;
 mod hardware;
 #[path = "../../engine/vendor/bevy_core_pipeline/src/platinum_cache.rs"]
 mod cache;
+
+#[path = "../../engine/nvforever/src/stream_scratch_policy.rs"]
+mod stream_scratch;

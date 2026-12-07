@@ -387,9 +387,12 @@ pub fn setup_root(mut commands: Commands) {
 type StreamActors<'w> = (Option<Res<'w, crate::actors::ActorWorld>>, Option<Res<'w, nvf_play::sim::SimState>>, ResMut<'w, crate::readahead::ReadAhead>, Res<'w, crate::stream_pace::StreamPace>);
 
 #[allow(clippy::too_many_arguments)]
+#[path = "stream_scratch_policy.rs"]
+pub(crate) mod scratch_policy;
+
 #[derive(Default)]
 pub(crate) struct StreamScratch {
-    want:HashSet<(i32,i32)>,
+    want:scratch_policy::WantedCells,
     cells:Vec<(i32,i32)>,
 }
 pub fn stream(
@@ -451,8 +454,12 @@ pub fn stream(
     streamer.centre = Some(centre);
     let r = streamer.radius;
     let StreamScratch {want,cells}=&mut *scratch;
-    want.clear();
-    want.extend((-r..=r).flat_map(|dx| (-r..=r).map(move |dy| (centre.0 + dx, centre.1 + dy))));
+    // Grid membership depends only on centre/radius; do not cache dynamic cell state.
+    #[cfg(target_os = "ios")]
+    let reuse=crate::ios_platform::stream_scratch_reuse();
+    #[cfg(not(target_os = "ios"))]
+    let reuse=false;
+    let want=want.refresh(centre,r,reuse);
     let steps = |c: &(i32, i32)| (c.0 - centre.0).abs().max((c.1 - centre.1).abs());
 
     // Unload with one cell of hysteresis, fading out first (fade.rs). A cell still being
@@ -842,6 +849,9 @@ pub struct ReadAhead {
     waiting: HashMap<(i32, i32), f64>,
     /// The start's cells read ahead on the read pool ([`start_pool_prep`]).
     start: StartPrep,
+    // Temporary read-ahead lists. Cleared/drained each call, never carry world data.
+    far_scratch: Vec<(i32,i32)>,
+    done_scratch: Vec<((i32,i32),CellAhead)>,
 }
 
 /// How the start's cells came in ([`start_pool_prep`]), for the line logged when they are
@@ -955,8 +965,9 @@ pub(crate) fn read_ahead_cells(world: &WorldData, ahead: &mut ReadAhead, area: A
     // freed on a worker thread. A crossing leaves a row of the outer ring's cells, mostly
     // never loaded; freeing them here took 9-16 ms of the frame [observed 2026-11-19,
     // `profile hitch` spans, stress tour Goodsprings-Primm at --step 2048].
-    let far: Vec<(i32, i32)> = ahead.listed.keys().filter(|c| steps(c) > ring + 1).copied().collect();
-    let left: Vec<CellAhead> = far.iter().filter_map(|c| ahead.listed.remove(c)).collect();
+    ahead.far_scratch.clear();
+    ahead.far_scratch.extend(ahead.listed.keys().filter(|c| steps(c) > ring + 1).copied());
+    let left: Vec<CellAhead> = ahead.far_scratch.drain(..).filter_map(|c| ahead.listed.remove(&c)).collect();
     if !left.is_empty() {
         nvf_assets::read_pool::read_pool().spawn(async move { drop(left) }).detach();
     }
@@ -984,7 +995,8 @@ pub(crate) fn read_ahead_cells(world: &WorldData, ahead: &mut ReadAhead, area: A
             ahead.listing.insert(c, task);
         }
     }
-    let mut done = Vec::new();
+    ahead.done_scratch.clear();
+    let done=&mut ahead.done_scratch;
     ahead.listing.retain(|c, task| match (!late()).then(|| check_ready(task)).flatten() {
         Some(a) => {
             done.push((*c, a));
@@ -992,7 +1004,7 @@ pub(crate) fn read_ahead_cells(world: &WorldData, ahead: &mut ReadAhead, area: A
         }
         None => true,
     });
-    for (c, mut a) in done {
+    for (c, mut a) in done.drain(..) {
         // Past the deadline its models are asked for when the cell is (`cell_ready`).
         if !late() {
             a.ready = models.models_ready(a.models.iter().map(|(p, s)| (p.as_str(), s.as_slice())));

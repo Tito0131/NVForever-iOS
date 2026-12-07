@@ -76,3 +76,6 @@ Build 52 benchmark configuration verified in the new user export; 23 eligible wi
 
 ## Cooler-device reference capture
 76 windows, nominal-to-fair, 74 eligible gameplay windows and 19,552 frames. Fair sky 59.95 FPS vs no-skyward 43.89 FPS, same reported settings and cap; camera position and scene not independently matched. Full derived analysis in docs/platinum-stage0-cool-benchmark-20261207.md. Cool-start reference captured. Stage 0 remains OPEN for final audit and disposition of remaining exact scene, artifact and parity gates. No runtime source change.
+
+## Final Stage 0 source audit
+See docs/platinum-native-stage0-final-audit.md. Source/checkpoints and both full raw benchmark metrics independently verified. Host diagnostic reducer hardened; 36 synthetic checks, parity comparator 22; complete cooler indexed capture rechecked before precision follow-up, first 1,000 actual lines rechecked after. No runtime changes or build. Source audit complete; Stage 0 exit remains OPEN for recovery and explicit user disposition of outstanding validation scope. No Stage 1 advancement.

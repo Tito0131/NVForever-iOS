@@ -46,7 +46,7 @@ function summarize(log,from=0,to=Infinity,state="Playing"){
  }
  const grouped=new Map();for(const x of selected){const rows=grouped.get(x.condition)??[];rows.push(x);grouped.set(x.condition,rows);}
  const gpu=Object.create(null),metal=Object.create(null),pairs={accepted:0,rejected:0};const chosen=new Set(selected);
- const add=(into,key,a,b,fields)=>{if(!a||!b||fields.some(k=>!integer(a[k])||!integer(b[k])||b[k]<a[k]))return;const d=into[key]??{intervals:0};if(fields.some(k=>!integer((d[k]??0)+b[k]-a[k])))throw Error("Counter sum outside safe integer range");for(const k of fields)d[k]=(d[k]??0)+b[k]-a[k];d.intervals++;into[key]=d;};
+ const add=(into,key,a,b,fields)=>{if(!a||!b||fields.some(k=>!integer(a[k])||!integer(b[k])||b[k]<a[k]))return;const d=into[key]??{intervals:0};if(fields.some(k=>!integer((d[k]??0)+(b[k]-a[k]))))throw Error("Counter sum outside safe integer range");for(const k of fields)d[k]=(d[k]??0)+(b[k]-a[k]);d.intervals++;into[key]=d;};
  for(let i=1;i<windows.length;i++){const a=windows[i-1],b=windows[i];if(!chosen.has(a)||!chosen.has(b))continue;
   if(!a.completeContext||!b.completeContext||a.condition!==b.condition||b.elapsed_s-a.elapsed_s>8||b.writer_drops!==a.writer_drops||b.writer_errors!==a.writer_errors||a.thermal_transitions!==b.thermal_transitions){pairs.rejected++;continue;}
   pairs.accepted++;for(const k of Object.keys(b.gpu))add(gpu,k,a.gpu[k],b.gpu[k],["valid_cb","invalid_cb","sum_us"]);
@@ -74,6 +74,7 @@ function selfTest(){
  assert(summarize(hdr+a+b.replace("skyward_frames=0","skyward_frames=250")).camera_groups.length===2,"camera grouping");
  assert(summarize(hdr+a+b.replace("skyward_frames=0","skyward_frames=251")).camera_groups.length===1,"invalid sky count");
  assert(summarize(hdr+a+b+"Engine events (runtime log; asynchronously collected):\nstream_context interior=true settled=false\n").selected_windows===2,"ignore embedded runtime events");
+ const hi=Number.MAX_SAFE_INTEGER;const near=summarize(hdr+win(5,200,40,hi-3,hi-3)+win(10,200,40,hi-1,hi-1)+win(15,200,40,hi,hi));assert(near.gpu_command_buffer_deltas["render_graph/other_unknown"].valid_cb===3&&near.gpu_command_buffer_deltas["render_graph/other_unknown"].sum_us===3,"large cumulative counter precision");
  for(const x of [hdr,hdr+a+hdr+b,hdr+b+a,"unknown"]){let bad=false;try{summarize(x)}catch{bad=true}assert(bad,"malformed");}return checks;
 }
 if(process.argv[2]==='--self-test'){console.log('Passed '+selfTest()+' assertions');}else{const [file,from='0',to='Infinity',state='Playing']=process.argv.slice(2);if(!file||!from.trim()||!to.trim())throw Error('Usage: node platinum-stage0-report.mjs LOG [from_s] [to_s] [state]');console.log(JSON.stringify(summarize(readFileSync(file,'utf8'),Number(from),Number(to),state),null,2));}

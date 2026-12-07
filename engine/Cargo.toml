@@ -100,3 +100,14 @@ opt-level = 1
 
 [profile.android-dev.package."*"]
 opt-level = 1
+
+# Native iOS device builds: optimized code across the workspace and dependencies.
+# Thin LTO balances cross-crate inlining against compiler memory and link time.
+# Keep this profile stable so the dedicated Cargo artifact cache can be reused.
+[profile.ios-performance]
+inherits = "release"
+opt-level = 3
+lto = "thin"
+codegen-units = 16
+debug = 0
+incremental = false

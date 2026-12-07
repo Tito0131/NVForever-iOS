@@ -1,0 +1,7 @@
+// No Cargo dependency build: compile these exact production modules as host tests.
+#[path = "../../engine/nvforever/src/mobile_performance_policy.rs"]
+mod thermal;
+#[path = "../../engine/nvforever/src/ios_hardware_policy.rs"]
+mod hardware;
+#[path = "../../engine/vendor/bevy_core_pipeline/src/platinum_cache.rs"]
+mod cache;

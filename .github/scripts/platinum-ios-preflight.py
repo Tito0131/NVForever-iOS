@@ -77,8 +77,15 @@ assert "mojave-native-v2-" not in workflow
 assert "mojave-native-v3-" not in workflow
 assert "CARGO_INCREMENTAL: '0'" in workflow
 assert "CARGO_BUILD_JOBS: '3'" in workflow
-version = re.search(r'const VERSION: &str = "([^"]+)";',
-                    read("engine/nvforever/src/ios_platform.rs")).group(1)
+ios_source = read("engine/nvforever/src/ios_platform.rs")
+version = re.search(r'const VERSION: &str = "([^"]+)";', ios_source).group(1)
+# command_line_choice rejects a quality argument when the upscaler is Off.
+launch = re.search(r'let mut args=vec!\[(.*?)\];', ios_source, re.S)
+assert launch, "Missing iOS launch arguments"
+assert '"--upscaler".into(),"off".into()' in launch.group(1), "Expected native default"
+assert '"--upscaler-quality"' not in launch.group(1), "Off takes no quality argument"
+assert "Validate standalone runtime policies" in workflow
+assert workflow.index("Validate standalone runtime policies") < workflow.index("Restore optimized iOS artifacts")
 assert f"<string>{version}</string>" in workflow
 assert f"Platinum-Engine-{version}" in workflow
 assert f"p['CFBundleShortVersionString'] == '{version}'" in workflow

@@ -23,22 +23,11 @@ fn device_model() -> Option<String> {
     let bytes:Vec<u8>=name.machine[..end].iter().map(|&c|c as u8).collect();
     String::from_utf8(bytes).ok()
 }
-fn select_a19_profile(model:&str, cores:Option<usize>, baseline:bool)->bool {
-    !baseline && cores.is_some_and(|n|n>=6) && matches!(model,"iPhone18,1"|"iPhone18,2"|"iPhone18,3"|"iPhone18,4"|"iPhone18,5")
-}
+#[path = "ios_hardware_policy.rs"]
+mod hardware_policy;
+use hardware_policy::select_a19_profile;
 static A19_PROFILE:std::sync::OnceLock<bool>=std::sync::OnceLock::new();
 pub(crate) fn a19_profile()->bool { *A19_PROFILE.get_or_init(||select_a19_profile(&device_model().unwrap_or_default(),std::thread::available_parallelism().ok().map(|n|n.get()),BENCHMARK.get().is_some_and(|b|b.baseline_cpu_pools))) }
-#[cfg(test)]
-mod hardware_tests {
-    use super::select_a19_profile;
-    #[test] fn known_models_and_fallback() {
-        for model in ["iPhone18,1","iPhone18,2","iPhone18,3","iPhone18,4","iPhone18,5"] { assert!(select_a19_profile(model,Some(6),false)); }
-        for model in ["iPhone17,2","iPhone19,2","arm64",""] { assert!(!select_a19_profile(model,Some(6),false)); }
-        assert!(!select_a19_profile("iPhone18,2",Some(4),false));
-        assert!(!select_a19_profile("iPhone18,2",None,false));
-        assert!(!select_a19_profile("iPhone18,2",Some(6),true));
-    }
-}
 pub(crate) fn benchmark_cap(requested:u32)->u32 { BENCHMARK.get().and_then(|b|b.frame_cap).unwrap_or(requested) }
 pub(crate) fn benchmark_active()->bool { BENCHMARK.get().is_some() }
 fn benchmark_setup(doc:&Path)->String {
@@ -119,7 +108,7 @@ pub fn run() -> AppExit {
         app.add_systems(Startup,move |mut commands:Commands|{commands.spawn(Camera2d);commands.spawn((Text::new(message.clone()),TextFont{font_size:FontSize::Px(18.0),..default()},Node{position_type:PositionType::Absolute,left:Val::Px(45.0),top:Val::Px(45.0),right:Val::Px(45.0),..default()}));});
         return app.run();
     }
-    let mut args=vec!["mojave".into(),"--data".into(),game.display().to_string(),"--play".into(),"--window".into(),"borderless".into(),"--msaa".into(),"1".into(),"--graphics".into(),"vanilla".into(),"--no-grass".into(),"--no-sun-shadows".into(),"--no-lodgen".into(),"--upscaler".into(),"off".into(),"--upscaler-quality".into(),"balanced".into(),"--frame-generation".into(),"off".into()];
+    let mut args=vec!["mojave".into(),"--data".into(),game.display().to_string(),"--play".into(),"--window".into(),"borderless".into(),"--msaa".into(),"1".into(),"--graphics".into(),"vanilla".into(),"--no-grass".into(),"--no-sun-shadows".into(),"--no-lodgen".into(),"--upscaler".into(),"off".into(),"--frame-generation".into(),"off".into()];
     // Use authored New Game / save restoration rather than a fabricated quest checkpoint.
     let next=marker().and_then(|p| {let bytes=fs::read(&p).ok()?;let value=serde_json::from_slice::<Option<PathBuf>>(&bytes).ok()?;let _=fs::remove_file(p);Some(value)}).flatten();
     if let Some(save)=next {args.extend(["--load".into(),save.display().to_string()]);} else {args.push("--menu".into());}

@@ -28,6 +28,7 @@ on:
       - 'engine/nvforever/src/ios_actors.rs'
       - '.github/scripts/mojave-cache.py'
       - '.github/scripts/platinum-ios-preflight.py'
+      - '.github/scripts/platinum-ios-policy-tests.rs'
       - 'engine/vendor/**'
       - 'engine/nvforever/src/bin/mojave_ios.rs'
       - 'engine/mojave-ios/**'
@@ -100,6 +101,15 @@ jobs:
             --crate-type lib --emit=obj -o "$PROBE/probe.o" "$PROBE/probe.rs"
           lipo "$PROBE/probe.o" -verify_arch arm64
           python3 .github/scripts/platinum-ios-preflight.py --mach-o "$PROBE/probe.o" | tee ios-cpu-probe-mach-o.txt
+
+      - name: Validate standalone runtime policies
+        shell: bash
+        run: |
+          set -euo pipefail
+          TEST_DIR="$(mktemp -d)"
+          trap 'rm -rf "$TEST_DIR"' EXIT
+          rustc --edition=2021 --test .github/scripts/platinum-ios-policy-tests.rs -o "$TEST_DIR/policies"
+          "$TEST_DIR/policies" --nocapture | tee ios-policy-tests.txt
 
       - name: Restore optimized iOS artifacts
         id: native-cache
@@ -301,6 +311,7 @@ jobs:
             ios-supported-cpus.txt
             ios-selected-cpu-cfg.txt
             ios-cpu-probe-mach-o.txt
+            ios-policy-tests.txt
             ios-executable-mach-o.txt
             build/ipa-sha256.txt
             engine/target/cargo-timings/cargo-timing*.html

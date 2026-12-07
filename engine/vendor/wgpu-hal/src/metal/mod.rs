@@ -22,6 +22,10 @@ end of the VS buffer table.
 )]
 mod adapter;
 mod command;
+#[cfg(target_os = "ios")]
+mod platinum_workload;
+#[cfg(target_os = "ios")]
+pub fn platinum_workload_counts() -> [u64; 8] { platinum_workload::snapshot() }
 mod conv;
 mod device;
 mod library_from_metallib;

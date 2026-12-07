@@ -187,4 +187,15 @@ assert "if !marked && neutral_grade" in grade
 assert "if count_attachments { super::platinum_gpu::attachments(actions); }" in metal_command
 assert "metal_attachment_diagnostics:Option<bool>" in ios_source
 assert "NVF_IOS_METAL_ATTACHMENT_DIAGNOSTICS" in metal
-print(f"Platinum Engine {version}: profile, cache, packaging, shader, visibility, Metal, streaming and lifetime guards passed.")
+# Stage 1: all benchmark options default off and the legacy path is retained.
+for key in ("native_draw_counts", "hide_regular_particles", "hide_effect_particles", "skip_transparent_3d"):
+    assert f"{key}:bool" in ios_source
+assert 'NVF_IOS_NATIVE_DRAW_COUNTS","0"' in ios_source
+assert 'NVF_IOS_SKIP_TRANSPARENT_3D","0"' in ios_source
+assert 'let seen = !hide && alive' in read("engine/nvforever/src/particles.rs")
+assert 'let seen = !hide && alive' in read("engine/nvforever/src/effect_particles.rs")
+assert 'if !has_oit && *SKIP.get_or_init' in read("engine/vendor/bevy_core_pipeline/src/core_3d/main_transparent_pass_3d_node.rs")
+for n in range(8):
+    assert metal_command.count(f"platinum_workload::add({n},") == 1
+assert "hal_encoded_calls_not_gpu_executed_draws" in read("engine/nvforever/src/ios_platform/profiler.rs")
+print(f"Platinum Engine {version}: profile, cache, packaging, shader, visibility, Metal, streaming, lifetime and workload guards passed.")

@@ -1514,6 +1514,8 @@ impl crate::CommandEncoder for super::CommandEncoder {
         instance_count: u32,
     ) {
         let encoder = self.state.render.as_ref().unwrap();
+        #[cfg(target_os = "ios")]
+        super::platinum_workload::add(0, 1);
         if first_instance != 0 {
             unsafe {
                 encoder.drawPrimitives_vertexStart_vertexCount_instanceCount_baseInstance(
@@ -1553,6 +1555,8 @@ impl crate::CommandEncoder for super::CommandEncoder {
         instance_count: u32,
     ) {
         let encoder = self.state.render.as_ref().unwrap();
+        #[cfg(target_os = "ios")]
+        super::platinum_workload::add(1, 1);
         let index = self.state.index.as_ref().unwrap();
         let offset = (index.offset + index.stride * first_index as wgt::BufferAddress) as usize;
         if base_vertex != 0 || first_instance != 0 {
@@ -1599,6 +1603,8 @@ impl crate::CommandEncoder for super::CommandEncoder {
         group_count_z: u32,
     ) {
         let encoder = self.state.render.as_ref().unwrap();
+        #[cfg(target_os = "ios")]
+        super::platinum_workload::add(4, 1);
         let size = MTLSize {
             width: group_count_x as usize,
             height: group_count_y as usize,
@@ -1618,6 +1624,8 @@ impl crate::CommandEncoder for super::CommandEncoder {
         draw_count: u32,
     ) {
         let encoder = self.state.render.as_ref().unwrap();
+        #[cfg(target_os = "ios")]
+        super::platinum_workload::add(2, u64::from(draw_count));
         for _ in 0..draw_count {
             unsafe {
                 encoder.drawPrimitives_indirectBuffer_indirectBufferOffset(
@@ -1637,6 +1645,8 @@ impl crate::CommandEncoder for super::CommandEncoder {
         draw_count: u32,
     ) {
         let encoder = self.state.render.as_ref().unwrap();
+        #[cfg(target_os = "ios")]
+        super::platinum_workload::add(3, u64::from(draw_count));
         let index = self.state.index.as_ref().unwrap();
         for _ in 0..draw_count {
             unsafe {
@@ -1660,6 +1670,8 @@ impl crate::CommandEncoder for super::CommandEncoder {
         draw_count: u32,
     ) {
         let encoder = self.state.render.as_ref().unwrap();
+        #[cfg(target_os = "ios")]
+        super::platinum_workload::add(5, u64::from(draw_count));
         for _ in 0..draw_count {
             unsafe {
                 encoder.drawMeshThreadgroupsWithIndirectBuffer_indirectBufferOffset_threadsPerObjectThreadgroup_threadsPerMeshThreadgroup(
@@ -1829,6 +1841,8 @@ impl crate::CommandEncoder for super::CommandEncoder {
 
     unsafe fn dispatch_workgroups(&mut self, count: [u32; 3]) {
         if count[0] > 0 && count[1] > 0 && count[2] > 0 {
+            #[cfg(target_os = "ios")]
+            super::platinum_workload::add(6, 1);
             let encoder = self.state.compute.as_ref().unwrap();
             let raw_count = MTLSize {
                 width: count[0] as usize,
@@ -1848,6 +1862,8 @@ impl crate::CommandEncoder for super::CommandEncoder {
         offset: wgt::BufferAddress,
     ) {
         let encoder = self.state.compute.as_ref().unwrap();
+        #[cfg(target_os = "ios")]
+        super::platinum_workload::add(7, 1);
         unsafe {
             encoder
                 .dispatchThreadgroupsWithIndirectBuffer_indirectBufferOffset_threadsPerThreadgroup(

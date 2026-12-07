@@ -227,6 +227,12 @@ pub(super) fn report(line:&mut String, previous_swap:&mut Option<(u64,u64,u64,u6
     let _=writeln!(line,"gpu_queue_probe pending={} issued_main_id={} completed_main_id={} meaning=callback_delay_not_gpu_execution",QUEUE_PENDING.load(Relaxed),QUEUE_ISSUED_FRAME.load(Relaxed),QUEUE_COMPLETED_FRAME.load(Relaxed));
     let _=writeln!(line,"gpu_preprocessing_capability={} meaning=maximum_supported_mode_not_proof_occlusion_executed",match GPU_CULL_CAPABILITY.load(Relaxed){1=>"cpu_only",2=>"preprocessing_only",3=>"culling_supported",_=>"unavailable"});
     let _=writeln!(line,"gpu_bracket disabled=true reason=replaced_by_native_metal");
+    let (native,regular,effect,transparent)=super::workload_config();
+    let _=writeln!(line,"platinum_workload native_draw_counts={} hide_regular_particles={} hide_effect_particles={} skip_non_oit_transparent_3d={}",native,regular,effect,transparent);
+    if native {
+        let c=wgpu::hal::metal::platinum_workload_counts();
+        let _=writeln!(line,"native_metal_workload cumulative_direct={} indexed={} indirect={} indexed_indirect={} mesh={} mesh_indirect={} compute={} compute_indirect={} meaning=hal_encoded_calls_not_gpu_executed_draws",c[0],c[1],c[2],c[3],c[4],c[5],c[6],c[7]);
+    }
     let (commits,attachments)=wgpu::hal::metal::platinum_metal_operations();
     let _=writeln!(line,"native_metal_commits cumulative_user={} wait={} empty_signal={} present={} idle={} meaning=actual_commit_calls_in_queue_paths",commits[0],commits[1],commits[2],commits[3],commits[4]);
     let _=writeln!(line,"native_metal_attachments enabled={} cumulative_render_pass_begins={} load={} clear={} dontcare={} store={} discard={} resolve={} meaning=attachment_actions_not_measured_bandwidth",super::metal_attachment_diagnostics(),attachments[0],attachments[1],attachments[2],attachments[3],attachments[4],attachments[5],attachments[6]);

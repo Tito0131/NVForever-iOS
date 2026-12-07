@@ -48,3 +48,6 @@ Historical evidence only (from prior report extracts, not a controlled baseline)
 - [ ] Deep audit of measurement overhead and GPU/present timing coverage, identify remaining instrumentation needs (native timing implementation belongs to Stage 2, reference measurement limitations explicit).
 - [ ] Review findings, resolve gaps and approve Stage 0 before Stage 1.
 No runtime source modified; no new build triggered. No claim of performance gains.
+
+## Stage 0 continuation — detailed boundaries and raw-log ingestion
+See docs/platinum-native-gameplay-boundaries.md. The reducer was repaired to accept actual Rust Option state formatting (Some(Playing)) and guard cumulative deltas against settings/thermal changes. New synthetic checks: 20. Validated reducer core against the first 1000 lines of the actual Build 52 export via text retrieval: 5 window headers, 3 selected Playing windows, 1 eligible adjacent pairs. Raw log has 16508 lines; raw-byte materialization was unavailable, so this is a partial actual-log ingest, not a complete controlled baseline or CLI test. No raw user log committed. Existing device artifact still needs permanent retention. Stage 0 remains OPEN.

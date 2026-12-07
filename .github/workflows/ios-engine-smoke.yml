@@ -48,6 +48,8 @@ jobs:
     env:
       CARGO_INCREMENTAL: '0'
       CARGO_BUILD_JOBS: '3'
+      # Match the existing phone-only Info.plist minimum in the actual Mach-O.
+      IPHONEOS_DEPLOYMENT_TARGET: '16.0'
       # iOS 16 iPhone minimum CPU; do not apply this to host proc macros/build scripts.
       CARGO_TARGET_AARCH64_APPLE_IOS_RUSTFLAGS: '-C target-cpu=apple-a11'
 
@@ -79,6 +81,8 @@ jobs:
           fi
           test "$CARGO_TARGET_AARCH64_APPLE_IOS_RUSTFLAGS" = '-C target-cpu=apple-a11'
           rustc -Vv | tee ios-cpu-target.txt
+          grep -Fx 'release: 1.100.1' ios-cpu-target.txt
+          echo "IPHONEOS_DEPLOYMENT_TARGET=$IPHONEOS_DEPLOYMENT_TARGET" | tee -a ios-cpu-target.txt
           rustc --print target-cpus --target aarch64-apple-ios > ios-supported-cpus.txt
           grep -E '^[[:space:]]*apple-a11([[:space:]]|$)' ios-supported-cpus.txt
           {
@@ -95,6 +99,8 @@ jobs:
           rustc --target aarch64-apple-ios -C target-cpu=apple-a11 -C opt-level=3 \
             --crate-type lib --emit=obj -o "$PROBE/probe.o" "$PROBE/probe.rs"
           lipo "$PROBE/probe.o" -verify_arch arm64
+          xcrun vtool -show-build "$PROBE/probe.o" | tee ios-cpu-probe-mach-o.txt
+          python3 .github/scripts/platinum-ios-preflight.py --mach-o ios-cpu-probe-mach-o.txt
 
       - name: Restore optimized iOS artifacts
         id: native-cache
@@ -105,11 +111,11 @@ jobs:
             engine/target/aarch64-apple-ios/ios-performance
             engine/target/ios-performance
             engine/target/mojave-source-mtimes.json
-          key: platinum-ios-perf-a11-v1-${{ runner.os }}-${{ runner.arch }}-rust1.100.1-xcode26.3-${{ hashFiles('engine/Cargo.lock', 'Cargo.lock') }}-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+          key: platinum-ios-perf-a11-ios16-v1-${{ runner.os }}-${{ runner.arch }}-rust1.100.1-xcode26.3-${{ hashFiles('engine/Cargo.lock', 'Cargo.lock') }}-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: |
-            platinum-ios-perf-a11-v1-${{ runner.os }}-${{ runner.arch }}-rust1.100.1-xcode26.3-${{ hashFiles('engine/Cargo.lock', 'Cargo.lock') }}-${{ github.sha }}-
-            platinum-ios-perf-a11-v1-${{ runner.os }}-${{ runner.arch }}-rust1.100.1-xcode26.3-${{ hashFiles('engine/Cargo.lock', 'Cargo.lock') }}-
-            platinum-ios-perf-a11-v1-${{ runner.os }}-${{ runner.arch }}-rust1.100.1-xcode26.3-
+            platinum-ios-perf-a11-ios16-v1-${{ runner.os }}-${{ runner.arch }}-rust1.100.1-xcode26.3-${{ hashFiles('engine/Cargo.lock', 'Cargo.lock') }}-${{ github.sha }}-
+            platinum-ios-perf-a11-ios16-v1-${{ runner.os }}-${{ runner.arch }}-rust1.100.1-xcode26.3-${{ hashFiles('engine/Cargo.lock', 'Cargo.lock') }}-
+            platinum-ios-perf-a11-ios16-v1-${{ runner.os }}-${{ runner.arch }}-rust1.100.1-xcode26.3-
 
       - name: Restore unchanged source timestamps
         if: ${{ !inputs.clean_validation && steps.native-cache.outputs.cache-matched-key != '' }}
@@ -138,7 +144,7 @@ jobs:
           printf 'MOJAVE_BUILD_ID=%s\n' "$MOJAVE_BUILD_ID" >> "$GITHUB_ENV"
           printf '%s\n' "$MOJAVE_BUILD_ID" | tee ../ios-build-identity.txt
           # Record the optimized profile and keep Cargo fingerprint reasons for cache auditing.
-          echo 'profile=ios-performance opt-level=3 lto=thin codegen-units=16 incremental=false target-cpu=apple-a11' | tee ../ios-optimization-profile.txt
+          echo 'profile=ios-performance opt-level=3 lto=thin codegen-units=16 incremental=false target-cpu=apple-a11 deployment-target=16.0' | tee ../ios-optimization-profile.txt
           CARGO_LOG=cargo::core::compiler::fingerprint=info cargo build --locked --timings \
             --target aarch64-apple-ios \
             --profile ios-performance \
@@ -165,7 +171,7 @@ jobs:
             engine/target/aarch64-apple-ios/ios-performance
             engine/target/ios-performance
             engine/target/mojave-source-mtimes.json
-          key: platinum-ios-perf-a11-v1-${{ runner.os }}-${{ runner.arch }}-rust1.100.1-xcode26.3-${{ hashFiles('engine/Cargo.lock', 'Cargo.lock') }}-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+          key: platinum-ios-perf-a11-ios16-v1-${{ runner.os }}-${{ runner.arch }}-rust1.100.1-xcode26.3-${{ hashFiles('engine/Cargo.lock', 'Cargo.lock') }}-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
 
       - name: Verify native executable
         shell: bash
@@ -177,7 +183,8 @@ jobs:
             lipo "$BIN" -verify_arch arm64
             strings "$BIN" | grep -F "$MOJAVE_BUILD_ID" > /dev/null
             echo "Verified embedded build identity: $MOJAVE_BUILD_ID"
-            xcrun vtool -show-build "$BIN"
+            xcrun vtool -show-build "$BIN" | tee ios-executable-mach-o.txt
+            python3 .github/scripts/platinum-ios-preflight.py --mach-o ios-executable-mach-o.txt
             otool -L "$BIN"
             ls -lh "$BIN"
           } 2>&1 | tee ios-binary-info.log
@@ -294,6 +301,8 @@ jobs:
             ios-cpu-target.txt
             ios-supported-cpus.txt
             ios-selected-cpu-cfg.txt
+            ios-cpu-probe-mach-o.txt
+            ios-executable-mach-o.txt
             build/ipa-sha256.txt
             engine/target/cargo-timings/cargo-timing*.html
           if-no-files-found: warn

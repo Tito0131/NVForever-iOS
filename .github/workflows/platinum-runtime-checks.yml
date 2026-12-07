@@ -46,7 +46,7 @@ jobs:
           rustc +1.100.1 --edition=2021 --target aarch64-apple-ios -C target-cpu=apple-a11 -C opt-level=3 -C panic=abort --crate-type staticlib engine/platinum-runtime/src/ios_ffi.rs -o "$out/libplatinum_runtime.a"
           xcrun --sdk iphoneos clang -target arm64-apple-ios16.0 -fobjc-arc -O2 -Wall -Wextra \
             engine/platinum-runtime/ios/main.m "$out/libplatinum_runtime.a" \
-            -framework UIKit -framework Foundation -framework CoreGraphics -framework Security -framework SystemConfiguration -lresolv -liconv -o "$out/PlatinumProbe"
+            -framework UIKit -framework Foundation -framework CoreGraphics -framework QuartzCore -framework Security -framework SystemConfiguration -lresolv -liconv -o "$out/PlatinumProbe"
           lipo "$out/PlatinumProbe" -verify_arch arm64
           xcrun vtool -show-build "$out/PlatinumProbe"
           # Package a separate ad-hoc signed probe for the user's existing signing workflow.
@@ -75,10 +75,10 @@ jobs:
               assert prefix + 'PlatinumProbe' in z.namelist()
               assert prefix + '_CodeSignature/CodeResources' in z.namelist()
           PY
-      - name: Upload standalone lifecycle probe
+      - name: Upload standalone timing probe
         uses: actions/upload-artifact@v4
         with:
-          name: Platinum-Probe-Stage1.1-${{ github.run_number }}-${{ github.run_attempt }}
+          name: Platinum-Probe-Stage1.2-${{ github.run_number }}-${{ github.run_attempt }}
           path: |
             probe-build/Platinum-Probe.ipa
             probe-build/ipa-sha256.txt

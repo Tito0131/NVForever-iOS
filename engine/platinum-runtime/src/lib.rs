@@ -1,7 +1,9 @@
 //! Stage 1.1: dependency-free lifecycle, session and transaction ownership.
-//! No simulation clock or render scheduler is implemented here.
+//! Independent timing primitives are in timing; no production gameplay/render scheduler.
 #![forbid(unsafe_code)]
 use std::{marker::PhantomData, rc::Rc, sync::atomic::{AtomicU64, Ordering}};
+
+pub mod timing;
 
 static NEXT_SESSION: AtomicU64 = AtomicU64::new(1);
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

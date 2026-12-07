@@ -31,6 +31,16 @@ fn pipeline_statistics_wanted() -> bool {
     })
 }
 
+#[cfg(target_os = "ios")]
+static PLATINUM_CPU_ONLY_FRAMES: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+#[cfg(target_os = "ios")]
+static PLATINUM_QUERY_FRAMES: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+/// Completed diagnostic frames which avoided a useless query resolve/map, and retained GPU frames.
+#[cfg(target_os = "ios")]
+pub fn platinum_diagnostic_totals() -> (u64, u64) {
+    (PLATINUM_CPU_ONLY_FRAMES.load(Ordering::Relaxed), PLATINUM_QUERY_FRAMES.load(Ordering::Relaxed))
+}
+
 const TIMESTAMP_SIZE: u64 = 8;
 const PIPELINE_STATISTICS_SIZE: u64 = 40;
 
@@ -108,6 +118,12 @@ impl DiagnosticsRecorder {
         self.current_frame_mut().begin();
     }
 
+    /// On iOS only resolve when there are query results or recorded GPU values.
+    #[cfg(target_os = "ios")]
+    pub fn platinum_needs_resolve(&mut self) -> bool {
+        self.current_frame_mut().platinum_needs_gpu()
+    }
+
     /// Copies data from [`QuerySet`]'s to a [`Buffer`], after which it can be downloaded to CPU.
     ///
     /// Should be called before [`DiagnosticsRecorder::finish_frame`].
@@ -130,11 +146,23 @@ impl DiagnosticsRecorder {
         let tracy_gpu_context = self.0.tracy_gpu_context.clone();
 
         let internal = &mut self.0;
+        #[cfg(target_os = "ios")]
+        let cpu_only = !internal.current_frame.get_mut().expect("lock poisoned").platinum_needs_gpu();
         internal
             .current_frame
             .get_mut()
             .expect("lock poisoned")
             .finish(callback);
+
+        #[cfg(target_os = "ios")]
+        if cpu_only {
+            // Callback ran synchronously; retain this frame's storage and never
+            // enqueue a mapping that has no results to deliver.
+            PLATINUM_CPU_ONLY_FRAMES.fetch_add(1, Ordering::Relaxed);
+            return;
+        } else {
+            PLATINUM_QUERY_FRAMES.fetch_add(1, Ordering::Relaxed);
+        }
 
         // reuse one of the finished frames, if we can
         let new_frame = match internal.finished_frames.pop() {
@@ -545,6 +573,11 @@ impl FrameData {
         }
     }
 
+    #[cfg(target_os = "ios")]
+    fn platinum_needs_gpu(&self) -> bool {
+        self.num_timestamps != 0 || self.num_pipeline_statistics != 0 || !self.value_buffers.is_empty()
+    }
+
     fn resolve(&mut self, encoder: &mut CommandEncoder) {
         let Some(resolve_buffer) = &self.resolve_buffer else {
             return;
@@ -585,7 +618,11 @@ impl FrameData {
     }
 
     fn finish(&mut self, callback: impl FnOnce(RenderDiagnostics) + Send + Sync + 'static) {
-        let Some(read_buffer) = &self.read_buffer else {
+        #[cfg(target_os = "ios")]
+        let read_buffer = if self.platinum_needs_gpu() { self.read_buffer.as_ref() } else { None };
+        #[cfg(not(target_os = "ios"))]
+        let read_buffer = self.read_buffer.as_ref();
+        let Some(read_buffer) = read_buffer else {
             // we still have cpu timings, so let's use them
 
             let mut diagnostics = Vec::new();

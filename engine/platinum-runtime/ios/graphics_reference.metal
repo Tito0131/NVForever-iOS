@@ -158,3 +158,42 @@ fragment float4 pg4_skin_normal_fragment(PG4SkinVarying in [[stage_in]]){
     // Debug visualization of interpolated world normal, not a lit surface.
     return float4(in.normal*0.5+0.5,1.0);
 }
+
+// Two-pass fixture: a real depth attachment written by rasterization and
+// sampled by the receiver. The light projection is deliberately identity;
+// the future game adapter owns actual cascade transforms and map lifetimes.
+vertex float4 pg4_shadow_caster(constant float4& rect [[buffer(0)]],
+    constant float& depth [[buffer(1)]],uint id [[vertex_id]]) [[position]]{
+    const uint corners[6]={0,1,2,0,2,3};uint c=corners[id];
+    return float4((c==1||c==2)?rect.z:rect.x,c>=2?rect.w:rect.y,depth,1.0);
+}
+struct PG4LightVarying{float4 position [[position]];float3 world;};
+vertex PG4LightVarying pg4_light_receiver(constant float4* p [[buffer(0)]],uint id [[vertex_id]]){
+    const float2 xy[3]={float2(-1,-1),float2(3,-1),float2(-1,3)};
+    float3 world=float3(xy[id],p[8].y);
+    return {float4(world,1),world};
+}
+inline float3 pg4_local_display(float3 world,float3 normal,float4 position_range,float3 rgb,
+    bool spot,float4 axis_inner,float outer){
+    float3 d=position_range.xyz-world;float d2=dot(d,d);
+    float3 toward=d*rsqrt(max(d2,0.0001));
+    float cone=1.0;
+    if(spot){
+        float3 unitToward=d2>0.0?d*rsqrt(d2):float3(0);
+        float t=saturate((-dot(axis_inner.xyz,unitToward)-outer)/(axis_inner.w-outer));
+        cone=t*t;
+    }
+    return rgb*(pg4_attenuation(d2,position_range.w)*saturate(dot(normal,toward))*cone);
+}
+fragment float4 pg4_light_fragment(PG4LightVarying in [[stage_in]],constant float4* p [[buffer(0)]],
+    depth2d<float> shadow [[texture(0)]]){
+    constexpr sampler compareSampler(coord::normalized,address::clamp_to_edge,filter::nearest,compare_func::greater_equal);
+    float2 uv=float2(in.world.x*0.5+0.5,0.5-in.world.y*0.5);
+    float visibility=shadow.sample_compare(compareSampler,uv,in.world.z);
+    float3 n=float3(0,0,1);
+    float3 direct=p[2].rgb*visibility;
+    direct+=pg4_local_display(in.world,n,p[3],p[4].rgb,false,p[7],p[8].x);
+    direct+=pg4_local_display(in.world,n,p[5],p[6].rgb,true,p[7],p[8].x);
+    // Diagnostic alpha exposes exact shadow visibility, not material opacity.
+    return float4(pg4_diffuse(p[0].rgb,p[1].rgb,direct,float2(1)),visibility);
+}

@@ -13,7 +13,7 @@ on:
         options: [macos-15-intel, macos-15]
         default: macos-15-intel
   push:
-    branches: [mojave-engine-integration, mojave-0.0.29-dev, mojave-0.0.30-dev, mojave-0.0.31-dev]
+    branches: [mojave-engine-integration, mojave-0.0.29-dev, mojave-0.0.30-dev, mojave-0.0.31-dev, platinum-native-reconstruction]
     paths:
       - '.github/workflows/ios-engine-smoke.yml'
       - 'engine/nvforever/src/ios_smoke.rs'

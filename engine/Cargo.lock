@@ -5406,6 +5406,7 @@ dependencies = [
  "nvf-rtgi",
  "nvf-signal",
  "nvf-signal-server",
+ "platinum-runtime",
  "png",
  "rapier3d",
  "rayon",
@@ -6103,6 +6104,10 @@ name = "plain"
 version = "0.2.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b4596b6d070b27117e987119b4dac604f3c58cfb0b191112e24771b2faeac1a6"
+
+[[package]]
+name = "platinum-runtime"
+version = "0.1.0"
 
 [[package]]
 name = "plist"

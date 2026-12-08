@@ -30,6 +30,8 @@ mod android;
 mod touch;
 #[cfg(target_os = "ios")]
 pub mod ios_platform;
+#[cfg(target_os = "ios")]
+mod platinum_shadow;
 #[cfg(any(target_os = "android", test))]
 mod android_controller;
 #[cfg(any(target_os = "android", test))]
@@ -3007,6 +3009,10 @@ pub(crate) fn run_with_args(line: Vec<String>) -> AppExit {
     }
     if let Some(job) = benchmark {
         benchmark::install(&mut app, job, launched);
+    }
+    #[cfg(target_os = "ios")]
+    if play.is_some() && ios_platform::platinum_shadow_enabled() {
+        platinum_shadow::install(&mut app);
     }
     let exit = app.run();
     // The device-polling thread ended and waited for before anything else (gpu_poll.rs, #1825):

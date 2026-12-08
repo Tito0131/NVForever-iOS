@@ -244,6 +244,16 @@ static const NSInteger Rates[] = {30,60,120};
         weakSelf.schedulerStatus.text=message;
     }]) self.schedulerStatus.text=@"Scheduler already running";
 }
+- (void)runScene {
+    if (!self.foregroundActive || self.failed || self.schedulerProbe.running || self.holdTimer) return;
+    NSURL *output=[self document:@"Platinum-Scene.txt"];
+    if (!output) { self.schedulerStatus.text=@"Documents unavailable"; return; }
+    self.schedulerStatus.text=@"Running Stage 1.5 scene checks.";
+    __weak PlatinumProbeScene *weakSelf=self;
+    if (![self.schedulerProbe startSceneWithCommit:[self sourceCommit] build:[self buildNumber] output:output completion:^(NSString *message){
+        weakSelf.schedulerStatus.text=message;
+    }]) self.schedulerStatus.text=@"Probe already running";
+}
 - (void)runMemory {
     if (!self.foregroundActive || self.failed || self.schedulerProbe.running || self.holdTimer) return;
     NSURL *output=[self document:@"Platinum-Memory.txt"];
@@ -281,6 +291,7 @@ static const NSInteger Rates[] = {30,60,120};
     [vc.view addSubview:scroll];
     UIStackView *stack=[[UIStackView alloc] initWithArrangedSubviews:@[
         self.schedulerStatus,[self button:@"Run CPU scheduler benchmark" action:@selector(runScheduler)],
+        [self button:@"Run scene benchmark" action:@selector(runScene)],
         [self button:@"Run memory benchmark" action:@selector(runMemory)],
         [self button:@"Run final hardening checks" action:@selector(runHardening)],
         [self button:@"Cancel CPU benchmark" action:@selector(cancelScheduler)],

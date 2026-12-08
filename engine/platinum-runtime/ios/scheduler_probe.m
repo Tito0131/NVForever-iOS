@@ -33,6 +33,11 @@ typedef struct {int32_t status;uint32_t passed,row_count,pressure;uint64_t ledge
 _Static_assert(sizeof(MemoryRow)==64,"memory row ABI");
 _Static_assert(sizeof(MemoryReport)==5080,"memory report ABI");
 extern MemoryReport platinum_memory_bench(void);
+typedef struct {uint32_t elements,kind,trial,frames;uint64_t digest,ledger,footprint;uint64_t source[16],full[16],delta[16];} SceneRow;
+typedef struct {int32_t status;uint32_t passed,row_count,pressure;uint64_t ledger_peak,ledger_final,footprint_peak,worker_batches,worker_max_ns,worker_records;SceneRow rows[36];} SceneReport;
+_Static_assert(sizeof(SceneRow)==424,"scene row ABI");
+_Static_assert(sizeof(SceneReport)==15328,"scene report ABI");
+extern SceneReport platinum_scene_bench(void);
 static atomic_uint MemoryPressure=ATOMIC_VAR_INIT(0);
 static void raisePressure(unsigned value){
     unsigned old=atomic_load_explicit(&MemoryPressure,memory_order_acquire);
@@ -202,6 +207,59 @@ static uint64_t digestFor(uint32_t count,uint32_t iterations,uint32_t batches){
             NSError *error=nil;NSData *data=[NSJSONSerialization dataWithJSONObject:log options:NSJSONWritingPrettyPrinted|NSJSONWritingSortedKeys error:&error];
             BOOL written=data&&[data writeToURL:output options:NSDataWritingAtomic error:&error];
             NSString *message=written?[NSString stringWithFormat:@"Memory: %@ (mask %u). Export Platinum-Memory.txt.",status,result.passed]:@"Memory log export failed";
+            dispatch_async(dispatch_get_main_queue(),^{if(source)dispatch_source_cancel(source);atomic_store_explicit(&Running,false,memory_order_release);completion(message);});
+        }
+    });return YES;
+}
+- (BOOL)startSceneWithCommit:(NSString *)commit build:(NSString *)build output:(NSURL *)output completion:(void (^)(NSString *))completion{
+    bool expected=false;
+    if(!atomic_compare_exchange_strong_explicit(&Running,&expected,true,memory_order_acq_rel,memory_order_acquire))return NO;
+    atomic_store_explicit(&Cancelled,false,memory_order_release);
+    atomic_store_explicit(&MemoryPressure,0,memory_order_release);
+    dispatch_source_t source=dispatch_source_create(DISPATCH_SOURCE_TYPE_MEMORYPRESSURE,0,DISPATCH_MEMORYPRESSURE_WARN|DISPATCH_MEMORYPRESSURE_CRITICAL,dispatch_get_main_queue());
+    if(source){
+        __weak dispatch_source_t weakSource=source;
+        dispatch_source_set_event_handler(source,^{
+            dispatch_source_t activeSource=weakSource;if(!activeSource)return;
+            unsigned long flags=dispatch_source_get_data(activeSource);
+            raisePressure((flags&DISPATCH_MEMORYPRESSURE_CRITICAL)?2:1);
+        });dispatch_resume(source);
+    }
+    dispatch_queue_t coordinator=dispatch_queue_create("platinum.scene",dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL,QOS_CLASS_USER_INITIATED,0));
+    dispatch_async(coordinator,^{
+        @autoreleasepool{
+            NSInteger before=NSProcessInfo.processInfo.thermalState;NSDictionary *pre=processSample();
+            HardeningReport scheduler=platinum_bench_hardening();
+            MemoryReport memory={0};SceneReport result={0};
+            BOOL memoryRan=scheduler.status==0&&scheduler.passed==63&&!platinum_memory_pressure()&&!platinum_bench_cancelled();
+            if(memoryRan)memory=platinum_memory_bench();
+            BOOL ran=memoryRan&&memory.status==0&&memory.passed==255&&memory.row_count==72&&memory.cycles_completed==24&&memory.ledger_final==0&&!platinum_memory_pressure()&&!platinum_bench_cancelled();
+            if(ran)result=platinum_scene_bench();
+            else result.status=platinum_memory_pressure()?-6:platinum_bench_cancelled()?-1:scheduler.status?scheduler.status:memory.status?memory.status:-2;
+            NSDictionary *post=processSample();NSInteger after=NSProcessInfo.processInfo.thermalState;
+            unsigned pressure=MAX(result.pressure,platinum_memory_pressure());
+            if(pressure&&result.status==0)result.status=-6;
+            if(platinum_bench_cancelled()&&result.status==0)result.status=-1;
+            NSString *status=result.status==-6?@"memory_pressure":result.status==-5?@"thermal_guard":result.status==-1?@"cancelled":result.status==0&&result.passed==15&&result.row_count==36&&result.ledger_final==0?@"complete":@"failed";
+            NSArray *names=@[@"camera_only",@"sparse_32",@"membership_swap"];
+            NSMutableArray *rows=[NSMutableArray arrayWithCapacity:36];
+            for(size_t i=0;i<MIN(result.row_count,36u);++i){
+                const SceneRow *r=&result.rows[i];
+                NSMutableArray *src=[NSMutableArray array],*full=[NSMutableArray array],*delta=[NSMutableArray array];
+                for(size_t j=0;j<MIN(r->frames,16u);++j){[src addObject:@(r->source[j])];[full addObject:@(r->full[j])];[delta addObject:@(r->delta[j])];}
+                [rows addObject:@{@"elements":@(r->elements),@"kind":r->kind<names.count?names[r->kind]:@"unknown",@"trial":@(r->trial),@"frames":@(r->frames),
+                    @"digest":[NSString stringWithFormat:@"%016llx",(unsigned long long)r->digest],@"managed_bytes":@(r->ledger),@"sampled_footprint_bytes":known(r->footprint),
+                    @"source_ns":src,@"full_publish_consume_ns":full,@"delta_consume_ns":delta}];
+            }
+            NSDictionary *log=@{@"schema":@1,@"stage":@"1.5",@"commit":commit,@"build":build,@"status":status,@"error":@(result.status),@"passed_mask":@(result.passed),
+                @"scheduler_status":@(scheduler.status),@"scheduler_passed_mask":@(scheduler.passed),@"memory_ran":@(memoryRan),@"memory_status":@(memory.status),@"memory_passed_mask":@(memory.passed),@"memory_final_bytes":@(memory.ledger_final),@"scene_ran":@(ran),
+                @"pressure_event":@(pressure),@"pressure_source_installed":@(source!=nil),@"thermal_before":@(before),@"thermal_after":@(after),@"process_before":pre,@"process_after":post,
+                @"ledger_peak_bytes":@(result.ledger_peak),@"ledger_final_bytes":@(result.ledger_final),@"sampled_footprint_peak_bytes":@(result.footprint_peak),
+                @"worker_batches":@(result.worker_batches),@"worker_records":@(result.worker_records),@"worker_max_ns":@(result.worker_max_ns),@"rows":rows,
+                @"note":@"Mask 1 matched scene comparisons,2 worker ranges/stale guard,4 gap/resource/spatial checks,8 exact totals/zero ledger. Source apply includes validation and delta publication; full path additionally extracts baseline and copies consumer; incremental path adds delta consumer. Both share same source update, compare downstream times or source+path. Excludes source dirty discovery and fixture parity checks, includes baseline drop. Alternating path order. Footprint sampled, ledger includes both comparison consumers and fixture seed. Synthetic CPU wall times, not gameplay/Metal. No forced pressure."};
+            NSError *error=nil;NSData *data=[NSJSONSerialization dataWithJSONObject:log options:NSJSONWritingPrettyPrinted|NSJSONWritingSortedKeys error:&error];
+            BOOL written=data&&[data writeToURL:output options:NSDataWritingAtomic error:&error];
+            NSString *message=written?[NSString stringWithFormat:@"Scene: %@ (mask %u). Export Platinum-Scene.txt.",status,result.passed]:@"Scene log export failed";
             dispatch_async(dispatch_get_main_queue(),^{if(source)dispatch_source_cancel(source);atomic_store_explicit(&Running,false,memory_order_release);completion(message);});
         }
     });return YES;

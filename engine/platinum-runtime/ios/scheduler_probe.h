@@ -5,6 +5,7 @@ NS_ASSUME_NONNULL_BEGIN
 - (BOOL)startWithCommit:(NSString *)commit build:(NSString *)build output:(NSURL *)output completion:(void (^)(NSString *message))completion;
 - (BOOL)startHardeningWithCommit:(NSString *)commit build:(NSString *)build output:(NSURL *)output completion:(void (^)(NSString *message))completion;
 - (BOOL)startMemoryWithCommit:(NSString *)commit build:(NSString *)build output:(NSURL *)output completion:(void (^)(NSString *message))completion;
+- (BOOL)startSceneWithCommit:(NSString *)commit build:(NSString *)build output:(NSURL *)output completion:(void (^)(NSString *message))completion;
 - (void)noteMemoryWarning;
 - (void)cancel;
 @end

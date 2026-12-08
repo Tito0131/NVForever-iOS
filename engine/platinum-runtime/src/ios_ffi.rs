@@ -4,6 +4,8 @@
 #[path = "scheduler_bench.rs"] mod scheduler_bench;
 #[cfg(target_os = "ios")]
 #[path = "memory_bench.rs"] mod memory_bench;
+#[cfg(target_os = "ios")]
+#[path = "scene_bench.rs"] mod scene_bench;
 use runtime::{AppState, LifecycleAdapter, Phase};
 use runtime::timing::{Clock, Cadence, Mode, SampleKind};
 use std::cell::RefCell;

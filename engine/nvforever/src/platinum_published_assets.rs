@@ -204,7 +204,7 @@ pub(crate) fn match_scene(runtime:&Runtime,assets:&AssetChanges,rows:&[Record],m
                 if added>=2||s.rolling_mesh_attempts>=ROLLING_ATTEMPTS{break;}
                 let Some(k)=assets.key(identity(id))else{continue;};
                 if !desired.contains(&Some(k))||s.entries.iter().any(|e|e.id==id){continue;}
-                let victim=if s.entries.len()>=SLOTS{s.entries.iter().position(|e|!desired.contains(&assets.key(identity(e.id))))}else{None};
+                let victim=if s.entries.len()>=SLOTS{s.entries.iter().position(|e|assets.key(identity(e.id)).is_none_or(|k|!desired.contains(&Some(k))))}else{None};
                 if s.entries.len()>=SLOTS&&victim.is_none(){continue;}
                 added+=1;s.rolling_mesh_attempts+=1;
                 let Some(payload)=pack(&s.budget,mesh,s.rolling_mesh_attempts)else{continue;};

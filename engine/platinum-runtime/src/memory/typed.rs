@@ -31,6 +31,7 @@ impl<T:Copy+Send+Sync+'static> Buffer<T>{
     }
     pub fn lease(&self)->ReadLease<T>{ReadLease{storage:Arc::clone(&self.storage)}}
     pub fn reserved_bytes(&self)->usize{self.storage.reservation.bytes()}
+    pub fn into_lease(self)->ReadLease<T>{ReadLease{storage:self.storage}}
     pub fn is_unique(&self)->bool{Arc::strong_count(&self.storage)==1}
 }
 /// Immutable owning lease; cloning copies only the Arc reference. Read has
@@ -40,6 +41,12 @@ pub struct ReadLease<T:Copy+Send+Sync+'static>{storage:Arc<Storage<T>>}
 impl<T:Copy+Send+Sync+'static> ReadLease<T>{
     pub fn read(&self)->&[T]{&self.storage.values}
     pub fn reserved_bytes(&self)->usize{self.storage.reservation.bytes()}
+    pub fn class(&self)->Class{self.storage.reservation.class()}
+    pub fn is_unique(&self)->bool{Arc::strong_count(&self.storage)==1}
+    pub(crate) fn context(&self)->Arc<super::super::scheduler::Context>{self.storage.clone()}
+    pub fn read_context(context:&super::super::scheduler::Context)->Option<&[T]>{
+        context.downcast_ref::<Storage<T>>().map(|s|s.values.as_slice())
+    }
 }
 /// Fixed typed scratch, movable to one worker; no shared mutable storage.
 /// Logical contents are retained; kernel must initialize what it reads.

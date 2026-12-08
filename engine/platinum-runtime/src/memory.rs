@@ -3,6 +3,8 @@
 //! All accounting is for explicitly registered reserved capacities, not RSS.
 use std::{marker::PhantomData,rc::Rc,sync::{Arc,Mutex,MutexGuard,atomic::{AtomicU64,Ordering}}};
 pub mod typed;
+pub mod frame;
+pub mod cache;
 static NEXT_POOL:AtomicU64=AtomicU64::new(1);
 pub const CLASS_COUNT:usize=5;
 pub const MAX_BLOCKS:usize=4096;

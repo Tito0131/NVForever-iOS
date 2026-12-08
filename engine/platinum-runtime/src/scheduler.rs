@@ -44,6 +44,8 @@ pub enum Error {
 /// The caller must bound its computation and check cancellation at suitable
 /// intervals. Copy does not by itself guarantee purity or bounded CPU time.
 pub type Kernel<I,O> = fn(I, &AtomicBool) -> Result<O,JobError>;
+/// Optional immutable batch-scoped backing storage, shared once per claim.
+pub type Context=dyn std::any::Any+Send+Sync;
 
 struct Entry<I,O> { input: I, result: Option<Result<O,JobError>> }
 struct Batch<I,O> {
@@ -54,12 +56,13 @@ struct Batch<I,O> {
     finished: usize,
     cancelled: bool,
     lease:Option<(Arc<AtomicU64>,u64)>,
+    context:Option<Arc<Context>>,
 }
 impl<I,O> Batch<I,O> {
     fn new(limit: usize) -> Result<Self,Error> {
         let mut entries=Vec::new();
         entries.try_reserve_exact(limit).map_err(|_|Error::Allocation)?;
-        Ok(Self { handle:None, entries, limit, next:0, finished:0, cancelled:false, lease:None })
+        Ok(Self { handle:None, entries, limit, next:0, finished:0, cancelled:false, lease:None,context:None })
     }
     fn abandoned(&self)->bool{self.lease.as_ref().is_some_and(|(epoch,id)|epoch.load(Ordering::Acquire)!=*id)}
     fn ready(&self) -> bool {
@@ -68,7 +71,7 @@ impl<I,O> Batch<I,O> {
     fn done(&self) -> bool { self.finished == self.entries.len() }
     fn clear(&mut self) {
         debug_assert!(self.done());
-        self.handle=None; self.lease=None; self.entries.clear(); self.next=0; self.finished=0; self.cancelled=false;
+        self.handle=None; self.lease=None; self.context=None; self.entries.clear(); self.next=0; self.finished=0; self.cancelled=false;
     }
     fn cancel(&mut self, flag: &AtomicBool) {
         if self.handle.is_none() || self.cancelled { return; }
@@ -125,10 +128,10 @@ pub struct Pool<I:Copy+Send+'static,O:Copy+Send+'static> {
     _owner: PhantomData<Rc<()>>,
 }
 
-fn worker<I:Copy+Send+'static,O:Copy+Send+'static,K:FnMut(I,&AtomicBool)->Result<O,JobError>>(shared: Arc<Shared<I,O>>,worker_index:usize,mut kernel:K) {
+fn worker<I:Copy+Send+'static,O:Copy+Send+'static,K:FnMut(I,&AtomicBool,Option<&Context>)->Result<O,JobError>>(shared: Arc<Shared<I,O>>,worker_index:usize,mut kernel:K) {
     loop {
         let mut inputs:[Option<I>;MAX_CHUNK]=[None;MAX_CHUNK];
-        let (lane,start,count)={
+        let (lane,start,count,context)={
             let Ok(mut state)=shared.state.lock() else { return; };
             loop {
                 if state.closed { return; }
@@ -150,7 +153,7 @@ fn worker<I:Copy+Send+'static,O:Copy+Send+'static,K:FnMut(I,&AtomicBool)->Result
                             shared.claims[lane].fetch_add(count as u64,Ordering::Relaxed);
                             shared.claim_groups.fetch_add(1,Ordering::Relaxed);
                         }
-                        break (lane,start,count);
+                        break (lane,start,count,b.context.clone());
                     }
                 }
                 if shared.diagnostics {shared.idle_waits.fetch_add(1,Ordering::Relaxed);}
@@ -162,10 +165,12 @@ fn worker<I:Copy+Send+'static,O:Copy+Send+'static,K:FnMut(I,&AtomicBool)->Result
         let mut results:[Option<Result<O,JobError>>;MAX_CHUNK]=[None;MAX_CHUNK];
         for (slot,input) in results[..count].iter_mut().zip(inputs[..count].iter().copied()){
             *slot=Some(if flag.load(Ordering::Acquire) { Err(JobError::Cancelled) } else if let Some(input)=input{
-                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| kernel(input,flag)))
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| kernel(input,flag,context.as_deref())))
                     .unwrap_or(Err(JobError::Panicked))
             }else{Err(JobError::Failed)});
         }
+        // Batch still owns its context; release the claim before publishing.
+        drop(context);
         let Ok(mut state)=shared.state.lock() else { return; };
         let b=&mut state.lanes[lane];
         debug_assert!(b.handle.is_some());
@@ -195,6 +200,16 @@ impl<I:Copy+Send+'static,O:Copy+Send+'static> Pool<I,O> {
     /// scratch must be reinitialized as necessary after a recovered panic.
     pub fn configured_with_workers<K,F>(workers:usize,frame_capacity:usize,streaming_capacity:usize,chunk:usize,diagnostics:bool,mut factory:F)->Result<Self,Error>
     where K:FnMut(I,&AtomicBool)->Result<O,JobError>+Send+'static,F:FnMut(usize)->Result<K,Error>{
+        Self::configured_with_context_workers(workers,frame_capacity,streaming_capacity,chunk,diagnostics,|i|{
+            let mut kernel=factory(i)?;
+            Ok(move|input:I,flag:&AtomicBool,_:Option<&Context>|kernel(input,flag))
+        })
+    }
+    /// Optional dynamic batch context; old kernels retain their original API.
+    /// Keep a ring/cache owner of backing storage during dispatch to avoid
+    /// final allocation destruction inside the batch-clear critical section.
+    pub fn configured_with_context_workers<K,F>(workers:usize,frame_capacity:usize,streaming_capacity:usize,chunk:usize,diagnostics:bool,mut factory:F)->Result<Self,Error>
+    where K:FnMut(I,&AtomicBool,Option<&Context>)->Result<O,JobError>+Send+'static,F:FnMut(usize)->Result<K,Error>{
         if !(1..=MAX_CHUNK).contains(&chunk)|| !(1..=MAX_WORKERS).contains(&workers) ||
             !(1..=MAX_BATCH).contains(&frame_capacity) ||
             !(1..=MAX_BATCH).contains(&streaming_capacity) { return Err(Error::InvalidConfig); }
@@ -297,6 +312,12 @@ impl<I:Copy+Send+'static,O:Copy+Send+'static> Pool<I,O> {
         self.try_submit_leased(runtime,lane,inputs,None)
     }
     fn try_submit_leased(&mut self,runtime:&Runtime,lane:Lane,inputs:&[I],lease:Option<(Arc<AtomicU64>,u64)>)->Result<BatchHandle,Error>{
+        self.submit_inner(runtime,lane,inputs,lease,None)
+    }
+    pub(crate) fn try_submit_context(&mut self,runtime:&Runtime,lane:Lane,inputs:&[I],context:Arc<Context>)->Result<BatchHandle,Error>{
+        self.submit_inner(runtime,lane,inputs,None,Some(context))
+    }
+    fn submit_inner(&mut self,runtime:&Runtime,lane:Lane,inputs:&[I],lease:Option<(Arc<AtomicU64>,u64)>,context:Option<Arc<Context>>)->Result<BatchHandle,Error>{
         let ticket=runtime.admit_work().ok_or(Error::Blocked)?;
         let id=self.next_id;
         let next=id.checked_add(1).ok_or(Error::Overflow)?;
@@ -316,7 +337,7 @@ impl<I:Copy+Send+'static,O:Copy+Send+'static> Pool<I,O> {
             }
             if b.handle.is_some() { return Err(Error::Full); }
             self.shared.cancel[i].store(false,Ordering::Release);
-            b.handle=Some(h);b.lease=lease;
+            b.handle=Some(h);b.lease=lease;b.context=context;
             b.entries.extend(inputs.iter().copied().map(|input|Entry{input,result:None}));
             eligible
         };

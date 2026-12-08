@@ -19,6 +19,7 @@ pub mod shadow_map_reference;
 pub mod particle_instance_reference;
 pub mod skinning_reference;
 pub mod environment_reference;
+pub mod graphics_frame_reference;
 
 static NEXT_SESSION: AtomicU64 = AtomicU64::new(1);
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

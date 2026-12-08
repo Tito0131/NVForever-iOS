@@ -114,6 +114,42 @@ pub struct TextureCache {
     pub failures: Vec<String>,
 }
 
+/// Exact cache-owned DDS path, not an inferred filename or a material label.
+/// Return no source when two distinct keys claim the same handle.
+#[cfg(target_os="ios")]
+impl TextureCache {
+    pub fn platinum_color_path(&self,id:AssetId<Image>)->Option<String>{
+        let mut found:Option<&str>=None;
+        for ((path,usage),value) in self.map.iter().chain(self.clamped.iter()){
+            if *usage!=TextureUsage::Color||value.as_ref().is_none_or(|(h,_)|h.id()!=id){continue;}
+            if split_cube(path).1||path.len()>1024{return None;}
+            if found.is_some_and(|p|p!=path.as_str()){return None;}
+            found=Some(path.as_str());
+        }
+        found.map(str::to_owned)
+    }
+}
+/// Bounded read/decode for an already published flat color image. The caller
+/// must independently prove exact publication identity and pixel fingerprint.
+#[cfg(target_os="ios")]
+pub fn platinum_recover_color(data:&GameData,path:&str,width:u32,height:u32,mips:u32,format:TextureFormat)->Option<Image>{
+    const READ_LIMIT:usize=2*1024*1024;
+    if split_cube(path).1{return None;}
+    let bytes=data.read_at_most(path,READ_LIMIT,READ_LIMIT)?.ok()?;
+    let dds=Dds::parse(&bytes).ok()?;
+    if dds.header.width!=width||dds.header.height!=height||dds.levels.first()?.len()!=mips as usize{return None;}
+    let bc=matches!(format,TextureFormat::Bc1RgbaUnormSrgb|TextureFormat::Bc2RgbaUnormSrgb|TextureFormat::Bc3RgbaUnormSrgb|TextureFormat::Bc7RgbaUnormSrgb);
+    // Only the exact supported color layouts, with a conservative output cap
+    // before decode (including a possible CPU expansion of odd-sized BC).
+    if !bc&&format!=TextureFormat::Rgba8UnormSrgb{return None;}
+    if !bc&&u64::from(width)*u64::from(height)*4>1024*1024{return None;}
+    if bc&&(width%4!=0||height%4!=0){return None;}
+    drop(dds);
+    let image=dds_image(&bytes,true,bc).ok()?;
+    let td=&image.texture_descriptor;
+    if td.size.width!=width||td.size.height!=height||td.mip_level_count!=mips||td.format!=format||image.data.as_ref()?.len()>1024*1024{return None;}
+    Some(image)
+}
 impl TextureCache {
     /// The state shared with the worker threads, for a background task to ask a texture's
     /// alpha of ([`WorkerTextures::solid_texels`]).

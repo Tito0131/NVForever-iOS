@@ -364,7 +364,8 @@ fn capture(mut shadow:NonSendMut<Shadow>,
     cameras:Query<(&Camera,&GlobalTransform,&Projection),With<PlayerCamera>>,
     // Group immutable asset stores into one Bevy SystemParam tuple; the
     // capture system must remain within Bevy's function-parameter arity limit.
-    visuals:MeshQuery,(meshes,materials,images):(Res<Assets<Mesh>>,Res<Assets<NifMaterial>>,Res<Assets<Image>>),cache:Option<Res<VisualRootCache>>,land:crate::platinum_land::LandQuery,folded:Option<Res<Assets<crate::terrain::TerrainMaterial>>>,boards:crate::platinum_billboards::BoardQuery){
+    visuals:MeshQuery,(meshes,materials,images):(Res<Assets<Mesh>>,Res<Assets<NifMaterial>>,Res<Assets<Image>>),cache:Option<Res<VisualRootCache>>,land:crate::platinum_land::LandQuery,folded:Option<Res<Assets<crate::terrain::TerrainMaterial>>>,boards:crate::platinum_billboards::BoardQuery,
+    (texture_cache,game_data):(Option<Res<nvf_assets::texture::TextureCache>>,Option<Res<nvf_assets::GameData>>)){
     let s=&mut *shadow;
     let active=s.sync_lifecycle();
     let resident_enabled=crate::ios_platform::platinum_resident_draw_enabled();
@@ -579,7 +580,7 @@ fn capture(mut shadow:NonSendMut<Shadow>,
         if let Some(view)=committed_camera.and_then(platinum_runtime::world_draw::FrameView::new){
             let t=Instant::now();crate::platinum_game_metal::world_begin(&s.runtime,view.camera().aspect);
             let begin_us=t.elapsed().as_micros();let t=Instant::now();
-            crate::platinum_published_assets::match_scene(&s.runtime,&s.assets,&s.rows,&s.sources,&meshes,&materials,&images,&view);
+            crate::platinum_published_assets::match_scene(&s.runtime,&s.assets,&s.rows,&s.sources,&meshes,&materials,&images,&view,texture_cache.as_deref().zip(game_data.as_deref()));
             let objects_us=t.elapsed().as_micros();let t=Instant::now();
             crate::platinum_land::sample(&s.runtime,&view,&land,&meshes,&images,folded.as_deref(),false);
             let terrain_us=t.elapsed().as_micros();let t=Instant::now();

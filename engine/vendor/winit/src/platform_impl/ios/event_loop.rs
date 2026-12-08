@@ -3,6 +3,22 @@ use std::ffi::{c_char, c_int, c_void};
 use std::marker::PhantomData;
 use std::ptr::{self, NonNull};
 use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+// NVForever/Platinum: packed UIKit lifecycle epoch and state. Single atomic
+// publication, no allocations, callbacks, or extra run-loop work.
+// 0 unknown, 1 active, 2 inactive, 3 background, 4 stopped.
+static PLATINUM_LIFECYCLE: AtomicU64 = AtomicU64::new(0);
+pub(crate) fn platinum_lifecycle_stamp() -> u64 {
+    PLATINUM_LIFECYCLE.load(Ordering::Acquire)
+}
+fn platinum_lifecycle_note(state: u64) {
+    let _ = PLATINUM_LIFECYCLE.fetch_update(Ordering::AcqRel, Ordering::Acquire, |old| {
+        if old & 7 == 4 { return None; }
+        let serial = old >> 3;
+        Some(if serial == u64::MAX >> 3 { (serial << 3) | 4 } else { ((serial + 1) << 3) | state })
+    });
+}
 
 use core_foundation::base::{CFIndex, CFRelease};
 use core_foundation::runloop::{
@@ -183,6 +199,7 @@ impl<T: 'static> EventLoop<T> {
             // `application:didFinishLaunchingWithOptions:`
             unsafe { UIApplicationDidFinishLaunchingNotification },
             move |_| {
+                platinum_lifecycle_note(2);
                 app_state::did_finish_launching(mtm);
             },
         );
@@ -191,6 +208,7 @@ impl<T: 'static> EventLoop<T> {
             // `applicationDidBecomeActive:`
             unsafe { UIApplicationDidBecomeActiveNotification },
             move |_| {
+                platinum_lifecycle_note(1);
                 app_state::handle_nonuser_event(mtm, EventWrapper::StaticEvent(Event::Resumed));
             },
         );
@@ -199,6 +217,7 @@ impl<T: 'static> EventLoop<T> {
             // `applicationWillResignActive:`
             unsafe { UIApplicationWillResignActiveNotification },
             move |_| {
+                platinum_lifecycle_note(2);
                 app_state::handle_nonuser_event(mtm, EventWrapper::StaticEvent(Event::Suspended));
             },
         );
@@ -207,6 +226,7 @@ impl<T: 'static> EventLoop<T> {
             // `applicationWillEnterForeground:`
             unsafe { UIApplicationWillEnterForegroundNotification },
             move |notification| {
+                platinum_lifecycle_note(2);
                 let app = unsafe { notification.object() }.expect(
                     "UIApplicationWillEnterForegroundNotification to have application object",
                 );
@@ -221,6 +241,7 @@ impl<T: 'static> EventLoop<T> {
             // `applicationDidEnterBackground:`
             unsafe { UIApplicationDidEnterBackgroundNotification },
             move |notification| {
+                platinum_lifecycle_note(3);
                 let app = unsafe { notification.object() }.expect(
                     "UIApplicationDidEnterBackgroundNotification to have application object",
                 );
@@ -235,6 +256,7 @@ impl<T: 'static> EventLoop<T> {
             // `applicationWillTerminate:`
             unsafe { UIApplicationWillTerminateNotification },
             move |notification| {
+                platinum_lifecycle_note(4);
                 let app = unsafe { notification.object() }
                     .expect("UIApplicationWillTerminateNotification to have application object");
                 // SAFETY: The `object` in `UIApplicationWillTerminateNotification` is

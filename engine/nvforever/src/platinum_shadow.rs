@@ -8,7 +8,7 @@ use bevy::{app::MainScheduleOrder,ecs::schedule::ScheduleLabel,prelude::*,
 use nvf_assets::{NifMaterial,morph::MorphUser};
 use nvf_play::{DrawOnly,Location,PlayerCamera,PlayState,PlatinumWorldEpoch,PlatinumAttachmentEvents,RefVisual,RefChanged,RefRepose,loading::Loading,
     main_menu::MainMenu,phys::{PhysState,PlatinumResidencyHistory,cells::PhysCell},sim::SimState,visual_root_cache::VisualRootCache};
-use platinum_runtime::{Runtime,Event,memory::{Budget,Limits,Class,Reservation},
+use platinum_runtime::{Runtime,Event,Phase,lifecycle_stamp::LifecycleStamp,memory::{Budget,Limits,Class,Reservation},
     scene::{Record,IdentityKind,VisualKind,Presence,index::Change,candidates::Candidates,sparse::{Sparse,Counts as SparseCounts},asset_changes::{AssetChanges,Event as AssetChange},dependencies::{Dependencies,Role},
         integration::{Bridge,Capture,Mode},discovery::{IdentityRegistry,Owner},reconcile::{Reconciler,Counts as DiffCounts,Error as DiffError},legacy::{self,AssetIdentity,SourceCell,Perspective,Geometry,Visual}}};
 use std::time::Instant;
@@ -31,7 +31,7 @@ struct ShadowCapture;
 #[derive(Clone,Copy)]
 struct Pending{cap:Capture,location:Location,created_epoch:u64,source_epoch:u64}
 struct Shadow{
-    runtime:Runtime,bridge:Bridge,ids:IdentityRegistry,
+    runtime:Runtime,lifecycle:LifecycleStamp,bridge:Bridge,ids:IdentityRegistry,
     rows:Vec<Record>,previous:Vec<Record>,handles:Vec<u64>,previous_handles:Vec<u64>,reconcile:Reconciler,
     anchor:Option<(Location,u64,u64)>,assets:AssetChanges,dependencies:Dependencies,
     asset_events:u64,asset_missed:u64,asset_faults:u64,
@@ -47,7 +47,7 @@ impl Shadow{
         let attachment_charge=budget.reserve(Class::Frame,source_notice_bytes).map_err(|e|format!("{e:?}"))?;
         let mut runtime=Runtime::new().map_err(|e|format!("{e:?}"))?;
         runtime.transition(Event::Ready).map_err(|e|format!("{e:?}"))?;
-        runtime.transition(Event::BecomeActive).map_err(|e|format!("{e:?}"))?;
+        // Actual UIKit activation, not a fabricated startup state.
         let bridge=Bridge::new(&budget,CAP,MAX_DELTA,2).map_err(|e|format!("{e:?}"))?;
         let ids=IdentityRegistry::new(&budget,CAP).map_err(|e|format!("{e:?}"))?;
         let mut rows=Vec::<Record>::new();rows.try_reserve_exact(CAP).map_err(|e|e.to_string())?;
@@ -62,7 +62,22 @@ impl Shadow{
         let dependencies=Dependencies::new(&budget,CAP).map_err(|e|format!("{e:?}"))?;
         let candidates=Candidates::new(&budget,CAP).map_err(|e|format!("{e:?}"))?;
         let sparse=Sparse::new(&budget,SPARSE_REFS,SPARSE_PARTS,MAX_DELTA,SPARSE_WORK).map_err(|e|format!("{e:?}"))?;
-        Ok(Self{runtime,bridge,ids,rows,previous,handles,previous_handles,reconcile,anchor:None,assets,dependencies,asset_events:0,asset_missed:0,asset_faults:0,candidates,sparse,object_notices:0,object_gaps:0,object_collect_us:0,residency_revision:None,residency_changed:false,residency_notices:0,residency_gaps:0,attachment_retired:0,attachment_overflows:0,pending:None,frame:0,attempt:0,budget,_rows_charge:rows_charge,_previous_charge:previous_charge,_handles_charge:handles_charge,_attachment_charge:attachment_charge})
+        Ok(Self{runtime,lifecycle:LifecycleStamp::default(),bridge,ids,rows,previous,handles,previous_handles,reconcile,anchor:None,assets,dependencies,asset_events:0,asset_missed:0,asset_faults:0,candidates,sparse,object_notices:0,object_gaps:0,object_collect_us:0,residency_revision:None,residency_changed:false,residency_notices:0,residency_gaps:0,attachment_retired:0,attachment_overflows:0,pending:None,frame:0,attempt:0,budget,_rows_charge:rows_charge,_previous_charge:previous_charge,_handles_charge:handles_charge,_attachment_charge:attachment_charge})
+    }
+    fn sync_lifecycle(&mut self)->bool{
+        let stamp=winit::platform::ios::platinum_lifecycle_stamp();
+        match self.lifecycle.observe(&mut self.runtime,stamp){
+            Ok(true)=>{
+                self.reset();
+                crate::ios_platform::append_diagnostics(format!("Platinum shadow lifecycle stamp={stamp} phase={:?} frame={}\n",self.runtime.phase(),self.frame));
+            }
+            Ok(false)=>{},
+            Err(e)=>{
+                let _=self.runtime.transition(Event::Stop);self.reset();
+                crate::ios_platform::append_diagnostics(format!("Platinum shadow lifecycle stopped error={e:?}\n"));
+            }
+        }
+        self.runtime.phase()==Phase::Active
     }
     fn reset(&mut self){self.pending=None;self.bridge.invalidate();self.anchor=None;self.ids.clear();self.rows.clear();self.previous.clear();self.handles.clear();self.previous_handles.clear();self.assets.reset_for_baseline();self.dependencies.invalidate();self.candidates.clear();self.object_collect_us=0;self.residency_revision=None;self.residency_changed=false;}
 }
@@ -92,11 +107,12 @@ fn eligible(state:&State<PlayState>,loading:&Loading,menu:Option<&MainMenu>,sim:
 fn begin(mut shadow:NonSendMut<Shadow>,state:Res<State<PlayState>>,loading:Res<Loading>,menu:Option<Res<MainMenu>>,
     sim:Res<SimState>,phys:Res<PhysState>,location:Res<Location>,epoch:Res<PlatinumWorldEpoch>){
     let s=&mut *shadow;s.frame=s.frame.saturating_add(1);
+    if !s.sync_lifecycle(){return;}
     let Some(source_epoch)=epoch.serial()else{if s.anchor.is_some()||s.pending.is_some(){s.reset();}return;};
     let ready=eligible(&state,&loading,menu.as_deref(),&sim,&phys,*location);
     let anchor=(*location,sim.world.created_epoch(),source_epoch);
     // First checks every frame. Source marker is advanced before the actual
-    // save/travel mutation. This is not yet UIKit lifecycle or a general
+    // save/travel mutation. UIKit lifecycle is separately checked, but this is not a general
     // producer completeness claim; no presentation retained between samples.
     if s.pending.is_some()||s.anchor.is_some_and(|a|!ready||a!=anchor){s.reset();}
     if !ready||s.frame%STRIDE!=0{return;}
@@ -300,6 +316,7 @@ fn capture(mut shadow:NonSendMut<Shadow>,
     cameras:Query<(&Camera,&GlobalTransform,&Projection),With<PlayerCamera>>,
     visuals:MeshQuery,meshes:Res<Assets<Mesh>>,materials:Res<Assets<NifMaterial>>,cache:Option<Res<VisualRootCache>>){
     let s=&mut *shadow;
+    if !s.sync_lifecycle(){return;}
     let Some(pending)=s.pending.take()else{return;};s.attempt=s.attempt.saturating_add(1);
     let start=Instant::now();let mut counts=Counts::default();let mut convert_us=0u128;let mut publish_us=0u128;let mut diff_us=0u128;let mut parity_us=0u128;let mut mode="none";let mut delta_counts=DiffCounts::default();let mut routed_keys=0;let mut routed_edges=0;let mut route_us=0u128;let mut dependency_us=0u128;let mut candidate_covered=0usize;let mut candidate_missed=0usize;let mut candidate_audited=0usize;
     let mut sparse_status="not_attempted";let mut sparse_counts=SparseCounts::default();let mut sparse_lookups=0usize;let mut sparse_changes=0usize;let mut sparse_us=0u128;

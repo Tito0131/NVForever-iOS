@@ -12,6 +12,7 @@ use std::fmt;
 
 use crate::event::DeviceId as RootDeviceId;
 
+pub(crate) use self::event_loop::platinum_lifecycle_stamp;
 pub(crate) use self::event_loop::{
     ActiveEventLoop, EventLoop, EventLoopProxy, OwnedDisplayHandle,
     PlatformSpecificEventLoopAttributes,

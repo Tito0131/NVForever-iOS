@@ -8,6 +8,7 @@ pub mod spatial;
 pub mod consumer;
 pub mod integration;
 pub mod discovery;
+pub mod legacy;
 mod edits;
 pub const SCHEMA_VERSION:u32=1;
 /// Fixture safety ceiling, not a production scene capacity or memory target.

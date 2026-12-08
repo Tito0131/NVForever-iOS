@@ -1,0 +1,10 @@
+# Phase 3 — Build 107 device follow-up
+
+Build 107 (199c2a4) remains pinned. A 21/21 sampled unified commands (56 accepted groups: 3 objects, 50 terrain/LOD, 3 folded), B 12/12 GPU preview (22 terrain/LOD groups), C 238/238 unified commands including 220/220 resident (459 terrain/LOD groups, 234 target reuses, 4 allocations). No native command failures. C final rolling mesh 70 attempts, no packed, no workers; distant object 11 CPU-unavailable, folded dependency timeout, billboard four packed but no uploads. Legacy renderer and 60 FPS cap preclude standalone performance claims. Probe 84.1 (5689367) passed all isolated graphics tests and four actual presentedTime receipts, no zero callbacks, pressure-revoked frame omitted, release_status=0.
+
+## Source admission repair candidate
+- Separate bounded retention (24 mesh and 24 color slots) from eight-key active cached and eight-key missing recovery sets. Same 18 MiB shared byte budget and 1 MiB per payload, new 8 MiB retained mesh limit to leave color/worker headroom. Initial mesh/priority credits 32; ongoing credits unchanged. Preserve drawable cached fallback when nearest desired meshes are missing. Bounded nearest key ranking with unit coverage.
+- Already observed immutable payloads are replaceable on scene reset, not GPU-resident; exact event invalidation unchanged. Same native GPU slot and group caps. Distant land and card reset likewise permits replacing unbound entries.
+- Hint exact tree billboard diffuse source at material construction; existing folded terrain hint uses same source observer. Priority credits not consumed when no slot can be replaced. Independent event validation and descriptor parity remain required.
+- Snapshot failure classification and off-owner publication counters distinguish CPU extraction from unsupported data, budgets and producer-thread placement. No cross-thread Budget use.
+- No archive re-decode or production render takeover yet. Assets extracted before valid capture may remain unrecoverable. Need CI and physical validation. Keep full IPA untriggered until remaining source recovery/integration audit.

@@ -1221,7 +1221,7 @@ impl TerrainCtx<'_, '_, '_> {
         let a = &mut *self.assets;
         let handle=a.textures.get(path, srgb, &a.data, &mut a.images, a.formats.as_deref());
         #[cfg(target_os = "ios")]
-        if srgb{if let Some(h)=handle.as_ref(){if let Some(image)=a.images.get(h.id()){crate::platinum_published_assets::observe_terrain_color(h.id(),image);}}}
+        if srgb{if let Some(h)=handle.as_ref(){if let Some(image)=a.images.get(h.id()){crate::platinum_published_assets::observe_source_color(h.id(),image);}}}
         handle
     }
 

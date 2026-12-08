@@ -20,8 +20,34 @@ impl<K:Copy+Eq,const N:usize> RetryWindow<K,N>{
     }
     pub fn clear(&mut self){self.items.fill(None);self.next=0;}
 }
+/// Bounded nearest distinct keys; ties retain the earlier observation.
+pub struct Nearest<K:Copy+Eq,const N:usize>{keys:[Option<K>;N],distances:[f64;N]}
+impl<K:Copy+Eq,const N:usize> Nearest<K,N>{
+    pub fn new()->Self{Self{keys:[None;N],distances:[f64::INFINITY;N]}}
+    pub fn offer(&mut self,key:K,distance:f64){
+        if !distance.is_finite()||distance<0.{return;}
+        let slot=self.keys.iter().position(|v|*v==Some(key)).or_else(||self.distances.iter().enumerate().max_by(|a,b|a.1.total_cmp(b.1)).map(|(i,_)|i));
+        if let Some(i)=slot{if distance<self.distances[i]{self.keys[i]=Some(key);self.distances[i]=distance;}}
+    }
+    pub fn contains(&self,key:K)->bool{self.keys.contains(&Some(key))}
+    pub fn distance(&self,key:K)->Option<f64>{self.keys.iter().position(|v|*v==Some(key)).map(|i|self.distances[i])}
+    pub fn ordered(&self)->[Option<K>;N]{
+        let mut order:[usize;N]=std::array::from_fn(|i|i);
+        order.sort_unstable_by(|&a,&b|self.distances[a].total_cmp(&self.distances[b]).then(a.cmp(&b)));
+        order.map(|i|self.keys[i])
+    }
+}
 #[cfg(test)]
 mod tests{
+    #[test]fn nearest_distinct_keys_are_bounded_and_ranked(){
+        let mut n=Nearest::<u32,2>::new();
+        n.offer(1,9.);n.offer(2,5.);n.offer(3,10.);n.offer(1,2.);
+        assert_eq!(n.ordered(),[Some(1),Some(2)]);
+        n.offer(3,1.);n.offer(4,f64::NAN);n.offer(4,-1.);
+        assert_eq!(n.ordered(),[Some(3),Some(1)]);
+        assert!(n.contains(3));assert_eq!(n.distance(1),Some(2.));
+        let mut zero=Nearest::<u32,0>::new();zero.offer(1,1.);assert_eq!(zero.ordered(),[]);
+    }
     use super::*;
     #[test]fn credits_replenish_without_accumulating(){
         let mut c=Credits::new(2);assert!(c.take());assert!(c.take());assert!(!c.take());

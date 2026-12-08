@@ -109,7 +109,7 @@ fn pack(b:&Budget,key:AssetKey,mesh:&Mesh)->Option<GeometryOnly>{
     };
     world_asset::prepare_geometry_only(b,key,pos,indices,PAYLOAD).ok()
 }
-pub(crate) fn reset(){LAND.with(|slot|{if let Some(s)=slot.borrow_mut().as_mut(){s.retry.clear();for e in &mut s.entries{e.selected=false;e.replaceable=false;}s.uploads.reset();if let Some(f)=&mut s.folded{f.uploads.reset();f.publication_credit=false;}}});}
+pub(crate) fn reset(){LAND.with(|slot|{if let Some(s)=slot.borrow_mut().as_mut(){s.retry.clear();for e in &mut s.entries{e.selected=false;e.replaceable=e.added;}s.uploads.reset();if let Some(f)=&mut s.folded{f.uploads.reset();f.publication_credit=false;}}});}
 pub(crate) fn events(runtime:&Runtime,messages:&Messages<AssetEvent<Mesh>>,images:&Messages<AssetEvent<Image>>,materials:Option<&Messages<AssetEvent<TerrainMaterial>>>){
     LAND.with(|slot|{
         let mut state=slot.borrow_mut();let Some(s)=state.as_mut()else{return;};

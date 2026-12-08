@@ -248,6 +248,8 @@ fn board(world: &WorldData, base: u32, models: &mut ModelCtx, materials: &mut As
     let (size, tex) = tree_billboard(world.lo, world.schema, base)?;
     let a = &mut *models;
     let image = a.textures.get(&tex, true, &a.data, &mut a.images, a.formats.as_deref())?;
+    #[cfg(target_os="ios")]
+    if let Some(bytes)=a.images.get(image.id()){crate::platinum_published_assets::observe_source_color(image.id(),bytes);}
     let mat = materials.add(BillboardMaterial {
         base: StandardMaterial {
             base_color_texture: Some(image),

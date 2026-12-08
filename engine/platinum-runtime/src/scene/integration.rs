@@ -2,14 +2,14 @@
 //! adapter. No Bevy dependency, gameplay tick, IO, or platform lifecycle source.
 //! The actual engine must call begin before mutation, commit after deferred
 //! visual/transform work, and invalidate before travel/restore or lost readiness.
-use super::{Record,Header,Extractor,index::{SceneIndex,Change,IndexError},consumer::{Consumer,Error as ConsumerError}};
+use super::{Record,Header,Extractor,index::{SceneIndex,Change,IndexError},consumer::{Consumer,Error as ConsumerError},dependencies::{Dependencies,Error as DependencyError},staging::{Transaction,Error as StagingError}};
 use super::super::{Runtime,WorkTicket,memory::Budget};
 use std::sync::atomic::{AtomicU64,Ordering};
 static NEXT_BRIDGE:AtomicU64=AtomicU64::new(1);
 #[derive(Clone,Copy,Debug,Eq,PartialEq)]
 pub enum Mode{Playing,Menu,Dialogue,Loading}
 #[derive(Clone,Copy,Debug,Eq,PartialEq)]
-pub enum Error{Blocked,InvalidCapture,NeedsBaseline,Overflow,Source(IndexError),Consumer(ConsumerError),Discovery(super::discovery::Error)}
+pub enum Error{Blocked,InvalidCapture,NeedsBaseline,Overflow,Source(IndexError),Consumer(ConsumerError),Discovery(super::discovery::Error),Dependency(DependencyError),Staging(StagingError)}
 impl From<IndexError> for Error{fn from(e:IndexError)->Self{Self::Source(e)}}
 impl From<ConsumerError> for Error{fn from(e:ConsumerError)->Self{Self::Consumer(e)}}
 /// An owner-issued observation token, not a simulation tick or worker ticket.
@@ -99,6 +99,44 @@ impl Bridge{
             Ok(())
         })();
         self.complete(cap,result)
+    }
+    /// Coordinated owner publication. A failed attempt never exposes a
+    /// partially updated scene. The provisional additions roll back on
+    /// error; any already-mutated source/consumer/sidecar is invalidated,
+    /// not restored to the old scene. Next capture requires full reseed.
+    /// The adapter supplies complete observations and valid identity/asset
+    /// correspondence. Real source events must precede staging.
+    pub fn commit_coordinated_full(&mut self,rt:&Runtime,cap:Capture,h:Header,rows:&[Record],
+        dependencies:&mut Dependencies,transaction:Transaction<'_>)->Result<(),Error>{
+        if self.pending!=Some(cap){return Err(Error::InvalidCapture);}
+        let result=(||{
+            if !rt.accepts(cap.ticket){return Err(Error::Blocked);}
+            transaction.status().map_err(Error::Staging)?;
+            dependencies.seed(rows).map_err(Error::Dependency)?;
+            self.commit_full(rt,cap,h,rows)?;
+            transaction.commit().map_err(Error::Staging)?;
+            Ok(())
+        })();
+        if result.is_err(){self.invalidate();dependencies.invalidate();}
+        result
+    }
+    /// Apply only changed dependency edges and scene records. All steps
+    /// are owner-confined; the read view becomes available only after this
+    /// call returns successfully. A stale token cannot poison newer work.
+    pub fn commit_coordinated_delta(&mut self,rt:&Runtime,cap:Capture,h:Header,changes:&[Change],
+        dependencies:&mut Dependencies,transaction:Transaction<'_>)->Result<(),Error>{
+        if self.pending!=Some(cap){return Err(Error::InvalidCapture);}
+        let result=(||{
+            if !rt.accepts(cap.ticket){return Err(Error::Blocked);}
+            if self.needs_baseline(rt){return Err(Error::NeedsBaseline);}
+            transaction.status().map_err(Error::Staging)?;
+            dependencies.apply_delta(&self.source,changes).map_err(Error::Dependency)?;
+            self.commit_delta(rt,cap,h,changes)?;
+            transaction.commit().map_err(Error::Staging)?;
+            Ok(())
+        })();
+        if result.is_err(){self.invalidate();dependencies.invalidate();}
+        result
     }
     /// Resolve a bounded journal against the last committed source state and
     /// authoritative final observations. A missed/overflowed producer or
@@ -206,4 +244,81 @@ mod tests{
         }
         drop(a);assert_eq!(b.snapshot().current,0);
     }
+    #[test]
+    fn coordinated_full_delta_and_capacity_neutral_swap(){
+        use super::super::{discovery::{IdentityRegistry,Owner},asset_changes::AssetChanges,legacy::AssetIdentity,staging::Staging,IdentityKind};
+        let b=budget();let rt=active();let mut bridge=Bridge::new(&b,2,4,2).unwrap();
+        let mut deps=Dependencies::new(&b,2).unwrap();let mut ids=IdentityRegistry::new(&b,4).unwrap();
+        let mut assets=AssetChanges::new(&b,4,4).unwrap();let mut staging=Staging::new(&b,4,4).unwrap();
+        let charge=b.snapshot().current;
+        let mut tx=staging.begin(&mut ids,&mut assets).unwrap();
+        let mut old=record(2,0);old.id=tx.attach(2,Owner{kind:IdentityKind::Placed,reference:2,incarnation:0}).unwrap();
+        let key=tx.observe(AssetIdentity{namespace:1,bits:2}).unwrap();old.mesh=Some(key);old.material=Some(key);
+        let mut keep=record(3,0);keep.id=tx.attach(3,Owner{kind:IdentityKind::Placed,reference:3,incarnation:0}).unwrap();
+        keep.mesh=Some(key);keep.material=Some(key);
+        let cap=bridge.begin(&rt,Mode::Playing,true).unwrap();
+        bridge.commit_coordinated_full(&rt,cap,header(1),&[old,keep],&mut deps,tx).unwrap();
+        assert_eq!(deps.len(),4);
+        // Insertion sorts before removal; aggregate capacity is unchanged.
+        let mut tx=staging.begin(&mut ids,&mut assets).unwrap();
+        let mut new=record(1,0);new.id=tx.attach(1,Owner{kind:IdentityKind::Placed,reference:1,incarnation:0}).unwrap();
+        let key2=tx.observe(AssetIdentity{namespace:1,bits:1}).unwrap();new.mesh=Some(key2);new.material=Some(key2);
+        let cap=bridge.begin(&rt,Mode::Playing,true).unwrap();
+        bridge.commit_coordinated_delta(&rt,cap,header(2),&[Change::Upsert(new),Change::Remove(old.id)],&mut deps,tx).unwrap();
+        assert_eq!(bridge.presentation(&rt).unwrap().records,&[new,keep]);
+        assert_eq!(deps.route(&[key2.key],|id,_|id==new.id).unwrap(),2);
+        assert_eq!(deps.route(&[key.key],|id,_|id==keep.id).unwrap(),2);
+        assert_eq!(ids.get(1),Some(new.id));assert_eq!(assets.key(AssetIdentity{namespace:1,bits:1}),Some(key2));
+        assert_eq!(b.snapshot().current,charge);
+    }
+    #[test]
+    fn coordinated_late_publication_failure_hides_scene_and_rolls_back_additions(){
+        use super::super::{discovery::{IdentityRegistry,Owner},asset_changes::AssetChanges,legacy::AssetIdentity,staging::Staging,IdentityKind};
+        let b=budget();let rt=active();let mut bridge=Bridge::new(&b,4,4,2).unwrap();
+        let mut deps=Dependencies::new(&b,4).unwrap();let mut ids=IdentityRegistry::new(&b,4).unwrap();
+        let mut assets=AssetChanges::new(&b,4,4).unwrap();let mut stage=Staging::new(&b,4,4).unwrap();
+        let old=record(1,0);let cap=bridge.begin(&rt,Mode::Playing,true).unwrap();
+        bridge.commit_coordinated_full(&rt,cap,header(1),&[old],&mut deps,stage.begin(&mut ids,&mut assets).unwrap()).unwrap();
+        let mut tx=stage.begin(&mut ids,&mut assets).unwrap();let mut new=record(2,0);
+        new.id=tx.attach(2,Owner{kind:IdentityKind::Placed,reference:2,incarnation:0}).unwrap();
+        let asset=AssetIdentity{namespace:1,bits:2};new.mesh=Some(tx.observe(asset).unwrap());
+        let cap=bridge.begin(&rt,Mode::Playing,true).unwrap();let mut bad=header(2);bad.camera.aspect=0.0;
+        assert!(matches!(bridge.commit_coordinated_delta(&rt,cap,bad,&[Change::Upsert(new)],&mut deps,tx),Err(Error::Source(_))));
+        assert!(bridge.presentation(&rt).is_err());assert!(bridge.needs_baseline(&rt));assert!(deps.needs_baseline());
+        assert_eq!(ids.get(2),None);assert_eq!(assets.key(asset),None);
+        let cap=bridge.begin(&rt,Mode::Playing,true).unwrap();
+        bridge.commit_coordinated_full(&rt,cap,header(3),&[old],&mut deps,stage.begin(&mut ids,&mut assets).unwrap()).unwrap();
+        assert_eq!(bridge.presentation(&rt).unwrap().records,&[old]);assert!(!deps.needs_baseline());
+    }
+    #[test]
+    fn coordinated_dependency_failure_and_poisoned_staging_require_baseline(){
+        use super::super::{discovery::IdentityRegistry,asset_changes::AssetChanges,staging::Staging};
+        let b=budget();let rt=active();let mut bridge=Bridge::new(&b,4,4,2).unwrap();
+        let mut deps=Dependencies::new(&b,1).unwrap();let mut ids=IdentityRegistry::new(&b,4).unwrap();
+        let mut assets=AssetChanges::new(&b,4,4).unwrap();let mut stage=Staging::new(&b,4,4).unwrap();
+        let mut old=record(1,0);old.material=old.mesh;
+        let cap=bridge.begin(&rt,Mode::Playing,true).unwrap();
+        bridge.commit_coordinated_full(&rt,cap,header(1),&[old],&mut deps,stage.begin(&mut ids,&mut assets).unwrap()).unwrap();
+        let cap=bridge.begin(&rt,Mode::Playing,true).unwrap();
+        assert_eq!(bridge.commit_coordinated_delta(&rt,cap,header(2),&[Change::Upsert(record(2,0))],&mut deps,stage.begin(&mut ids,&mut assets).unwrap()),Err(Error::Dependency(DependencyError::Capacity)));
+        assert!(bridge.presentation(&rt).is_err());assert!(deps.needs_baseline());
+        let cap=bridge.begin(&rt,Mode::Playing,true).unwrap();let mut tx=stage.begin(&mut ids,&mut assets).unwrap();tx.abort();
+        assert_eq!(bridge.commit_coordinated_full(&rt,cap,header(2),&[old],&mut deps,tx),Err(Error::Staging(StagingError::Aborted)));
+        assert!(bridge.needs_baseline(&rt));
+    }
+    #[test]
+    fn coordinated_stale_capture_does_not_consume_newer_capture(){
+        use super::super::{discovery::{IdentityRegistry,Owner},asset_changes::AssetChanges,staging::Staging,IdentityKind};
+        let b=budget();let rt=active();let mut bridge=Bridge::new(&b,4,4,2).unwrap();
+        let mut deps=Dependencies::new(&b,4).unwrap();let mut ids=IdentityRegistry::new(&b,4).unwrap();
+        let mut assets=AssetChanges::new(&b,4,4).unwrap();let mut stage=Staging::new(&b,4,4).unwrap();
+        let stale=bridge.begin(&rt,Mode::Playing,true).unwrap();let cap=bridge.begin(&rt,Mode::Playing,true).unwrap();
+        let mut tx=stage.begin(&mut ids,&mut assets).unwrap();
+        tx.attach(9,Owner{kind:IdentityKind::Placed,reference:9,incarnation:0}).unwrap();
+        assert_eq!(bridge.commit_coordinated_full(&rt,stale,header(1),&[],&mut deps,tx),Err(Error::InvalidCapture));
+        assert!(ids.is_empty());assert!(!deps.needs_baseline());
+        bridge.commit_coordinated_full(&rt,cap,header(1),&[],&mut deps,stage.begin(&mut ids,&mut assets).unwrap()).unwrap();
+        assert!(bridge.presentation(&rt).unwrap().records.is_empty());
+    }
+
 }

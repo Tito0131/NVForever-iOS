@@ -54,6 +54,7 @@ impl Transaction<'_>{
         Ok(key)
     }
     pub fn additions(&self)->(usize,usize){(self.handles,self.keys)}
+    pub(super) fn status(&self)->Result<(),Error>{self.fault.map_or(Ok(()),Err)}
     /// A caller-detected invalid observation poisons this transaction even
     /// if all registry operations succeeded.
     pub fn abort(&mut self){if self.fault.is_none(){self.fault=Some(Error::Aborted);}}

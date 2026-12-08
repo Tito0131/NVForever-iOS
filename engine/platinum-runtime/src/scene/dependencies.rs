@@ -3,7 +3,7 @@
 //! buckets. Full key equality; expected O(1) edits, O(bucket occupancy) route.
 //! Worst-case hash collisions/fanout are bounded but not constant time.
 //! Owner must advance this sidecar from the same committed rows as the bridge.
-use super::{Record,VisualId,AssetKey,MAX_RECORDS};
+use super::{Record,VisualId,AssetKey,MAX_RECORDS,index::{Change,SceneIndex,MAX_CHANGES}};
 use super::super::memory::{Budget,Class,Error as MemError,typed::Scratch};
 use std::{marker::PhantomData,rc::Rc};
 const NIL:u32=u32::MAX;
@@ -109,6 +109,47 @@ impl Dependencies{
         for i in 0..2{if old[i]!=new[i]&&old[i].is_some(){self.remove(id,roles[i]);}}
         for i in 0..2{if old[i]!=new[i]{if let Some(k)=new[i]{self.add(id,roles[i],k);}}}
         Ok(())
+    }
+    /// Batch sidecar edits against the actual committed scene index. Validate
+    /// every old binding and the final aggregate capacity before mutation.
+    /// Release obsolete edges across the entire batch before adding edges.
+    /// No full scene scan; unchanged role keys are not relinked.
+    pub(super) fn apply_delta(&mut self,prior:&SceneIndex,changes:&[Change])->Result<(),Error>{
+        if self.fault{return Err(Error::NeedsBaseline);}
+        if changes.len()>MAX_CHANGES{return self.fail(Error::Capacity);}
+        if changes.windows(2).any(|w|w[0].id()>=w[1].id()){return self.fail(Error::Invalid);}
+        let roles=[Role::Mesh,Role::Material];
+        let mut removed=0usize;let mut added=0usize;
+        for &change in changes{
+            let id=change.id();
+            if !id.valid(){return self.fail(Error::Invalid);}
+            let before=prior.find(id);
+            let after=match &change{Change::Upsert(r)=>Some(r),Change::Remove(_)=>{
+                if before.is_none(){return self.fail(Error::OutOfSync);}None
+            }};
+            let old=Self::keys(before);let new=Self::keys(after);
+            if old.into_iter().chain(new).flatten().any(|k|!k.valid()){return self.fail(Error::Invalid);}
+            for j in 0..2{
+                let old=old[j].map(|k|k.key);let new=new[j].map(|k|k.key);
+                if self.key(id,roles[j])!=old{return self.fail(Error::OutOfSync);}
+                if old!=new{removed+=usize::from(old.is_some());added+=usize::from(new.is_some());}
+            }
+        }
+        let Some(final_len)=self.len.checked_sub(removed).and_then(|n|n.checked_add(added))else{return self.fail(Error::OutOfSync);};
+        if final_len>self.nodes.read().len(){return self.fail(Error::Capacity);}
+        // The index is immutably borrowed throughout. No fallible callback
+        // or external mutation can change these preflighted observations.
+        for &change in changes{
+            let id=change.id();let old=Self::keys(prior.find(id)).map(|k|k.map(|k|k.key));
+            let new=Self::keys(match &change{Change::Upsert(r)=>Some(r),Change::Remove(_)=>None}).map(|k|k.map(|k|k.key));
+            for j in 0..2{if old[j]!=new[j]&&old[j].is_some(){self.remove(id,roles[j]);}}
+        }
+        for &change in changes{
+            let id=change.id();let old=Self::keys(prior.find(id)).map(|k|k.map(|k|k.key));
+            let new=Self::keys(match &change{Change::Upsert(r)=>Some(r),Change::Remove(_)=>None}).map(|k|k.map(|k|k.key));
+            for j in 0..2{if old[j]!=new[j]{if let Some(k)=new[j]{self.add(id,roles[j],k);}}}
+        }
+        debug_assert_eq!(self.len,final_len);Ok(())
     }
     /// Explicit full reseed from ordered, unique committed records. Keep
     /// bridge hidden until both baseline and dependency index are ready.

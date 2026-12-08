@@ -54,6 +54,28 @@ impl Transaction<'_>{
         Ok(key)
     }
     pub fn additions(&self)->(usize,usize){(self.handles,self.keys)}
+    /// Retain only provisional additions observed by the authoritative source.
+    /// Inputs are sorted exact entity handles and asset serials. Real source
+    /// mutations and existing committed keys are never rolled back here.
+    /// Compact the undo log so a later abort still removes all surviving additions.
+    pub fn retain_observed(&mut self,handles:&[u64],keys:&[u64])->Result<(usize,usize),Error>{
+        if self.fault.is_some(){return Err(Error::Aborted);}
+        let old=(self.handles,self.keys);
+        let mut n=0;
+        for i in 0..self.handles{
+            let h=self.scratch.handles.read()[i];
+            if handles.binary_search(&h).is_ok(){self.scratch.handles.write()[n]=h;n+=1;}
+            else{self.ids.detach(h);}
+        }
+        self.handles=n;n=0;
+        for i in 0..self.keys{
+            let id=self.scratch.assets.read()[i];
+            if self.assets.key(id).is_some_and(|key|keys.binary_search(&key.key).is_ok()){
+                self.scratch.assets.write()[n]=id;n+=1;
+            }else{self.assets.rollback_tentative(id);}
+        }
+        self.keys=n;Ok((old.0-self.handles,old.1-self.keys))
+    }
     pub(super) fn status(&self)->Result<(),Error>{self.fault.map_or(Ok(()),Err)}
     /// A caller-detected invalid observation poisons this transaction even
     /// if all registry operations succeeded.
@@ -116,6 +138,25 @@ mod tests{
         let mut t=stage.begin(&mut ids,&mut assets).unwrap();assert!(matches!(t.observe(asset(2)),Err(Error::Asset(AssetError::Registry(_)))));drop(t);
         assert_eq!(ids.get(1),Some(existing));assert_eq!(assets.key(asset(1)),Some(k));assert!(!assets.needs_baseline());
         assets.invalidate();assert!(matches!(stage.begin(&mut ids,&mut assets),Err(Error::Asset(AssetError::NeedsBaseline))));
+    }
+    #[test] fn retain_authoritative_additions_and_discard_sparse_orphans(){
+        let b=budget();let mut ids=IdentityRegistry::new(&b,8).unwrap();let mut assets=AssetChanges::new(&b,8,4).unwrap();
+        let existing=ids.attach(1,owner(1)).unwrap();let existing_key=assets.observe(asset(1)).unwrap();
+        let mut stage=Staging::new(&b,8,8).unwrap();
+        let mut tx=stage.begin(&mut ids,&mut assets).unwrap();
+        let orphan=tx.attach(2,owner(2)).unwrap();let orphan_key=tx.observe(asset(2)).unwrap();
+        let keep=tx.attach(3,owner(3)).unwrap();let keep_key=tx.observe(asset(3)).unwrap();
+        assert_eq!(tx.retain_observed(&[3],&[keep_key.key]).unwrap(),(1,1));assert_eq!(tx.additions(),(1,1));
+        tx.commit().unwrap();
+        assert_eq!(ids.get(1),Some(existing));assert_eq!(assets.key(asset(1)),Some(existing_key));
+        assert_eq!(ids.get(2),None);assert_eq!(assets.key(asset(2)),None);
+        assert_eq!(ids.get(3),Some(keep));assert_eq!(assets.key(asset(3)),Some(keep_key));
+        let mut tx=stage.begin(&mut ids,&mut assets).unwrap();
+        assert_ne!(tx.attach(2,owner(2)).unwrap(),orphan);let k=tx.observe(asset(2)).unwrap();assert_ne!(k.key,orphan_key.key);
+        tx.attach(4,owner(4)).unwrap();tx.observe(asset(4)).unwrap();
+        assert_eq!(tx.retain_observed(&[2],&[k.key]).unwrap(),(1,1));drop(tx);
+        assert_eq!(ids.get(2),None);assert_eq!(ids.get(4),None);assert_eq!(assets.key(asset(2)),None);assert_eq!(assets.key(asset(4)),None);
+        assert_eq!(ids.get(3),Some(keep));assert_eq!(assets.key(asset(3)),Some(keep_key));
     }
     #[test] fn actual_revocations_survive_speculative_abort_and_churn(){
         let b=budget();let mut ids=IdentityRegistry::new(&b,4).unwrap();let mut assets=AssetChanges::new(&b,4,4).unwrap();

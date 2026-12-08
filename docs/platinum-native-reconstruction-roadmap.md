@@ -1,6 +1,16 @@
 # Platinum Engine — Apple-native reconstruction charter and roadmap
 Approved objective (2026-12-07): replace the desktop-oriented processing, rendering, graphics and performance architecture with an iPhone-first engine, targeting A19 Pro and Apple Family 10 GPU. Retain working Fallout: New Vegas gameplay semantics and legal user-supplied content. This document supersedes the earlier ten-stage optimization sequence. Existing 0.1.0 experimental commits are research, not completed milestones. No source changes or build are authorized by this roadmap alone.
 
+## Approved consolidated development cycle (2026-12-07)
+User approved eliminating fractional roadmap expansion. The following six functional milestones supersede the old stage numbering for planning; detailed original technical requirements remain as reference, not additional prerequisites or independent milestones.
+1. CPU foundation and live scene handoff: close the current opt-in full-authoritative scene adapter, retain sparse-first comparison and safe fallback, verify combined iOS build and matched device logs. Do not require a fully event-driven replacement of all ECS producers or all geometry types before Metal; those belong with the actual consuming renderer. This is a scope revision, not a claim of production CPU takeover or FPS gains. Existing legacy renderer/gameplay remains authoritative.
+2. Native Metal renderer: real iPhone device, resource ownership, bounded frames in flight, native shader/pipeline creation, command submission and presentation; functional rendering in cumulative existing probe. No new app identity.
+3. World and asset rendering: streaming, geometry, materials, textures, terrain, visibility/LOD, representative world rendering.
+4. Complete graphical systems: characters/animation, lighting/shadows, particles/water/effects and image quality.
+5. Hardware optimization: measured A19 Pro GPU/CPU work, memory, frame pacing, thermal control and native settings.
+6. Final integration/release: full gameplay/DLC/save/UI parity, production legacy retirement, audit and release checkpoint.
+One coherent implementation batch and phase-end audit per milestone; fix real blockers, don't add new prerequisite stages. Verify on device before marking milestone validated. Build55 remains an earlier diagnostic checkpoint; avoid overlapping expensive full game compilation until it is complete and combined source integration checks pass. Standalone probe may be reused for native Metal as soon as CPU handoff evidence is accepted. Original performance targets remain targets, not assumed achievements.
+
 ## Boundaries and design principles
 - Preserve quest/script behavior, combat, AI/navigation, NPCs, physics and collision semantics, animation content/behavior, world and DLC data decoding, inventory, dialogue, saves, audio content and offline operation. Separate those from rendering, scheduling and streaming orchestration. Adapters can change; gameplay outcomes must remain compatible. Do not rewrite verified gameplay logic merely to replace a framework.
 - Own CPU job system, scene extraction, asset streaming and residency, GPU resource management, graphics materials/shaders, visibility, render graph, postprocessing, frame presentation, thermal policy, and mobile settings. Legacy renderer may exist only as a comparison/recovery reference or temporary isolated bridge, not a permanent dependency of the production world rendering path.
@@ -12,7 +22,7 @@ Approved objective (2026-12-07): replace the desktop-oriented processing, render
 
 ## Stage gates (mandatory at every stage)
 1. Define subsystem contracts, dependencies, budgets, baseline and exit criteria.
-2. Implement complete intended production path, including lifecycle, unsupported inputs, resource ownership, failure recovery and fallback. No open core features deferred to a later stage; split a stage into substages if necessary.
+2. Implement complete intended production path, including lifecycle, unsupported inputs, resource ownership, failure recovery and fallback. No open core features within the approved milestone scope; explicitly defer features that belong to later functional consumers without introducing fractional roadmap stages.
 3. Deep source audit: complexity, CPU/GPU time, synchronization, allocations, bandwidth, residency, redundant work, shader variants, threading, correctness, battery/thermal cost, edge cases, security and save/gameplay regression. Remove proven dead code in scope.
 4. Run relevant automated/unit/integration tests, native iOS build and shader validation; compare matched device workloads and logs. Unavailable device evidence is a blocker to marking a stage validated, not a reason to claim success. User may explicitly revise scope; record deviations.
 5. Fix failures and repeat. Record actual vs expected performance, limitations, reproducible configuration and acceptance criteria. Preserve immutable source commit, successful IPA, build ID, cache identifiers and diagnostics for each verified checkpoint. Stage advancement requires review/approval and no unresolved mandatory gate.

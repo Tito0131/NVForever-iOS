@@ -1,4 +1,4 @@
-//! C2c4c opt-in sampled sparse-first transactional observation audit.
+//! Consolidated CPU milestone: sampled authoritative scene handoff and sparse audit.
 //! Scope: rigid non-actor placed references in loaded physics cells, NIF
 //! material, loaded assets and explicit Aabb. All other meshes counted as
 //! excluded. Metadata only; asset event routing audited against previous full rows.
@@ -32,14 +32,14 @@ struct ShadowCapture;
 struct Pending{cap:Capture,location:Location,created_epoch:u64,source_epoch:u64}
 struct Shadow{
     runtime:Runtime,lifecycle:LifecycleStamp,bridge:Bridge,ids:IdentityRegistry,
-    rows:Vec<Record>,previous:Vec<Record>,handles:Vec<u64>,previous_handles:Vec<u64>,reconcile:Reconciler,
+    rows:Vec<Record>,previous:Vec<Record>,handles:Vec<u64>,previous_handles:Vec<u64>,observed_keys:Vec<u64>,reconcile:Reconciler,
     anchor:Option<(Location,u64,u64)>,assets:AssetChanges,dependencies:Dependencies,
     asset_events:u64,asset_missed:u64,asset_faults:u64,
     candidates:Candidates,sparse:Sparse,staging:Staging,object_notices:u64,object_gaps:u64,object_collect_us:u64,
     residency_revision:Option<u64>,residency_changed:bool,residency_notices:u64,residency_gaps:u64,attachment_retired:u64,attachment_overflows:u64,
-    pending:Option<Pending>,frame:u64,attempt:u64,budget:Budget,
+    prior_unready:usize,pending:Option<Pending>,frame:u64,attempt:u64,budget:Budget,
     // All scene, asset registry and dependency buffers charged at actual reserved capacity.
-    _rows_charge:Reservation,_previous_charge:Reservation,_handles_charge:Reservation,_attachment_charge:Reservation,
+    _rows_charge:Reservation,_previous_charge:Reservation,_handles_charge:Reservation,_attachment_charge:Reservation,_keys_charge:Reservation,
 }
 impl Shadow{
     fn new(source_notice_bytes:usize)->Result<Self,String>{
@@ -57,13 +57,15 @@ impl Shadow{
         let mut handles=Vec::<u64>::new();let mut previous_handles=Vec::<u64>::new();
         handles.try_reserve_exact(CAP).map_err(|e|e.to_string())?;previous_handles.try_reserve_exact(CAP).map_err(|e|e.to_string())?;
         let handles_charge=budget.reserve(Class::Frame,(handles.capacity()+previous_handles.capacity())*std::mem::size_of::<u64>()).map_err(|e|format!("{e:?}"))?;
+        let mut observed_keys=Vec::<u64>::new();observed_keys.try_reserve_exact(CAP*2).map_err(|e|e.to_string())?;
+        let keys_charge=budget.reserve(Class::Frame,observed_keys.capacity()*std::mem::size_of::<u64>()).map_err(|e|format!("{e:?}"))?;
         let reconcile=Reconciler::new(&budget,MAX_DELTA).map_err(|e|format!("{e:?}"))?;
         let assets=AssetChanges::new(&budget,ASSET_CAP,ASSET_NOTICES).map_err(|e|format!("{e:?}"))?;
         let dependencies=Dependencies::new(&budget,CAP).map_err(|e|format!("{e:?}"))?;
         let candidates=Candidates::new(&budget,CAP).map_err(|e|format!("{e:?}"))?;
         let sparse=Sparse::new(&budget,SPARSE_REFS,SPARSE_PARTS,MAX_DELTA,SPARSE_WORK).map_err(|e|format!("{e:?}"))?;
         let staging=Staging::new(&budget,CAP,ASSET_CAP).map_err(|e|format!("{e:?}"))?;
-        Ok(Self{runtime,lifecycle:LifecycleStamp::default(),bridge,ids,rows,previous,handles,previous_handles,reconcile,anchor:None,assets,dependencies,asset_events:0,asset_missed:0,asset_faults:0,candidates,sparse,staging,object_notices:0,object_gaps:0,object_collect_us:0,residency_revision:None,residency_changed:false,residency_notices:0,residency_gaps:0,attachment_retired:0,attachment_overflows:0,pending:None,frame:0,attempt:0,budget,_rows_charge:rows_charge,_previous_charge:previous_charge,_handles_charge:handles_charge,_attachment_charge:attachment_charge})
+        Ok(Self{runtime,lifecycle:LifecycleStamp::default(),bridge,ids,rows,previous,handles,previous_handles,observed_keys,reconcile,anchor:None,assets,dependencies,asset_events:0,asset_missed:0,asset_faults:0,candidates,sparse,staging,object_notices:0,object_gaps:0,object_collect_us:0,residency_revision:None,residency_changed:false,residency_notices:0,residency_gaps:0,attachment_retired:0,attachment_overflows:0,prior_unready:0,pending:None,frame:0,attempt:0,budget,_rows_charge:rows_charge,_previous_charge:previous_charge,_handles_charge:handles_charge,_attachment_charge:attachment_charge,_keys_charge:keys_charge})
     }
     fn sync_lifecycle(&mut self)->bool{
         let stamp=winit::platform::ios::platinum_lifecycle_stamp();
@@ -80,17 +82,17 @@ impl Shadow{
         }
         self.runtime.phase()==Phase::Active
     }
-    fn reset(&mut self){self.pending=None;self.bridge.invalidate();self.anchor=None;self.ids.clear();self.rows.clear();self.previous.clear();self.handles.clear();self.previous_handles.clear();self.assets.reset_for_baseline();self.dependencies.invalidate();self.candidates.clear();self.object_collect_us=0;self.residency_revision=None;self.residency_changed=false;}
+    fn reset(&mut self){self.pending=None;self.bridge.invalidate();self.anchor=None;self.ids.clear();self.rows.clear();self.previous.clear();self.handles.clear();self.previous_handles.clear();self.assets.reset_for_baseline();self.dependencies.invalidate();self.candidates.clear();self.object_collect_us=0;self.residency_revision=None;self.residency_changed=false;self.prior_unready=0;self.observed_keys.clear();}
 }
 pub(crate) fn install(app:&mut App){
     let start=Instant::now();
-    let attachments=match PlatinumAttachmentEvents::new(ATTACHMENT_NOTICES){Ok(q)=>q,Err(e)=>{crate::ios_platform::append_diagnostics(format!("Platinum shadow C2c4c attachment allocation failed: {e}\n"));return;}};
+    let attachments=match PlatinumAttachmentEvents::new(ATTACHMENT_NOTICES){Ok(q)=>q,Err(e)=>{crate::ios_platform::append_diagnostics(format!("Platinum shadow CPU-closure attachment allocation failed: {e}\n"));return;}};
     let residency=match PlatinumResidencyHistory::new(RESIDENCY_NOTICES){Ok(q)=>q,Err(e)=>{crate::ios_platform::append_diagnostics(format!("Platinum shadow residency allocation failed: {e}\n"));return;}};
     if !app.world().contains_resource::<PhysState>(){
         crate::ios_platform::append_diagnostics("Platinum shadow physics resource unavailable\n".to_string());return;
     }
-    let shadow=match Shadow::new(attachments.reserved_bytes()+residency.reserved_bytes()){Ok(s)=>s,Err(e)=>{crate::ios_platform::append_diagnostics(format!("Platinum shadow C2c4c disabled: {e}\n"));return;}};
-    crate::ios_platform::append_diagnostics(format!("Platinum shadow C2c4c enabled scope=rigid_placed_physics_cell capacity={CAP} stride={STRIDE} setup_us={} managed_bytes={} asset_capacity={ASSET_CAP} asset_notices={ASSET_NOTICES}\n",
+    let shadow=match Shadow::new(attachments.reserved_bytes()+residency.reserved_bytes()){Ok(s)=>s,Err(e)=>{crate::ios_platform::append_diagnostics(format!("Platinum shadow CPU-closure disabled: {e}\n"));return;}};
+    crate::ios_platform::append_diagnostics(format!("Platinum shadow CPU-closure enabled scope=rigid_placed_physics_cell capacity={CAP} stride={STRIDE} setup_us={} managed_bytes={} asset_capacity={ASSET_CAP} asset_notices={ASSET_NOTICES}\n",
         start.elapsed().as_micros(),shadow.budget.snapshot().current));
     app.world_mut().resource_mut::<PhysState>().install_platinum_residency(residency);
     app.insert_non_send(shadow);
@@ -170,7 +172,7 @@ fn collect_asset_events(mut shadow:NonSendMut<Shadow>,
     if let Some(reason)=failure{
         mesh_cursor.clear(&mesh_events);mat_cursor.clear(&mat_events);
         s.asset_faults=s.asset_faults.saturating_add(1);s.reset();
-        crate::ios_platform::append_diagnostics(format!("Platinum shadow C2c4c event_reset frame={} reason={reason} events={count} missed={missed}\n",s.frame));
+        crate::ios_platform::append_diagnostics(format!("Platinum shadow CPU-closure event_reset frame={} reason={reason} events={count} missed={missed}\n",s.frame));
     }
 }
 // Each existing membership revision bump now has an exact FormID notice.
@@ -218,15 +220,22 @@ fn collect_attachment_and_residency(mut shadow:NonSendMut<Shadow>,phys:Res<PhysS
 // write. Bevy may still visit matched archetypes; cost is measured separately.
 // RemovedComponents readers are independent. No proof of all hidden ABA or
 // physical residency changes; audit uncovered full-snapshot changes below.
-type ChangedVisuals<'w,'s>=Query<'w,'s,(Entity,&'static RefVisual,Has<DrawOnly>,Has<SkinnedMesh>,Has<MorphUser>),(With<Mesh3d>,Or<(
+type ChangedVisuals<'w,'s>=Query<'w,'s,(Entity,&'static RefVisual,Has<DrawOnly>,Has<SkinnedMesh>,Has<MorphUser>,Ref<'static,Mesh3d>,Option<Ref<'static,MeshMaterial3d<NifMaterial>>>),(With<Mesh3d>,Or<(
     Changed<RefVisual>,Changed<Mesh3d>,Changed<MeshMaterial3d<NifMaterial>>,
     Changed<GlobalTransform>,Changed<Aabb>,Changed<InheritedVisibility>,
     Changed<DrawOnly>,Changed<SkinnedMesh>,Changed<MorphUser>)>)>;
 fn note_removed<T:Component>(s:&mut Shadow,removed:&mut RemovedComponents<T>,live:&Query<&RefVisual>,count:&mut usize,retire:bool){
+    // Bound work before iterating; cursor loss can hide a lifetime change.
+    // Reset instead of silently skipping removal of a committed attachment.
+    if s.anchor.is_none(){removed.clear();return;}
+    let missed=removed.messages().map_or(0,|m|removed.reader().missed_messages(m));
+    let unread=removed.len();
+    if missed!=0||unread>MAX_OBJECT_NOTICES_PER_FRAME.saturating_sub(*count){
+        s.object_gaps=s.object_gaps.saturating_add(missed as u64).saturating_add(1);
+        removed.clear();s.reset();return;
+    }
     for entity in removed.read(){
-        if s.anchor.is_none(){continue;}
-        *count=count.saturating_add(1);
-        if *count>MAX_OBJECT_NOTICES_PER_FRAME{s.candidates.invalidate();}
+        *count+=1;
         // Even if candidate coverage is incomplete, retire any observed
         // mesh/material attachment removal. Full publication is authoritative.
         let old=if retire{s.ids.detach(entity.to_bits())}else{s.ids.get(entity.to_bits())};
@@ -258,15 +267,25 @@ fn collect_object_changes(mut shadow:NonSendMut<Shadow>,changed:ChangedVisuals,l
             if let Some(m)=reposed_refs.as_deref(){for r in reposes.read(m){count+=1;let _=s.candidates.note(r.form_id);}}
         }
     }
-    if s.anchor.is_some()&&!s.candidates.incomplete(){
-        for (entity,reference,draw_only,skinned,morph) in &changed{
-            count+=1;if count>MAX_OBJECT_NOTICES_PER_FRAME{s.candidates.invalidate();break;}
+    if s.anchor.is_some(){
+        for (entity,reference,draw_only,skinned,morph,mesh,material) in &changed{
+            count+=1;if count>MAX_OBJECT_NOTICES_PER_FRAME{s.reset();break;}
+            // Conservatively retire observed handle-component writes, even
+            // A->B->A coalesced into one change tick. Actual asset revisions
+            // are separately recorded. False positives are safe rebinds.
+            if mesh.is_changed()||material.as_ref().is_some_and(|m|m.is_changed()){
+                if let Some(old)=s.ids.detach(entity.to_bits()){
+                    s.attachment_retired=s.attachment_retired.saturating_add(1);
+                    let _=s.candidates.note(old.reference);
+                }
+            }
+            if s.candidates.incomplete(){continue;}
             // Avoid filling the candidate set with already-excluded objects.
             // Previously admitted entities must still report a transition
             // into an excluded class (e.g. new DrawOnly or morph).
             if s.ids.get(entity.to_bits()).is_none()&&
                 (draw_only||skinned||morph||fnv_sim::FormId(reference.0).is_dynamic()||sim.is_actor(reference.0)||sim.refs.get(fnv_sim::FormId(reference.0)).is_none()){continue;}
-            if s.candidates.note(reference.0).is_err(){break;}
+            let _=s.candidates.note(reference.0);
         }
     }
     note_removed(s,&mut removed_ref,&live,&mut count,true);note_removed(s,&mut removed_mesh,&live,&mut count,true);
@@ -328,7 +347,7 @@ fn capture(mut shadow:NonSendMut<Shadow>,
     if !s.sync_lifecycle(){return;}
     let Some(pending)=s.pending.take()else{return;};s.attempt=s.attempt.saturating_add(1);
     let start=Instant::now();let mut counts=Counts::default();let mut convert_us=0u128;let mut diff_us=0u128;let mut parity_us=0u128;let mut mode="none";let mut delta_counts=DiffCounts::default();let mut routed_keys=0;let mut routed_edges=0;let mut route_us=0u128;let mut candidate_covered=0usize;let mut candidate_missed=0usize;let mut candidate_audited=0usize;
-    let mut sparse_status="not_attempted";let mut sparse_counts=SparseCounts::default();let mut sparse_lookups=0usize;let mut sparse_changes=0usize;let mut sparse_us=0u128;let mut sparse_new_ids=0usize;let mut sparse_new_assets=0usize;let mut full_scan_us=0u128;let mut coordinated_us=0u128;let mut sparse_first_missing=None;let mut sparse_first_extra=None;let mut sparse_first_different=None;
+    let mut sparse_status="not_attempted";let mut sparse_counts=SparseCounts::default();let mut sparse_lookups=0usize;let mut sparse_changes=0usize;let mut sparse_us=0u128;let mut sparse_new_ids=0usize;let mut sparse_new_assets=0usize;let mut full_scan_us=0u128;let mut coordinated_us=0u128;let mut sparse_first_missing=None;let mut sparse_first_extra=None;let mut sparse_first_different=None;let mut pruned_ids=0usize;let mut pruned_assets=0usize;
     let result=(||->Result<(),&'static str>{
         if !eligible(&state,&loading,menu.as_deref(),&sim,&phys,*location)||pending.location!=*location||pending.created_epoch!=sim.world.created_epoch()||epoch.serial()!=Some(pending.source_epoch){return Err("readiness_or_source_epoch_changed");}
         let mut active=cameras.iter().filter(|(c,_,_)|c.is_active);
@@ -367,7 +386,11 @@ fn capture(mut shadow:NonSendMut<Shadow>,
         let mut planned=None;
         if !baseline{
             let t=Instant::now();
-            if let Some(cache)=cache.as_deref(){
+            // Previously excluded unready objects have no reverse edge.
+            // Do not claim sparse completeness until a full scan confirms
+            // their readiness; avoid building a second speculative cache.
+            if s.prior_unready!=0{sparse_status="readiness_fallback";}
+            else if let Some(cache)=cache.as_deref(){
                 match s.sparse.resolve(&s.candidates,&s.previous,h.space,|reference,out|
                     observe_reference(reference,out,cache,&visuals,&sim,&phys,&meshes,&materials,&mut tx,h.space,&mut sparse_lookups)){
                     Ok(plan)=>{
@@ -422,6 +445,14 @@ fn capture(mut shadow:NonSendMut<Shadow>,
             s.rows.push(row);s.handles.push(entity.to_bits());counts.converted+=1;
         }
         s.rows.sort_unstable_by_key(|r|r.id);s.handles.sort_unstable();
+        // Only actual full observations may retain tentative bindings.
+        // Skip scratch collection entirely when nothing new was staged.
+        if tx.additions()!=(0,0){
+            s.observed_keys.clear();
+            for row in &s.rows{for key in [row.mesh,row.material].into_iter().flatten(){s.observed_keys.push(key.key);}}
+            s.observed_keys.sort_unstable();s.observed_keys.dedup();
+            (pruned_ids,pruned_assets)=tx.retain_observed(&s.handles,&s.observed_keys).map_err(|_|"prune_staging")?;
+        }
         full_scan_us=full_start.elapsed().as_micros();
         convert_us=start.elapsed().as_micros();
         // Full observation remains the authority. Publish via the new
@@ -491,8 +522,8 @@ fn capture(mut shadow:NonSendMut<Shadow>,
     if result.is_ok(){
         s.bridge.withdraw_presentation();
         std::mem::swap(&mut s.rows,&mut s.previous);std::mem::swap(&mut s.handles,&mut s.previous_handles);
-        s.candidates.clear();s.object_collect_us=0;s.residency_changed=false;
+        s.candidates.clear();s.object_collect_us=0;s.residency_changed=false;s.prior_unready=counts.unready;
     }else{s.reset();}
-    crate::ios_platform::append_diagnostics(format!("Platinum shadow C2c4c frame={} attempt={} result={} mode={mode} source_epoch={:?} world={} interior={:?} visited={} non_ref={} draw_only={} actor_created_or_unknown={} unresident={} unsupported={} unready={} converted={} previous={} inserted={} updated={} removed={} unchanged={} asset_keys={} dependency_edges={} events_total={} missed_total={} event_faults={} object_notices={} object_gaps={} candidate_count={candidate_count} candidate_incomplete={candidate_incomplete} candidate_audited={candidate_audited} candidate_covered={candidate_covered} candidate_missed={candidate_missed} object_collect_us={object_collect_us} residency_changed={residency_changed} residency_revision={} observer_residency_revision={:?} residency_notices={} residency_gaps={} attachment_retired={} attachment_overflows={} sparse_status={sparse_status} sparse_first_missing={sparse_first_missing:?} sparse_first_extra={sparse_first_extra:?} sparse_first_different={sparse_first_different:?} sparse_refs={} sparse_prior={} sparse_observed={} sparse_changes={sparse_changes} sparse_lookups={sparse_lookups} sparse_us={sparse_us} sparse_new_ids={sparse_new_ids} sparse_new_assets={sparse_new_assets} full_scan_us={full_scan_us} coordinated_us={coordinated_us} routed_keys={routed_keys} routed_edges={routed_edges} route_us={route_us} capture_sort_us={} diff_us={} parity_us={} total_us={} managed_bytes={}\n",
+    crate::ios_platform::append_diagnostics(format!("Platinum shadow CPU-closure frame={} attempt={} result={} mode={mode} source_epoch={:?} world={} interior={:?} visited={} non_ref={} draw_only={} actor_created_or_unknown={} unresident={} unsupported={} unready={} converted={} previous={} inserted={} updated={} removed={} unchanged={} asset_keys={} dependency_edges={} events_total={} missed_total={} event_faults={} object_notices={} object_gaps={} candidate_count={candidate_count} candidate_incomplete={candidate_incomplete} candidate_audited={candidate_audited} candidate_covered={candidate_covered} candidate_missed={candidate_missed} object_collect_us={object_collect_us} residency_changed={residency_changed} residency_revision={} observer_residency_revision={:?} residency_notices={} residency_gaps={} attachment_retired={} attachment_overflows={} sparse_status={sparse_status} sparse_first_missing={sparse_first_missing:?} sparse_first_extra={sparse_first_extra:?} sparse_first_different={sparse_first_different:?} sparse_refs={} sparse_prior={} sparse_observed={} sparse_changes={sparse_changes} sparse_lookups={sparse_lookups} sparse_us={sparse_us} sparse_new_ids={sparse_new_ids} sparse_new_assets={sparse_new_assets} pruned_ids={pruned_ids} pruned_assets={pruned_assets} full_scan_us={full_scan_us} coordinated_us={coordinated_us} routed_keys={routed_keys} routed_edges={routed_edges} route_us={route_us} capture_sort_us={} diff_us={} parity_us={} total_us={} managed_bytes={}\n",
         s.frame,s.attempt,result.err().unwrap_or("ok"),epoch.serial(),location.world,location.interior,counts.visited,counts.non_ref,counts.draw_only,counts.actor_or_created,counts.unresident,counts.unsupported,counts.unready,counts.converted,previous_count,delta_counts.inserted,delta_counts.updated,delta_counts.removed,delta_counts.unchanged,asset_keys,dependency_edges,s.asset_events,s.asset_missed,s.asset_faults,s.object_notices,s.object_gaps,phys.ref_cell_or_created_rev(),phys.platinum_residency_revision(),s.residency_notices,s.residency_gaps,s.attachment_retired,s.attachment_overflows,sparse_counts.references,sparse_counts.prior,sparse_counts.observed,convert_us,diff_us,parity_us,start.elapsed().as_micros(),s.budget.snapshot().current));
 }

@@ -51,9 +51,9 @@ impl Drop for Resource{fn drop(&mut self){unsafe{platinum_game_upload_release(se
 struct Pending{token:UploadToken,key:AssetKey,compressed:bool}
 const DRAW_GROUPS:usize=8;
 #[repr(C)]
-struct NativeGroup{mesh:*mut c_void,texture:*mut c_void,rows:*const f32,instances:usize,index_offset:usize,index_count:usize,wide:i32,cutoff:f32}
-const _:()=assert!(std::mem::size_of::<NativeGroup>()==56);
-pub(crate) struct DrawGroup{pub key:AssetKey,pub texture:Option<(AssetKey,f32)>,pub layout:platinum_runtime::world_asset::Layout,pub matrices:[[[f32;4];4];8],pub count:usize}
+struct NativeGroup{mesh:*mut c_void,texture:*mut c_void,rows:*const f32,instances:usize,index_offset:usize,index_count:usize,wide:i32,cutoff:f32,base:[f32;4],material:u32,pad:u32}
+const _:()=assert!(std::mem::size_of::<NativeGroup>()==80);
+pub(crate) struct DrawGroup{pub key:AssetKey,pub texture:Option<AssetKey>,pub material:Option<([f32;4],f32)>,pub layout:platinum_runtime::world_asset::Layout,pub matrices:[[[f32;4];4];8],pub count:usize}
 struct Pins{mesh:AssetKey,texture:Option<AssetKey>,_mesh:FrameLease<Resource>,_texture:Option<FrameLease<Resource>>}
 struct Draw{
     raw:NonNull<c_void>,ticket:WorkTicket,pins:[Option<Pins>;DRAW_GROUPS],_charge:Reservation,
@@ -136,15 +136,15 @@ impl Uploads{
     pub(crate) fn draw(&mut self,r:&Runtime,t:WorkTicket,groups:&[DrawGroup])->bool{
         if self.paused||groups.is_empty()||groups.len()>DRAW_GROUPS||self.draw.is_some()||self.draw_submitted>=48||self.draw_failed>=3{return false;}
         let mut pins:[Option<Pins>;DRAW_GROUPS]=std::array::from_fn(|_|None);
-        let mut native:[NativeGroup;DRAW_GROUPS]=std::array::from_fn(|_|NativeGroup{mesh:std::ptr::null_mut(),texture:std::ptr::null_mut(),rows:std::ptr::null(),instances:0,index_offset:0,index_count:0,wide:0,cutoff:0.});
+        let mut native:[NativeGroup;DRAW_GROUPS]=std::array::from_fn(|_|NativeGroup{mesh:std::ptr::null_mut(),texture:std::ptr::null_mut(),rows:std::ptr::null(),instances:0,index_offset:0,index_count:0,wide:0,cutoff:0.,base:[1.;4],material:0,pad:0});
         let mut instances=0u64;let mut textured=0u64;let mut multi=false;
         for (i,g) in groups.iter().enumerate(){
             if g.count==0||g.count>8{return false;}
             let Some(mesh)=self.table.pin(r,t,g.key)else{return false;};
-            // Unavailable textured materials are explicitly flat diagnostics.
-            let texture=g.texture.and_then(|(k,_)|self.table.pin(r,t,k).map(|p|(k,p)));
-            let cutoff=texture.as_ref().and(g.texture.map(|(_,c)|c)).unwrap_or(0.);
-            native[i]=NativeGroup{mesh:mesh.resource().raw.as_ptr(),texture:texture.as_ref().map_or(std::ptr::null_mut(),|(_,p)|p.resource().raw.as_ptr()),rows:g.matrices.as_ptr().cast(),instances:g.count,index_offset:g.layout.index_offset,index_count:g.layout.index_count as usize,wide:i32::from(g.layout.index_format==platinum_runtime::world_asset::IndexFormat::U32),cutoff};
+            // Required material dependencies cannot silently become flat geometry.
+            let texture=match g.texture{Some(k)=>{let Some(pin)=self.table.pin(r,t,k)else{return false;};Some((k,pin))},None=>None};
+            let (base,cutoff)=g.material.unwrap_or(([1.;4],0.));
+            native[i]=NativeGroup{mesh:mesh.resource().raw.as_ptr(),texture:texture.as_ref().map_or(std::ptr::null_mut(),|(_,p)|p.resource().raw.as_ptr()),rows:g.matrices.as_ptr().cast(),instances:g.count,index_offset:g.layout.index_offset,index_count:g.layout.index_count as usize,wide:i32::from(g.layout.index_format==platinum_runtime::world_asset::IndexFormat::U32),cutoff,base,material:u32::from(g.material.is_some()),pad:0};
             instances+=g.count as u64;multi|=g.count>1;
             if texture.is_some(){textured+=1;}
             let (texture_key,texture)=match texture{Some((k,p))=>(Some(k),Some(p)),None=>(None,None)};

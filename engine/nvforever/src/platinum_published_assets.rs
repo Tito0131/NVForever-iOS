@@ -17,6 +17,8 @@ const TEXTURE_SLOTS:usize=8;
 const TEXTURE_ATTEMPTS:u64=64;
 const MATERIAL_LIMIT:usize=32;
 const MATERIAL_SCAN_LIMIT:usize=4096;
+const ROLLING_MESH_SCAN:usize=4096;
+const ROLLING_ATTEMPTS:u64=256;
 const EVENT_LIMIT:usize=32768;
 struct Held{
     id:AssetId<Mesh>,payload:PreparedMesh,added:bool,bound:Option<(AssetKey,WorkTicket)>,
@@ -28,7 +30,7 @@ struct Store{
     uploads:Uploads,
     budget:Budget,entries:Vec<Held>,cursor:MessageCursor<AssetEvent<Mesh>>,
     attempts:u64,packed:u64,excluded:u64,invalidated:u64,resets:u64,gaps:u64,pack_us:u64,
-    stopped:bool,
+    stopped:bool,rolling_mesh_attempts:u64,rolling_mesh_packed:u64,rolling_texture_attempts:u64,rolling_texture_packed:u64,
 }
 thread_local!{static STORE:RefCell<Option<Store>>=const{RefCell::new(None)};}
 pub(crate) fn install(){
@@ -36,7 +38,7 @@ pub(crate) fn install(){
     let mut entries=Vec::new();if entries.try_reserve_exact(SLOTS).is_err(){return;}
     let Some(uploads)=Uploads::new("objects")else{return;};
     let mut textures=Vec::new();if textures.try_reserve_exact(TEXTURE_SLOTS).is_err(){return;}
-    STORE.with(|s|*s.borrow_mut()=Some(Store{textures,image_cursor:MessageCursor::default(),texture_attempts:0,texture_packed:0,texture_excluded:0,uploads,budget,entries,cursor:MessageCursor::default(),attempts:0,packed:0,excluded:0,invalidated:0,resets:0,gaps:0,pack_us:0,stopped:false}));
+    STORE.with(|s|*s.borrow_mut()=Some(Store{textures,image_cursor:MessageCursor::default(),texture_attempts:0,texture_packed:0,texture_excluded:0,uploads,budget,entries,cursor:MessageCursor::default(),attempts:0,packed:0,excluded:0,invalidated:0,resets:0,gaps:0,pack_us:0,stopped:false,rolling_mesh_attempts:0,rolling_mesh_packed:0,rolling_texture_attempts:0,rolling_texture_packed:0}));
     if !nvf_assets::model::geometry::install_platinum_published_observer(observe){
         STORE.with(|s|*s.borrow_mut()=None);return;
     }
@@ -95,7 +97,12 @@ fn observe_image(id:AssetId<Image>,image:&Image,usage:TextureUsage){
         if s.textures.len()>=TEXTURE_SLOTS||s.texture_attempts>=TEXTURE_ATTEMPTS{return;}
         s.texture_attempts+=1;
         let key=AssetKey{key:TEXTURE_DOMAIN|s.texture_attempts,revision:1};
-        let prepared=(||{
+        let prepared=prepare_image(&s.budget,key,image,usage);
+        if let Some(payload)=prepared{s.textures.push(HeldTexture{id,payload,key,added:false,matched:false});s.texture_packed+=1;}
+        else{s.texture_excluded+=1;}
+    });
+}
+fn prepare_image(b:&Budget,key:AssetKey,image:&Image,usage:TextureUsage)->Option<PreparedTexture>{
             let td=&image.texture_descriptor;
             if td.dimension!=TextureDimension::D2||td.size.depth_or_array_layers!=1||td.sample_count!=1{return None;}
             let format=match td.format{
@@ -112,12 +119,9 @@ fn observe_image(id:AssetId<Image>,image:&Image,usage:TextureUsage){
                 // this diffuse diagnostic does not consume them.
                 TextureUsage::AlphaHeight=>return None};
             let desc=Descriptor{key,width:td.size.width,height:td.size.height,mip_count:u8::try_from(td.mip_level_count).ok()?,format,role};
-            world_texture::prepare(&s.budget,desc,image.data.as_deref()?,MAX_PAYLOAD,crate::platinum_game_metal::texture_supported).ok()
-        })();
-        if let Some(payload)=prepared{s.textures.push(HeldTexture{id,payload,key,added:false,matched:false});s.texture_packed+=1;}
-        else{s.texture_excluded+=1;}
-    });
+            world_texture::prepare(b,desc,image.data.as_deref()?,MAX_PAYLOAD,crate::platinum_game_metal::texture_supported).ok()
 }
+
 pub(crate) fn events(runtime:&Runtime,messages:&Messages<AssetEvent<Mesh>>,images:&Messages<AssetEvent<Image>>,materials:&Messages<AssetEvent<NifMaterial>>,material_cursor:&mut MessageCursor<AssetEvent<NifMaterial>>){
     STORE.with(|slot|{
         let mut state=slot.borrow_mut();let Some(s)=state.as_mut()else{return;};
@@ -181,6 +185,33 @@ pub(crate) fn match_scene(runtime:&Runtime,assets:&AssetChanges,rows:&[Record],m
         let mut state=slot.borrow_mut();let Some(s)=state.as_mut()else{return;};
         let Some(ticket)=runtime.admit_work()else{return;};
         if s.stopped||!s.uploads.allow_sample(){return;}
+        // Owner-side catch-up: only exact current committed visible mesh keys.
+        // At most two new payload attempts per sample; no source file reads.
+        let mut desired=[None;SLOTS];let mut distances=[f64::INFINITY;SLOTS];
+        if let Some(f)=platinum_runtime::world_draw::Frustum::new(camera){
+            for row in rows{
+                if !row.presence.logical_visible||row.kind!=platinum_runtime::scene::VisualKind::Static||!f.intersects(row.bounds){continue;}
+                let Some(k)=row.mesh.filter(|k|k.revision==1&&k.key<TEXTURE_DOMAIN)else{continue;};
+                let mut d=0f64;for a in 0..3{let x=f64::from(camera.position[a]);let v=(f64::from(row.bounds.min[a])-x).max(x-f64::from(row.bounds.max[a])).max(0.);d+=v*v;}
+                if !d.is_finite(){continue;}
+                let j=desired.iter().position(|v|*v==Some(k)).or_else(||distances.iter().enumerate().max_by(|a,b|a.1.total_cmp(b.1)).map(|(i,_)|i));
+                if let Some(j)=j{if d<distances[j]{desired[j]=Some(k);distances[j]=d;}}
+            }
+        }
+        let mut added=0;
+        if s.rolling_mesh_attempts<ROLLING_ATTEMPTS&&desired.iter().flatten().any(|k|!s.entries.iter().any(|e|assets.key(identity(e.id))==Some(*k))){
+            for (id,mesh) in meshes.iter().take(ROLLING_MESH_SCAN){
+                if added>=2||s.rolling_mesh_attempts>=ROLLING_ATTEMPTS{break;}
+                let Some(k)=assets.key(identity(id))else{continue;};
+                if !desired.contains(&Some(k))||s.entries.iter().any(|e|e.id==id){continue;}
+                let victim=if s.entries.len()>=SLOTS{s.entries.iter().position(|e|!desired.contains(&assets.key(identity(e.id))))}else{None};
+                if s.entries.len()>=SLOTS&&victim.is_none(){continue;}
+                added+=1;s.rolling_mesh_attempts+=1;
+                let Some(payload)=pack(&s.budget,mesh,s.rolling_mesh_attempts)else{continue;};
+                if let Some(i)=victim{let e=s.entries.swap_remove(i);if let Some((key,_))=e.bound{s.uploads.invalidate(key);}}
+                s.entries.push(Held{id,payload,added:true,bound:Some((k,ticket))});s.rolling_mesh_packed+=1;
+            }
+        }
         let mut matched=0usize;let mut instances=0usize;let mut bytes=0usize;let mut pending=0usize;
         let mut revoked=0u64;
         let uploads=&mut s.uploads;
@@ -205,21 +236,40 @@ pub(crate) fn match_scene(runtime:&Runtime,assets:&AssetChanges,rows:&[Record],m
             if count<MATERIAL_LIMIT&&!material_keys[..count].contains(&Some(k)){material_keys[count]=Some(k);count+=1;}
         }
         let mut wanted=[None;TEXTURE_SLOTS];let mut n=0usize;
-        let mut diffuse=[None;MATERIAL_LIMIT];let mut diffuse_count=0usize;
+        // Exact unlit albedo subset. Lighting, normal/height mapping, sampler
+        // parity and special effects are not represented by this packet.
+        let mut surface:[Option<(AssetKey,Option<AssetId<Image>>,[f32;4],f32)>;MATERIAL_LIMIT]=[None;MATERIAL_LIMIT];let mut surface_count=0usize;
         if count!=0{
             for (id,mat) in materials.iter().take(MATERIAL_SCAN_LIMIT){
-                if n==TEXTURE_SLOTS{break;}
                 if !matches!(mat.base.alpha_mode,AlphaMode::Opaque|AlphaMode::Mask(_)){continue;}
                 let mid=match id{AssetId::Index{index,..}=>AssetIdentity{namespace:3,bits:u128::from(index.to_bits())},AssetId::Uuid{uuid}=>AssetIdentity{namespace:4,bits:uuid.as_u128()}};
                 let Some(k)=assets.key(mid)else{continue;};
                 if !material_keys[..count].contains(&Some(k)){continue;}
-                let cutoff=match mat.base.alpha_mode{AlphaMode::Opaque=>Some(0.),AlphaMode::Mask(v) if (0.0..=1.0).contains(&v)=>Some(v),_=>None};
-                if let (Some(h),Some(cut))=(&mat.base.base_color_texture,cutoff){if diffuse_count<MATERIAL_LIMIT{diffuse[diffuse_count]=Some((k,h.id(),cut));diffuse_count+=1;}}
-                for h in [&mat.base.base_color_texture,&mat.base.normal_map_texture].into_iter().flatten(){
-                    let id=h.id();
-                    if n<TEXTURE_SLOTS&&s.textures.iter().any(|e|e.id==id)&&!wanted[..n].contains(&Some(id)){wanted[n]=Some(id);n+=1;}
-                }
+                let cutoff=match mat.base.alpha_mode{AlphaMode::Opaque=>0.,AlphaMode::Mask(v) if (0.0..=1.0).contains(&v)=>v,_=>continue};
+                let x=&mat.extension;
+                if x.refract||x.decal||x.first_person||x.pipboy_screen||x.holes_texture.is_some()||x.facegen_offset.is_some()||x.terrain_repeat!=0.||x.anti_tiling||x.env_cube.is_some()||x.skin||x.foliage||x.eye||x.hair||x.emissive_rule.z!=0.{continue;}
+                let c=mat.base.base_color.to_linear();
+                let base=[c.red,c.green,c.blue,c.alpha];
+                if !base.iter().all(|v|v.is_finite()&&*v>=0.)||base[3]>1.{continue;}
+                let diffuse=mat.base.base_color_texture.as_ref().map(|h|h.id());
+                if surface_count<MATERIAL_LIMIT{surface[surface_count]=Some((k,diffuse,base,cutoff));surface_count+=1;}
+                if let Some(id)=diffuse{if n<TEXTURE_SLOTS&&!wanted[..n].contains(&Some(id)){wanted[n]=Some(id);n+=1;}}
             }
+        }
+        // Capture exact referenced color dependencies that are still CPU-resident.
+        // Separate key range from publication observer serials.
+        let mut attempts=0;
+        for id in wanted[..n].iter().flatten().copied(){
+            if attempts>=2||s.rolling_texture_attempts>=ROLLING_ATTEMPTS{break;}
+            if s.textures.iter().any(|e|e.id==id){continue;}
+            let victim=if s.textures.len()>=TEXTURE_SLOTS{s.textures.iter().position(|e|!wanted[..n].contains(&Some(e.id)))}else{None};
+            if s.textures.len()>=TEXTURE_SLOTS&&victim.is_none(){continue;}
+            let Some(image)=images.get(id)else{continue;};
+            attempts+=1;s.rolling_texture_attempts+=1;
+            let key=AssetKey{key:TEXTURE_DOMAIN|(1u64<<62)|s.rolling_texture_attempts,revision:1};
+            let Some(payload)=prepare_image(&s.budget,key,image,TextureUsage::Color)else{continue;};
+            if let Some(i)=victim{let e=s.textures.swap_remove(i);s.uploads.invalidate(e.key);}
+            s.textures.push(HeldTexture{id,payload,key,added:true,matched:false});s.rolling_texture_packed+=1;
         }
         let uploads=&mut s.uploads;
         s.textures.retain_mut(|e|{
@@ -256,7 +306,7 @@ pub(crate) fn match_scene(runtime:&Runtime,assets:&AssetChanges,rows:&[Record],m
             let Some(e)=s.entries.get(i)else{continue;};let Some((key,_))=e.bound else{continue;};
             preferred[preferred_count]=key;preferred_count+=1;
             if texture_choice.is_none(){
-                texture_choice=diffuse[..diffuse_count].iter().flatten().find(|(m,_,_)|best_material[i]==Some(*m)).and_then(|(_,id,_)|s.textures.iter().find(|e|e.matched&&e.id==*id&&e.payload.layout().desc.role==Role::Color));
+                texture_choice=surface[..surface_count].iter().flatten().find(|(m,_,_,_)|best_material[i]==Some(*m)).and_then(|(_,id,_,_)|s.textures.iter().find(|e|e.matched&&Some(e.id)==*id&&e.payload.layout().desc.role==Role::Color));
             }
         }
         if let Some(e)=texture_choice{preferred[preferred_count]=e.key;preferred_count+=1;}
@@ -271,7 +321,7 @@ pub(crate) fn match_scene(runtime:&Runtime,assets:&AssetChanges,rows:&[Record],m
         // Collect distinct ready mesh/material groups in one traversal of the
         // committed rows, with fixed group and instance capacities.
         let mut visible_candidates=0usize;let mut frustum_rejected=0usize;
-        let mut group_overflow=0usize;let mut instance_overflow=0usize;
+        let mut group_overflow=0usize;let mut instance_overflow=0usize;let mut material_missing=0usize;let mut dependency_missing=0usize;
         if let Some(frustum)=platinum_runtime::world_draw::Frustum::new(camera){
             use platinum_runtime::scene::VisualKind;
             use crate::platinum_game_metal::DrawGroup;
@@ -289,9 +339,13 @@ pub(crate) fn match_scene(runtime:&Runtime,assets:&AssetChanges,rows:&[Record],m
                     let Some(matrix)=platinum_runtime::world_draw::clip_rows(camera,row.transform)else{continue;};
                     let j=if let Some(j)=pairs[..groups.len()].iter().position(|p|*p==Some(pair)){j}else{
                         if groups.len()==8{group_overflow+=1;continue;}
-                        let texture=diffuse[..diffuse_count].iter().flatten().find(|(m,_,_)|row.material==Some(*m)).and_then(|(_,id,cut)|s.textures.iter().find(|x|x.matched&&x.id==*id&&x.payload.layout().desc.role==Role::Color).map(|x|(x.key,*cut)));
+                        let Some((_,diffuse,base,cutoff))=surface[..surface_count].iter().flatten().find(|(m,_,_,_)|row.material==Some(*m))else{material_missing+=1;continue;};
+                        let texture=if let Some(id)=diffuse{
+                            let Some(x)=s.textures.iter().find(|x|x.matched&&x.id==*id&&x.payload.layout().desc.role==Role::Color&&s.uploads.ready(runtime,ticket,x.key))else{dependency_missing+=1;continue;};
+                            Some(x.key)
+                        }else{None};
                         let j=groups.len();pairs[j]=Some(pair);
-                        groups.push(DrawGroup{key:k,texture,layout:e.payload.layout(),matrices:[[[0.;4];4];8],count:0});j
+                        groups.push(DrawGroup{key:k,texture,material:Some((*base,*cutoff)),layout:e.payload.layout(),matrices:[[[0.;4];4];8],count:0});j
                     };
                     let g=&mut groups[j];if g.count==8{instance_overflow+=1;continue;}
                     g.matrices[g.count]=matrix;g.count+=1;
@@ -299,7 +353,7 @@ pub(crate) fn match_scene(runtime:&Runtime,assets:&AssetChanges,rows:&[Record],m
                 s.uploads.draw(runtime,ticket,&groups);
             }
         }
-        crate::ios_platform::append_diagnostics(format!("Platinum published assets attempts={} packed={} excluded={} retained={} pending_added={pending} matched_meshes={matched} visible_instances={instances} matched_bytes={bytes} managed_bytes={} peak_bytes={} invalidated={} resets={} event_gaps={} stopped={} pack_total_us={} textures_attempted={} textures_packed={} textures_excluded={} texture_matches={texture_matches} compressed_retained={compressed_retained} preferred_assets={preferred_count} frustum_candidates={visible_candidates} frustum_rejected={frustum_rejected} group_overflow={group_overflow} instance_overflow={instance_overflow} {} native_gpu_upload_diagnostic=true legacy_renderer=true\n",
-            s.attempts,s.packed,s.excluded,s.entries.len(),s.budget.snapshot().current,s.budget.snapshot().peak,s.invalidated,s.resets,s.gaps,s.stopped,s.pack_us,s.texture_attempts,s.texture_packed,s.texture_excluded,s.uploads.report()));
+        crate::ios_platform::append_diagnostics(format!("Platinum published assets attempts={} packed={} excluded={} retained={} pending_added={pending} matched_meshes={matched} visible_instances={instances} matched_bytes={bytes} managed_bytes={} peak_bytes={} invalidated={} resets={} event_gaps={} stopped={} pack_total_us={} textures_attempted={} textures_packed={} textures_excluded={} texture_matches={texture_matches} compressed_retained={compressed_retained} preferred_assets={preferred_count} frustum_candidates={visible_candidates} frustum_rejected={frustum_rejected} group_overflow={group_overflow} instance_overflow={instance_overflow} material_missing={material_missing} dependency_missing={dependency_missing} rolling_mesh_attempts={} rolling_mesh_packed={} rolling_texture_attempts={} rolling_texture_packed={} {} native_gpu_upload_diagnostic=true legacy_renderer=true\n",
+            s.attempts,s.packed,s.excluded,s.entries.len(),s.budget.snapshot().current,s.budget.snapshot().peak,s.invalidated,s.resets,s.gaps,s.stopped,s.pack_us,s.texture_attempts,s.texture_packed,s.texture_excluded,s.rolling_mesh_attempts,s.rolling_mesh_packed,s.rolling_texture_attempts,s.rolling_texture_packed,s.uploads.report()));
     });
 }

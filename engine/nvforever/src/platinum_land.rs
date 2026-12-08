@@ -117,7 +117,7 @@ pub(crate) fn sample(runtime:&Runtime,camera:Camera,land:&LandQuery,meshes:&Asse
             let Ok(bounds)=spatial::transform_bounds(affine,layout.bounds)else{excluded+=1;continue;};
             if !frustum.intersects(bounds){continue;}
             let Some(matrix)=clip_rows(camera,affine)else{excluded+=1;continue;};
-            let g=groups[j].get_or_insert_with(||DrawGroup{key:e.key,texture:None,layout,matrices:[[[0.;4];4];8],count:0});
+            let g=groups[j].get_or_insert_with(||DrawGroup{key:e.key,texture:None,material:None,layout,matrices:[[[0.;4];4];8],count:0});
             if g.count<8{g.matrices[g.count]=matrix;g.count+=1;selected[i]+=1;}
         }
         if overflow{s.uploads.reset();for e in &mut s.entries{e.selected=false;}return;}

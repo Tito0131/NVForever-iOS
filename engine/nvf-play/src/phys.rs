@@ -2215,8 +2215,11 @@ fn travel(
     mut player: ResMut<Player>,
     mut location: ResMut<Location>,
     mut seat: ResMut<crate::furniture::PlayerSeat>,
+    mut platinum_epoch: Option<ResMut<crate::PlatinumWorldEpoch>>,
 ) {
     let Some(t) = msgs.read().last().copied() else { return };
+    // Mark actual consumed travel, not a guessed location difference.
+    if let Some(epoch)=platinum_epoch.as_deref_mut(){epoch.advance();}
     // Furniture holding the player lets go: the body is not on it any more (#5325).
     if seat.hold.is_some() || seat.on.is_some() {
         info!("travel: the player was held by furniture ({:08X}); it lets go", seat.on.unwrap_or(0));

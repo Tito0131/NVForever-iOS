@@ -1457,6 +1457,10 @@ pub fn load_live(world: &mut World, path: PathBuf) -> Result<(), String> {
         return Err("The saved player position is invalid".into());
     }
     let travel = crate::Travel { world: place.world, interior: place.interior, feet: place.feet, heading_deg: place.heading_deg, pitch_deg: Some(place.pitch_deg) };
+    // Preflight succeeded. Invalidate observer continuity before either
+    // restoration path can change the simulation, even if later validation
+    // refuses the restore. Never change save success/failure semantics.
+    if let Some(mut epoch)=world.get_resource_mut::<crate::PlatinumWorldEpoch>(){epoch.advance();}
     if cold_title {
         world.insert_resource(PendingEngine(body.engine,path.clone(),order));
         world.resource_mut::<ScriptState>().start_title_load(crate::script::PendingGame(Box::new(body.game),path.clone()));

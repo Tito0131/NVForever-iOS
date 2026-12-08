@@ -292,6 +292,34 @@ pub enum PlaySet {
     Sync,
 }
 
+/// Opt-in read-only observer's source mutation marker. Installed only when
+/// Platinum diagnostics are enabled. Advance before actual travel or save
+/// restoration, including same-location replacement. This is not a sim tick
+/// or loading gate; exhaustion disables observer admission, never gameplay.
+#[derive(Resource,Default)]
+pub struct PlatinumWorldEpoch{serial:u64,exhausted:bool}
+impl PlatinumWorldEpoch{
+    pub fn serial(&self)->Option<u64>{(!self.exhausted).then_some(self.serial)}
+    pub(crate) fn advance(&mut self){
+        match self.serial.checked_add(1){
+            Some(next) if !self.exhausted=>self.serial=next,
+            _=>self.exhausted=true,
+        }
+    }
+}
+#[cfg(test)]
+mod platinum_world_epoch_tests{
+    use super::PlatinumWorldEpoch;
+    #[test]
+    fn marker_advances_for_every_attempt_and_never_wraps(){
+        let mut e=PlatinumWorldEpoch::default();
+        assert_eq!(e.serial(),Some(0));
+        e.advance();e.advance();assert_eq!(e.serial(),Some(2));
+        e.serial=u64::MAX-1;e.advance();assert_eq!(e.serial(),Some(u64::MAX));
+        e.advance();assert_eq!(e.serial(),None);e.advance();assert_eq!(e.serial(),None);
+    }
+}
+
 /// Marks the `Camera3d` that is the player's eyes.
 #[derive(Component)]
 pub struct PlayerCamera;

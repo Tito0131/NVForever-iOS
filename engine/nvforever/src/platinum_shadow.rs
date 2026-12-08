@@ -1,11 +1,11 @@
-//! C2a opt-in sampled read-only gameplay shadow with reconciled deltas. No renderer takeover.
+//! C2b3a opt-in sampled read-only gameplay shadow with explicit source epoch gates.
 //! Scope: rigid non-actor placed references in loaded physics cells, NIF
 //! material, loaded assets and explicit Aabb. All other meshes counted as
 //! excluded. Sample-to-sample metadata only; no production generation/dirty journal/asset event claims.
 use bevy::{app::MainScheduleOrder,ecs::schedule::ScheduleLabel,prelude::*,
     asset::AssetId,camera::primitives::Aabb,mesh::skinning::SkinnedMesh};
 use nvf_assets::{NifMaterial,morph::MorphUser};
-use nvf_play::{DrawOnly,Location,PlayerCamera,PlayState,RefVisual,loading::Loading,
+use nvf_play::{DrawOnly,Location,PlayerCamera,PlayState,PlatinumWorldEpoch,RefVisual,loading::Loading,
     main_menu::MainMenu,phys::{PhysState,cells::PhysCell},sim::SimState};
 use platinum_runtime::{Runtime,Event,memory::{Budget,Limits,Class,Reservation},
     scene::{Record,AssetKey,IdentityKind,VisualKind,Presence,
@@ -18,11 +18,11 @@ const MAX_DELTA:usize=512;
 #[derive(ScheduleLabel,Clone,Debug,PartialEq,Eq,Hash)]
 struct ShadowCapture;
 #[derive(Clone,Copy)]
-struct Pending{cap:Capture,location:Location,created_epoch:u64}
+struct Pending{cap:Capture,location:Location,created_epoch:u64,source_epoch:u64}
 struct Shadow{
     runtime:Runtime,bridge:Bridge,ids:IdentityRegistry,
     rows:Vec<Record>,previous:Vec<Record>,handles:Vec<u64>,previous_handles:Vec<u64>,reconcile:Reconciler,
-    anchor:Option<(Location,u64)>,meshes:HashMap<AssetId<Mesh>,AssetKey>,materials:HashMap<AssetId<NifMaterial>,AssetKey>,
+    anchor:Option<(Location,u64,u64)>,meshes:HashMap<AssetId<Mesh>,AssetKey>,materials:HashMap<AssetId<NifMaterial>,AssetKey>,
     pending:Option<Pending>,frame:u64,attempt:u64,budget:Budget,
     // Rows charged at actual reserved capacity. Typed maps are capped and
     // pre-reserved but outside Platinum's managed allocation ledger.
@@ -52,10 +52,11 @@ impl Shadow{
 }
 pub(crate) fn install(app:&mut App){
     let start=Instant::now();
-    let shadow=match Shadow::new(){Ok(s)=>s,Err(e)=>{crate::ios_platform::append_diagnostics(format!("Platinum shadow C2a disabled: {e}\n"));return;}};
-    crate::ios_platform::append_diagnostics(format!("Platinum shadow C2a enabled scope=rigid_placed_physics_cell capacity={CAP} stride={STRIDE} setup_us={} managed_bytes={} mesh_map_capacity={} material_map_capacity={}\n",
+    let shadow=match Shadow::new(){Ok(s)=>s,Err(e)=>{crate::ios_platform::append_diagnostics(format!("Platinum shadow C2b3a disabled: {e}\n"));return;}};
+    crate::ios_platform::append_diagnostics(format!("Platinum shadow C2b3a enabled scope=rigid_placed_physics_cell capacity={CAP} stride={STRIDE} setup_us={} managed_bytes={} mesh_map_capacity={} material_map_capacity={}\n",
         start.elapsed().as_micros(),shadow.budget.snapshot().current,shadow.meshes.capacity(),shadow.materials.capacity()));
     app.insert_non_send(shadow);
+    app.init_resource::<PlatinumWorldEpoch>();
     app.add_schedule(Schedule::new(ShadowCapture));
     app.world_mut().resource_mut::<MainScheduleOrder>().insert_after(Last,ShadowCapture);
     app.add_systems(First,begin);
@@ -66,13 +67,14 @@ fn eligible(state:&State<PlayState>,loading:&Loading,menu:Option<&MainMenu>,sim:
     sim.world.created_epoch()!=0&&phys.player.is_some()&&phys.worldspace==location.world&&phys.loading_done()
 }
 fn begin(mut shadow:NonSendMut<Shadow>,state:Res<State<PlayState>>,loading:Res<Loading>,menu:Option<Res<MainMenu>>,
-    sim:Res<SimState>,phys:Res<PhysState>,location:Res<Location>){
+    sim:Res<SimState>,phys:Res<PhysState>,location:Res<Location>,epoch:Res<PlatinumWorldEpoch>){
     let s=&mut *shadow;s.frame=s.frame.saturating_add(1);
+    let Some(source_epoch)=epoch.serial()else{if s.anchor.is_some()||s.pending.is_some(){s.reset();}return;};
     let ready=eligible(&state,&loading,menu.as_deref(),&sim,&phys,*location);
-    let anchor=(*location,sim.world.created_epoch());
-    // First checks every frame. Never retain presentation between samples.
-    // This detects observed readiness/space/epoch changes, not all hidden
-    // same-frame transitions or actual UIKit lifecycle events.
+    let anchor=(*location,sim.world.created_epoch(),source_epoch);
+    // First checks every frame. Source marker is advanced before the actual
+    // save/travel mutation. This is not yet UIKit lifecycle or a general
+    // producer completeness claim; no presentation retained between samples.
     if s.pending.is_some()||s.anchor.is_some_and(|a|!ready||a!=anchor){s.reset();}
     if !ready||s.frame%STRIDE!=0{return;}
     if s.anchor.is_none(){
@@ -81,7 +83,7 @@ fn begin(mut shadow:NonSendMut<Shadow>,state:Res<State<PlayState>>,loading:Res<L
         s.anchor=Some(anchor);
     }
     let Ok(cap)=s.bridge.begin(&s.runtime,Mode::Playing,true)else{s.reset();return;};
-    s.pending=Some(Pending{cap,location:*location,created_epoch:anchor.1});
+    s.pending=Some(Pending{cap,location:*location,created_epoch:anchor.1,source_epoch:anchor.2});
 }
 fn columns(t:&GlobalTransform)->[[f32;3];4]{
     let a=t.affine();
@@ -103,14 +105,14 @@ type MeshQuery<'w,'s>=Query<'w,'s,(Entity,Option<&'static RefVisual>,&'static Me
 struct Counts{visited:usize,non_ref:usize,draw_only:usize,actor_or_created:usize,unresident:usize,unsupported:usize,unready:usize,converted:usize}
 fn capture(mut shadow:NonSendMut<Shadow>,
     state:Res<State<PlayState>>,loading:Res<Loading>,menu:Option<Res<MainMenu>>,
-    sim:Res<SimState>,phys:Res<PhysState>,location:Res<Location>,
+    sim:Res<SimState>,phys:Res<PhysState>,location:Res<Location>,epoch:Res<PlatinumWorldEpoch>,
     cameras:Query<(&Camera,&GlobalTransform,&Projection),With<PlayerCamera>>,
     visuals:MeshQuery,meshes:Res<Assets<Mesh>>,materials:Res<Assets<NifMaterial>>){
     let s=&mut *shadow;
     let Some(pending)=s.pending.take()else{return;};s.attempt=s.attempt.saturating_add(1);
     let start=Instant::now();let mut counts=Counts::default();let mut convert_us=0u128;let mut publish_us=0u128;let mut diff_us=0u128;let mut parity_us=0u128;let mut mode="none";let mut delta_counts=DiffCounts::default();
     let result=(||->Result<(),&'static str>{
-        if !eligible(&state,&loading,menu.as_deref(),&sim,&phys,*location)||pending.location!=*location||pending.created_epoch!=sim.world.created_epoch(){return Err("readiness_changed");}
+        if !eligible(&state,&loading,menu.as_deref(),&sim,&phys,*location)||pending.location!=*location||pending.created_epoch!=sim.world.created_epoch()||epoch.serial()!=Some(pending.source_epoch){return Err("readiness_or_source_epoch_changed");}
         let mut active=cameras.iter().filter(|(c,_,_)|c.is_active);
         let Some((_,transform,Projection::Perspective(proj)))=active.next()else{return Err("no_perspective_player_camera");};
         if active.next().is_some(){return Err("multiple_player_cameras");}
@@ -184,6 +186,6 @@ fn capture(mut shadow:NonSendMut<Shadow>,
         s.bridge.withdraw_presentation();
         std::mem::swap(&mut s.rows,&mut s.previous);std::mem::swap(&mut s.handles,&mut s.previous_handles);
     }else{s.reset();}
-    crate::ios_platform::append_diagnostics(format!("Platinum shadow C2a frame={} attempt={} result={} mode={mode} world={} interior={:?} visited={} non_ref={} draw_only={} actor_created_or_unknown={} unresident={} unsupported={} unready={} converted={} previous={} inserted={} updated={} removed={} unchanged={} mesh_keys={} material_keys={} capture_sort_us={} diff_us={} publish_us={} parity_us={} total_us={} managed_bytes={}\n",
-        s.frame,s.attempt,result.err().unwrap_or("ok"),location.world,location.interior,counts.visited,counts.non_ref,counts.draw_only,counts.actor_or_created,counts.unresident,counts.unsupported,counts.unready,counts.converted,previous_count,delta_counts.inserted,delta_counts.updated,delta_counts.removed,delta_counts.unchanged,mesh_keys,material_keys,convert_us,diff_us,publish_us,parity_us,start.elapsed().as_micros(),s.budget.snapshot().current));
+    crate::ios_platform::append_diagnostics(format!("Platinum shadow C2b3a frame={} attempt={} result={} mode={mode} source_epoch={:?} world={} interior={:?} visited={} non_ref={} draw_only={} actor_created_or_unknown={} unresident={} unsupported={} unready={} converted={} previous={} inserted={} updated={} removed={} unchanged={} mesh_keys={} material_keys={} capture_sort_us={} diff_us={} publish_us={} parity_us={} total_us={} managed_bytes={}\n",
+        s.frame,s.attempt,result.err().unwrap_or("ok"),epoch.serial(),location.world,location.interior,counts.visited,counts.non_ref,counts.draw_only,counts.actor_or_created,counts.unresident,counts.unsupported,counts.unready,counts.converted,previous_count,delta_counts.inserted,delta_counts.updated,delta_counts.removed,delta_counts.unchanged,mesh_keys,material_keys,convert_us,diff_us,publish_us,parity_us,start.elapsed().as_micros(),s.budget.snapshot().current));
 }

@@ -170,6 +170,41 @@ _Static_assert(sizeof(PGGroup)==128,"PGGroup ABI");
 @end
 @implementation PGDraw
 @end
+// One reusable target set per Rust owner. Never shared between scopes.
+@interface PGTarget : NSObject {
+@public
+    atomic_int busy;
+    id<MTLTexture> color,depth;
+    id<MTLBuffer> readback;
+    id<MTLDepthStencilState> depthState;
+}
+@end
+@implementation PGTarget
+@end
+void *platinum_game_target_allocate(size_t *actual){
+    @autoreleasepool{
+        if(!actual)return NULL;*actual=0;
+        id<MTLDevice> dev=Device();if(!dev)return NULL;
+        PGTarget *target=[PGTarget new];if(!target)return NULL;atomic_init(&target->busy,0);
+        MTLTextureDescriptor *cd=[MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:DrawSide height:DrawSide mipmapped:NO];
+        cd.storageMode=MTLStorageModePrivate;cd.usage=MTLTextureUsageRenderTarget;
+        target->color=[dev newTextureWithDescriptor:cd];
+        MTLTextureDescriptor *dd=[MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatDepth32Float width:DrawSide height:DrawSide mipmapped:NO];
+        dd.storageMode=MTLStorageModeMemoryless;dd.usage=MTLTextureUsageRenderTarget;
+        target->depth=[dev newTextureWithDescriptor:dd];
+        if(!target->depth){dd.storageMode=MTLStorageModePrivate;target->depth=[dev newTextureWithDescriptor:dd];}
+        target->readback=[dev newBufferWithLength:DrawRow*DrawSide options:MTLResourceStorageModeShared];
+        MTLDepthStencilDescriptor *ds=[MTLDepthStencilDescriptor new];ds.depthCompareFunction=MTLCompareFunctionLessEqual;ds.depthWriteEnabled=YES;
+        target->depthState=[dev newDepthStencilStateWithDescriptor:ds];
+        if(!target->color||!target->depth||!target->readback||!target->depthState)return NULL;
+        NSUInteger bytes=target->color.allocatedSize+target->depth.allocatedSize+target->readback.allocatedSize;
+        if(!bytes||bytes>DrawLimit)return NULL;
+        *actual=bytes;return (__bridge_retained void *)target;
+    }
+}
+void platinum_game_target_release(void *handle){
+    @autoreleasepool{if(handle){PGTarget *target=(__bridge_transfer PGTarget *)handle;(void)target;}}
+}
 static id<MTLRenderPipelineState> DrawPipeline(NSUInteger kind){
     static id<MTLRenderPipelineState> flat,tex,terrain;static dispatch_once_t once;
     dispatch_once(&once,^{
@@ -202,9 +237,10 @@ static id<MTLRenderPipelineState> DrawPipeline(NSUInteger kind){
         }
     });return kind==2?terrain:(kind?tex:flat);
 }
-void *platinum_game_draw(const PGGroup *groups,size_t count){
+void *platinum_game_draw(void *targetHandle,const PGGroup *groups,size_t count){
     @autoreleasepool{
-        if(!groups||!count||count>DrawGroups)return NULL;
+        PGTarget *target=(__bridge PGTarget *)targetHandle;
+        if(!target||atomic_load_explicit(&target->busy,memory_order_acquire)||!groups||!count||count>DrawGroups)return NULL;
         // Validate every group before allocating or encoding any draw.
         for(NSUInteger i=0;i<count;i++){
             PGGroup q=groups[i];
@@ -218,18 +254,10 @@ void *platinum_game_draw(const PGGroup *groups,size_t count){
             for(int a=0;a<4;a++)if(!isfinite(q.base[a])||q.base[a]<0)return NULL;
             if(!DrawPipeline(q.material==2?2:(t!=nil)))return NULL;
         }
-        id<MTLDevice> dev=Device();
-        MTLTextureDescriptor *cd=[MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:DrawSide height:DrawSide mipmapped:NO];
-        cd.storageMode=MTLStorageModePrivate;cd.usage=MTLTextureUsageRenderTarget;
-        id<MTLTexture> color=[dev newTextureWithDescriptor:cd];
-        MTLTextureDescriptor *dd=[MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatDepth32Float width:DrawSide height:DrawSide mipmapped:NO];
-        dd.storageMode=MTLStorageModeMemoryless;dd.usage=MTLTextureUsageRenderTarget;
-        id<MTLTexture> depth=[dev newTextureWithDescriptor:dd];
-        if(!depth){dd.storageMode=MTLStorageModePrivate;depth=[dev newTextureWithDescriptor:dd];}
-        id<MTLBuffer> readback=[dev newBufferWithLength:DrawRow*DrawSide options:MTLResourceStorageModeShared];
-        if(!color||!depth||!readback||color.allocatedSize+depth.allocatedSize+readback.allocatedSize>DrawLimit)return NULL;
-        MTLDepthStencilDescriptor *ds=[MTLDepthStencilDescriptor new];ds.depthCompareFunction=MTLCompareFunctionLessEqual;ds.depthWriteEnabled=YES;
-        id<MTLDepthStencilState> state=[dev newDepthStencilStateWithDescriptor:ds];if(!state)return NULL;
+        // The owner retains this allocation and its charge through completion.
+        id<MTLTexture> color=target->color,depth=target->depth;
+        id<MTLBuffer> readback=target->readback;
+        id<MTLDepthStencilState> state=target->depthState;
         id<MTLCommandBuffer> cmd=[Queue() commandBuffer];if(!cmd)return NULL;
         MTLRenderPassDescriptor *pass=[MTLRenderPassDescriptor renderPassDescriptor];
         pass.colorAttachments[0].texture=color;pass.colorAttachments[0].loadAction=MTLLoadActionClear;
@@ -254,11 +282,15 @@ void *platinum_game_draw(const PGGroup *groups,size_t count){
         id<MTLBlitCommandEncoder> blit=[cmd blitCommandEncoder];if(!blit)return NULL;
         [blit copyFromTexture:color sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0,0,0) sourceSize:MTLSizeMake(DrawSide,DrawSide,1) toBuffer:readback destinationOffset:0 destinationBytesPerRow:DrawRow destinationBytesPerImage:DrawRow*DrawSide];
         [blit endEncoding];
-        PGDraw *d=[PGDraw new];atomic_init(&d->status,1);atomic_init(&d->covered,0);
+        PGDraw *d=[PGDraw new];if(!d)return NULL;atomic_init(&d->status,1);atomic_init(&d->covered,0);
+        atomic_store_explicit(&target->busy,1,memory_order_release);
         [cmd addCompletedHandler:^(id<MTLCommandBuffer> done){
             BOOL ok=done.status==MTLCommandBufferStatusCompleted;unsigned covered=0;
             if(ok){const uint8_t *b=readback.contents;for(NSUInteger i=0;i<DrawSide*DrawSide;i++)covered+=b[i*4+3]!=0;}
-            d->gpuUS=GPUTimeUS(done);atomic_store(&d->covered,covered);atomic_store_explicit(&d->status,ok?2:-1,memory_order_release);
+            d->gpuUS=GPUTimeUS(done);atomic_store(&d->covered,covered);
+            // No target access after clearing busy; publish terminal status last.
+            atomic_store_explicit(&target->busy,0,memory_order_release);
+            atomic_store_explicit(&d->status,ok?2:-1,memory_order_release);
         }];
         [cmd commit];return (__bridge_retained void *)d;
     }

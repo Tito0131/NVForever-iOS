@@ -18,7 +18,9 @@ unsafe extern "C"{
     fn platinum_game_upload_status(handle:*mut c_void,gpu_us:*mut u64)->i32;
     fn os_proc_available_memory()->usize;
     fn platinum_game_upload_release(handle:*mut c_void);
-    fn platinum_game_draw(groups:*const NativeGroup,count:usize)->*mut c_void;
+    fn platinum_game_target_allocate(actual:*mut usize)->*mut c_void;
+    fn platinum_game_target_release(handle:*mut c_void);
+    fn platinum_game_draw(target:*mut c_void,groups:*const NativeGroup,count:usize)->*mut c_void;
     fn platinum_game_draw_status(handle:*mut c_void,covered:*mut u32,gpu_us:*mut u64)->i32;
     fn platinum_game_draw_release(handle:*mut c_void);
 }
@@ -55,13 +57,27 @@ struct NativeGroup{mesh:*mut c_void,texture:*mut c_void,rows:*const f32,instance
 const _:()=assert!(std::mem::size_of::<NativeGroup>()==128);
 pub(crate) struct DrawGroup{pub key:AssetKey,pub texture:Option<AssetKey>,pub material:Option<([f32;4],f32)>,pub layers:[Option<AssetKey>;6],pub layer_count:u32,pub layout:platinum_runtime::world_asset::Layout,pub matrices:[[[f32;4];4];8],pub count:usize}
 struct Pins{mesh:AssetKey,texture:Option<AssetKey>,layers:[Option<AssetKey>;6],_mesh:FrameLease<Resource>,_texture:Option<FrameLease<Resource>>,_layers:[Option<FrameLease<Resource>>;6]}
+const TARGET_CEILING:usize=512*1024;
+struct Target{raw:NonNull<c_void>,actual:usize,_charge:Reservation}
+impl Target{
+    fn new(b:&Budget)->Option<Self>{
+        let charge=b.reserve(Class::Frame,TARGET_CEILING).ok()?;
+        let mut actual=0;
+        let raw=NonNull::new(unsafe{platinum_game_target_allocate(&mut actual)})?;
+        let target=Self{raw,actual,_charge:charge};
+        if actual==0||actual>TARGET_CEILING{return None;}
+        Some(target)
+    }
+}
+impl Drop for Target{fn drop(&mut self){unsafe{platinum_game_target_release(self.raw.as_ptr())}}}
 struct Draw{
-    raw:NonNull<c_void>,ticket:WorkTicket,pins:[Option<Pins>;DRAW_GROUPS],_charge:Reservation,
-    revoked:bool,
+    raw:NonNull<c_void>,ticket:WorkTicket,pins:[Option<Pins>;DRAW_GROUPS],target:Option<Target>,
+    revoked:bool,trim_target:bool,
 }
 impl Drop for Draw{fn drop(&mut self){unsafe{platinum_game_draw_release(self.raw.as_ptr())}}}
 pub(crate) struct Uploads{
     scope:&'static str,paused:bool,pause_count:u64,compressed_verified:u64,upload_gpu_us:u64,upload_timed:u64,draw_gpu_us:u64,draw_timed:u64,
+    target:Option<Target>,target_allocations:u64,target_reuses:u64,target_trims:u64,target_peak:usize,
     draw:Option<Draw>,draw_submitted:u64,draw_completed:u64,draw_pixels:u64,draw_nonempty:u64,draw_failed:u64,draw_revoked:u64,draw_textured:u64,draw_instances:u64,draw_multi:u64,draw_groups:u64,draw_multigroup:u64,
     table:Residency<Resource>,pending:Vec<Pending>,budget:Budget,slots:usize,
     submitted:u64,verified:u64,failed:u64,revoked:u64,denied:u64,texture_submitted:u64,texture_verified:u64,allocation_attempts:u64,evicted:u64,
@@ -74,7 +90,7 @@ impl Uploads{
         if !(1..=8).contains(&slots){return None;}
         let n=slots*CEILING+1024*1024;let budget=Budget::new(Limits{total:n,classes:[n;CLASS_COUNT]}).ok()?;
         let table=Residency::new(&budget,slots).ok()?;let mut pending=Vec::new();pending.try_reserve_exact(MAX_PENDING).ok()?;
-        Some(Self{scope,paused:false,pause_count:0,compressed_verified:0,upload_gpu_us:0,upload_timed:0,draw_gpu_us:0,draw_timed:0,draw:None,draw_submitted:0,draw_completed:0,draw_pixels:0,draw_nonempty:0,draw_failed:0,draw_revoked:0,draw_textured:0,draw_instances:0,draw_multi:0,draw_groups:0,draw_multigroup:0,table,pending,budget,slots,submitted:0,verified:0,failed:0,revoked:0,denied:0,texture_submitted:0,texture_verified:0,allocation_attempts:0,evicted:0})
+        Some(Self{scope,paused:false,pause_count:0,compressed_verified:0,upload_gpu_us:0,upload_timed:0,draw_gpu_us:0,draw_timed:0,target:None,target_allocations:0,target_reuses:0,target_trims:0,target_peak:0,draw:None,draw_submitted:0,draw_completed:0,draw_pixels:0,draw_nonempty:0,draw_failed:0,draw_revoked:0,draw_textured:0,draw_instances:0,draw_multi:0,draw_groups:0,draw_multigroup:0,table,pending,budget,slots,submitted:0,verified:0,failed:0,revoked:0,denied:0,texture_submitted:0,texture_verified:0,allocation_attempts:0,evicted:0})
     }
     /// Sample-boundary guard; no per-frame system memory queries. Preserve
     /// completion polling while suspended, with conservative recovery hysteresis.
@@ -87,7 +103,11 @@ impl Uploads{
         self.paused=!allow;allow
     }
     pub(crate) fn revoke_draw(&mut self){if let Some(d)=&mut self.draw{d.revoked=true;}}
-    pub(crate) fn reset(&mut self){if let Some(d)=&mut self.draw{d.revoked=true;}self.table.trim_all();while self.table.collect_one(){}}
+    pub(crate) fn reset(&mut self){
+        if self.target.take().is_some(){self.target_trims+=1;}
+        if let Some(d)=&mut self.draw{d.revoked=true;d.trim_target=true;}
+        self.table.trim_all();while self.table.collect_one(){}
+    }
     pub(crate) fn invalidate(&mut self,key:AssetKey){if let Some(d)=&mut self.draw{if d.pins.iter().flatten().any(|p|p.mesh.key==key.key||p.texture.is_some_and(|t|t.key==key.key)||p.layers.iter().flatten().any(|t|t.key==key.key)){d.revoked=true;}}self.table.invalidate_asset(key.key);while self.table.collect_one(){}}
     pub(crate) fn poll(&mut self,r:&Runtime,mut current:impl FnMut(AssetKey)->bool){
         let mut changed=false;
@@ -99,6 +119,12 @@ impl Uploads{
                 changed=true;self.draw_completed+=1;
                 if status==2&&us>0{self.draw_gpu_us=self.draw_gpu_us.saturating_add(us);self.draw_timed+=1;}
                 if status!=2{self.draw_failed+=1;}else if d.revoked{self.draw_revoked+=1;}else{self.draw_pixels+=u64::from(covered);if covered!=0{self.draw_nonempty+=1;}}
+                // Reclaim only after native status proves completion, including
+                // CPU readback consumption. Never retain across a reset or failed command.
+                if let Some(target)=d.target.take(){
+                    if status==2&&!d.trim_target&&!self.paused&&r.accepts(d.ticket){self.target=Some(target);}
+                    else{self.target_trims+=1;drop(target);}
+                }
                 self.draw=None;
             }
         }
@@ -158,16 +184,21 @@ impl Uploads{
             let (texture_key,texture)=match texture{Some((k,p))=>(Some(k),Some(p)),None=>(None,None)};
             pins[i]=Some(Pins{mesh:g.key,texture:texture_key,layers:g.layers,_mesh:mesh,_texture:texture,_layers:layer_pins});
         }
-        let Ok(charge)=self.budget.reserve(Class::Frame,512*1024)else{return false;};
-        // Native encoder copies all matrices and retains resource references
-        // before return. The owner pins the residency entries through completion.
-        let raw=unsafe{platinum_game_draw(native.as_ptr(),groups.len())};
-        let Some(raw)=NonNull::new(raw)else{self.draw_failed+=1;return false;};
+        let reused=self.target.is_some();
+        let target=match self.target.take(){Some(t)=>t,None=>{
+            let Some(t)=Target::new(&self.budget)else{self.draw_failed+=1;return false;};
+            self.target_allocations+=1;self.target_peak=self.target_peak.max(t.actual);t
+        }};
+        // The target is exclusively owned by the in-flight draw. Native encoder
+        // copies all matrices and retains resources before return.
+        let raw=unsafe{platinum_game_draw(target.raw.as_ptr(),native.as_ptr(),groups.len())};
+        let Some(raw)=NonNull::new(raw)else{self.draw_failed+=1;self.target_trims+=1;return false;};
+        if reused{self.target_reuses+=1;}
         self.draw_submitted+=1;self.draw_instances+=instances;self.draw_groups+=groups.len() as u64;
         if multi{self.draw_multi+=1;}if groups.len()>1{self.draw_multigroup+=1;}if textured!=0{self.draw_textured+=1;}
-        self.draw=Some(Draw{raw,ticket:t,pins,_charge:charge,revoked:false});true
+        self.draw=Some(Draw{raw,ticket:t,pins,target:Some(target),revoked:false,trim_target:false});true
     }
     pub(crate) fn report(&self)->String{
-        let s=self.table.stats();format!("gpu_submitted={} gpu_verified={} gpu_failed={} gpu_revoked={} gpu_denied={} gpu_ready={} gpu_pending={} gpu_retiring={} gpu_charged={} gpu_peak={} gpu_texture_submitted={} gpu_texture_verified={} draw_submitted={} draw_completed={} draw_nonempty={} draw_pixels={} draw_textured={} draw_failed={} draw_revoked={} draw_pending={} draw_instances={} draw_multi={} draw_groups={} draw_multigroup={} allocation_attempts={} gpu_evicted={} gpu_compressed_verified={} upload_gpu_us={} upload_timed={} draw_gpu_us={} draw_timed={} guard_pauses={}",self.submitted,self.verified,self.failed,self.revoked,self.denied,s.ready,s.pending,s.retiring,s.charged_bytes,self.budget.snapshot().peak,self.texture_submitted,self.texture_verified,self.draw_submitted,self.draw_completed,self.draw_nonempty,self.draw_pixels,self.draw_textured,self.draw_failed,self.draw_revoked,usize::from(self.draw.is_some()),self.draw_instances,self.draw_multi,self.draw_groups,self.draw_multigroup,self.allocation_attempts,self.evicted,self.compressed_verified,self.upload_gpu_us,self.upload_timed,self.draw_gpu_us,self.draw_timed,self.pause_count)
+        let s=self.table.stats();let target=self.target.as_ref().or_else(||self.draw.as_ref().and_then(|d|d.target.as_ref()));format!("gpu_submitted={} gpu_verified={} gpu_failed={} gpu_revoked={} gpu_denied={} gpu_ready={} gpu_pending={} gpu_retiring={} gpu_charged={} gpu_peak={} gpu_texture_submitted={} gpu_texture_verified={} draw_submitted={} draw_completed={} draw_nonempty={} draw_pixels={} draw_textured={} draw_failed={} draw_revoked={} draw_pending={} draw_instances={} draw_multi={} draw_groups={} draw_multigroup={} allocation_attempts={} gpu_evicted={} gpu_compressed_verified={} upload_gpu_us={} upload_timed={} draw_gpu_us={} draw_timed={} guard_pauses={} target_allocations={} target_reuses={} target_trims={} target_actual_bytes={} target_charged_bytes={} target_peak_bytes={}",self.submitted,self.verified,self.failed,self.revoked,self.denied,s.ready,s.pending,s.retiring,s.charged_bytes,self.budget.snapshot().peak,self.texture_submitted,self.texture_verified,self.draw_submitted,self.draw_completed,self.draw_nonempty,self.draw_pixels,self.draw_textured,self.draw_failed,self.draw_revoked,usize::from(self.draw.is_some()),self.draw_instances,self.draw_multi,self.draw_groups,self.draw_multigroup,self.allocation_attempts,self.evicted,self.compressed_verified,self.upload_gpu_us,self.upload_timed,self.draw_gpu_us,self.draw_timed,self.pause_count,self.target_allocations,self.target_reuses,self.target_trims,target.map_or(0,|t|t.actual),target.map_or(0,|t|t._charge.bytes()),self.target_peak)
     }
 }

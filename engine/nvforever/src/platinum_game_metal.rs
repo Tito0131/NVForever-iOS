@@ -16,7 +16,7 @@ unsafe extern "C"{
     fn platinum_game_upload_start(handle:*mut c_void)->i32;
     fn platinum_game_upload_status(handle:*mut c_void)->i32;
     fn platinum_game_upload_release(handle:*mut c_void);
-    fn platinum_game_draw(mesh:*mut c_void,texture:*mut c_void,rows:*const f32,index_offset:usize,index_count:usize,wide:i32,cutoff:f32)->*mut c_void;
+    fn platinum_game_draw(mesh:*mut c_void,texture:*mut c_void,rows:*const f32,instance_count:usize,index_offset:usize,index_count:usize,wide:i32,cutoff:f32)->*mut c_void;
     fn platinum_game_draw_status(handle:*mut c_void,covered:*mut u32)->i32;
     fn platinum_game_draw_release(handle:*mut c_void);
 }
@@ -48,7 +48,7 @@ struct Draw{
 }
 impl Drop for Draw{fn drop(&mut self){unsafe{platinum_game_draw_release(self.raw.as_ptr())}}}
 pub(crate) struct Uploads{
-    draw:Option<Draw>,draw_submitted:u64,draw_completed:u64,draw_pixels:u64,draw_nonempty:u64,draw_failed:u64,draw_revoked:u64,draw_textured:u64,
+    draw:Option<Draw>,draw_submitted:u64,draw_completed:u64,draw_pixels:u64,draw_nonempty:u64,draw_failed:u64,draw_revoked:u64,draw_textured:u64,draw_instances:u64,draw_multi:u64,
     table:Residency<Resource>,pending:Vec<Pending>,budget:Budget,
     submitted:u64,verified:u64,failed:u64,revoked:u64,denied:u64,texture_submitted:u64,texture_verified:u64,
 }
@@ -56,7 +56,7 @@ impl Uploads{
     pub(crate) fn new()->Option<Self>{
         let n=13*1024*1024;let budget=Budget::new(Limits{total:n,classes:[n;CLASS_COUNT]}).ok()?;
         let table=Residency::new(&budget,SLOTS).ok()?;let mut pending=Vec::new();pending.try_reserve_exact(MAX_PENDING).ok()?;
-        Some(Self{draw:None,draw_submitted:0,draw_completed:0,draw_pixels:0,draw_nonempty:0,draw_failed:0,draw_revoked:0,draw_textured:0,table,pending,budget,submitted:0,verified:0,failed:0,revoked:0,denied:0,texture_submitted:0,texture_verified:0})
+        Some(Self{draw:None,draw_submitted:0,draw_completed:0,draw_pixels:0,draw_nonempty:0,draw_failed:0,draw_revoked:0,draw_textured:0,draw_instances:0,draw_multi:0,table,pending,budget,submitted:0,verified:0,failed:0,revoked:0,denied:0,texture_submitted:0,texture_verified:0})
     }
     pub(crate) fn reset(&mut self){if let Some(d)=&mut self.draw{d.revoked=true;}self.table.trim_all();while self.table.collect_one(){}}
     pub(crate) fn invalidate(&mut self,key:AssetKey){if let Some(d)=&mut self.draw{if d.mesh.key==key.key||d.texture.is_some_and(|t|t.key==key.key){d.revoked=true;}}self.table.invalidate_asset(key.key);while self.table.collect_one(){}}
@@ -98,20 +98,20 @@ impl Uploads{
             Err(_)=>self.denied+=1,
         }
     }
-    pub(crate) fn draw(&mut self,r:&Runtime,t:WorkTicket,key:AssetKey,tex:Option<(AssetKey,f32)>,layout:platinum_runtime::world_asset::Layout,rows:[[f32;4];4])->bool{
+    pub(crate) fn draw(&mut self,r:&Runtime,t:WorkTicket,key:AssetKey,tex:Option<(AssetKey,f32)>,layout:platinum_runtime::world_asset::Layout,rows:&[[[f32;4];4]])->bool{
         // One command at a time, at most 16 submitted draws per process.
-        if self.draw.is_some()||self.draw_submitted>=16||self.draw_failed>=3{return false;}
+        if rows.is_empty()||rows.len()>8||self.draw.is_some()||self.draw_submitted>=16||self.draw_failed>=3{return false;}
         let Some(mesh)=self.table.pin(r,t,key)else{return false;};
         let texture=tex.and_then(|(k,_)|self.table.pin(r,t,k).map(|p|(k,p)));
         let cutoff=texture.as_ref().and(tex.map(|(_,c)|c)).unwrap_or(0.);
         let Ok(charge)=self.budget.reserve(Class::Frame,512*1024)else{return false;};
-        let raw=unsafe{platinum_game_draw(mesh.resource().raw.as_ptr(),texture.as_ref().map_or(std::ptr::null_mut(),|(_,p)|p.resource().raw.as_ptr()),rows.as_ptr().cast(),layout.index_offset,layout.index_count as usize,i32::from(layout.index_format==platinum_runtime::world_asset::IndexFormat::U32),cutoff)};
+        let raw=unsafe{platinum_game_draw(mesh.resource().raw.as_ptr(),texture.as_ref().map_or(std::ptr::null_mut(),|(_,p)|p.resource().raw.as_ptr()),rows.as_ptr().cast(),rows.len(),layout.index_offset,layout.index_count as usize,i32::from(layout.index_format==platinum_runtime::world_asset::IndexFormat::U32),cutoff)};
         let Some(raw)=NonNull::new(raw)else{self.draw_failed+=1;return false;};
-        self.draw_submitted+=1;if texture.is_some(){self.draw_textured+=1;}
+        self.draw_submitted+=1;self.draw_instances+=rows.len() as u64;if rows.len()>1{self.draw_multi+=1;}if texture.is_some(){self.draw_textured+=1;}
         let (texture_key,texture)=match texture{Some((k,p))=>(Some(k),Some(p)),None=>(None,None)};
         self.draw=Some(Draw{raw,ticket:t,mesh:key,texture:texture_key,_mesh:mesh,_texture:texture,_charge:charge,revoked:false});true
     }
     pub(crate) fn report(&self)->String{
-        let s=self.table.stats();format!("gpu_submitted={} gpu_verified={} gpu_failed={} gpu_revoked={} gpu_denied={} gpu_ready={} gpu_pending={} gpu_retiring={} gpu_charged={} gpu_peak={} gpu_texture_submitted={} gpu_texture_verified={} draw_submitted={} draw_completed={} draw_nonempty={} draw_pixels={} draw_textured={} draw_failed={} draw_revoked={} draw_pending={}",self.submitted,self.verified,self.failed,self.revoked,self.denied,s.ready,s.pending,s.retiring,s.charged_bytes,self.budget.snapshot().peak,self.texture_submitted,self.texture_verified,self.draw_submitted,self.draw_completed,self.draw_nonempty,self.draw_pixels,self.draw_textured,self.draw_failed,self.draw_revoked,usize::from(self.draw.is_some()))
+        let s=self.table.stats();format!("gpu_submitted={} gpu_verified={} gpu_failed={} gpu_revoked={} gpu_denied={} gpu_ready={} gpu_pending={} gpu_retiring={} gpu_charged={} gpu_peak={} gpu_texture_submitted={} gpu_texture_verified={} draw_submitted={} draw_completed={} draw_nonempty={} draw_pixels={} draw_textured={} draw_failed={} draw_revoked={} draw_pending={} draw_instances={} draw_multi={}",self.submitted,self.verified,self.failed,self.revoked,self.denied,s.ready,s.pending,s.retiring,s.charged_bytes,self.budget.snapshot().peak,self.texture_submitted,self.texture_verified,self.draw_submitted,self.draw_completed,self.draw_nonempty,self.draw_pixels,self.draw_textured,self.draw_failed,self.draw_revoked,usize::from(self.draw.is_some()),self.draw_instances,self.draw_multi)
     }
 }

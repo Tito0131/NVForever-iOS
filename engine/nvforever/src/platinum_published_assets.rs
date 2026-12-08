@@ -219,22 +219,41 @@ pub(crate) fn match_scene(runtime:&Runtime,assets:&AssetChanges,rows:&[Record],m
         // Prioritize one texture and then matched meshes; never claim drawable.
         if let Some(e)=s.textures.iter().find(|e|e.matched&&e.payload.layout().desc.role==Role::Color).or_else(||s.textures.iter().find(|e|e.matched)){s.uploads.texture(runtime,ticket,e.key,&e.payload);}
         for e in &s.entries{if let Some((k,t))=e.bound{s.uploads.mesh(runtime,t,k,e.payload.bytes());}}
-        // Select a currently visible rigid candidate with a projected center.
-        // Use exact committed transforms; one offscreen diagnostic draw per sample.
-        if let Ok(view)=platinum_runtime::scene::spatial::View::new(camera){
-            let mut candidates=0usize;
+        // Build one bounded instance batch using identical mesh and material
+        // revisions. Do not combine different material variants or reorder
+        // transparent draws. All bounds crossing the frustum remain candidates.
+        let mut visible_candidates=0usize;let mut frustum_rejected=0usize;
+        if let Some(frustum)=platinum_runtime::world_draw::Frustum::new(camera){
+            use platinum_runtime::scene::VisualKind;
+            // This pass visits at most the committed scene capacity. Only
+            // retain 8 transforms for a selected exact mesh/material group.
             for row in rows{
-                if !row.presence.logical_visible||row.kind!=platinum_runtime::scene::VisualKind::Static{continue;}
+                if !row.presence.logical_visible||row.kind!=VisualKind::Static||!s.entries.iter().any(|e|e.bound.is_some_and(|(k,_)|row.mesh==Some(k))){continue;}
+                if frustum.intersects(row.bounds){visible_candidates+=1;}else{frustum_rejected+=1;}
+            }
+            let mut groups=0;
+            // At most 8 distinct candidate pairs tried, deterministic row order.
+            let mut tried=[None;8];
+            for row in rows{
+                if !row.presence.logical_visible||row.kind!=VisualKind::Static||!frustum.intersects(row.bounds){continue;}
                 let Some(e)=s.entries.iter().find(|e|e.bound.is_some_and(|(k,_)|row.mesh==Some(k)))else{continue;};
-                let center=std::array::from_fn(|i|(f64::from(row.bounds.min[i])*0.5+f64::from(row.bounds.max[i])*0.5)as f32);
-                if !view.project(center).is_ok_and(|p|p.inside_depth&&p.ndc.iter().all(|v|v.abs()<1.0)){continue;}
-                let Some((k,t))=e.bound else{continue;};let Some(matrix)=platinum_runtime::world_draw::clip_rows(camera,row.transform)else{continue;};
+                let Some((k,t))=e.bound else{continue;};
+                let pair=(k,row.material);
+                if tried[..groups].contains(&Some(pair)){continue;}
+                if groups==tried.len(){break;}
+                tried[groups]=Some(pair);groups+=1;
+                let mut matrices=[[[0f32;4];4];8];let mut count=0;
+                for instance in rows{
+                    if instance.mesh!=Some(k)||instance.material!=row.material||instance.kind!=VisualKind::Static||!instance.presence.logical_visible||!frustum.intersects(instance.bounds){continue;}
+                    if let Some(matrix)=platinum_runtime::world_draw::clip_rows(camera,instance.transform){
+                        matrices[count]=matrix;count+=1;if count==matrices.len(){break;}
+                    }
+                }
                 let texture=diffuse[..diffuse_count].iter().flatten().find(|(m,_,_)|row.material==Some(*m)).and_then(|(_,id,cut)|s.textures.iter().find(|x|x.matched&&x.id==*id&&x.payload.layout().desc.role==Role::Color).map(|x|(x.key,*cut)));
-                candidates+=1;
-                if s.uploads.draw(runtime,t,k,texture,e.payload.layout(),matrix)||candidates>=8{break;}
+                if s.uploads.draw(runtime,t,k,texture,e.payload.layout(),&matrices[..count]){break;}
             }
         }
-        crate::ios_platform::append_diagnostics(format!("Platinum published assets attempts={} packed={} excluded={} retained={} pending_added={pending} matched_meshes={matched} visible_instances={instances} matched_bytes={bytes} managed_bytes={} peak_bytes={} invalidated={} resets={} event_gaps={} stopped={} pack_total_us={} textures_attempted={} textures_packed={} textures_excluded={} texture_matches={texture_matches} {} native_gpu_upload_diagnostic=true legacy_renderer=true\n",
+        crate::ios_platform::append_diagnostics(format!("Platinum published assets attempts={} packed={} excluded={} retained={} pending_added={pending} matched_meshes={matched} visible_instances={instances} matched_bytes={bytes} managed_bytes={} peak_bytes={} invalidated={} resets={} event_gaps={} stopped={} pack_total_us={} textures_attempted={} textures_packed={} textures_excluded={} texture_matches={texture_matches} frustum_candidates={visible_candidates} frustum_rejected={frustum_rejected} {} native_gpu_upload_diagnostic=true legacy_renderer=true\n",
             s.attempts,s.packed,s.excluded,s.entries.len(),s.budget.snapshot().current,s.budget.snapshot().peak,s.invalidated,s.resets,s.gaps,s.stopped,s.pack_us,s.texture_attempts,s.texture_packed,s.texture_excluded,s.uploads.report()));
     });
 }

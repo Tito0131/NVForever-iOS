@@ -114,7 +114,7 @@ void platinum_game_upload_release(void *handle){
 }
 
 // One bounded offscreen scene sample. No visible surface or gameplay mutation.
-enum { DrawSide=128, DrawRow=512, DrawLimit=512*1024 };
+enum { DrawSide=128, DrawRow=512, DrawLimit=512*1024, DrawInstances=8 };
 @interface PGDraw : NSObject {
 @public
     atomic_int status;
@@ -122,13 +122,14 @@ enum { DrawSide=128, DrawRow=512, DrawLimit=512*1024 };
 }
 @end
 @implementation PGDraw
+@end
 static id<MTLRenderPipelineState> DrawPipeline(BOOL textured){
     static id<MTLRenderPipelineState> flat,tex;static dispatch_once_t once;
     dispatch_once(&once,^{
         NSString *source=@"#include <metal_stdlib>\nusing namespace metal;\n"
         "struct V{packed_float3 p;packed_float3 n;packed_float4 t;packed_float2 uv;packed_float4 c;};"
         "struct O{float4 p [[position]];float2 uv;};"
-        "vertex O vmain(const device V* v [[buffer(0)]],constant float4* m [[buffer(1)]],uint i [[vertex_id]]){O o;float4 p=float4(float3(v[i].p),1);o.p=float4(dot(m[0],p),dot(m[1],p),dot(m[2],p),dot(m[3],p));o.uv=float2(v[i].uv);return o;}"
+        "vertex O vmain(const device V* v [[buffer(0)]],constant float4* m [[buffer(1)]],uint i [[vertex_id]],uint instance [[instance_id]]){O o;float4 p=float4(float3(v[i].p),1);uint k=instance*4;o.p=float4(dot(m[k],p),dot(m[k+1],p),dot(m[k+2],p),dot(m[k+3],p));o.uv=float2(v[i].uv);return o;}"
         "fragment float4 flatmain(O o [[stage_in]]){return float4(1,0.5,0,1);}"
         "fragment float4 texmain(O o [[stage_in]],texture2d<float> t [[texture(0)]],constant float& cut [[buffer(0)]]){constexpr sampler s(coord::normalized,address::repeat,filter::linear,mip_filter::linear);float4 c=t.sample(s,o.uv);if(c.a<cut)discard_fragment();return float4(c.rgb,1);}";
         NSError *error=nil;id<MTLLibrary> library=[Device() newLibraryWithSource:source options:nil error:&error];
@@ -143,10 +144,10 @@ static id<MTLRenderPipelineState> DrawPipeline(BOOL textured){
         }
     });return textured?tex:flat;
 }
-void *platinum_game_draw(void *mesh,void *texture,const float *rows,size_t indexOffset,size_t indexCount,int wide,float cutoff){
+void *platinum_game_draw(void *mesh,void *texture,const float *rows,size_t instanceCount,size_t indexOffset,size_t indexCount,int wide,float cutoff){
     @autoreleasepool{
         PGUpload *g=(__bridge PGUpload *)mesh,*t=(__bridge PGUpload *)texture;
-        if(!g||!rows||atomic_load_explicit(&g->status,memory_order_acquire)!=2||!g->destination||!indexCount||indexCount%3||indexOffset%64)return NULL;
+        if(!g||!rows||!instanceCount||instanceCount>DrawInstances||atomic_load_explicit(&g->status,memory_order_acquire)!=2||!g->destination||!indexCount||indexCount%3||indexOffset%64)return NULL;
         NSUInteger stride=wide?4:2;
         if(indexOffset>=g->destination.length||indexCount>(g->destination.length-indexOffset)/stride)return NULL;
         if(t&&(!t->texture||atomic_load_explicit(&t->status,memory_order_acquire)!=2))return NULL;
@@ -170,9 +171,9 @@ void *platinum_game_draw(void *mesh,void *texture,const float *rows,size_t index
         pass.depthAttachment.texture=depth;pass.depthAttachment.loadAction=MTLLoadActionClear;pass.depthAttachment.storeAction=MTLStoreActionDontCare;pass.depthAttachment.clearDepth=1;
         id<MTLRenderCommandEncoder> e=[cmd renderCommandEncoderWithDescriptor:pass];if(!e)return NULL;
         [e setRenderPipelineState:p];[e setDepthStencilState:state];[e setCullMode:MTLCullModeNone];
-        [e setVertexBuffer:g->destination offset:0 atIndex:0];[e setVertexBytes:rows length:64 atIndex:1];
+        [e setVertexBuffer:g->destination offset:0 atIndex:0];[e setVertexBytes:rows length:64*instanceCount atIndex:1];
         if(t){[e setFragmentTexture:t->texture atIndex:0];[e setFragmentBytes:&cutoff length:sizeof(cutoff) atIndex:0];}
-        [e drawIndexedPrimitives:MTLPrimitiveTypeTriangle indexCount:indexCount indexType:wide?MTLIndexTypeUInt32:MTLIndexTypeUInt16 indexBuffer:g->destination indexBufferOffset:indexOffset];
+        [e drawIndexedPrimitives:MTLPrimitiveTypeTriangle indexCount:indexCount indexType:wide?MTLIndexTypeUInt32:MTLIndexTypeUInt16 indexBuffer:g->destination indexBufferOffset:indexOffset instanceCount:instanceCount];
         [e endEncoding];
         id<MTLBlitCommandEncoder> blit=[cmd blitCommandEncoder];if(!blit)return NULL;
         [blit copyFromTexture:color sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0,0,0) sourceSize:MTLSizeMake(DrawSide,DrawSide,1) toBuffer:readback destinationOffset:0 destinationBytesPerRow:DrawRow destinationBytesPerImage:DrawRow*DrawSide];

@@ -40,6 +40,8 @@ mod platinum_published_assets;
 mod platinum_game_metal;
 #[cfg(target_os = "ios")]
 mod platinum_land;
+#[cfg(target_os = "ios")]
+mod platinum_billboards;
 #[cfg(any(target_os = "android", test))]
 mod android_controller;
 #[cfg(any(target_os = "android", test))]
@@ -3028,6 +3030,7 @@ pub(crate) fn run_with_args(line: Vec<String>) -> AppExit {
         if ios_platform::platinum_shadow_enabled() {
             platinum_published_assets::install();
             platinum_land::install();
+            platinum_billboards::install();
         }
     }
     let exit = app.run();

@@ -86,6 +86,36 @@ pub fn prepare_geometry_only(budget:&Budget,key:AssetKey,positions:&[[f32;3]],in
     }
     Ok(GeometryOnly(PreparedMesh{layout,bytes:out.into_lease()}))
 }
+/// Billboard vertex ABI: foot3, picture UV2, corner offset2, nine zero lanes.
+pub struct BillboardMesh(PreparedMesh);
+impl BillboardMesh{
+    pub fn layout(&self)->Layout{self.0.layout()}
+    pub fn bytes(&self)->&[u8]{self.0.bytes()}
+}
+pub fn prepare_billboard(b:&Budget,key:AssetKey,positions:&[[f32;3]],uv:&[[f32;2]],corners:&[[f32;2]],indices:&[u32],limit:usize)->Result<BillboardMesh,Error>{
+    let mut layout=inspect_geometry(key,positions,indices,limit)?;
+    if uv.len()!=positions.len()||corners.len()!=positions.len(){return Err(Error::AttributeCount);}
+    if !finite(uv)||!finite(corners){return Err(Error::NonFinite);}
+    // Conservative horizontal sweep of every authored corner, with z-up.
+    for (p,c) in positions.iter().zip(corners){
+        if c[1]<0.{return Err(Error::NonFinite);}
+        let radius=c[0].abs();
+        for i in 0..2{layout.bounds.min[i]=layout.bounds.min[i].min(p[i]-radius);layout.bounds.max[i]=layout.bounds.max[i].max(p[i]+radius);}
+        layout.bounds.max[2]=layout.bounds.max[2].max(p[2]+c[1]);
+    }
+    if !layout.bounds.valid(){return Err(Error::NonFinite);}
+    let mut out=Buffer::new(b,Class::Streaming,layout.total_bytes,0u8)?;
+    if out.reserved_bytes()>limit{return Err(Error::Capacity);}
+    let (vertices,dst)=out.try_write()?.split_at_mut(layout.index_offset);
+    for (i,v) in vertices.chunks_exact_mut(VERTEX_STRIDE).enumerate(){
+        for (bytes,&x) in v.chunks_exact_mut(4).zip(positions[i].iter().chain(&uv[i]).chain(&corners[i])){bytes.copy_from_slice(&x.to_le_bytes());}
+    }
+    match layout.index_format{
+        IndexFormat::U16=>for (d,&i) in dst.chunks_exact_mut(2).zip(indices){d.copy_from_slice(&(i as u16).to_le_bytes());},
+        IndexFormat::U32=>for (d,&i) in dst.chunks_exact_mut(4).zip(indices){d.copy_from_slice(&i.to_le_bytes());},
+    }
+    Ok(BillboardMesh(PreparedMesh{layout,bytes:out.into_lease()}))
+}
 /// Distinct 64-byte folded terrain ABI: position3, UV2, opacity6, tint3,
 /// two zero lanes. Decode raw LAND paint, not precomputed vertex shares.
 pub struct FoldedTriangles<'a>{
@@ -191,6 +221,17 @@ mod tests{
         }
         assert_eq!(&g.bytes()[192..],&[2,0,0,0,1,0]);
         assert!(matches!(prepare_geometry_only(&b,KEY,&POS,&[0,1,3],4096),Err(Error::InvalidIndex)));
+    }
+    #[test] fn billboard_abi_and_swept_bounds(){
+        let b=budget(4096);let pos=[[10.,20.,30.];4];let uv=[[0.,1.],[1.,1.],[1.,0.],[0.,0.]];
+        let corners=[[-2.,0.],[2.,0.],[2.,8.],[-2.,8.]];let idx=[0,1,2,0,2,3];
+        let mesh=prepare_billboard(&b,KEY,&pos,&uv,&corners,&idx,4096).unwrap();
+        assert_eq!(mesh.layout().bounds,Bounds{min:[8.,18.,30.],max:[12.,22.,38.]});
+        let first:Vec<f32>=mesh.bytes()[..64].chunks_exact(4).map(|v|f32::from_le_bytes(v.try_into().unwrap())).collect();
+        assert_eq!(first,[10.,20.,30.,0.,1.,-2.,0.,0.,0.,0.,0.,0.,0.,0.,0.,0.]);
+        assert_eq!(&mesh.bytes()[256..],&[0,0,1,0,2,0,0,0,2,0,3,0]);
+        drop(mesh);assert_eq!(b.snapshot().current,0);
+        assert!(prepare_billboard(&b,KEY,&pos,&uv,&[[-2.,f32::NAN];4],&idx,4096).is_err());
     }
     #[test] fn folded_abi_preserves_opacity_and_coordinates(){
         let b=budget(4096);

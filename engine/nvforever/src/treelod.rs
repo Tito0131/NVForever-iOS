@@ -372,10 +372,13 @@ pub fn update_distant_trees(
             let Some((mat, size)) = board else { continue };
             let list = &by_base[&b];
             let (mesh, aabb) = cards(list, origin, size);
+            let mesh_handle=models.meshes.add(mesh);
+            #[cfg(target_os="ios")]
+            crate::platinum_billboards::published(mesh_handle.id(),&models.meshes,mat.id(),&materials,&models.images);
             let e = commands
                 .spawn((
                     Name::new(format!("Distant trees {},{}", g.0, g.1)),
-                    Mesh3d(models.meshes.add(mesh)),
+                    Mesh3d(mesh_handle),
                     MeshMaterial3d(mat),
                     Transform::from_translation(origin),
                     aabb,
@@ -386,6 +389,8 @@ pub fn update_distant_trees(
                 ))
                 .id();
             commands.entity(root).add_child(e);
+            #[cfg(target_os="ios")]
+            if crate::ios_platform::platinum_shadow_enabled()&&crate::ios_platform::platinum_asset_capture_enabled(){commands.entity(e).insert(crate::platinum_billboards::DistantBoard);}
             d.entities.push(e);
             d.trees += list.len();
         }

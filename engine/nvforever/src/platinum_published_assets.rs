@@ -416,7 +416,7 @@ pub(crate) fn match_scene(runtime:&Runtime,assets:&AssetChanges,rows:&[Record],m
                             Some(x.key)
                         }else{None};
                         let j=groups.len();pairs[j]=Some(pair);
-                        groups.push(DrawGroup{key:k,texture,material:Some((*base,*cutoff)),layers:[None;6],layer_count:0,layout:e.payload.layout(),matrices:[[[0.;4];4];8],count:0});j
+                        groups.push(DrawGroup{key:k,texture,material:Some((*base,*cutoff)),layers:[None;6],layer_count:0,billboard_camera:None,layout:e.payload.layout(),matrices:[[[0.;4];4];8],count:0});j
                     };
                     let g=&mut groups[j];if g.count==8{instance_overflow+=1;continue;}
                     g.matrices[g.count]=matrix;g.count+=1;

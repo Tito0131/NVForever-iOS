@@ -81,7 +81,7 @@ const DRAW_GROUPS:usize=8;
 #[repr(C)]
 struct NativeGroup{mesh:*mut c_void,texture:*mut c_void,rows:*const f32,instances:usize,index_offset:usize,index_count:usize,wide:i32,cutoff:f32,base:[f32;4],material:u32,layer_count:u32,layers:[*mut c_void;6]}
 const _:()=assert!(std::mem::size_of::<NativeGroup>()==128);
-pub(crate) struct DrawGroup{pub key:AssetKey,pub texture:Option<AssetKey>,pub material:Option<([f32;4],f32)>,pub layers:[Option<AssetKey>;6],pub layer_count:u32,pub layout:platinum_runtime::world_asset::Layout,pub matrices:[[[f32;4];4];8],pub count:usize}
+pub(crate) struct DrawGroup{pub key:AssetKey,pub texture:Option<AssetKey>,pub material:Option<([f32;4],f32)>,pub layers:[Option<AssetKey>;6],pub layer_count:u32,pub billboard_camera:Option<[f32;3]>,pub layout:platinum_runtime::world_asset::Layout,pub matrices:[[[f32;4];4];8],pub count:usize}
 struct Pins{mesh:AssetKey,texture:Option<AssetKey>,layers:[Option<AssetKey>;6],_mesh:FrameLease<Resource>,_texture:Option<FrameLease<Resource>>,_layers:[Option<FrameLease<Resource>>;6]}
 const TARGET_CEILING:usize=512*1024;
 struct Target{raw:NonNull<c_void>,actual:usize,_charge:Reservation}
@@ -242,12 +242,13 @@ impl Uploads{
             let Some(mesh)=self.table.pin(r,t,g.key)else{return false;};
             // Required material dependencies cannot silently become flat geometry.
             let texture=match g.texture{Some(k)=>{let Some(pin)=self.table.pin(r,t,k)else{return false;};Some((k,pin))},None=>None};
-            let (base,cutoff)=g.material.unwrap_or(([1.;4],0.));
+            let (mut base,cutoff)=g.material.unwrap_or(([1.;4],0.));
+            if let Some(c)=g.billboard_camera{if g.layer_count!=0||g.count!=1||texture.is_none()||g.material.is_none()||!c.iter().all(|v|v.is_finite()){return false;}base=[c[0],c[1],c[2],1.];}
             let n=g.layer_count as usize;if n>6||n>0&&(g.material.is_none()||texture.is_none())||g.layers[n..].iter().any(Option::is_some){return false;}
             let mut layer_pins:[Option<FrameLease<Resource>>;6]=std::array::from_fn(|_|None);
             let mut layer_ptrs=[std::ptr::null_mut();6];
             for j in 0..n{let Some(k)=g.layers[j]else{return false;};let Some(pin)=self.table.pin(r,t,k)else{return false;};layer_ptrs[j]=pin.resource().raw.as_ptr();layer_pins[j]=Some(pin);}
-            native[i]=NativeGroup{mesh:mesh.resource().raw.as_ptr(),texture:texture.as_ref().map_or(std::ptr::null_mut(),|(_,p)|p.resource().raw.as_ptr()),rows:g.matrices.as_ptr().cast(),instances:g.count,index_offset:g.layout.index_offset,index_count:g.layout.index_count as usize,wide:i32::from(g.layout.index_format==platinum_runtime::world_asset::IndexFormat::U32),cutoff,base,material:if n>0{2}else{u32::from(g.material.is_some())},layer_count:g.layer_count,layers:layer_ptrs};
+            native[i]=NativeGroup{mesh:mesh.resource().raw.as_ptr(),texture:texture.as_ref().map_or(std::ptr::null_mut(),|(_,p)|p.resource().raw.as_ptr()),rows:g.matrices.as_ptr().cast(),instances:g.count,index_offset:g.layout.index_offset,index_count:g.layout.index_count as usize,wide:i32::from(g.layout.index_format==platinum_runtime::world_asset::IndexFormat::U32),cutoff,base,material:if g.billboard_camera.is_some(){3}else if n>0{2}else{u32::from(g.material.is_some())},layer_count:g.layer_count,layers:layer_ptrs};
             instances+=g.count as u64;multi|=g.count>1;
             if texture.is_some(){textured+=1;}
             let (texture_key,texture)=match texture{Some((k,p))=>(Some(k),Some(p)),None=>(None,None)};

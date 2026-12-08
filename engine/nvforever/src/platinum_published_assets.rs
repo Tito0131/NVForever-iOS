@@ -8,7 +8,7 @@ use std::{cell::RefCell,time::Instant};
 use bevy::tasks::{Task,futures::check_ready};
 use crate::platinum_game_metal::{Uploads,DrawGroup,TEXTURE_DOMAIN};
 use bevy::render::render_resource::{TextureDimension,TextureFormat};
-use nvf_assets::{GameData,NifMaterial,texture::{TextureCache,TextureUsage}};
+use nvf_assets::{GameData,NifMaterial,model::ModelCache,texture::{TextureCache,TextureUsage}};
 use std::hash::{Hash,Hasher};
 use platinum_runtime::memory::Reservation;
 use platinum_runtime::world_texture::{self,Descriptor,Format,Role,PreparedTexture};
@@ -74,6 +74,43 @@ impl ColorProof{
 struct ColorResult{image:Option<Image>,_charge:Reservation}
 struct ColorJob{proof:ColorProof,ticket:WorkTicket,valid:bool,task:Task<ColorResult>}
 
+const MESH_PROOFS:usize=96;
+#[derive(Clone,Copy,Debug,Eq,PartialEq)]
+struct MeshProof{id:AssetId<Mesh>,digest:u64,added:bool}
+fn mesh_digest(mesh:&Mesh)->Option<u64>{
+    if mesh.try_attributes().is_err()||mesh.primitive_topology()!=PrimitiveTopology::TriangleList||
+        mesh.try_attribute_option(Mesh::ATTRIBUTE_JOINT_INDEX).ok().flatten().is_some()||
+        mesh.try_attribute_option(Mesh::ATTRIBUTE_JOINT_WEIGHT).ok().flatten().is_some(){return None;}
+    let VertexAttributeValues::Float32x3(pos)=mesh.try_attribute_option(Mesh::ATTRIBUTE_POSITION).ok().flatten()?else{return None;};
+    let indices=mesh.try_indices_option().ok().flatten()?;
+    if pos.is_empty()||indices.len()==0||pos.len().checked_mul(world_asset::VERTEX_STRIDE)?.checked_add(indices.len().checked_mul(4)?)?>MAX_PAYLOAD{return None;}
+    let mut h=std::collections::hash_map::DefaultHasher::new();
+    fn feed<const N:usize>(h:&mut impl Hasher,v:&[[f32;N]]){v.len().hash(h);for a in v{for x in a{x.to_bits().hash(h);}}}
+    feed(&mut h,pos);
+    macro_rules! attr {($key:expr,$kind:ident)=>{match mesh.try_attribute_option($key).ok()?{
+        Some(VertexAttributeValues::$kind(v)) if v.len()==pos.len()=>{1u8.hash(&mut h);feed(&mut h,v);},
+        None=>0u8.hash(&mut h),_=>return None,
+    }}}
+    attr!(Mesh::ATTRIBUTE_NORMAL,Float32x3);
+    attr!(Mesh::ATTRIBUTE_TANGENT,Float32x4);
+    attr!(Mesh::ATTRIBUTE_UV_0,Float32x2);
+    attr!(Mesh::ATTRIBUTE_COLOR,Float32x4);
+    indices.len().hash(&mut h);
+    match indices{Indices::U16(v)=>for &i in v{u32::from(i).hash(&mut h);},Indices::U32(v)=>for &i in v{i.hash(&mut h);}}
+    Some(h.finish())
+}
+fn checked_cpu_mesh<'a>(cache:&'a ModelCache,id:AssetId<Mesh>,proof:MeshProof)->Option<&'a Mesh>{
+    if !proof.added||proof.id!=id{return None;}
+    let mesh=cache.platinum_cpu_mesh(id)?;
+    (mesh_digest(mesh)==Some(proof.digest)).then_some(mesh)
+}
+pub(crate) fn has_mesh_proof(id:AssetId<Mesh>)->bool{
+    STORE.with(|slot|slot.try_borrow().ok().is_some_and(|state|state.as_ref().is_some_and(|s|!s.stopped&&s.mesh_proofs.iter().flatten().any(|p|p.id==id&&p.added))))
+}
+pub(crate) fn verified_cpu_mesh<'a>(cache:&'a ModelCache,id:AssetId<Mesh>)->Option<&'a Mesh>{
+    let proof=STORE.with(|slot|{let state=slot.try_borrow().ok()?;let s=state.as_ref()?;if s.stopped{return None;}s.mesh_proofs.iter().flatten().find(|p|p.id==id&&p.added).copied()})?;
+    checked_cpu_mesh(cache,id,proof)
+}
 const MATERIAL_LIMIT:usize=32;
 const RESIDENT_ROWS:usize=64;
 type Surface=(AssetKey,Option<AssetId<Image>>,[f32;4],f32);
@@ -94,6 +131,7 @@ struct Store{
     texture_attempts:u64,texture_packed:u64,texture_excluded:u64,priority_requests:u64,priority_packed:u64,priority_hits:u64,priority_credits:Credits,
     uploads:Uploads,
     budget:Budget,entries:Vec<Held>,cursor:MessageCursor<AssetEvent<Mesh>>,
+    mesh_proofs:[Option<MeshProof>;MESH_PROOFS],mesh_proof_next:usize,mesh_proof_credits:Credits,cpu_copy_attempts:u64,cpu_copy_snapshots:u64,
     attempts:u64,packed:u64,excluded:u64,invalidated:u64,resets:u64,gaps:u64,pack_us:u64,
     mesh_job:Option<MeshJob>,mesh_ready:Option<(AssetId<Mesh>,AssetKey,WorkTicket,PreparedMesh)>,worker_submitted:u64,worker_finished:u64,worker_stale:u64,worker_failed:u64,worker_us:u64,snapshot_us:u64,snapshot_reject:[u64;6],handoff_mesh_added:u64,handoff_color_added:u64,handoff_mesh_packed:u64,handoff_color_packed:u64,
     sample:u64,publication_mesh:Credits,publication_texture:Credits,mesh_retry:RetryWindow<AssetKey,32>,texture_retry:RetryWindow<AssetId<Image>,32>,publication_evictions:u64,
@@ -106,7 +144,7 @@ pub(crate) fn install(){
     let Some(uploads)=Uploads::new("objects")else{return;};
     let mut textures=Vec::new();if textures.try_reserve_exact(TEXTURE_SLOTS).is_err(){return;}
     let mut resident_groups=Vec::new();if resident_groups.try_reserve_exact(8).is_err(){return;}
-    STORE.with(|s|*s.borrow_mut()=Some(Store{resident_rows:[None;RESIDENT_ROWS],resident_surface:[None;MATERIAL_LIMIT],resident_groups,material_ids:[None;MATERIAL_LIMIT],material_revocations:0,unrelated_material_events:0,textures,image_cursor:MessageCursor::default(),color_proofs:[None;COLOR_PROOFS],proof_next:0,proof_credits:Credits::new(32),color_requests:[None;COLOR_REQUESTS],color_job:None,color_retry:RetryWindow::new(),color_recovery:[0;4],texture_attempts:0,texture_packed:0,texture_excluded:0,priority_requests:0,priority_packed:0,priority_hits:0,priority_credits:Credits::new(INITIAL_PRIORITY_CREDITS),uploads,budget,entries,cursor:MessageCursor::default(),attempts:0,packed:0,excluded:0,invalidated:0,resets:0,gaps:0,pack_us:0,mesh_job:None,mesh_ready:None,worker_submitted:0,worker_finished:0,worker_stale:0,worker_failed:0,worker_us:0,snapshot_us:0,snapshot_reject:[0;6],handoff_mesh_added:0,handoff_color_added:0,handoff_mesh_packed:0,handoff_color_packed:0,sample:0,publication_mesh:Credits::new(INITIAL_MESH_CREDITS),publication_texture:Credits::new(INITIAL_CREDITS),mesh_retry:RetryWindow::new(),texture_retry:RetryWindow::new(),publication_evictions:0,stopped:false,rolling_mesh_attempts:0,rolling_mesh_packed:0,rolling_texture_attempts:0,rolling_texture_packed:0}));
+    STORE.with(|s|*s.borrow_mut()=Some(Store{resident_rows:[None;RESIDENT_ROWS],resident_surface:[None;MATERIAL_LIMIT],resident_groups,material_ids:[None;MATERIAL_LIMIT],material_revocations:0,unrelated_material_events:0,textures,image_cursor:MessageCursor::default(),color_proofs:[None;COLOR_PROOFS],proof_next:0,proof_credits:Credits::new(32),color_requests:[None;COLOR_REQUESTS],color_job:None,color_retry:RetryWindow::new(),color_recovery:[0;4],texture_attempts:0,texture_packed:0,texture_excluded:0,priority_requests:0,priority_packed:0,priority_hits:0,priority_credits:Credits::new(INITIAL_PRIORITY_CREDITS),uploads,budget,entries,cursor:MessageCursor::default(),mesh_proofs:[None;MESH_PROOFS],mesh_proof_next:0,mesh_proof_credits:Credits::new(32),cpu_copy_attempts:0,cpu_copy_snapshots:0,attempts:0,packed:0,excluded:0,invalidated:0,resets:0,gaps:0,pack_us:0,mesh_job:None,mesh_ready:None,worker_submitted:0,worker_finished:0,worker_stale:0,worker_failed:0,worker_us:0,snapshot_us:0,snapshot_reject:[0;6],handoff_mesh_added:0,handoff_color_added:0,handoff_mesh_packed:0,handoff_color_packed:0,sample:0,publication_mesh:Credits::new(INITIAL_MESH_CREDITS),publication_texture:Credits::new(INITIAL_CREDITS),mesh_retry:RetryWindow::new(),texture_retry:RetryWindow::new(),publication_evictions:0,stopped:false,rolling_mesh_attempts:0,rolling_mesh_packed:0,rolling_texture_attempts:0,rolling_texture_packed:0}));
     if !nvf_assets::model::geometry::install_platinum_published_observer(observe){
         STORE.with(|s|*s.borrow_mut()=None);return;
     }
@@ -128,6 +166,7 @@ impl Store{
     fn capture_mesh(&mut self,id:AssetId<Mesh>,mesh:&Mesh,diffuse:Option<(AssetId<Image>,&Image)>,added:bool){
         if self.stopped{return;}
         self.revoke_mesh_job(id);
+        self.note_mesh_proof(id,mesh,added);
         if let Some(i)=self.entries.iter().position(|e|e.id==id){
             // An owner handoff follows event validation; no need to replace
             // an already retained current copy. Direct publication revokes.
@@ -183,6 +222,17 @@ fn snapshot_mesh(b:&Budget,mesh:&Mesh,key:AssetKey)->Result<world_asset::StaticP
     world_asset::StaticPreparation::snapshot(b,key,p,n,t,uv,c,indices,MAX_PAYLOAD).map_err(|e|match e{world_asset::Error::Memory(_)=>5, _=>4})
 }
 impl Store{
+    fn note_mesh_proof(&mut self,id:AssetId<Mesh>,mesh:&Mesh,added:bool){
+        if let Some(i)=self.mesh_proofs.iter().position(|p|p.is_some_and(|p|p.id==id)){
+            if added&&self.mesh_proofs[i].is_some_and(|p|p.added){return;}
+            self.mesh_proofs[i]=None;
+            if added{return;}
+        }
+        if !self.mesh_proof_credits.take(){return;}
+        let Some(digest)=mesh_digest(mesh)else{return;};
+        self.mesh_proofs[self.mesh_proof_next]=Some(MeshProof{id,digest,added});
+        self.mesh_proof_next=(self.mesh_proof_next+1)%MESH_PROOFS;
+    }
     fn make_mesh_room(&mut self,payload:&PreparedMesh)->bool{
         let mut retained=self.entries.iter().map(|e|e.payload.reserved_bytes()).sum::<usize>();
         let mut count=self.entries.len();let mut victims=[false;SLOTS];
@@ -357,7 +407,7 @@ pub(crate) fn events(runtime:&Runtime,messages:&Messages<AssetEvent<Mesh>>,image
             ||s.image_cursor.missed_messages(images)!=0||s.image_cursor.len(images)>EVENT_LIMIT
             ||material_cursor.missed_messages(materials)!=0||material_cursor.len(materials)>EVENT_LIMIT{
             s.cursor.clear(messages);s.image_cursor.clear(images);material_cursor.clear(materials);
-            s.revoke_all_jobs();if let Some(j)=&mut s.color_job{j.valid=false;}s.color_proofs.fill(None);s.color_requests.fill(None);s.poll_worker(runtime);s.poll_color(runtime,live_images);s.entries.clear();s.textures.clear();s.uploads.reset();s.uploads.poll(runtime,|_|false);s.gaps+=1;s.stopped=true;HANDOFF_ENABLED.store(false,Ordering::Release);return;
+            s.revoke_all_jobs();if let Some(j)=&mut s.color_job{j.valid=false;}s.color_proofs.fill(None);s.mesh_proofs.fill(None);s.color_requests.fill(None);s.poll_worker(runtime);s.poll_color(runtime,live_images);s.entries.clear();s.textures.clear();s.uploads.reset();s.uploads.poll(runtime,|_|false);s.gaps+=1;s.stopped=true;HANDOFF_ENABLED.store(false,Ordering::Release);return;
         }
         let mesh_pending=!mesh_handoff.is_empty();let color_pending=!color_handoff.is_empty();
         for event in s.cursor.read(messages){
@@ -366,6 +416,10 @@ pub(crate) fn events(runtime:&Runtime,messages:&Messages<AssetEvent<Mesh>>,image
                 AssetEvent::Modified{id}|AssetEvent::LoadedWithDependencies{id}|AssetEvent::Removed{id}|AssetEvent::Unused{id}=>(id,false),
             };
             if mesh_pending{mesh_handoff.event(id,added);}
+            if let Some(i)=s.mesh_proofs.iter().position(|p|p.is_some_and(|p|p.id==id)){
+                if added&&s.mesh_proofs[i].is_some_and(|p|!p.added){if let Some(p)=&mut s.mesh_proofs[i]{p.added=true;}}
+                else{s.mesh_proofs[i]=None;}
+            }
             if let Some(j)=&mut s.mesh_job{if j.id==id{j.valid=false;}}
             if s.mesh_ready.as_ref().is_some_and(|j|j.0==id){s.mesh_ready=None;s.worker_stale+=1;}
             if let Some(i)=s.entries.iter().position(|e|e.id==id){
@@ -448,7 +502,7 @@ fn identity(id:AssetId<Mesh>)->AssetIdentity{
         AssetId::Uuid{uuid}=>AssetIdentity{namespace:2,bits:uuid.as_u128()},
     }
 }
-pub(crate) fn match_scene(runtime:&Runtime,assets:&AssetChanges,rows:&[Record],sources:&[SourceBinding],meshes:&Assets<Mesh>,materials:&Assets<NifMaterial>,images:&Assets<Image>,view:&platinum_runtime::world_draw::FrameView,color_source:Option<(&TextureCache,&GameData)>){
+pub(crate) fn match_scene(runtime:&Runtime,assets:&AssetChanges,rows:&[Record],sources:&[SourceBinding],meshes:&Assets<Mesh>,materials:&Assets<NifMaterial>,images:&Assets<Image>,view:&platinum_runtime::world_draw::FrameView,color_source:Option<(&TextureCache,&GameData)>,model_cache:Option<&ModelCache>){
     let camera=view.camera();
     STORE.with(|slot|{
         let mut state=slot.borrow_mut();let Some(s)=state.as_mut()else{return;};
@@ -457,8 +511,8 @@ pub(crate) fn match_scene(runtime:&Runtime,assets:&AssetChanges,rows:&[Record],s
         s.uploads.revoke_draw();s.material_ids.fill(None);
         s.resident_rows.fill(None);s.resident_surface.fill(None);
         let Some(ticket)=runtime.admit_work()else{return;};
-        if s.stopped||!s.uploads.allow_sample(){s.publication_mesh.refill(0);s.publication_texture.refill(0);s.priority_credits.refill(0);s.proof_credits.refill(0);s.revoke_all_jobs();if let Some(j)=&mut s.color_job{j.valid=false;}return;}
-        s.sample=s.sample.saturating_add(1);s.publication_mesh.refill(PUBLICATION_CREDITS);s.publication_texture.refill(PUBLICATION_CREDITS);s.priority_credits.refill(PUBLICATION_CREDITS);s.proof_credits.refill(8);
+        if s.stopped||!s.uploads.allow_sample(){s.publication_mesh.refill(0);s.publication_texture.refill(0);s.priority_credits.refill(0);s.proof_credits.refill(0);s.mesh_proof_credits.refill(0);s.revoke_all_jobs();if let Some(j)=&mut s.color_job{j.valid=false;}return;}
+        s.sample=s.sample.saturating_add(1);s.publication_mesh.refill(PUBLICATION_CREDITS);s.publication_texture.refill(PUBLICATION_CREDITS);s.priority_credits.refill(PUBLICATION_CREDITS);s.proof_credits.refill(8);s.mesh_proof_credits.refill(8);
         // Owner-side catch-up: only exact current committed visible mesh keys.
         // At most two new payload attempts per sample; no source file reads.
         let mut desired=Nearest::<AssetKey,WORKING_SET>::new();
@@ -492,9 +546,19 @@ pub(crate) fn match_scene(runtime:&Runtime,assets:&AssetChanges,rows:&[Record],s
                 let Some(mesh)=meshes.get(id)else{continue;};
                 if s.entries.len()>=SLOTS&&!s.entries.iter().any(|e|e.replaceable){continue;}
                 scanned+=1;s.rolling_mesh_attempts=s.rolling_mesh_attempts.saturating_add(1);s.mesh_retry.record(k,s.sample,RETRY_SAMPLES);
-                let start=Instant::now();let snapshot=snapshot_mesh(&s.budget,mesh,k);
+                let start=Instant::now();let mut snapshot=snapshot_mesh(&s.budget,mesh,k);
+                if matches!(&snapshot,Err(0)){
+                    s.snapshot_reject[0]=s.snapshot_reject[0].saturating_add(1);
+                    if let Some((cache,proof))=model_cache.zip(s.mesh_proofs.iter().flatten().find(|p|p.id==id&&p.added).copied()){
+                        s.cpu_copy_attempts+=1;
+                        if let Some(cpu)=checked_cpu_mesh(cache,id,proof){
+                            snapshot=snapshot_mesh(&s.budget,cpu,k);
+                            if snapshot.is_ok(){s.cpu_copy_snapshots+=1;}
+                        }
+                    }
+                }
                 s.snapshot_us=s.snapshot_us.saturating_add(start.elapsed().as_micros().min(u64::MAX as u128)as u64);
-                let snapshot=match snapshot{Ok(v)=>v,Err(reason)=>{s.snapshot_reject[reason]=s.snapshot_reject[reason].saturating_add(1);continue;}};
+                let snapshot=match snapshot{Ok(v)=>v,Err(reason)=>{if reason!=0{s.snapshot_reject[reason]=s.snapshot_reject[reason].saturating_add(1);}continue;}};
                 let task=nvf_assets::read_pool::read_pool().spawn(async move{
                     let start=Instant::now();
                     let output=snapshot.finish().ok();
@@ -662,6 +726,7 @@ pub(crate) fn match_scene(runtime:&Runtime,assets:&AssetChanges,rows:&[Record],s
             }
         }
         crate::ios_platform::append_diagnostics(format!("Platinum source acquisition snapshot_reject_order=cpu_unavailable,layout,attributes,indices,validation_or_limit,memory snapshot_reject={:?} off_owner_mesh={} off_owner_color={} mesh_retained_limit={}\n",s.snapshot_reject,OFF_OWNER_MESH.load(Ordering::Relaxed),OFF_OWNER_COLOR.load(Ordering::Relaxed),MESH_RETAIN_LIMIT));
+        crate::ios_platform::append_diagnostics(format!("Platinum geometry recovery proof_count={} cpu_copy_attempts={} cpu_copy_snapshots={}\n",s.mesh_proofs.iter().flatten().count(),s.cpu_copy_attempts,s.cpu_copy_snapshots));
         crate::ios_platform::append_diagnostics(format!("Platinum color recovery submitted_packed_failed_stale={:?} proof_count={} pending={}\n",s.color_recovery,s.color_proofs.iter().flatten().count(),usize::from(s.color_job.is_some())));
         crate::ios_platform::append_diagnostics(format!("Platinum owner handoff mesh_added={} mesh_packed={} color_added={} color_packed={} dropped={}\n",s.handoff_mesh_added,s.handoff_mesh_packed,s.handoff_color_added,s.handoff_color_packed,HANDOFF_DROPS.load(Ordering::Relaxed)));
         crate::ios_platform::append_diagnostics(format!("Platinum source diffuse requests={} captured={} cache_hits={} priority_retained={} material_revocations={} unrelated_material_events={}\n",s.priority_requests,s.priority_packed,s.priority_hits,s.textures.iter().filter(|e|e.priority).count(),s.material_revocations,s.unrelated_material_events));

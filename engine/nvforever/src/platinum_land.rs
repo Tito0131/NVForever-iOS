@@ -5,7 +5,7 @@ use platinum_runtime::{Runtime,memory::{Budget,Limits,CLASS_COUNT,Class,typed::S
 use crate::platinum_game_metal::{Uploads,DrawGroup,TEXTURE_DOMAIN};
 use crate::terrain::TerrainMaterial;
 use platinum_runtime::world_texture::PreparedTexture;
-use nvf_assets::texture::TextureUsage;
+use nvf_assets::{model::ModelCache,texture::TextureUsage};
 use std::cell::RefCell;
 const SLOTS:usize=6;
 const PER_SOURCE:usize=2;
@@ -24,14 +24,14 @@ struct Entry{id:AssetId<Mesh>,source:Source,key:AssetKey,payload:GeometryOnly,ad
 struct Store{
     draw_scratch:Vec<DrawGroup>,entries:Vec<Entry>,budget:Budget,uploads:Uploads,cursor:MessageCursor<AssetEvent<Mesh>>,
     credits:[Credits;3],sample:u64,publication_evictions:u64,retry:RetryWindow<(AssetId<Mesh>,Source),32>,
-    attempts:[usize;3],packed:[usize;3],excluded:[usize;3],serial:u64,gaps:u64,stopped:bool,paint_attempts:u64,paint_valid:u64,paint_vertices:u64,cpu_unavailable:[usize;3],folded:Option<FoldedStore>,
+    attempts:[usize;3],packed:[usize;3],excluded:[usize;3],serial:u64,gaps:u64,stopped:bool,paint_attempts:u64,paint_valid:u64,paint_vertices:u64,cpu_unavailable:[usize;3],source_copy_attempts:u64,source_copy_packed:u64,folded:Option<FoldedStore>,
 }
 thread_local!{static LAND:RefCell<Option<Store>>=const{RefCell::new(None)};}
 pub(crate) fn install(){
     let Ok(budget)=Budget::new(Limits{total:BUDGET,classes:[BUDGET;CLASS_COUNT]})else{return;};
     let Some(uploads)=Uploads::new("terrain_lod")else{return;};let mut entries=Vec::new();if entries.try_reserve_exact(SLOTS).is_err(){return;}
     let mut draw_scratch=Vec::new();if draw_scratch.try_reserve_exact(SLOTS).is_err(){return;}
-    LAND.with(|s|*s.borrow_mut()=Some(Store{draw_scratch,entries,budget,uploads,cursor:MessageCursor::default(),credits:[Credits::new(INITIAL_CREDITS);3],sample:0,publication_evictions:0,retry:RetryWindow::new(),attempts:[0;3],packed:[0;3],excluded:[0;3],serial:0,gaps:0,stopped:false,paint_attempts:0,paint_valid:0,paint_vertices:0,cpu_unavailable:[0;3],folded:FoldedStore::new()}));
+    LAND.with(|s|*s.borrow_mut()=Some(Store{draw_scratch,entries,budget,uploads,cursor:MessageCursor::default(),credits:[Credits::new(INITIAL_CREDITS);3],sample:0,publication_evictions:0,retry:RetryWindow::new(),attempts:[0;3],packed:[0;3],excluded:[0;3],serial:0,gaps:0,stopped:false,paint_attempts:0,paint_valid:0,paint_vertices:0,cpu_unavailable:[0;3],source_copy_attempts:0,source_copy_packed:0,folded:FoldedStore::new()}));
     crate::ios_platform::append_diagnostics("Platinum land geometry-only diagnostic enabled near+distant, CPU=8MiB GPU ledger=13MiB legacy_renderer=true\n".to_string());
 }
 pub(crate) fn folded_paint(mesh:&Mesh,mat:&crate::terrain::TerrainMaterial){
@@ -78,22 +78,26 @@ pub(crate) fn existing(meshes:&Assets<Mesh>,id:AssetId<Mesh>,source:Source){obse
 fn observe(meshes:&Assets<Mesh>,id:AssetId<Mesh>,source:Source,existing:bool){
     LAND.with(|slot|{
         let Ok(mut state)=slot.try_borrow_mut()else{return;};let Some(s)=state.as_mut()else{return;};
-        let i=source.index();
-        if s.stopped||s.entries.iter().any(|e|e.id==id)||!s.retry.allows((id,source),s.sample){return;}
-        let victim=if s.entries.iter().filter(|e|e.source==source).count()>=PER_SOURCE{s.entries.iter().position(|e|e.source==source&&e.replaceable&&e.added)}else{None};
-        if s.entries.iter().filter(|e|e.source==source).count()>=PER_SOURCE&&victim.is_none(){return;}
-        if !s.credits[i].take()||s.serial>=TEXTURE_DOMAIN-1{return;}
-        s.attempts[i]=s.attempts[i].saturating_add(1);s.serial+=1;s.retry.record((id,source),s.sample,RETRY_SAMPLES);
-        let key=AssetKey{key:s.serial,revision:1};
-        let Some(mesh)=meshes.get(id)else{s.excluded[i]+=1;return;};
-        if mesh.try_attributes().is_err(){s.cpu_unavailable[i]+=1;s.excluded[i]+=1;return;}
-        let Some(payload)=pack(&s.budget,key,mesh)else{s.excluded[i]+=1;return;};
-        s.packed[i]+=1;
-        // For an existing mesh we sampled the actual current asset; any
-        // subsequent event (including an undrained Added) invalidates it.
-        if let Some(i)=victim{let old=s.entries.swap_remove(i);s.uploads.invalidate(old.key);s.publication_evictions+=1;}
-        s.entries.push(Entry{id,source,key,payload,added:existing,selected:false,replaceable:false});
+        let Some(mesh)=meshes.get(id)else{return;};
+        s.capture(id,source,mesh,existing);
     });
+}
+impl Store{
+    fn capture(&mut self,id:AssetId<Mesh>,source:Source,mesh:&Mesh,existing:bool)->bool{
+        let i=source.index();
+        if self.stopped||self.entries.iter().any(|e|e.id==id)||!self.retry.allows((id,source),self.sample){return false;}
+        let victim=if self.entries.iter().filter(|e|e.source==source).count()>=PER_SOURCE{self.entries.iter().position(|e|e.source==source&&e.replaceable&&e.added)}else{None};
+        if self.entries.iter().filter(|e|e.source==source).count()>=PER_SOURCE&&victim.is_none(){return false;}
+        if !self.credits[i].take()||self.serial>=TEXTURE_DOMAIN-1{return false;}
+        self.attempts[i]=self.attempts[i].saturating_add(1);self.serial+=1;self.retry.record((id,source),self.sample,RETRY_SAMPLES);
+        let key=AssetKey{key:self.serial,revision:1};
+        if mesh.try_attributes().is_err(){self.cpu_unavailable[i]+=1;self.excluded[i]+=1;return false;}
+        let Some(payload)=pack(&self.budget,key,mesh)else{self.excluded[i]+=1;return false;};
+        self.packed[i]+=1;
+        if let Some(i)=victim{let old=self.entries.swap_remove(i);self.uploads.invalidate(old.key);self.publication_evictions+=1;}
+        self.entries.push(Entry{id,source,key,payload,added:existing,selected:false,replaceable:false});
+        true
+    }
 }
 fn pack(b:&Budget,key:AssetKey,mesh:&Mesh)->Option<GeometryOnly>{
     // Asset presence does not imply retained CPU vertex/index data (Bevy extraction).
@@ -130,7 +134,7 @@ pub(crate) fn events(runtime:&Runtime,messages:&Messages<AssetEvent<Mesh>>,image
         let entries=&s.entries;s.uploads.poll(runtime,|k|entries.iter().any(|e|e.selected&&e.key==k));
     });
 }
-pub(crate) fn sample(runtime:&Runtime,view:&FrameView,land:&LandQuery,meshes:&Assets<Mesh>,images:&Assets<Image>,materials:Option<&Assets<TerrainMaterial>>,resident:bool){
+pub(crate) fn sample(runtime:&Runtime,view:&FrameView,land:&LandQuery,meshes:&Assets<Mesh>,images:&Assets<Image>,materials:Option<&Assets<TerrainMaterial>>,resident:bool,model_cache:Option<&ModelCache>){
     LAND.with(|slot|{
         let mut state=slot.borrow_mut();let Some(s)=state.as_mut()else{return;};
         if let (Some(f),Some(materials))=(&mut s.folded,materials){f.sample(runtime,view,land,meshes,images,materials,resident);}
@@ -138,6 +142,25 @@ pub(crate) fn sample(runtime:&Runtime,view:&FrameView,land:&LandQuery,meshes:&As
         let Some(ticket)=runtime.admit_work()else{return;};
         if !resident{if !s.uploads.allow_sample(){for c in &mut s.credits{c.refill(0);}return;}
         s.sample=s.sample.saturating_add(1);for c in &mut s.credits{c.refill(SOURCE_CREDITS);}}
+        // The original full object block may retain its own exact CPU mesh.
+        // Recover only a visible authored handle with a confirmed publication
+        // fingerprint; split/generated pieces without this proof stay excluded.
+        if !resident{if let Some(cache)=model_cache{
+            let mut lookups=0;
+            for (visit,(source,mesh,_,visible,_)) in land.iter().enumerate(){
+                if visit>=VISITS||lookups>=2{break;}
+                let id=mesh.0.id();
+                if *source!=Source::DistantObject||!visible.get()||s.entries.iter().any(|e|e.id==id)||
+                    !s.retry.allows((id,*source),s.sample)||!meshes.get(id).is_some_and(|m|m.try_attributes().is_err())||
+                    !crate::platinum_published_assets::has_mesh_proof(id){continue;}
+                if s.entries.iter().filter(|e|e.source==*source).count()>=PER_SOURCE&&!s.entries.iter().any(|e|e.source==*source&&e.added&&e.replaceable){break;}
+                lookups+=1;s.source_copy_attempts+=1;
+                if let Some(cpu)=crate::platinum_published_assets::verified_cpu_mesh(cache,id){
+                    if s.capture(id,*source,cpu,true){s.source_copy_packed+=1;}
+                }
+                s.retry.record((id,*source),s.sample,RETRY_SAMPLES);
+            }
+        }}
         let frustum=view;
         let uploads=&mut s.uploads;
         if !resident{s.entries.retain(|e|{if meshes.get(e.id).is_some(){true}else{uploads.invalidate(e.key);false}});}
@@ -173,6 +196,7 @@ pub(crate) fn sample(runtime:&Runtime,view:&FrameView,land:&LandQuery,meshes:&As
         for g in groups.into_iter().flatten(){if s.uploads.ready(runtime,ticket,g.key){ready.push(g);}}
         if resident{s.uploads.draw_resident(runtime,ticket,ready);ready.clear();return;}
         s.uploads.draw(runtime,ticket,ready);ready.clear();
+        crate::ios_platform::append_diagnostics(format!("Platinum land source recovery attempts={} packed={}\n",s.source_copy_attempts,s.source_copy_packed));
         crate::ios_platform::append_diagnostics(format!("Platinum land geometry_only=true observed_near={} observed_far_terrain={} observed_far_objects={} selected_near={} selected_far_terrain={} selected_far_objects={} attempts={:?} packed={:?} excluded={:?} cpu_unavailable={:?} retained={} invalid_transforms={excluded} event_gaps={} cpu_bytes={} cpu_peak={} paint_attempts={} paint_valid={} paint_vertices={} streaming_samples={} publication_evictions={} {} legacy_renderer=true\n",observed[0],observed[1],observed[2],selected[0],selected[1],selected[2],s.attempts,s.packed,s.excluded,s.cpu_unavailable,s.entries.len(),s.gaps,s.budget.snapshot().current,s.budget.snapshot().peak,s.paint_attempts,s.paint_valid,s.paint_vertices,s.sample,s.publication_evictions,s.uploads.report()));
     });
 }

@@ -140,6 +140,22 @@ fn shape(file: &NifFile, dec: &Decoded, by_block: &HashMap<usize, &SceneObject>,
 }
 
 impl ModelCache {
+    /// Only an existing immutable CPU copy belonging to the exact live handle.
+    /// No model loading, no new asset handles, no variant or path substitution.
+    #[cfg(target_os="ios")]
+    pub fn platinum_cpu_mesh(&self,id:AssetId<Mesh>)->Option<&Mesh>{
+        let mut found:Option<&Mesh>=None;
+        for model in self.map.values().flatten(){
+            if model.rig.is_some()||model.skinned!=0{continue;}
+            for shape in &model.shapes{
+                if shape.mesh.id()!=id{continue;}
+                let cpu=shape.cpu.as_deref()?;
+                if found.is_some_and(|old|!std::ptr::eq(old,cpu)){return None;}
+                found=Some(cpu);
+            }
+        }
+        found
+    }
     /// Where these meshes came from, those that a model held here has among its shapes or its
     /// rig's. `None` for one that two of them claim from different places, which no loader here
     /// makes: it is not known.

@@ -365,7 +365,7 @@ fn capture(mut shadow:NonSendMut<Shadow>,
     // Group immutable asset stores into one Bevy SystemParam tuple; the
     // capture system must remain within Bevy's function-parameter arity limit.
     visuals:MeshQuery,(meshes,materials,images):(Res<Assets<Mesh>>,Res<Assets<NifMaterial>>,Res<Assets<Image>>),cache:Option<Res<VisualRootCache>>,land:crate::platinum_land::LandQuery,folded:Option<Res<Assets<crate::terrain::TerrainMaterial>>>,boards:crate::platinum_billboards::BoardQuery,
-    (texture_cache,game_data):(Option<Res<nvf_assets::texture::TextureCache>>,Option<Res<nvf_assets::GameData>>)){
+    (texture_cache,game_data,model_cache):(Option<Res<nvf_assets::texture::TextureCache>>,Option<Res<nvf_assets::GameData>>,Option<Res<nvf_assets::model::ModelCache>>)){
     let s=&mut *shadow;
     let active=s.sync_lifecycle();
     let resident_enabled=crate::ios_platform::platinum_resident_draw_enabled();
@@ -389,7 +389,7 @@ fn capture(mut shadow:NonSendMut<Shadow>,
                         if let Some(view)=platinum_runtime::world_draw::FrameView::new(h.camera){
                             if crate::platinum_game_metal::world_begin_resident(&s.runtime,h.camera.aspect){
                                 if stable{s.resident_with_objects=s.resident_with_objects.saturating_add(1);crate::platinum_published_assets::draw_resident(&s.runtime,&view);}else{s.resident_live_only=s.resident_live_only.saturating_add(1);}
-                                crate::platinum_land::sample(&s.runtime,&view,&land,&meshes,&images,folded.as_deref(),true);
+                                crate::platinum_land::sample(&s.runtime,&view,&land,&meshes,&images,folded.as_deref(),true,None);
                                 crate::platinum_billboards::sample(&s.runtime,&view,&boards,&meshes,&images,true);
                                 crate::platinum_game_metal::world_finish(&s.runtime);
                             }
@@ -580,9 +580,9 @@ fn capture(mut shadow:NonSendMut<Shadow>,
         if let Some(view)=committed_camera.and_then(platinum_runtime::world_draw::FrameView::new){
             let t=Instant::now();crate::platinum_game_metal::world_begin(&s.runtime,view.camera().aspect);
             let begin_us=t.elapsed().as_micros();let t=Instant::now();
-            crate::platinum_published_assets::match_scene(&s.runtime,&s.assets,&s.rows,&s.sources,&meshes,&materials,&images,&view,texture_cache.as_deref().zip(game_data.as_deref()));
+            crate::platinum_published_assets::match_scene(&s.runtime,&s.assets,&s.rows,&s.sources,&meshes,&materials,&images,&view,texture_cache.as_deref().zip(game_data.as_deref()),model_cache.as_deref());
             let objects_us=t.elapsed().as_micros();let t=Instant::now();
-            crate::platinum_land::sample(&s.runtime,&view,&land,&meshes,&images,folded.as_deref(),false);
+            crate::platinum_land::sample(&s.runtime,&view,&land,&meshes,&images,folded.as_deref(),false,model_cache.as_deref());
             let terrain_us=t.elapsed().as_micros();let t=Instant::now();
             crate::platinum_billboards::sample(&s.runtime,&view,&boards,&meshes,&images,false);
             let boards_us=t.elapsed().as_micros();let t=Instant::now();crate::platinum_game_metal::world_finish(&s.runtime);

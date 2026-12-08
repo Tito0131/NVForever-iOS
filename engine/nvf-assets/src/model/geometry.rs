@@ -40,6 +40,22 @@ pub fn install_platinum_observer(observer: Observer) -> bool {
 pub(crate) fn observe_platinum_shape(sample: AdmittedShapeSample<'_>) {
     if let Some(observer) = OBSERVER.get() { observer(sample); }
 }
+/// Optional main-owner observer of successfully published model meshes.
+    /// This is a distinct boundary from the worker admission sample above.
+#[cfg(target_os = "ios")]
+type PublishedObserver = fn(AssetId<Mesh>, &Mesh);
+#[cfg(target_os = "ios")]
+static PUBLISHED_OBSERVER: std::sync::OnceLock<PublishedObserver> = std::sync::OnceLock::new();
+#[cfg(target_os = "ios")]
+pub fn install_platinum_published_observer(observer: PublishedObserver) -> bool {
+    PUBLISHED_OBSERVER.set(observer).is_ok()
+}
+#[cfg(target_os = "ios")]
+pub(crate) fn observe_platinum_publication(id: AssetId<Mesh>, meshes: &Assets<Mesh>) {
+    if let Some(observer) = PUBLISHED_OBSERVER.get() {
+        if let Some(mesh) = meshes.get(id) { observer(id, mesh); }
+    }
+}
 /// The file and the shape a mesh of the model cache was made from.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct MeshSource {

@@ -1099,7 +1099,10 @@ impl ModelSink for Stores<'_> {
         self.textures.data
     }
     fn mesh(&mut self, mesh: Mesh) -> Handle<Mesh> {
-        self.meshes.add(mesh)
+        let h = self.meshes.add(mesh);
+        #[cfg(target_os = "ios")]
+        geometry::observe_platinum_publication(h.id(), self.meshes);
+        h
     }
     fn material(&mut self, material: NifMaterial) -> Handle<NifMaterial> {
         self.materials.add(material)
@@ -1487,7 +1490,12 @@ impl ModelCtx<'_> {
 
     fn insert_deferred(&mut self, out: DeferredAssets) {
         for (h, mesh) in out.meshes {
-            let _ = self.meshes.insert(h.id(), mesh);
+            let inserted = self.meshes.insert(h.id(), mesh);
+            #[cfg(target_os = "ios")]
+            if inserted.is_ok() {
+                geometry::observe_platinum_publication(h.id(), &self.meshes);
+            }
+            let _ = inserted;
         }
         for (h, material) in out.materials {
             let _ = self.materials.insert(h.id(), material);

@@ -34,6 +34,8 @@ pub mod ios_platform;
 mod platinum_shadow;
 #[cfg(target_os = "ios")]
 mod platinum_asset_capture;
+#[cfg(target_os = "ios")]
+mod platinum_published_assets;
 #[cfg(any(target_os = "android", test))]
 mod android_controller;
 #[cfg(any(target_os = "android", test))]
@@ -3019,6 +3021,9 @@ pub(crate) fn run_with_args(line: Vec<String>) -> AppExit {
     #[cfg(target_os = "ios")]
     if play.is_some() && ios_platform::platinum_asset_capture_enabled() {
         platinum_asset_capture::install(&mut app);
+        if ios_platform::platinum_shadow_enabled() {
+            platinum_published_assets::install();
+        }
     }
     let exit = app.run();
     // The device-polling thread ended and waited for before anything else (gpu_poll.rs, #1825):

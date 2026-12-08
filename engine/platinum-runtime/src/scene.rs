@@ -12,6 +12,7 @@ pub mod legacy;
 pub mod reconcile;
 pub mod asset_changes;
 pub mod dependencies;
+pub mod candidates;
 mod edits;
 pub const SCHEMA_VERSION:u32=1;
 /// Fixture safety ceiling, not a production scene capacity or memory target.

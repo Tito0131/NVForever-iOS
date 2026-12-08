@@ -5,7 +5,7 @@ use super::MAX_RECORDS;
 use super::super::memory::{Budget,Class,Error as MemError,typed::Scratch};
 #[derive(Clone,Copy,Debug,Eq,PartialEq)]
 pub enum Error{Invalid,Capacity,Incomplete}
-pub struct Candidates{slots:Scratch<u32>,limit:usize,len:usize,incomplete:bool}
+pub struct Candidates{slots:Scratch<u32>,occupied:Scratch<usize>,limit:usize,len:usize,incomplete:bool}
 fn bucket(id:u32,mask:usize)->usize{
     let x=u64::from(id).wrapping_add(0x9e3779b97f4a7c15);
     let x=(x^(x>>30)).wrapping_mul(0xbf58476d1ce4e5b9);
@@ -15,7 +15,7 @@ fn bucket(id:u32,mask:usize)->usize{
 impl Candidates{
     pub fn new(b:&Budget,limit:usize)->Result<Self,MemError>{
         if !(1..=MAX_RECORDS).contains(&limit){return Err(MemError::InvalidConfig);}
-        Ok(Self{slots:Scratch::new(b,Class::Frame,(limit*2).next_power_of_two(),0)?,limit,len:0,incomplete:false})
+        Ok(Self{slots:Scratch::new(b,Class::Frame,(limit*2).next_power_of_two(),0)?,occupied:Scratch::new(b,Class::Frame,limit,0)?,limit,len:0,incomplete:false})
     }
     pub fn len(&self)->usize{self.len}
     pub fn is_empty(&self)->bool{self.len==0}
@@ -34,14 +34,26 @@ impl Candidates{
         match self.locate(id){
             Ok(_)=>Ok(false),
             Err(p)=>{if self.len==self.limit{self.invalidate();return Err(Error::Capacity);}
-                self.slots.write()[p]=id;self.len+=1;Ok(true)}
+                self.slots.write()[p]=id;self.occupied.write()[self.len]=p;self.len+=1;Ok(true)}
         }
     }
     /// Even a known positive entry must not be used as proof of a complete
     /// set after overflow or a producer gap.
     pub fn contains(&self,id:u32)->bool{id!=0&&!self.incomplete&&self.locate(id).is_ok()}
+    /// Iterate only occupied slots, in first-notice order. No full-capacity
+    /// scan. Incomplete input never exposes a usable partial candidate set.
+    pub fn iter(&self)->Result<impl Iterator<Item=u32>+'_ ,Error>{
+        if self.incomplete{return Err(Error::Incomplete);}
+        let slots=self.slots.read();
+        Ok(self.occupied.read()[..self.len].iter().map(move |&p|slots[p]))
+    }
     /// Reset only at fresh baseline or after full committed observation.
-    pub fn clear(&mut self){self.slots.clear(0);self.len=0;self.incomplete=false;}
+    /// All occupied slots are cleared together, so no backshift is needed.
+    pub fn clear(&mut self){
+        let slots=self.slots.write();
+        for &p in &self.occupied.read()[..self.len]{slots[p]=0;}
+        self.len=0;self.incomplete=false;
+    }
 }
 #[cfg(test)]
 mod tests{
@@ -59,7 +71,7 @@ mod tests{
         let b=budget();let mut c=Candidates::new(&b,8).unwrap();
         let ids:Vec<_>=(1..10000).filter(|&id|bucket(id,15)==15).take(8).collect();
         for &id in &ids{assert!(c.note(id).unwrap());}for &id in &ids{assert!(c.contains(id));}
-        assert!(!c.contains(0));c.invalidate();assert!(!c.contains(ids[0]));c.clear();
+        assert!(!c.contains(0));assert_eq!(c.iter().unwrap().collect::<Vec<_>>(),ids);c.invalidate();assert!(!c.contains(ids[0]));assert!(matches!(c.iter(),Err(Error::Incomplete)));c.clear();assert_eq!(c.iter().unwrap().count(),0);
         assert_eq!(c.note(0),Err(Error::Invalid));c.clear();assert!(c.note(u32::MAX).unwrap());assert!(c.contains(u32::MAX));
     }
     #[test] fn mixed_source_notices_match_exact_reference_oracle(){

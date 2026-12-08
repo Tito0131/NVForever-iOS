@@ -77,6 +77,7 @@ _Static_assert(UploadRowBytes%256==0 && UploadBufferBytes%256==0,"blit alignment
     NSArray<PlatinumUploadSlot *> *_slots;
     NSUInteger _active,_peakActive,_residentBytes,_peakBytes;
     uint64_t _allocations,_reuse,_trimCount,_pipelineHits,_pipelineMisses,_pipelineFailures;
+    uint64_t _deferredTrimRequests,_deferredTrimCompletions,_arenaRebuilds;
     uint64_t _batches,_submitted,_completed,_verified,_errors,_rejected,_verifiedBytes,_sequence;
     double _pipelineBuildSeconds,_encodeSeconds,_gpuSeconds,_verifySeconds;
     BOOL _trimPending;
@@ -128,12 +129,14 @@ _Static_assert(UploadRowBytes%256==0 && UploadBufferBytes%256==0,"blit alignment
         bytes+=slot.bytes;[fresh addObject:slot];
     }
     _slots=[fresh copy];_residentBytes=bytes;_peakBytes=MAX(_peakBytes,bytes);_allocations+=UploadSlots*4;
+    if(_trimCount)++_arenaRebuilds;
     return YES;
 }
 - (void)trim {
     // Command buffers retain resources; do not recycle or discard an active slot.
-    if(_active){_trimPending=YES;return;}
+    if(_active){if(!_trimPending)++_deferredTrimRequests;_trimPending=YES;return;}
     if(_slots){_slots=nil;_residentBytes=0;++_trimCount;}
+    if(_trimPending)++_deferredTrimCompletions;
     _trimPending=NO;
 }
 - (BOOL)exercise:(void (^)(void))retired {
@@ -186,6 +189,8 @@ _Static_assert(UploadRowBytes%256==0 && UploadBufferBytes%256==0,"blit alignment
        @"upload_budget_bytes":@(UploadBudget),@"upload_resident_allocated_bytes":@(_residentBytes),@"upload_peak_allocated_bytes":@(_peakBytes),
        @"upload_payload_bytes_per_slot":@(UploadBytes),@"upload_resource_allocations":@(_allocations),@"upload_arena_reuses":@(_reuse),
        @"upload_trims":@(_trimCount),@"upload_trim_pending":@(_trimPending),@"upload_batches":@(_batches),
+       @"upload_deferred_trim_requests":@(_deferredTrimRequests),@"upload_deferred_trim_completions":@(_deferredTrimCompletions),
+       @"upload_arena_rebuilds":@(_arenaRebuilds),
        @"upload_submitted":@(_submitted),@"upload_completed":@(_completed),@"upload_verified":@(_verified),@"upload_errors":@(_errors),
        @"upload_rejected":@(_rejected),@"upload_verified_bytes":@(_verifiedBytes),
        @"upload_encode_total_ms":@(_encodeSeconds*1000),@"upload_gpu_total_ms":@(_gpuSeconds*1000),@"upload_verify_total_ms":@(_verifySeconds*1000),
@@ -201,9 +206,10 @@ _Static_assert(UploadRowBytes%256==0 && UploadBufferBytes%256==0,"blit alignment
     TimingHist _hist[ModeCount][HistCount];
     uint64_t _runEpoch;
     NSUInteger _pendingPresent;
+    NSUInteger _simulatedPressureTests,_backgroundTrims;
     NSUInteger _freeMask,_mode,_maxInFlight,_resizeCount,_memoryWarnings,_thermalStops;
     double _lastAttempt,_lastUI,_start;
-    BOOL _foreground,_requested,_failed,_visible,_closing;
+    BOOL _foreground,_requested,_failed,_visible,_closing,_dismissIssued;
 }
 @property(nonatomic,strong) MTKView *metalView;
 @property(nonatomic,strong) UILabel *status;
@@ -255,11 +261,14 @@ _Static_assert(UploadRowBytes%256==0 && UploadBufferBytes%256==0,"blit alignment
     UIStackView *bar=[[UIStackView alloc]initWithArrangedSubviews:@[
       [self button:@"Run / pause" action:@selector(toggle)],
       [self button:@"Workload" action:@selector(cycle)],
-      [self button:@"Resources" action:@selector(testResources)],
+      [self button:@"Resources" action:@selector(testResources)]]];
+    bar.distribution=UIStackViewDistributionFillEqually;bar.axis=UILayoutConstraintAxisHorizontal;
+    UIStackView *actions=[[UIStackView alloc]initWithArrangedSubviews:@[
+      [self button:@"Recovery" action:@selector(testRecovery)],
       [self button:@"Export" action:@selector(exportLog)],
       [self button:@"Close" action:@selector(closeProbe)]]];
-    bar.distribution=UIStackViewDistributionFillEqually;bar.axis=UILayoutConstraintAxisHorizontal;
-    UIStackView *stack=[[UIStackView alloc]initWithArrangedSubviews:@[self.status,bar,self.metalView]];
+    actions.distribution=UIStackViewDistributionFillEqually;actions.axis=UILayoutConstraintAxisHorizontal;
+    UIStackView *stack=[[UIStackView alloc]initWithArrangedSubviews:@[self.status,bar,actions,self.metalView]];
     stack.axis=UILayoutConstraintAxisVertical;stack.spacing=6;stack.translatesAutoresizingMaskIntoConstraints=NO;
     [self.view addSubview:stack];UILayoutGuide *safe=self.view.safeAreaLayoutGuide;
     [NSLayoutConstraint activateConstraints:@[
@@ -300,21 +309,31 @@ _Static_assert(UploadRowBytes%256==0 && UploadBufferBytes%256==0,"blit alignment
     if(!self.pipeline||!self.depthState||!self.vertices||!self.indices){[self fail:error.localizedDescription?:@"GPU setup failed"];return;}
 }
 - (void)viewDidAppear:(BOOL)animated {
-    [super viewDidAppear:animated];_visible=YES;_closing=NO;[self refresh];
+    [super viewDidAppear:animated];_visible=YES;_closing=NO;_dismissIssued=NO;[self refresh];
 }
 - (void)viewWillDisappear:(BOOL)animated {
-    [super viewWillDisappear:animated];_visible=NO;_requested=NO;[self updateRun];[self exportLog];
+    [super viewWillDisappear:animated];_visible=NO;_requested=NO;[self updateRun];[self.resources trim];[self exportLog];
 }
 - (void)setForegroundActive:(BOOL)active {
+    BOOL wasForeground=_foreground;
     _foreground=active;
-    if(!active){_requested=NO;[self updateRun];if(self.isViewLoaded)[self exportLog];}
-    else if(self.isViewLoaded)[self refresh];
+    if(!active){
+        _requested=NO;[self updateRun];
+        if(wasForeground){++_backgroundTrims;[self releaseTransientResources];}
+        if(self.isViewLoaded)[self exportLog];
+    }else if(self.isViewLoaded)[self refresh];
+}
+// Shared real/simulated pressure and background cleanup. The retained-reference
+// render command buffer owns any submitted depth attachment until completion.
+- (void)releaseTransientResources {
+    self.depth=nil;[self.resources trim];
+}
+- (void)applyMemoryPressure {
+    _requested=NO;[self updateRun];[self releaseTransientResources];
+    if(self.isViewLoaded){[self refresh];[self exportLog];}
 }
 - (void)noteMemoryWarning {
-    ++_memoryWarnings;_requested=NO;[self updateRun];
-    self.depth=nil; // Submitted command buffers retain their own resources.
-    [self.resources trim];
-    if(self.isViewLoaded){[self refresh];[self exportLog];}
+    ++_memoryWarnings;[self applyMemoryPressure];
 }
 - (void)fail:(NSString *)message {
     self.failure=message;_failed=YES;_requested=NO;[self updateRun];[self refresh];[self exportLog];
@@ -328,8 +347,10 @@ _Static_assert(UploadRowBytes%256==0 && UploadBufferBytes%256==0,"blit alignment
     if(NSProcessInfo.processInfo.thermalState>=NSProcessInfoThermalStateSerious){[self refresh];return;}
     _requested=!_requested;[self updateRun];[self refresh];if(!_requested)[self exportLog];
 }
-- (void)testResources {
-    if(_requested||[self inFlight]||_pendingPresent||_failed||_closing||!_foreground||self.resources.active){
+- (void)testResources { [self startResourceTestWithPressure:NO]; }
+- (void)testRecovery { [self startResourceTestWithPressure:YES]; }
+- (void)startResourceTestWithPressure:(BOOL)pressure {
+    if(_requested||[self inFlight]||_pendingPresent||_failed||_closing||!_visible||!_foreground||self.resources.active){
         self.status.text=@"Pause and drain rendering before the resource test.";return;
     }
     if(NSProcessInfo.processInfo.thermalState>=NSProcessInfoThermalStateSerious){[self refresh];return;}
@@ -341,7 +362,12 @@ _Static_assert(UploadRowBytes%256==0 && UploadBufferBytes%256==0,"blit alignment
         PlatinumMetalProbe *owner=weakSelf;if(!owner)return;
         if(!owner.resources.active){[owner refresh];[owner exportLog];}
     }];
-    [self refresh];[self exportLog];
+    // On this main-thread owner, retirement callbacks cannot execute until
+    // the action returns. Trigger the exact pressure cleanup while uploads
+    // are outstanding, without allocating artificial memory pressure.
+    if(pressure&&accepted&&self.resources.active){
+        ++_simulatedPressureTests;[self applyMemoryPressure];
+    }else{[self refresh];[self exportLog];}
     if(!accepted&&!self.resources.active)self.status.text=@"Resource test rejected or failed; export diagnostics.";
 }
 - (void)cycle {
@@ -350,12 +376,14 @@ _Static_assert(UploadRowBytes%256==0 && UploadBufferBytes%256==0,"blit alignment
     _mode=(_mode+1)%ModeCount;self.metalView.preferredFramesPerSecond=Rates[_mode/3];_lastAttempt=0;[self refresh];
 }
 - (void)closeProbe {
+    if(_closing||_dismissIssued)return;
     if(self.resources.active){self.status.text=@"Resource commands draining; close after completion.";return;}
     _closing=YES;_requested=NO;[self updateRun];[self exportLog];
     if([self inFlight]==0)[self finishClose];else [self refresh];
 }
 - (void)finishClose {
-    self.depth=nil;[self.resources trim];
+    if(_dismissIssued)return;
+    _dismissIssued=YES;[self releaseTransientResources];
     [self dismissViewControllerAnimated:YES completion:^{if(self.onClose)self.onClose();}];
 }
 - (void)refresh {
@@ -369,7 +397,14 @@ _Static_assert(UploadRowBytes%256==0 && UploadBufferBytes%256==0,"blit alignment
       (long)NSProcessInfo.processInfo.thermalState,(unsigned long)[self inFlight],Slots,hz,
       presentedHz,(unsigned long long)a.submitted,(unsigned long long)a.completed,a.gpuSamples?1000*a.gpuSum/a.gpuSamples:0,
       a.submitted?1000*a.acquireSum/a.submitted:0,a.submitted?1000*a.cpuSum/a.submitted:0,
-      self.failure?:self.resources.active?@"Resource test running":@"Pause before workload/resources; export after drain."];
+      self.failure?:self.resources.active?@"Resource test running / draining":@"Pause before workload/resources; export after drain."];
+    // Read resource statistics only outside steady rendering, not each frame.
+    if(!_requested&&self.resources){
+        NSDictionary *r=[self.resources report];
+        self.status.text=[self.status.text stringByAppendingFormat:@"\nUploads %@/%@ | trims %@ | rebuilds %@ | %@",
+            r[@"upload_verified"],r[@"upload_submitted"],r[@"upload_trims"],r[@"upload_arena_rebuilds"],
+            self.resources.active?@"Draining":@"Idle"];
+    }
 }
 - (void)mtkView:(MTKView *)view drawableSizeWillChange:(CGSize)size {(void)view;(void)size;_lastAttempt=0;}
 - (BOOL)depthForWidth:(NSUInteger)width height:(NSUInteger)height {
@@ -504,7 +539,8 @@ _Static_assert(UploadRowBytes%256==0 && UploadBufferBytes%256==0,"blit alignment
       @"scheduler":@"MTKView", @"screen_max_hz":@(self.view.window.windowScene.screen.maximumFramesPerSecond),
       @"low_power_mode":@(NSProcessInfo.processInfo.lowPowerModeEnabled),
       @"promotion_opt_in":@([NSBundle.mainBundle.infoDictionary[@"CADisableMinimumFrameDurationOnPhone"] boolValue]),
-      @"memory_warnings":@(_memoryWarnings),@"thermal_stops":@(_thermalStops),@"thermal_state":@(NSProcessInfo.processInfo.thermalState),
+      @"memory_warnings":@(_memoryWarnings),@"simulated_pressure_tests":@(_simulatedPressureTests),
+      @"background_trim_requests":@(_backgroundTrims),@"thermal_stops":@(_thermalStops),@"thermal_state":@(NSProcessInfo.processInfo.thermalState),
       @"resize_count":@(_resizeCount),@"drawable_width":@(self.metalView.drawableSize.width),@"drawable_height":@(self.metalView.drawableSize.height),
       @"persistent_buffer_bytes":@(self.vertices.length+self.indices.length+Slots*256),@"modes":modes,
       @"depth_allocated_bytes":@(self.depth.allocatedSize),

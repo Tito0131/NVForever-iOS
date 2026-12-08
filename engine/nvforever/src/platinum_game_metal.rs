@@ -32,6 +32,8 @@ unsafe extern "C"{
     fn platinum_game_gpu_preview_start(target:*mut c_void,draw:*mut c_void,aspect:f32)->*mut c_void;
     fn platinum_game_gpu_preview_status(handle:*mut c_void,gpu_us:*mut u64)->i32;
     fn platinum_game_gpu_preview_release(handle:*mut c_void);
+    fn platinum_game_gpu_preview_current()->i32;
+    fn platinum_game_gpu_preview_reveal(handle:*mut c_void)->i32;
     fn platinum_game_draw_status(handle:*mut c_void,covered:*mut u32,gpu_us:*mut u64)->i32;
     fn platinum_game_draw_release(handle:*mut c_void);
     fn platinum_game_preview_show(target:*mut c_void,draw:*mut c_void,aspect:f32)->i32;
@@ -332,7 +334,7 @@ impl Drop for GpuPresent{fn drop(&mut self){unsafe{platinum_game_gpu_preview_rel
 struct WorldPass{
     aspect:f32,preview:[Option<PreviewKeys>;WORLD_GROUPS],preview_ticket:Option<WorkTicket>,preview_shown:u64,preview_hidden:u64,preview_failed:u64,
     budget:Budget,target:Option<Target>,flight:Option<WorldFlight>,present:Option<GpuPresent>,preview_charge:Option<Reservation>,
-    gpu_only_submitted:u64,gpu_present_submitted:u64,gpu_present_completed:u64,gpu_present_failed:u64,gpu_present_revoked:u64,gpu_present_us:u64,
+    gpu_only_submitted:u64,gpu_only_accepted:u64,coverage_samples:u64,gpu_present_submitted:u64,gpu_present_completed:u64,gpu_present_failed:u64,gpu_present_revoked:u64,gpu_present_us:u64,
     pending:[Option<WorldGroup>;WORLD_GROUPS],collecting:bool,blocked:bool,ticket:Option<WorkTicket>,
     submitted:u64,completed:u64,revoked:u64,failed:u64,nonempty:u64,pixels:u64,gpu_us:u64,timed:u64,
     mixed:u64,groups:u64,overlap:u64,skipped:u64,allocations:u64,reuses:u64,trims:u64,
@@ -342,14 +344,14 @@ impl WorldPass{
     fn new()->Option<Self>{
         let n=TARGET_CEILING+if crate::ios_platform::platinum_gpu_preview_enabled(){PRESENT_CEILING}else{0};
         let b=Budget::new(Limits{total:n,classes:[n;CLASS_COUNT]}).ok()?;
-        Some(Self{aspect:1.,preview:[None;WORLD_GROUPS],preview_ticket:None,preview_shown:0,preview_hidden:0,preview_failed:0,budget:b,target:None,flight:None,present:None,preview_charge:None,gpu_only_submitted:0,gpu_present_submitted:0,gpu_present_completed:0,gpu_present_failed:0,gpu_present_revoked:0,gpu_present_us:0,pending:std::array::from_fn(|_|None),collecting:false,blocked:false,ticket:None,submitted:0,completed:0,revoked:0,failed:0,nonempty:0,pixels:0,gpu_us:0,timed:0,mixed:0,groups:0,overlap:0,skipped:0,allocations:0,reuses:0,trims:0,scope_submitted:[0;5],scope_accepted:[0;5],resident:false,resident_submitted:0,resident_accepted:0,resident_revoked:0})
+        Some(Self{aspect:1.,preview:[None;WORLD_GROUPS],preview_ticket:None,preview_shown:0,preview_hidden:0,preview_failed:0,budget:b,target:None,flight:None,present:None,preview_charge:None,gpu_only_submitted:0,gpu_only_accepted:0,coverage_samples:0,gpu_present_submitted:0,gpu_present_completed:0,gpu_present_failed:0,gpu_present_revoked:0,gpu_present_us:0,pending:std::array::from_fn(|_|None),collecting:false,blocked:false,ticket:None,submitted:0,completed:0,revoked:0,failed:0,nonempty:0,pixels:0,gpu_us:0,timed:0,mixed:0,groups:0,overlap:0,skipped:0,allocations:0,reuses:0,trims:0,scope_submitted:[0;5],scope_accepted:[0;5],resident:false,resident_submitted:0,resident_accepted:0,resident_revoked:0})
     }
     fn clear_pending(&mut self){for p in &mut self.pending{*p=None;}}
     fn hide_preview(&mut self){if self.preview_ticket.take().is_some(){unsafe{platinum_game_preview_hide()};self.preview.fill(None);self.preview_charge=None;self.preview_hidden+=1;}}
     fn trim(&mut self){self.hide_preview();if self.target.take().is_some(){self.trims+=1;}if let Some(f)=&mut self.flight{f.revoked=true;f.trim=true;}if let Some(p)=&mut self.present{p.trim=true;}}
     fn report(&self){
         let target=self.target.as_ref().or_else(||self.flight.as_ref().and_then(|f|f.target.as_ref())).or_else(||self.present.as_ref().and_then(|p|p.target.as_ref()));
-        crate::ios_platform::append_diagnostics(format!("Platinum unified world submitted={} completed={} revoked={} failed={} nonempty={} pixels={} mixed={} groups={} overlap_removed={} skipped={} gpu_us={} timed={} target_allocations={} target_reuses={} target_trims={} target_actual_bytes={} target_charged_bytes={} pending={} preview_shown={} preview_hidden={} preview_failed={} preview_visible={} scope_order=objects,terrain_lod,folded_terrain,distant_billboards,other scope_submitted={:?} scope_accepted={:?} resident_submitted={} resident_accepted={} resident_revoked={} gpu_only_submitted={} gpu_present_submitted={} gpu_present_completed={} gpu_present_failed={} gpu_present_revoked={} gpu_present_us={} gpu_present_pending={} legacy_renderer=true\n",self.submitted,self.completed,self.revoked,self.failed,self.nonempty,self.pixels,self.mixed,self.groups,self.overlap,self.skipped,self.gpu_us,self.timed,self.allocations,self.reuses,self.trims,target.map_or(0,|t|t.actual),self.budget.snapshot().current,usize::from(self.flight.is_some()),self.preview_shown,self.preview_hidden,self.preview_failed,self.preview_ticket.is_some(),self.scope_submitted,self.scope_accepted,self.resident_submitted,self.resident_accepted,self.resident_revoked,self.gpu_only_submitted,self.gpu_present_submitted,self.gpu_present_completed,self.gpu_present_failed,self.gpu_present_revoked,self.gpu_present_us,self.present.is_some()));
+        crate::ios_platform::append_diagnostics(format!("Platinum unified world submitted={} completed={} revoked={} failed={} nonempty={} pixels={} mixed={} groups={} overlap_removed={} skipped={} gpu_us={} timed={} target_allocations={} target_reuses={} target_trims={} target_actual_bytes={} target_charged_bytes={} pending={} preview_shown={} preview_hidden={} preview_failed={} preview_admitted={} scope_order=objects,terrain_lod,folded_terrain,distant_billboards,other scope_submitted={:?} scope_accepted={:?} resident_submitted={} resident_accepted={} resident_revoked={} gpu_only_submitted={} gpu_only_accepted={} coverage_samples={} gpu_present_submitted={} gpu_present_completed={} gpu_present_failed={} gpu_present_revoked={} gpu_present_us={} gpu_present_pending={} legacy_renderer=true\n",self.submitted,self.completed,self.revoked,self.failed,self.nonempty,self.pixels,self.mixed,self.groups,self.overlap,self.skipped,self.gpu_us,self.timed,self.allocations,self.reuses,self.trims,target.map_or(0,|t|t.actual),self.budget.snapshot().current,usize::from(self.flight.is_some()),self.preview_shown,self.preview_hidden,self.preview_failed,self.preview_ticket.is_some(),self.scope_submitted,self.scope_accepted,self.resident_submitted,self.resident_accepted,self.resident_revoked,self.gpu_only_submitted,self.gpu_only_accepted,self.coverage_samples,self.gpu_present_submitted,self.gpu_present_completed,self.gpu_present_failed,self.gpu_present_revoked,self.gpu_present_us,self.present.is_some()));
     }
 }
 thread_local!{static WORLD:RefCell<Option<WorldPass>>=const{RefCell::new(None)};}
@@ -419,16 +421,17 @@ pub(crate) fn world_reset(){
 pub(crate) fn world_poll(r:&Runtime){
     WORLD.with(|slot|{if let Some(w)=slot.borrow_mut().as_mut(){
         if r.admit_work().is_none(){w.trim();}
+        if w.preview_ticket.is_some()&&crate::ios_platform::platinum_gpu_preview_enabled()&&unsafe{platinum_game_gpu_preview_current()}==0{w.hide_preview();}
         if let Some(p)=&w.present{
             let mut us=0;let status=unsafe{platinum_game_gpu_preview_status(p.raw.as_ptr(),&mut us)};
             if status==1{return;}
             let Some(mut p)=w.present.take()else{return;};
             let current=w.preview_ticket==Some(p.ticket)&&r.accepts(p.ticket)&&!p.trim;
-            if status==2&&current{
+            if status==2&&current&&unsafe{platinum_game_gpu_preview_reveal(p.raw.as_ptr())}!=0{
                 w.gpu_present_completed+=1;w.gpu_present_us=w.gpu_present_us.saturating_add(us);w.preview_shown+=1;
                 w.preview_charge=p.charge.take();
             }else{
-                if status==-1&&current{w.gpu_present_failed+=1;}else{w.gpu_present_revoked+=1;}
+                if (status==-1||status==2)&&current{w.gpu_present_failed+=1;}else{w.gpu_present_revoked+=1;}
                 w.hide_preview();
             }
             if !p.trim&&r.accepts(p.ticket){w.target=p.target.take();}else{w.trims+=1;}
@@ -443,13 +446,13 @@ pub(crate) fn world_poll(r:&Runtime){
             if f.resident&&status==2{if f.revoked{w.resident_revoked+=1;}else{w.resident_accepted+=1;}}
             if status==2&&us>0{w.gpu_us=w.gpu_us.saturating_add(us);w.timed+=1;}
             if status!=2{w.failed+=1;}else if f.revoked{w.revoked+=1;}else{
-                w.pixels+=u64::from(covered);if covered>0{w.nonempty+=1;}
+                if f.gpu_only{w.gpu_only_accepted+=1;}else{w.coverage_samples+=1;w.pixels+=u64::from(covered);if covered>0{w.nonempty+=1;}}
                 // Successful, non-revoked command, not per-scope visible pixels.
                 for g in f.groups.iter().flatten(){let n=&mut w.scope_accepted[world_scope_index(g.scope)];*n=n.saturating_add(1);}
             }
             if let Some(target)=f.target.take(){
                 if status==2&&!f.trim&&r.accepts(f.ticket){
-                    if f.gpu_only&&!f.revoked&&w.gpu_present_failed<3{
+                    if f.gpu_only&&!f.resident&&!f.revoked&&crate::ios_platform::platinum_gpu_preview_enabled()&&w.gpu_present_failed<3{
                         // Admission only after the world command completed and
                         // all owner validation ran. Coverage intentionally unknown.
                         let charge=w.budget.reserve(Class::Frame,PRESENT_CEILING).ok();
@@ -499,7 +502,8 @@ pub(crate) fn world_finish(r:&Runtime){
         let reused=w.target.is_some();
         if w.resident&&!reused{w.clear_pending();return;}
         let target=match w.target.take(){Some(t)=>t,None=>{let Some(t)=Target::new(&w.budget)else{w.clear_pending();w.failed+=1;w.report();return;};w.allocations+=1;t}};
-        let gpu_only=crate::ios_platform::platinum_gpu_preview_enabled();
+        // Intermediate resident draws are completion-only, not pixel parity samples.
+        let gpu_only=w.resident||crate::ios_platform::platinum_gpu_preview_enabled();
         let raw=unsafe{if gpu_only{platinum_game_draw_gpu_only(target.raw.as_ptr(),native.as_ptr(),encoded)}else{platinum_game_draw(target.raw.as_ptr(),native.as_ptr(),encoded)}};
         let Some(raw)=NonNull::new(raw)else{w.clear_pending();w.failed+=1;w.trims+=1;w.report();return;};
         if reused{w.reuses+=1;}if mixed{w.mixed+=1;}

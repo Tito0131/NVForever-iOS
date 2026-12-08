@@ -429,9 +429,11 @@ int platinum_game_preview_show(void *targetHandle,void *drawHandle,float aspect)
 @end
 static UIView *PGGpuPanel=nil;
 static PGGpuPresent *PGGpuJob=nil;
+// Owner thread only. Window identity is checked before exposing a completed panel.
+static __weak UIWindow *PGGpuWindow=nil;
 static void HideGpuPreview(void){
     if(PGGpuJob)atomic_store_explicit(&PGGpuJob->cancelled,true,memory_order_release);
-    [PGGpuPanel removeFromSuperview];PGGpuPanel=nil;PGGpuJob=nil;
+    [PGGpuPanel removeFromSuperview];PGGpuPanel=nil;PGGpuJob=nil;PGGpuWindow=nil;
 }
 static id<MTLRenderPipelineState> PreviewPipeline(void){
     static id<MTLRenderPipelineState> pipeline;static dispatch_once_t once;
@@ -465,8 +467,10 @@ void *platinum_game_gpu_preview_start(void *targetHandle,void *drawHandle,float 
         layer.maximumDrawableCount=2;layer.allowsNextDrawableTimeout=YES;layer.presentsWithTransaction=NO;
         layer.frame=CGRectMake(0,22,width,height);layer.drawableSize=CGSizeMake(DrawSide,DrawSide);
         CGColorSpaceRef space=CGColorSpaceCreateWithName(kCGColorSpaceSRGB);if(!space)return NULL;layer.colorspace=space;CGColorSpaceRelease(space);
-        [panel.layer addSublayer:layer];[panel addSubview:label];[window addSubview:panel];
-        PGGpuPanel=panel;PGGpuJob=job;
+        // Keep the drawable layer attached and eligible for acquisition, but conceal
+        // the initial image until the command completes and the owner approves it.
+        panel.alpha=0.01;[panel.layer addSublayer:layer];[panel addSubview:label];[window addSubview:panel];
+        PGGpuPanel=panel;PGGpuJob=job;PGGpuWindow=window;
         static dispatch_queue_t worker;static dispatch_once_t once;dispatch_once(&once,^{worker=dispatch_queue_create("platinum.gpu.preview",DISPATCH_QUEUE_SERIAL);});
         id<MTLTexture> source=target->color;
         // Do not hold the game thread on nextDrawable or pipeline compilation.
@@ -495,5 +499,15 @@ void *platinum_game_gpu_preview_start(void *targetHandle,void *drawHandle,float 
 int platinum_game_gpu_preview_status(void *handle,uint64_t *gpuUS){
     PGGpuPresent *job=(__bridge PGGpuPresent *)handle;if(!job||!gpuUS)return -1;
     int status=atomic_load_explicit(&job->status,memory_order_acquire);*gpuUS=(status==2||status==-1||status==-2)?job->gpuUS:0;return status;
+}
+int platinum_game_gpu_preview_current(void){
+    if(![NSThread isMainThread]||!PGGpuJob||!PGGpuPanel||!PGGpuWindow)return 0;
+    return PreviewWindow()==PGGpuWindow&&PGGpuPanel.superview==PGGpuWindow;
+}
+int platinum_game_gpu_preview_reveal(void *handle){
+    if(![NSThread isMainThread]||!platinum_game_gpu_preview_current())return 0;
+    PGGpuPresent *job=(__bridge PGGpuPresent *)handle;
+    if(!job||job!=PGGpuJob||atomic_load_explicit(&job->cancelled,memory_order_acquire)||atomic_load_explicit(&job->status,memory_order_acquire)!=2)return 0;
+    PGGpuPanel.alpha=1.0;return 1;
 }
 void platinum_game_gpu_preview_release(void *handle){@autoreleasepool{if(handle){PGGpuPresent *job=(__bridge_transfer PGGpuPresent *)handle;(void)job;}}}

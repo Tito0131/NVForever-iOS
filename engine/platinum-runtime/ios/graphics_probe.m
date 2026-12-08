@@ -3,6 +3,8 @@
 #import <math.h>
 #import <stddef.h>
 #import <stdint.h>
+#import <string.h>
+#import <stdlib.h>
 
 typedef struct {float center_half[4],sin_cos[2],rect[4],color[4];} PGParticle;
 typedef struct {float row[4][4];} PGMatrix;
@@ -34,6 +36,83 @@ static NSDictionary *compare(id<MTLBuffer> output,const float *expected,NSUInteg
     }
     return @{@"passed":@(failed==0),@"scalars":@(count),@"failed_scalars":@(failed),@"max_finite_abs_error":@(worst),@"first_mismatches":errors};
 }
+
+typedef struct {
+    int32_t status;PGParticle particles[3];uint8_t atlas[16];float clear[4];
+    uint8_t expected[3][32*32*4];
+} PGRasterFixture;
+_Static_assert(sizeof(PGRasterFixture)==12492 && offsetof(PGRasterFixture,expected)==204,"particle raster fixture ABI");
+extern PGRasterFixture platinum_particle_raster_fixture(void);
+static NSDictionary *particleRaster(id<MTLDevice> device,id<MTLCommandQueue> queue,id<MTLLibrary> library){
+    PGRasterFixture f=platinum_particle_raster_fixture();
+    if(f.status!=0)return failure(@"raster_cpu",@"Raster reference failed");
+    id<MTLFunction> vs=[library newFunctionWithName:@"pg4_particle_vertex"],fs=[library newFunctionWithName:@"pg4_particle_fragment"];
+    if(!vs||!fs)return failure(@"raster_functions",@"Particle render functions missing");
+    MTLTextureDescriptor *td=[MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:32 height:32 mipmapped:NO];
+    td.storageMode=MTLStorageModePrivate;td.usage=MTLTextureUsageRenderTarget;
+    id<MTLTexture> target=[device newTextureWithDescriptor:td];
+    MTLTextureDescriptor *dd=[MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatDepth32Float width:32 height:32 mipmapped:NO];
+    dd.storageMode=MTLStorageModeMemoryless;dd.usage=MTLTextureUsageRenderTarget;
+    id<MTLTexture> depth=[device newTextureWithDescriptor:dd];
+    MTLTextureDescriptor *ad=[MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:2 height:2 mipmapped:NO];
+    ad.storageMode=MTLStorageModeShared;ad.usage=MTLTextureUsageShaderRead;
+    id<MTLTexture> atlas=[device newTextureWithDescriptor:ad];
+    const NSUInteger row=256,imageBytes=32*row;
+    id<MTLBuffer> readback=[device newBufferWithLength:3*imageBytes options:MTLResourceStorageModeShared];
+    MTLSamplerDescriptor *sd=[MTLSamplerDescriptor new];sd.minFilter=MTLSamplerMinMagFilterNearest;sd.magFilter=MTLSamplerMinMagFilterNearest;sd.sAddressMode=MTLSamplerAddressModeClampToEdge;sd.tAddressMode=MTLSamplerAddressModeClampToEdge;
+    id<MTLSamplerState> sampler=[device newSamplerStateWithDescriptor:sd];
+    MTLDepthStencilDescriptor *ds=[MTLDepthStencilDescriptor new];ds.depthCompareFunction=MTLCompareFunctionGreaterEqual;ds.depthWriteEnabled=NO;
+    id<MTLDepthStencilState> depthState=[device newDepthStencilStateWithDescriptor:ds];
+    if(!target||!depth||!atlas||!readback||!sampler||!depthState)return failure(@"raster_resources",@"Bounded particle attachment allocation failed");
+    [atlas replaceRegion:MTLRegionMake2D(0,0,2,2) mipmapLevel:0 withBytes:f.atlas bytesPerRow:8];
+    memset(readback.contents,0xCD,readback.length);
+    const float basis[2][4]={{1,0,0,0},{0,1,0,0}};
+    const PGView view={{{1,0,0,0},{0,1,0,0},{0,0,1,0},{0,0,0,1}},{0,0,0,0},{0,0,32,32}};
+    id<MTLBuffer> instances=[device newBufferWithBytes:f.particles length:sizeof(f.particles) options:MTLResourceStorageModeShared];
+    id<MTLCommandBuffer> command=[queue commandBuffer];
+    if(!instances||!command)return failure(@"raster_command",@"Particle command allocation failed");
+    for(uint32_t mode=0;mode<3;mode++){
+        NSError *error=nil;MTLRenderPipelineDescriptor *pd=[MTLRenderPipelineDescriptor new];
+        pd.vertexFunction=vs;pd.fragmentFunction=fs;pd.depthAttachmentPixelFormat=MTLPixelFormatDepth32Float;
+        MTLRenderPipelineColorAttachmentDescriptor *ca=pd.colorAttachments[0];ca.pixelFormat=MTLPixelFormatRGBA8Unorm;ca.blendingEnabled=YES;
+        ca.rgbBlendOperation=MTLBlendOperationAdd;ca.alphaBlendOperation=MTLBlendOperationAdd;
+        ca.sourceRGBBlendFactor=mode==0?MTLBlendFactorSourceAlpha:mode==1?MTLBlendFactorOne:MTLBlendFactorDestinationColor;
+        ca.destinationRGBBlendFactor=MTLBlendFactorOneMinusSourceAlpha;
+        ca.sourceAlphaBlendFactor=MTLBlendFactorOne;ca.destinationAlphaBlendFactor=MTLBlendFactorOneMinusSourceAlpha;
+        id<MTLRenderPipelineState> pipeline=[device newRenderPipelineStateWithDescriptor:pd error:&error];
+        if(!pipeline)return failure(@"raster_pipeline",error.localizedDescription);
+        MTLRenderPassDescriptor *pass=[MTLRenderPassDescriptor renderPassDescriptor];
+        pass.colorAttachments[0].texture=target;pass.colorAttachments[0].loadAction=MTLLoadActionClear;pass.colorAttachments[0].storeAction=MTLStoreActionStore;
+        pass.colorAttachments[0].clearColor=MTLClearColorMake(f.clear[0],f.clear[1],f.clear[2],f.clear[3]);
+        pass.depthAttachment.texture=depth;pass.depthAttachment.loadAction=MTLLoadActionClear;pass.depthAttachment.clearDepth=0.5;pass.depthAttachment.storeAction=MTLStoreActionDontCare;
+        id<MTLRenderCommandEncoder> enc=[command renderCommandEncoderWithDescriptor:pass];
+        if(!enc)return failure(@"raster_encoder",@"Render encoder unavailable");
+        [enc setRenderPipelineState:pipeline];[enc setDepthStencilState:depthState];[enc setCullMode:MTLCullModeNone];
+        [enc setVertexBuffer:instances offset:0 atIndex:0];[enc setVertexBytes:basis length:sizeof(basis) atIndex:1];[enc setVertexBytes:&view length:sizeof(view) atIndex:2];
+        [enc setFragmentTexture:atlas atIndex:0];[enc setFragmentSamplerState:sampler atIndex:0];[enc setFragmentBytes:&mode length:sizeof(mode) atIndex:0];
+        [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6 instanceCount:3];[enc endEncoding];
+        id<MTLBlitCommandEncoder> blit=[command blitCommandEncoder];if(!blit)return failure(@"raster_blit",@"Readback encoder unavailable");
+        [blit copyFromTexture:target sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0,0,0) sourceSize:MTLSizeMake(32,32,1) toBuffer:readback destinationOffset:mode*imageBytes destinationBytesPerRow:row destinationBytesPerImage:imageBytes];[blit endEncoding];
+    }
+    [command commit];[command waitUntilCompleted];if(command.status!=MTLCommandBufferStatusCompleted)return failure(@"raster_gpu",command.error.localizedDescription);
+    NSMutableArray *reports=[NSMutableArray array];BOOL passed=YES;
+    NSArray *names=@[@"alpha",@"additive",@"multiply"];
+    for(NSUInteger mode=0;mode<3;mode++){
+        const uint8_t *actual=(const uint8_t *)readback.contents+mode*imageBytes;
+        NSUInteger failed=0,worst=0,changed=0;NSMutableArray *errors=[NSMutableArray array];
+        for(NSUInteger y=0;y<32;y++)for(NSUInteger x=0;x<32;x++){
+            BOOL bad=NO;const uint8_t *px=actual+y*row+x*4;const uint8_t *expected=f.expected[mode]+(y*32+x)*4;
+            if(memcmp(px,(const uint8_t[]){32,64,96,255},4)!=0)changed++;
+            for(NSUInteger c=0;c<4;c++){NSUInteger delta=(NSUInteger)abs((int)px[c]-(int)expected[c]);worst=MAX(worst,delta);bad|=delta>2;}
+            if(bad){failed++;if(errors.count<8)[errors addObject:@{@"x":@(x),@"y":@(y),@"actual":@[@(px[0]),@(px[1]),@(px[2]),@(px[3])],@"expected":@[@(expected[0]),@(expected[1]),@(expected[2]),@(expected[3])]}];}
+        }
+        passed&=failed==0;
+        [reports addObject:@{@"mode":names[mode],@"pixels":@1024,@"failed_pixels":@(failed),@"max_channel_error":@(worst),@"changed_pixels":@(changed),@"first_mismatches":errors}];
+    }
+    double gpu=command.GPUEndTime-command.GPUStartTime;
+    return @{@"passed":@(passed),@"pixels":@3072,@"channel_tolerance":@2,@"gpu_seconds":@(isfinite(gpu)&&gpu>0?gpu:0),@"modes":reports,@"instance_payload_bytes":@168,@"legacy_expanded_payload_bytes":@648,@"depth":@"reverse_z_greater_equal_no_write",@"scope":@"linear RGBA8 nearest synthetic atlas; no game material or HDR parity"};
+}
+
 NSDictionary *PlatinumGraphicsFixtureRun(void){
     @autoreleasepool{
         PGFixture f=platinum_graphics_fixture();
@@ -104,7 +183,8 @@ NSDictionary *PlatinumGraphicsFixtureRun(void){
         NSDictionary *skin=compare(outputs[1],&f.skin_expected[0][0],10*4);
         NSDictionary *math=compare(outputs[2],&f.math_expected[0][0],3*4);
         double gpu=command.GPUEndTime-command.GPUStartTime;
-        BOOL passed=[particles[@"passed"] boolValue]&&[skin[@"passed"] boolValue]&&[math[@"passed"] boolValue];
-        return @{@"passed":@(passed),@"shader_library":mode,@"device":device.name?:@"unknown",@"gpu_seconds":@(isfinite(gpu)&&gpu>0?gpu:0),@"particle":particles,@"skinning":skin,@"lighting_environment_view":math,@"scope":@"isolated compute fixtures, not gameplay graphics parity"};
+        NSDictionary *raster=particleRaster(device,queue,library);
+        BOOL passed=[particles[@"passed"] boolValue]&&[skin[@"passed"] boolValue]&&[math[@"passed"] boolValue]&&[raster[@"passed"] boolValue];
+        return @{@"passed":@(passed),@"shader_library":mode,@"device":device.name?:@"unknown",@"gpu_seconds":@(isfinite(gpu)&&gpu>0?gpu:0),@"particle":particles,@"skinning":skin,@"lighting_environment_view":math,@"particle_raster":raster,@"scope":@"isolated compute and particle raster fixtures, not gameplay graphics parity"};
     }
 }

@@ -143,3 +143,6 @@ pub extern "C" fn platinum_world_fixture()->WorldFixture{
 // Pure by-value fixture; no owner access or pointer crossing. Worker-safe.
 #[no_mangle]
 pub extern "C" fn platinum_graphics_fixture()->runtime::graphics_fixture::GraphicsFixture{runtime::graphics_fixture::fixture()}
+
+#[no_mangle]
+pub extern "C" fn platinum_particle_raster_fixture()->runtime::particle_raster_reference::RasterFixture{runtime::particle_raster_reference::fixture()}

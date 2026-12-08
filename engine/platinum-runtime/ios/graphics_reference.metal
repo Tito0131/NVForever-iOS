@@ -119,3 +119,23 @@ kernel void pg4_math_fixture(constant PG4View& view [[buffer(0)]],
     out[1]=float4(pg4_diffuse(float3(1.0),float3(0.5),float3(0.0),float2(1.0)),1.0);
     out[2]=pg4_clip(view,float3(view.camera_origin.x,view.camera_origin.y,view.camera_origin.z)+float3(1,2,3));
 }
+
+// Ordinary camera-facing particle draw: six vertex IDs, one 56-byte
+// instance per quad, no expanded CPU vertex/index stream. The fixture
+// supplies a camera-relative view and orthonormal basis. Render state and
+// material ordering are explicit host responsibilities.
+struct PG4ParticleVarying{float4 position [[position]];float2 uv;float4 color;};
+vertex PG4ParticleVarying pg4_particle_vertex(const device PG4Particle* particles [[buffer(0)]],
+    constant float4* basis [[buffer(1)]],constant PG4View& view [[buffer(2)]],
+    uint vertexID [[vertex_id]],uint instanceID [[instance_id]]){
+    const uint corners[6]={0,1,2,0,2,3};
+    PG4Particle p=particles[instanceID];uint c=corners[vertexID];
+    return {pg4_clip(view,pg4_particle_corner(p,basis[0].xyz,basis[1].xyz,c)),pg4_particle_uv(p,c),float4(p.color)};
+}
+fragment float4 pg4_particle_fragment(PG4ParticleVarying in [[stage_in]],
+    texture2d<float> atlas [[texture(0)]],sampler atlasSampler [[sampler(0)]],constant uint& mode [[buffer(0)]]){
+    float4 src=atlas.sample(atlasSampler,in.uv)*in.color;
+    if(mode==1)return float4(src.rgb*src.a,0.0);
+    if(mode==2)return float4(src.rgb*src.a,src.a);
+    return src;
+}

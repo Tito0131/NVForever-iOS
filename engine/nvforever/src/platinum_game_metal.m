@@ -12,11 +12,22 @@ static uint64_t GPUTimeUS(id<MTLCommandBuffer> cmd){
 // Actual user-owned game mesh/texture upload diagnostic. No renderer takeover.
 enum { MaxMips=15, MaxBatch=4*1024*1024 };
 typedef struct {uint32_t width,height;size_t offset,row,bytes;} PGMip;
+enum { StagingMin=64*1024, StagingMax=1024*1024, PooledPrivateMax=2*1024*1024 };
+@interface PGStaging : NSObject {
+@public
+    atomic_int busy;
+    id<MTLBuffer> source,readback;
+    NSUInteger capacity;
+}
+@end
+@implementation PGStaging
+@end
 @interface PGUpload : NSObject {
 @public
     atomic_int status;
     uint64_t gpuUS;
     id<MTLCommandQueue> queue;
+    PGStaging *staging;
     id<MTLBuffer> source,destination,readback;
     id<MTLTexture> texture;
     NSUInteger bytes,levels;
@@ -24,6 +35,11 @@ typedef struct {uint32_t width,height;size_t offset,row,bytes;} PGMip;
 }
 @end
 @implementation PGUpload
+- (void)dealloc {
+    // Only a pre-submit failure can reach here with a live staging binding;
+    // a submitted command retains this object until completion.
+    if(staging){source=nil;readback=nil;atomic_store_explicit(&staging->busy,0,memory_order_release);}
+}
 @end
 static id<MTLDevice> Device(void){
     static id<MTLDevice> device;static dispatch_once_t once;
@@ -33,19 +49,47 @@ static id<MTLCommandQueue> Queue(void){
     static id<MTLCommandQueue> queue;static dispatch_once_t once;
     dispatch_once(&once,^{queue=[Device() newCommandQueue];});return queue;
 }
-void *platinum_game_mesh_allocate(const uint8_t *data,size_t len,size_t *actual){
+void *platinum_game_staging_allocate(size_t capacity,size_t *actual){
+    @autoreleasepool{
+        if(!actual||capacity<StagingMin||capacity>StagingMax||(capacity&(capacity-1)))return NULL;
+        *actual=0;id<MTLDevice> d=Device();if(!d)return NULL;
+        PGStaging *s=[PGStaging new];if(!s)return NULL;atomic_init(&s->busy,0);s->capacity=capacity;
+        s->source=[d newBufferWithLength:capacity options:MTLResourceStorageModeShared];
+        s->readback=[d newBufferWithLength:capacity options:MTLResourceStorageModeShared];
+        if(!s->source||!s->readback)return NULL;
+        NSUInteger n=s->source.allocatedSize+s->readback.allocatedSize;
+        if(!n||n>capacity*2)return NULL;
+        *actual=n;return (__bridge_retained void *)s;
+    }
+}
+void platinum_game_staging_release(void *handle){
+    @autoreleasepool{if(handle){PGStaging *s=(__bridge_transfer PGStaging *)handle;(void)s;}}
+}
+static BOOL BindStaging(PGUpload *u,id<MTLDevice> d,void *handle,NSUInteger privateBytes,size_t *actual){
+    if(!privateBytes||privateBytes>MaxBatch)return NO;
+    if(handle){
+        PGStaging *s=(__bridge PGStaging *)handle;
+        if(!s||u->bytes>s->capacity||privateBytes>PooledPrivateMax)return NO;
+        int idle=0;if(!atomic_compare_exchange_strong_explicit(&s->busy,&idle,1,memory_order_acq_rel,memory_order_acquire))return NO;
+        u->staging=s;u->source=s->source;u->readback=s->readback;
+        *actual=privateBytes;return YES;
+    }
+    u->source=[d newBufferWithLength:u->bytes options:MTLResourceStorageModeShared];
+    u->readback=[d newBufferWithLength:u->bytes options:MTLResourceStorageModeShared];
+    if(!u->source||!u->readback)return NO;
+    NSUInteger n=privateBytes+u->source.allocatedSize+u->readback.allocatedSize;
+    if(!n||n>MaxBatch)return NO;
+    *actual=n;return YES;
+}
+void *platinum_game_mesh_allocate(const uint8_t *data,size_t len,void *staging,size_t *actual){
     @autoreleasepool{
         if(!data||!actual||!len||len>1024*1024)return NULL;
         id<MTLDevice> d=Device();id<MTLCommandQueue> q=Queue();if(!d||!q)return NULL;
-        PGUpload *u=[PGUpload new];atomic_init(&u->status,0);u->queue=q;u->bytes=(len+3)&~(size_t)3;
-        u->source=[d newBufferWithLength:u->bytes options:MTLResourceStorageModeShared];
+        PGUpload *u=[PGUpload new];if(!u)return NULL;atomic_init(&u->status,0);u->queue=q;u->bytes=(len+3)&~(size_t)3;
         u->destination=[d newBufferWithLength:u->bytes options:MTLResourceStorageModePrivate];
-        u->readback=[d newBufferWithLength:u->bytes options:MTLResourceStorageModeShared];
-        if(!u->source||!u->destination||!u->readback)return NULL;
-        NSUInteger allocated=u->source.allocatedSize+u->destination.allocatedSize+u->readback.allocatedSize;
-        if(!allocated||allocated>4*1024*1024)return NULL;
+        if(!u->destination||!BindStaging(u,d,staging,u->destination.allocatedSize,actual))return NULL;
         memset(u->source.contents,0,u->bytes);memcpy(u->source.contents,data,len);
-        memset(u->readback.contents,0,u->bytes);*actual=allocated;
+        memset(u->readback.contents,0,u->bytes);
         return (__bridge_retained void *)u;
     }
 }
@@ -82,7 +126,7 @@ static MTLPixelFormat PixelFormat(int code,NSUInteger *block,NSUInteger *bpb){
 int platinum_game_texture_supported(int code){
     @autoreleasepool{NSUInteger block,bpb;return Device()!=nil&&PixelFormat(code,&block,&bpb)!=MTLPixelFormatInvalid;}
 }
-void *platinum_game_texture_allocate(const uint8_t *data,size_t len,const PGMip *mips,size_t count,int format,size_t *actual){
+void *platinum_game_texture_allocate(const uint8_t *data,size_t len,const PGMip *mips,size_t count,int format,void *staging,size_t *actual){
     @autoreleasepool{
         if(!data||!mips||!actual||!len||len>1024*1024||!count||count>MaxMips)return NULL;
         NSUInteger block,bpb;MTLPixelFormat pixel=PixelFormat(format,&block,&bpb);if(pixel==MTLPixelFormatInvalid)return NULL;
@@ -100,22 +144,18 @@ void *platinum_game_texture_allocate(const uint8_t *data,size_t len,const PGMip 
         }
         if(expected!=len||bytes>MaxBatch/2)return NULL;
         id<MTLDevice> dev=Device();id<MTLCommandQueue> q=Queue();if(!dev||!q)return NULL;
-        PGUpload *u=[PGUpload new];atomic_init(&u->status,0);u->queue=q;u->bytes=bytes;u->levels=count;
+        PGUpload *u=[PGUpload new];if(!u)return NULL;atomic_init(&u->status,0);u->queue=q;u->bytes=bytes;u->levels=count;
         MTLTextureDescriptor *td=[MTLTextureDescriptor texture2DDescriptorWithPixelFormat:pixel width:mips[0].width height:mips[0].height mipmapped:count>1];
         td.mipmapLevelCount=count;td.storageMode=MTLStorageModePrivate;td.usage=MTLTextureUsageShaderRead;
         u->texture=[dev newTextureWithDescriptor:td];
-        u->source=[dev newBufferWithLength:bytes options:MTLResourceStorageModeShared];
-        u->readback=[dev newBufferWithLength:bytes options:MTLResourceStorageModeShared];
-        if(!u->texture||!u->source||!u->readback)return NULL;
-        NSUInteger allocated=u->source.allocatedSize+u->readback.allocatedSize+u->texture.allocatedSize;
-        if(!allocated||allocated>MaxBatch)return NULL;
+        if(!u->texture||!BindStaging(u,dev,staging,u->texture.allocatedSize,actual))return NULL;
         uint8_t *dst=u->source.contents;memset(dst,0,bytes);memset(u->readback.contents,0,bytes);
         for(NSUInteger i=0;i<count;i++){
             u->offsets[i]=offsets[i];u->rows[i]=rows[i];u->widths[i]=mips[i].width;u->heights[i]=mips[i].height;
             u->blockRows[i]=blockRows[i];u->tightRows[i]=mips[i].row;
             for(NSUInteger y=0;y<blockRows[i];y++)memcpy(dst+offsets[i]+y*rows[i],data+mips[i].offset+y*mips[i].row,mips[i].row);
         }
-        *actual=allocated;return (__bridge_retained void *)u;
+        return (__bridge_retained void *)u;
     }
 }
 int platinum_game_upload_start(void *handle){
@@ -143,7 +183,12 @@ int platinum_game_upload_start(void *handle){
                 else for(NSUInteger i=0;i<u->levels;i++)for(NSUInteger y=0;y<u->blockRows[i];y++)
                     if(memcmp(a+u->offsets[i]+y*u->rows[i],b+u->offsets[i]+y*u->rows[i],u->tightRows[i]))ok=NO;
             }
-            u->gpuUS=GPUTimeUS(done);u->source=nil;u->readback=nil;atomic_store_explicit(&u->status,ok?2:-1,memory_order_release);
+            u->gpuUS=GPUTimeUS(done);
+            PGStaging *stage=u->staging;u->source=nil;u->readback=nil;u->staging=nil;
+            // No staging reads/writes after busy is cleared. Completion is
+            // published last; owner may now reuse the pair.
+            if(stage)atomic_store_explicit(&stage->busy,0,memory_order_release);
+            atomic_store_explicit(&u->status,ok?2:-1,memory_order_release);
         }];
         [cmd commit];return 1;
     }

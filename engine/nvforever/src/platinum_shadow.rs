@@ -82,7 +82,7 @@ impl Shadow{
         }
         self.runtime.phase()==Phase::Active
     }
-    fn reset(&mut self){crate::platinum_published_assets::reset();self.pending=None;self.bridge.invalidate();self.anchor=None;self.ids.clear();self.rows.clear();self.previous.clear();self.handles.clear();self.previous_handles.clear();self.assets.reset_for_baseline();self.dependencies.invalidate();self.candidates.clear();self.object_collect_us=0;self.residency_revision=None;self.residency_changed=false;self.prior_unready=0;self.observed_keys.clear();}
+    fn reset(&mut self){crate::platinum_land::reset();crate::platinum_published_assets::reset();self.pending=None;self.bridge.invalidate();self.anchor=None;self.ids.clear();self.rows.clear();self.previous.clear();self.handles.clear();self.previous_handles.clear();self.assets.reset_for_baseline();self.dependencies.invalidate();self.candidates.clear();self.object_collect_us=0;self.residency_revision=None;self.residency_changed=false;self.prior_unready=0;self.observed_keys.clear();}
 }
 pub(crate) fn install(app:&mut App){
     let start=Instant::now();
@@ -158,6 +158,7 @@ fn collect_asset_events(mut shadow:NonSendMut<Shadow>,
     image_events:Res<Messages<AssetEvent<Image>>>,mut upload_mat_cursor:Local<MessageCursor<AssetEvent<NifMaterial>>>){
     let s=&mut *shadow;
     crate::platinum_published_assets::events(&s.runtime,&mesh_events,&image_events,&mat_events,&mut upload_mat_cursor);
+    crate::platinum_land::events(&s.runtime,&mesh_events);
     // Drain/advance every frame, including non-sample frames. No event
     // history needed without an admitted segment or pending capture.
     let missed=mesh_cursor.missed_messages(&mesh_events).saturating_add(mat_cursor.missed_messages(&mat_events));
@@ -344,7 +345,7 @@ fn capture(mut shadow:NonSendMut<Shadow>,
     state:Res<State<PlayState>>,loading:Res<Loading>,menu:Option<Res<MainMenu>>,
     sim:Res<SimState>,phys:Res<PhysState>,location:Res<Location>,epoch:Res<PlatinumWorldEpoch>,
     cameras:Query<(&Camera,&GlobalTransform,&Projection),With<PlayerCamera>>,
-    visuals:MeshQuery,meshes:Res<Assets<Mesh>>,materials:Res<Assets<NifMaterial>>,images:Res<Assets<Image>>,cache:Option<Res<VisualRootCache>>){
+    visuals:MeshQuery,meshes:Res<Assets<Mesh>>,materials:Res<Assets<NifMaterial>>,images:Res<Assets<Image>>,cache:Option<Res<VisualRootCache>>,land:crate::platinum_land::LandQuery){
     let s=&mut *shadow;
     if !s.sync_lifecycle(){return;}
     let Some(pending)=s.pending.take()else{return;};s.attempt=s.attempt.saturating_add(1);
@@ -524,7 +525,7 @@ fn capture(mut shadow:NonSendMut<Shadow>,
     let previous_count=s.previous.len();let asset_keys=s.assets.len();let dependency_edges=s.dependencies.len();
     let candidate_count=s.candidates.len();let candidate_incomplete=s.candidates.incomplete();let object_collect_us=s.object_collect_us;let residency_changed=s.residency_changed;
     if result.is_ok(){
-        if let Some(camera)=committed_camera{crate::platinum_published_assets::match_scene(&s.runtime,&s.assets,&s.rows,&meshes,&materials,&images,camera);}
+        if let Some(camera)=committed_camera{crate::platinum_published_assets::match_scene(&s.runtime,&s.assets,&s.rows,&meshes,&materials,&images,camera);crate::platinum_land::sample(&s.runtime,camera,&land,&meshes);}
         s.bridge.withdraw_presentation();
         std::mem::swap(&mut s.rows,&mut s.previous);std::mem::swap(&mut s.handles,&mut s.previous_handles);
         s.candidates.clear();s.object_collect_us=0;s.residency_changed=false;s.prior_unready=counts.unready;

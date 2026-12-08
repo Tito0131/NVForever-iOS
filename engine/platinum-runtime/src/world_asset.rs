@@ -36,12 +36,11 @@ impl PreparedMesh{
 fn finite<const N:usize>(v:&[[f32;N]])->bool{v.iter().flatten().all(|x|x.is_finite())}
 /// Validate lengths, indices and finiteness before any allocation. No topology
 /// changes, vertex welding, winding conversion or coordinate transform here.
-pub fn inspect(key:AssetKey,input:&StaticTriangles<'_>,limit:usize)->Result<Layout,Error>{
+fn inspect_geometry(key:AssetKey,positions:&[[f32;3]],indices:&[u32],limit:usize)->Result<Layout,Error>{
     if key.key==0||key.revision==0{return Err(Error::InvalidKey);}
-    let n=input.positions.len();let count=input.indices.len();
+    let n=positions.len();let count=indices.len();
     if n==0||count==0{return Err(Error::Empty);}
     if count%3!=0{return Err(Error::InvalidTriangles);}
-    if [input.normals.len(),input.tangents.len(),input.uv0.len(),input.colors.len()].iter().any(|&m|m!=n){return Err(Error::AttributeCount);}
     let vertex_count=u32::try_from(n).map_err(|_|Error::Overflow)?;
     let index_count=u32::try_from(count).map_err(|_|Error::Overflow)?;
     let index_offset=n.checked_mul(VERTEX_STRIDE).ok_or(Error::Overflow)?;
@@ -50,14 +49,42 @@ pub fn inspect(key:AssetKey,input:&StaticTriangles<'_>,limit:usize)->Result<Layo
     let limit=limit.min(memory::MAX_ARENA_BYTES);
     if minimum>limit{return Err(Error::Capacity);}
     let mut max_index=0;
-    for &i in input.indices{if i>=vertex_count{return Err(Error::InvalidIndex);}max_index=max_index.max(i);}
+    for &i in indices{if i>=vertex_count{return Err(Error::InvalidIndex);}max_index=max_index.max(i);}
     let index_format=if max_index<=u16::MAX as u32{IndexFormat::U16}else{IndexFormat::U32};
     let total_bytes=index_offset.checked_add(count.checked_mul(index_format.bytes()).ok_or(Error::Overflow)?).ok_or(Error::Overflow)?;
     if total_bytes>limit{return Err(Error::Capacity);}
-    if !finite(input.positions)||!finite(input.normals)||!finite(input.tangents)||!finite(input.uv0)||!finite(input.colors){return Err(Error::NonFinite);}
-    let mut bounds=Bounds{min:input.positions[0],max:input.positions[0]};
-    for p in input.positions{for (i,&value) in p.iter().enumerate(){bounds.min[i]=bounds.min[i].min(value);bounds.max[i]=bounds.max[i].max(value);}}
+    if !finite(positions){return Err(Error::NonFinite);}
+    let mut bounds=Bounds{min:positions[0],max:positions[0]};
+    for p in positions{for (i,&value) in p.iter().enumerate(){bounds.min[i]=bounds.min[i].min(value);bounds.max[i]=bounds.max[i].max(value);}}
     Ok(Layout{key,vertex_count,index_count,index_format,index_offset,total_bytes,bounds})
+}
+pub fn inspect(key:AssetKey,input:&StaticTriangles<'_>,limit:usize)->Result<Layout,Error>{
+    let layout=inspect_geometry(key,input.positions,input.indices,limit)?;
+    if [input.normals.len(),input.tangents.len(),input.uv0.len(),input.colors.len()].iter().any(|&m|m!=input.positions.len()){return Err(Error::AttributeCount);}
+    if !finite(input.normals)||!finite(input.tangents)||!finite(input.uv0)||!finite(input.colors){return Err(Error::NonFinite);}
+    Ok(layout)
+}
+/// Geometry-only diagnostic payload. Position and topology are exact. The
+/// remaining vertex lanes are zero and MUST NOT be used by a material shader.
+/// Separate type prevents confusing this with the lossless static mesh contract.
+pub struct GeometryOnly(PreparedMesh);
+impl GeometryOnly{
+    pub fn layout(&self)->Layout{self.0.layout()}
+    pub fn bytes(&self)->&[u8]{self.0.bytes()}
+}
+pub fn prepare_geometry_only(budget:&Budget,key:AssetKey,positions:&[[f32;3]],indices:&[u32],limit:usize)->Result<GeometryOnly,Error>{
+    let layout=inspect_geometry(key,positions,indices,limit)?;
+    let mut out=Buffer::new(budget,Class::Streaming,layout.total_bytes,0u8)?;
+    if out.reserved_bytes()>limit{return Err(Error::Capacity);}
+    let (vertices,dst)=out.try_write()?.split_at_mut(layout.index_offset);
+    for (p,v) in positions.iter().zip(vertices.chunks_exact_mut(VERTEX_STRIDE)){
+        for (&x,b) in p.iter().zip(v[..12].chunks_exact_mut(4)){b.copy_from_slice(&x.to_le_bytes());}
+    }
+    match layout.index_format{
+        IndexFormat::U16=>for (b,&i) in dst.chunks_exact_mut(2).zip(indices){b.copy_from_slice(&(i as u16).to_le_bytes());},
+        IndexFormat::U32=>for (b,&i) in dst.chunks_exact_mut(4).zip(indices){b.copy_from_slice(&i.to_le_bytes());},
+    }
+    Ok(GeometryOnly(PreparedMesh{layout,bytes:out.into_lease()}))
 }
 /// No intermediate copy/Vec beyond the existing charged byte allocation.
 /// Validation failure or allocation denial cannot publish partial output.
@@ -90,6 +117,16 @@ mod tests{
     const INDEX:[u32;3]=[2,0,1];
     fn input()->StaticTriangles<'static>{StaticTriangles{positions:&POS,normals:&NORMAL,tangents:&TANGENT,uv0:&UV,colors:&COLOR,indices:&INDEX}}
     fn budget(n:usize)->Budget{Budget::new(Limits{total:n,classes:[n;CLASS_COUNT]}).unwrap()}
+    #[test] fn geometry_only_preserves_positions_topology_and_rejects_invalid(){
+        let b=budget(4096);let g=prepare_geometry_only(&b,KEY,&POS,&INDEX,4096).unwrap();
+        let l=g.layout();assert_eq!(l.index_offset,192);assert_eq!(l.bounds,Bounds{min:[-1.,-2.,0.],max:[3.,1.,2.]});
+        for (i,v) in g.bytes()[..l.index_offset].chunks_exact(64).enumerate(){
+            for (j,x) in POS[i].iter().enumerate(){assert_eq!(&v[j*4..j*4+4],&x.to_le_bytes());}
+            assert!(v[12..].iter().all(|&x|x==0));
+        }
+        assert_eq!(&g.bytes()[192..],&[2,0,0,0,1,0]);
+        assert!(matches!(prepare_geometry_only(&b,KEY,&POS,&[0,1,3],4096),Err(Error::InvalidIndex)));
+    }
     #[test] fn exact_abi_and_lease(){
         let b=budget(4096);let mesh=prepare(&b,KEY,&input(),4096).unwrap();let l=mesh.layout();
         assert_eq!(l.index_offset,192);assert_eq!(l.total_bytes,198);assert_eq!(l.index_format,IndexFormat::U16);

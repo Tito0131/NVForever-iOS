@@ -2161,12 +2161,16 @@ impl NearDraw<'_, '_, '_> {
     fn spawn(&mut self, tm: &mut TerrainCtx, out: &mut SpawnedQuadrant, q: u8, mesh: Mesh, mat: MeshMaterialAny) {
         let mesh = tm.assets.meshes.add(mesh);
         let id = mesh.id();
+        #[cfg(target_os = "ios")]
+        crate::platinum_land::published(&tm.assets.meshes,id,crate::platinum_land::Source::Near);
         let land = (Mesh3d(mesh), Transform::IDENTITY, self.visibility, LandMesh, LandQuadrant(q));
         let e = match mat {
             MeshMaterialAny::Folded(m) => self.commands.spawn((land, MeshMaterial3d(m))).id(),
             MeshMaterialAny::Nif(m) => self.commands.spawn((land, MeshMaterial3d(m))).id(),
         };
         self.commands.entity(self.cell).add_child(e);
+        #[cfg(target_os = "ios")]
+        crate::platinum_land::mark(self.commands,e,crate::platinum_land::Source::Near);
         out.entities.push(e);
         out.meshes.push(id);
     }

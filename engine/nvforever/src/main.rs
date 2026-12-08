@@ -38,6 +38,8 @@ mod platinum_asset_capture;
 mod platinum_published_assets;
 #[cfg(target_os = "ios")]
 mod platinum_game_metal;
+#[cfg(target_os = "ios")]
+mod platinum_land;
 #[cfg(any(target_os = "android", test))]
 mod android_controller;
 #[cfg(any(target_os = "android", test))]
@@ -3025,6 +3027,7 @@ pub(crate) fn run_with_args(line: Vec<String>) -> AppExit {
         platinum_asset_capture::install(&mut app);
         if ios_platform::platinum_shadow_enabled() {
             platinum_published_assets::install();
+            platinum_land::install();
         }
     }
     let exit = app.run();

@@ -1146,12 +1146,24 @@ pub fn update_lod(
     }
 }
 
-fn spawn_entity(commands: &mut Commands, root: Entity, mesh: Handle<Mesh>, material: Handle<NifMaterial>, t: Transform, fade: Option<VisibilityRange>) -> Entity {
+fn add_lod_mesh(meshes:&mut Assets<Mesh>,mesh:Mesh,_terrain:bool)->Handle<Mesh>{
+    let h=meshes.add(mesh);
+    #[cfg(target_os = "ios")]
+    crate::platinum_land::published(meshes,h.id(),if _terrain{crate::platinum_land::Source::DistantTerrain}else{crate::platinum_land::Source::DistantObject});
+    h
+}
+fn spawn_entity(commands: &mut Commands, root: Entity, mesh: Handle<Mesh>, material: Handle<NifMaterial>, t: Transform, fade: Option<VisibilityRange>, _meshes:&Assets<Mesh>) -> Entity {
+    #[cfg(target_os = "ios")]
+    let source=if fade.is_some(){crate::platinum_land::Source::DistantObject}else{crate::platinum_land::Source::DistantTerrain};
+    #[cfg(target_os = "ios")]
+    crate::platinum_land::existing(_meshes,mesh.id(),source);
     let e = commands.spawn((Mesh3d(mesh), MeshMaterial3d(material), t)).id();
     if let Some(r) = fade {
         commands.entity(e).insert(r);
     }
     commands.entity(root).add_child(e);
+    #[cfg(target_os = "ios")]
+    crate::platinum_land::mark(commands,e,source);
     e
 }
 
@@ -1174,13 +1186,13 @@ fn spawn_terrain(
             // Cell-aligned, so loaded cells are cut out exactly.
             let keep: Vec<bool> = (0..CELLS).map(|i| !out.key.full.contains(&chunk_cell((cx, cy), i))).collect();
             let hs: Vec<Option<&[f32]>> = gc.heights.iter().map(|h| h.as_deref()).collect();
-            lodgen::chunk_mesh(&hs, &keep, gen.job.params.step).map(|m| models.meshes.add(m))
+            lodgen::chunk_mesh(&hs, &keep, gen.job.params.step).map(|m| add_lod_mesh(&mut models.meshes,m,true))
         } else {
             gc.full.clone()
         };
         if let Some(m) = mesh {
             let t = Transform::from_translation(Vec3::new(cx as f32 * CELL_SIZE, cy as f32 * CELL_SIZE, 0.0));
-            out.entities.push(spawn_entity(commands, root, m, gc.material.clone(), t, None));
+            out.entities.push(spawn_entity(commands, root, m, gc.material.clone(), t, None,&models.meshes));
         }
         out.drawn = Some(true);
         return out;
@@ -1194,7 +1206,7 @@ fn spawn_terrain(
         let fixed = model
             .shapes
             .iter()
-            .map(|s| s.cpu.as_deref().and_then(|m| terrain_mesh(m, None, skirt)).map(|m| models.meshes.add(m)))
+            .map(|s| s.cpu.as_deref().and_then(|m| terrain_mesh(m, None, skirt)).map(|m| add_lod_mesh(&mut models.meshes,m,true)))
             .collect();
         lod.meshes.insert(chunk, fixed);
     }
@@ -1203,7 +1215,7 @@ fn spawn_terrain(
         let mesh = if overlaps {
             let Some(m) = s.cpu.as_deref() else { continue };
             let Some(t) = terrain_mesh(m, Some((&st, full)), skirt) else { continue };
-            models.meshes.add(t)
+            add_lod_mesh(&mut models.meshes,t,true)
         } else {
             let Some(Some(m)) = lod.meshes[&chunk].get(i) else { continue };
             m.clone()
@@ -1244,7 +1256,7 @@ fn spawn_terrain(
                 s.material.clone()
             }
         };
-        out.entities.push(spawn_entity(commands, root, mesh, material, Transform::from_matrix(Mat4::from(st)), None));
+        out.entities.push(spawn_entity(commands, root, mesh, material, Transform::from_matrix(Mat4::from(st)), None,&models.meshes));
     }
     out.drawn = Some(false);
     out
@@ -1269,7 +1281,7 @@ fn spawn_block(
     if key.present == 0 {
         for s in &model.shapes {
             let t = Transform::from_matrix(Mat4::from(model.root * s.transform));
-            out.entities.push(spawn_entity(commands, root, s.mesh.clone(), s.material.clone(), t, Some(fade::complement(0))));
+            out.entities.push(spawn_entity(commands, root, s.mesh.clone(), s.material.clone(), t, Some(fade::complement(0)),&models.meshes));
         }
         out.drawn = !model.shapes.is_empty();
         return out;
@@ -1280,7 +1292,7 @@ fn spawn_block(
             continue;
         }
         for (mesh, material, t) in parts {
-            let e = spawn_entity(commands, root, mesh.clone(), material.clone(), *t, Some(fade::complement(steps[i])));
+            let e = spawn_entity(commands, root, mesh.clone(), material.clone(), *t, Some(fade::complement(steps[i])),&models.meshes);
             out.pieces.push((i, e));
         }
     }
@@ -1301,7 +1313,7 @@ fn split_block(model: &PreparedModel, chunk: Grid, meshes: &mut Assets<Mesh>) ->
         let parts = split_by_segment(m, &s.segments).unwrap_or_else(|| split_by_cell(m, &st, chunk));
         for (i, part) in parts.into_iter().enumerate() {
             if let Some(p) = part {
-                out[i].push((meshes.add(p), s.material.clone(), t));
+                out[i].push((add_lod_mesh(meshes,p,false), s.material.clone(), t));
             }
         }
     }
@@ -1479,7 +1491,7 @@ fn poll_generated(lod: &mut LodState, models: &mut ModelCtx) {
             ..default()
         }));
         let hs: Vec<Option<&[f32]>> = baked.heights.iter().map(|h| h.as_deref()).collect();
-        let full = lodgen::chunk_mesh(&hs, &[true; 16], gen.job.params.step).map(|m| models.meshes.add(m));
+        let full = lodgen::chunk_mesh(&hs, &[true; 16], gen.job.params.step).map(|m| add_lod_mesh(&mut models.meshes,m,true));
         if baked.baked {
             gen.baked += 1;
         } else {

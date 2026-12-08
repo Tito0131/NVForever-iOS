@@ -297,14 +297,27 @@ static const NSInteger Rates[] = {30,60,120};
         NSDictionary *result=PlatinumGraphicsFixtureRun();
         dispatch_async(dispatch_get_main_queue(),^{
             PlatinumProbeScene *owner=weakSelf;if(!owner)return;
+            void (^exportResult)(NSDictionary *)=^(NSDictionary *completeResult){
+            PlatinumProbeScene *owner=weakSelf;if(!owner)return;
             BOOL cancelled=owner.graphicsCancelled||!owner.foregroundActive||owner.failed;
             owner.graphicsRunning=NO;
-            NSMutableDictionary *log=[NSMutableDictionary dictionaryWithDictionary:cancelled?@{@"passed":@NO,@"cancelled":@YES}:result];
+            NSMutableDictionary *log=[NSMutableDictionary dictionaryWithDictionary:cancelled?@{@"passed":@NO,@"cancelled":@YES}:completeResult];
             log[@"build"]=build;log[@"commit"]=commit;log[@"stage"]=cancelled?@"cancelled":(log[@"stage"]?:@"phase4_fixture");
             NSError *error=nil;NSData *data=[NSJSONSerialization dataWithJSONObject:log options:NSJSONWritingPrettyPrinted|NSJSONWritingSortedKeys error:&error];
             BOOL written=data&&[data writeToURL:output options:NSDataWritingAtomic error:&error];
-            owner.schedulerStatus.text=!written?@"Graphics diagnostic export failed":cancelled?@"Graphics fixture cancelled":([result[@"passed"] boolValue]?@"Phase 4 GPU fixture PASSED":@"Phase 4 GPU fixture FAILED");
+            owner.schedulerStatus.text=!written?@"Graphics diagnostic export failed":cancelled?@"Graphics fixture cancelled":([completeResult[@"passed"] boolValue]?@"Phase 4 GPU fixture PASSED":@"Phase 4 GPU fixture FAILED");
             if(owner.foregroundActive&&!owner.failed){[owner sampleNow];[owner startDisplay];}
+            };
+            if(owner.graphicsCancelled||!owner.foregroundActive||owner.failed||![result[@"passed"] boolValue]){exportResult(result);return;}
+            owner.schedulerStatus.text=@"Phase 4 asynchronous resource ownership test";
+            PlatinumGraphicsOwnershipRun(^BOOL{
+                PlatinumProbeScene *s=weakSelf;
+                return s&&s.graphicsRunning&&!s.graphicsCancelled&&s.foregroundActive&&!s.failed;
+            },^(NSDictionary *ownership){
+                NSMutableDictionary *complete=[result mutableCopy];complete[@"attachment_ownership"]=ownership;
+                complete[@"passed"]=@([result[@"passed"] boolValue]&&[ownership[@"passed"] boolValue]);
+                exportResult(complete);
+            });
         });
     });
 }

@@ -555,6 +555,194 @@ static NSDictionary *unifiedFrame(id<MTLDevice> device,id<MTLCommandQueue> queue
     return @{@"passed":@(passed),@"pixels":@4096,@"channel_tolerance":@3,@"gpu_seconds":@(gpuTotal),@"logical_frame_payload_bytes":@(f.payload),@"allocated_frame_attachment_bytes":@(actual),@"attachment_count":@(attachments.count),@"attachment_reuses":@1,@"opaque_copies":@2,@"commands":@2,@"stored_opaque_depth":@YES,@"frames":reports,@"pass_order":@[@"shadow",@"mirror",@"opaque",@"snapshot",@"water_then_particles",@"post",@"terminal_readback"],@"color_mode":hdr?@"RGBA16Float_HDR":@"RGBA8Unorm_LDR",@"scope":hdr?@"unified synthetic HDR frame with additive particle radiance and pre-tone-map glow, offscreen comparison, not gameplay integration":@"unified synthetic LDR frame, offscreen terminal comparison, not gameplay integration or HDR"};
 }
 
+
+typedef struct{int32_t status;uint32_t reserved;uint64_t serial;void *resource;size_t charged,actual;} PGOwnerLease;
+_Static_assert(sizeof(PGOwnerLease)==40,"frame owner ABI");
+typedef void *(*PGOwnerAlloc)(void *,uint32_t,size_t,size_t *);
+typedef void (*PGOwnerRelease)(void *);
+extern int32_t platinum_graphics_owner_init(void);
+extern PGOwnerLease platinum_graphics_owner_acquire(uint32_t,size_t,void *,PGOwnerAlloc,PGOwnerRelease);
+extern int32_t platinum_graphics_owner_finish(uint64_t,uint32_t);
+extern int32_t platinum_graphics_owner_pressure(uint32_t);
+extern size_t platinum_graphics_owner_charged(void);
+extern int32_t platinum_graphics_owner_release(void);
+
+@interface PGOwnedBundle:NSObject
+@property(nonatomic,strong) NSArray<id<MTLTexture>> *textures;
+@property(nonatomic,assign) NSUInteger bytes;
+@end
+@implementation PGOwnedBundle
+@end
+@interface PGOwnershipProbe:NSObject
+@property(nonatomic,strong) id<MTLDevice> device;
+@property(nonatomic,strong) id<MTLCommandQueue> queue;
+@property(nonatomic,strong) NSArray<id<MTLRenderPipelineState>> *pipelines;
+@property(nonatomic,strong) NSMutableArray *reports;
+@property(nonatomic,copy) BOOL (^allowed)(void);
+@property(nonatomic,copy) void (^completion)(NSDictionary *);
+@property(nonatomic,assign) NSUInteger allocations,peakCharge,peakActual,frame;
+@property(nonatomic,assign) BOOL owns,done;
+- (void)next;
+- (void)end:(NSString *)error;
+@end
+
+static void releaseBundle(void *ptr){if(ptr){id released=CFBridgingRelease(ptr);(void)released;}}
+static void *allocateBundle(void *ctx,uint32_t mode,size_t cap,size_t *actual){
+    PGOwnershipProbe *owner=(__bridge PGOwnershipProbe *)ctx;
+    if(!owner||!actual||mode>1||!cap)return NULL;
+    MTLPixelFormat color=mode?MTLPixelFormatRGBA16Float:MTLPixelFormatRGBA8Unorm;
+    NSMutableArray<MTLTextureDescriptor *> *descs=[NSMutableArray array];
+    // Same fixed attachment configuration as unified renderer. No scene
+    // allocation at all until ledger admission invokes this callback.
+    const MTLPixelFormat formats[]={color,color,color,MTLPixelFormatRGBA8Unorm,MTLPixelFormatDepth32Float,MTLPixelFormatDepth32Float,MTLPixelFormatRGBA8Unorm,color,color};
+    const NSUInteger count=mode?9:6;
+    NSUInteger estimate=0;
+    for(NSUInteger i=0;i<count;i++){
+        NSUInteger side=i>=7?8:32;
+        MTLTextureDescriptor *d=[MTLTextureDescriptor texture2DDescriptorWithPixelFormat:formats[i] width:side height:side mipmapped:NO];
+        d.storageMode=MTLStorageModePrivate;d.usage=MTLTextureUsageRenderTarget|MTLTextureUsageShaderRead;
+        MTLSizeAndAlign sa=[owner.device heapTextureSizeAndAlignWithDescriptor:d];
+        if(!sa.size||sa.size>cap-estimate)return NULL;estimate+=sa.size;
+        [descs addObject:d];
+    }
+    NSMutableArray<id<MTLTexture>> *textures=[NSMutableArray array];NSUInteger bytes=0;
+    for(MTLTextureDescriptor *d in descs){
+        id<MTLTexture> t=[owner.device newTextureWithDescriptor:d];
+        if(!t||!t.allocatedSize||t.allocatedSize>cap-bytes)return NULL;
+        bytes+=t.allocatedSize;[textures addObject:t];
+    }
+    PGOwnedBundle *bundle=[PGOwnedBundle new];bundle.textures=textures;bundle.bytes=bytes;
+    ++owner.allocations;*actual=bytes;
+    return (__bridge_retained void *)bundle;
+}
+@implementation PGOwnershipProbe
+- (void)end:(NSString *)error{
+    if(self.done)return;self.done=YES;
+    int32_t released=self.owns?platinum_graphics_owner_release():-1;
+    self.owns=NO;
+    BOOL passed=!error&&released==0&&self.frame==5&&self.allocations==3;
+    NSDictionary *r=@{@"passed":@(passed),@"error":error?:@"",@"release_status":@(released),@"commands":@(self.frame),@"allocations":@(self.allocations),@"pipeline_entries":@(self.pipelines.count),@"peak_reserved_bytes":@(self.peakCharge),@"peak_allocated_attachment_bytes":@(self.peakActual),@"frames":self.reports?:@[],@"scope":@"asynchronous main-owner Metal resource lease exercise, not unified gameplay renderer or presentation"};
+    void (^callback)(NSDictionary *)=self.completion;self.completion=nil;self.allowed=nil;
+    if(callback)callback(r);
+}
+- (void)next{
+    if(self.done)return;
+    if(!self.allowed()||NSProcessInfo.processInfo.thermalState>=NSProcessInfoThermalStateSerious){[self end:@"Lifecycle or thermal admission revoked"];return;}
+    if(self.frame==5){[self end:nil];return;}
+    const NSUInteger cap=6*1024*1024;
+    // LDR allocate/reuse, revoke the reused flight, HDR allocate/reuse,
+    // then replace the idle HDR bundle with LDR. All commands really execute.
+    const NSUInteger frame=self.frame;
+    const uint32_t mode=(frame==2||frame==3)?1:0;
+    if(frame==0){
+        PGOwnerLease denied=platinum_graphics_owner_acquire(mode,1,(__bridge void *)self,allocateBundle,releaseBundle);
+        if(denied.status==0){platinum_graphics_owner_finish(denied.serial,0);[self end:@"Undersized reservation admitted"];return;}
+        if(self.allocations||platinum_graphics_owner_charged()!=0){[self end:@"Denied admission allocated or charged"];return;}
+    }
+    PGOwnerLease lease=platinum_graphics_owner_acquire(mode,cap,(__bridge void *)self,allocateBundle,releaseBundle);
+    if(lease.status||!lease.resource){[self end:@"Frame lease admission failed"];return;}
+    self.peakCharge=MAX(self.peakCharge,lease.charged);self.peakActual=MAX(self.peakActual,lease.actual);
+    PGOwnedBundle *bundle=(__bridge PGOwnedBundle *)lease.resource;
+    NSUInteger expectedAlloc=frame<2?1:frame<4?2:3;
+    if(lease.charged!=cap||lease.actual!=bundle.bytes||self.allocations!=expectedAlloc){
+        platinum_graphics_owner_finish(lease.serial,0);[self end:@"Incorrect charge or reuse"];return;
+    }
+    PGOwnerLease busy=platinum_graphics_owner_acquire(mode,cap,(__bridge void *)self,allocateBundle,releaseBundle);
+    if(busy.status==0){platinum_graphics_owner_finish(lease.serial,0);[self end:@"Busy slot admitted"];return;}
+    id<MTLCommandBuffer> command=[self.queue commandBuffer];
+    const NSUInteger row=256,imageBytes=32*row;
+    id<MTLBuffer> readback=[self.device newBufferWithLength:imageBytes options:MTLResourceStorageModeShared];
+    const uint32_t kind=0;const float zero=0;
+    id<MTLTexture> scene=bundle.textures[0],output=bundle.textures[3];
+    if(!command||!readback||!postPass(command,self.pipelines[mode],scene,nil,nil,&kind,sizeof(kind))||
+        !postPass(command,self.pipelines[mode?3:2],output,scene,mode?scene:nil,&zero,sizeof(zero))){
+        platinum_graphics_owner_finish(lease.serial,0);[self end:@"Frame encode failed"];return;
+    }
+    id<MTLBlitCommandEncoder> blit=[command blitCommandEncoder];
+    if(!blit){platinum_graphics_owner_finish(lease.serial,0);[self end:@"Readback encoder unavailable"];return;}
+    [blit copyFromTexture:output sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0,0,0) sourceSize:MTLSizeMake(32,32,1) toBuffer:readback destinationOffset:0 destinationBytesPerRow:row destinationBytesPerImage:imageBytes];
+    [blit endEncoding];
+    BOOL revoke=frame==1;
+    [command addCompletedHandler:^(id<MTLCommandBuffer> completed){
+        BOOL gpuOK=completed.status==MTLCommandBufferStatusCompleted;
+        double gpu=completed.GPUEndTime-completed.GPUStartTime;
+        dispatch_async(dispatch_get_main_queue(),^{
+            BOOL allowed=self.allowed()&&NSProcessInfo.processInfo.thermalState<NSProcessInfoThermalStateSerious;
+            if(!allowed)platinum_graphics_owner_pressure(1);
+            NSUInteger bad=0,worst=0;
+            if(gpuOK){
+                for(NSUInteger y=0;y<32;y++)for(NSUInteger x=0;x<32;x++){
+                    const uint8_t *px=(const uint8_t *)readback.contents+y*row+x*4;
+                    uint8_t rgb[3]={32+5*x,64+3*y,200-4*x};BOOL mismatch=px[3]!=255;
+                    for(NSUInteger c=0;c<3;c++){
+                        float v=(float)rgb[c]/255.0f;
+                        int expected=mode?(int)lroundf(255*v/(1+v)):rgb[c];
+                        NSUInteger delta=(NSUInteger)abs((int)px[c]-expected);worst=MAX(worst,delta);mismatch|=delta>2;
+                    }
+                    bad+=mismatch;
+                }
+            }
+            int32_t accepted=platinum_graphics_owner_finish(lease.serial,gpuOK&&bad==0?1:0);
+            NSUInteger charged=platinum_graphics_owner_charged();
+            [self.reports addObject:@{@"frame":@(frame),@"mode":mode?@"HDR":@"LDR",@"actual_bytes":@(lease.actual),@"charged_before":@(lease.charged),@"charged_after":@(charged),@"retirement_accepted":@(accepted),@"revoked":@(revoke||!allowed),@"pixels":@1024,@"failed_pixels":@(bad),@"max_channel_error":@(worst),@"gpu_seconds":@(isfinite(gpu)&&gpu>0?gpu:0)}];
+            if(!allowed||!gpuOK||bad||accepted!=(revoke?0:1)||charged!=(revoke?0:cap)){
+                [self end:@"GPU, comparison or retirement check failed"];return;
+            }
+            if(revoke&&platinum_graphics_owner_pressure(0)!=0){[self end:@"Pressure recovery failed"];return;}
+            // A completed token can never retire a new lease.
+            if(platinum_graphics_owner_finish(lease.serial,1)>=0){[self end:@"Duplicate completion accepted"];return;}
+            ++self.frame;[self next];
+        });
+    }];
+    [command commit];
+    if(revoke){
+        // This is an explicit synthetic pressure event before owner retirement,
+        // not a claim that the device itself reported memory pressure.
+        int32_t pressure=platinum_graphics_owner_pressure(1);
+        BOOL retained=platinum_graphics_owner_charged()==cap;
+        if(pressure!=0||!retained){
+            // Still drain the actual GPU command. Force fail on retirement.
+            self.allowed=^BOOL{return NO;};
+        }
+    }
+}
+@end
+
+void PlatinumGraphicsOwnershipRun(BOOL (^allowed)(void),void (^completion)(NSDictionary *)){
+    // Pipeline/library setup stays off the UI thread. The cache has four
+    // fixed entries keyed by shader and color format, reused across commands.
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0),^{
+        @autoreleasepool{
+            id<MTLDevice> device=MTLCreateSystemDefaultDevice();NSError *error=nil;
+            NSURL *url=[NSBundle.mainBundle URLForResource:@"graphics_reference" withExtension:@"metallib"];
+            id<MTLLibrary> library=url?[device newLibraryWithURL:url error:&error]:nil;
+            if(!library&&!url){
+                NSURL *sourceURL=[NSBundle.mainBundle URLForResource:@"graphics_reference" withExtension:@"metal"];
+                NSString *source=sourceURL?[NSString stringWithContentsOfURL:sourceURL encoding:NSUTF8StringEncoding error:&error]:nil;
+                MTLCompileOptions *options=[MTLCompileOptions new];options.fastMathEnabled=NO;
+                if(source)library=[device newLibraryWithSource:source options:options error:&error];
+            }
+            NSMutableArray *pipelines=[NSMutableArray array];
+            if(library){
+                NSArray *names=@[@"pg4_water_source",@"pg4_water_source",@"pg4_ldr_sharpen",@"pg4_hdr_resolve"];
+                for(NSUInteger i=0;i<4;i++){
+                    MTLPixelFormat format=i==1?MTLPixelFormatRGBA16Float:MTLPixelFormatRGBA8Unorm;
+                    id<MTLRenderPipelineState> p=unifiedPipeline(device,library,@"pg4_screen_vertex",names[i],format,NO,NO,NO,NO,&error);
+                    if(!p)break;[pipelines addObject:p];
+                }
+            }
+            NSString *message=error.localizedDescription?:@"Ownership pipeline preparation failed";
+            dispatch_async(dispatch_get_main_queue(),^{
+                if(pipelines.count!=4||!allowed()){completion(failure(@"ownership_prepare",message));return;}
+                PGOwnershipProbe *owner=[PGOwnershipProbe new];owner.device=device;owner.queue=[device newCommandQueue];owner.pipelines=pipelines;
+                owner.reports=[NSMutableArray array];owner.allowed=allowed;owner.completion=completion;
+                if(!owner.queue||platinum_graphics_owner_init()!=0){completion(failure(@"ownership_init",@"Resource owner unavailable"));return;}
+                owner.owns=YES;[owner next];
+            });
+        }
+    });
+}
+
 NSDictionary *PlatinumGraphicsFixtureRun(void){
     @autoreleasepool{
         PGFixture f=platinum_graphics_fixture();

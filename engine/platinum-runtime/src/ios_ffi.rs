@@ -164,3 +164,94 @@ pub extern "C" fn platinum_unified_frame_fixture()->runtime::unified_frame_refer
 
 #[no_mangle]
 pub extern "C" fn platinum_unified_hdr_fixture()->runtime::unified_frame_reference::UnifiedFixture{runtime::unified_frame_reference::hdr_fixture()}
+
+// Main-thread native attachment ownership exercise. The retained native bundle
+// is released by its Drop callback before the slot's reservation is released.
+// No GPU callback enters Rust directly; owner retirement runs on main.
+mod graphics_owner_ffi {
+    use super::{on_main,runtime};
+    use runtime::{Runtime,Event,graphics_target_reference::{TargetSlot,Token,Error},graphics_frame_reference::{Request,Size,ColorMode,Shadows},memory::{Budget,Limits,CLASS_COUNT,Pressure}};
+    use std::{cell::RefCell,ffi::c_void,sync::atomic::{AtomicU64,Ordering}};
+    type Alloc=extern "C" fn(*mut c_void,u32,usize,*mut usize)->*mut c_void;
+    type Release=extern "C" fn(*mut c_void);
+    struct Native{ptr:*mut c_void,release:Release}
+    impl Drop for Native{fn drop(&mut self){(self.release)(self.ptr);}}
+    struct Owner{runtime:Runtime,budget:Budget,slot:TargetSlot<Native>,flight:Option<(u64,Token)>}
+    static NEXT:AtomicU64=AtomicU64::new(1);
+    fn serial()->Option<u64>{NEXT.fetch_update(Ordering::Relaxed,Ordering::Relaxed,|x|x.checked_add(1)).ok()}
+    thread_local!{static G:RefCell<Option<Owner>>=const{RefCell::new(None)};}
+    const CAP:usize=6*1024*1024;
+    fn with(f:impl FnOnce(&mut Option<Owner>)->i32)->i32{
+        if !on_main(){return -1;}
+        G.try_with(|g|g.try_borrow_mut().map(|mut v|f(&mut v)).unwrap_or(-2)).unwrap_or(-2)
+    }
+    #[repr(C)]
+    pub struct Lease{pub status:i32,pub reserved:u32,pub serial:u64,pub resource:*mut c_void,pub charged:usize,pub actual:usize}
+    #[no_mangle]
+    pub extern "C" fn platinum_graphics_owner_init()->i32{
+        with(|v|{
+            if v.is_some(){return -3;}
+            let Some(id)=serial()else{return -4;};
+            let Ok(mut r)=Runtime::new()else{return -4;};
+            if r.transition(Event::Ready).is_err()||r.transition(Event::BecomeActive).is_err(){return -4;}
+            let Ok(b)=Budget::new(Limits{total:CAP,classes:[CAP;CLASS_COUNT]})else{return -4;};
+            let Ok(slot)=TargetSlot::new(id,&b)else{return -4;};
+            *v=Some(Owner{runtime:r,budget:b,slot,flight:None});0
+        })
+    }
+    #[no_mangle]
+    pub extern "C" fn platinum_graphics_owner_acquire(mode:u32,ceiling:usize,ctx:*mut c_void,alloc:Alloc,release:Release)->Lease{
+        let mut out=Lease{status:-1,reserved:0,serial:0,resource:std::ptr::null_mut(),charged:0,actual:0};
+        out.status=with(|v|{
+            let Some(o)=v.as_mut()else{return -3;};
+            if o.flight.is_some(){return -5;}
+            if mode>1||ceiling>CAP{return -6;}
+            let Some(id)=serial()else{return -4;};let Some(ticket)=o.runtime.admit_work()else{return -7;};
+            let size=Size{width:32,height:32};
+            let request=Request{size,color:if mode==0{ColorMode::LdrLinear}else{ColorMode::HdrLinear},shadows:Shadows::Refresh,water:true,mirror:Some(size),transparent:true,post:true};
+            let t=o.slot.begin(&o.runtime,ticket,request,ceiling,|_|{
+                let mut actual=0;let ptr=alloc(ctx,mode,ceiling,&mut actual);
+                if ptr.is_null(){return Err(Error::Allocation);}
+                Ok((Native{ptr,release},actual))
+            });
+            let Ok(t)=t else{return -8;};
+            let Some(resource)=o.slot.encoding(&o.runtime,t)else{let _=o.slot.finish(&o.runtime,t,false);return -9;};
+            out.resource=resource.ptr;out.serial=id;out.charged=o.budget.snapshot().current;out.actual=o.slot.actual_bytes();
+            o.flight=Some((id,t));0
+        });
+        out
+    }
+    #[no_mangle]
+    pub extern "C" fn platinum_graphics_owner_finish(id:u64,ok:u32)->i32{
+        with(|v|{
+            let Some(o)=v.as_mut()else{return -3;};
+            let Some((serial,t))=o.flight else{return -5;};
+            if id!=serial||ok>1{return -6;}
+            match o.slot.finish(&o.runtime,t,ok!=0){Ok(accepted)=>{o.flight=None;i32::from(accepted)},Err(_)=>-8}
+        })
+    }
+    #[no_mangle]
+    pub extern "C" fn platinum_graphics_owner_pressure(critical:u32)->i32{
+        with(|v|{
+            let Some(o)=v.as_mut()else{return -3;};
+            if critical>1{return -6;}
+            o.budget.set_pressure(if critical==1{Pressure::Critical}else{Pressure::Normal});
+            if critical==1{o.slot.trim();}0
+        })
+    }
+    #[no_mangle]
+    pub extern "C" fn platinum_graphics_owner_charged()->usize{
+        let mut bytes=usize::MAX;
+        let _=with(|v|{if let Some(o)=v.as_ref(){bytes=o.budget.snapshot().current;0}else{-3}});
+        bytes
+    }
+    #[no_mangle]
+    pub extern "C" fn platinum_graphics_owner_release()->i32{
+        with(|v|{
+            let Some(o)=v.as_mut()else{return -3;};
+            if o.flight.is_some()||o.slot.busy(){return -5;}
+            o.slot.trim();if o.budget.snapshot().current!=0{return -8;}
+            *v=None;0
+        })
+    }
+}

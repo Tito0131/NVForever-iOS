@@ -1325,7 +1325,10 @@ impl PhysState {
         }
         if let (Some(local), 1) = (dynamic_local, rep.bodies) {
             let added = (pl.position, ref_rotation(pl.rotation));
-            if self.placed_dynamic.insert(pl.form_id, PlacedDynamic { local, scale: pl.scale, added, moved: false, rested: false }).is_none(){self.note_platinum_residency(pl.form_id);}
+            if self.placed_dynamic.insert(pl.form_id, PlacedDynamic { local, scale: pl.scale, added, moved: false, rested: false }).is_none(){
+                // Disjoint field borrow: stats.counts remains live below.
+                if let Some(history)=&mut self.platinum_residency{history.note(pl.form_id);}
+            }
         }
         if let Some(bodies) = door.filter(|d| !d.objects.is_empty()) {
             *counts.entry("animated_doors").or_default() += 1;

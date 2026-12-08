@@ -8,7 +8,8 @@ extern "C" {
     fn platinum_memory_pressure()->u32;
     fn platinum_memory_footprint()->u64;
 }
-const ROWS:usize=36;
+const ROWS:usize=60;
+const CYCLES:usize=16;
 const FRAMES:usize=16;
 #[repr(C)]
 #[derive(Clone,Copy,Default)]
@@ -23,8 +24,10 @@ pub struct Report{
     pub ledger_peak:u64,pub ledger_final:u64,pub footprint_peak:u64,
     pub worker_batches:u64,pub worker_max_ns:u64,pub worker_records:u64,
     pub rows:[Row;ROWS],
+    pub cycles_completed:u64,pub resource_checks:u64,
+    pub cycle_setup:[u64;CYCLES],pub cycle_first:[u64;CYCLES],pub cycle_footprint:[u64;CYCLES],pub cycle_ledger:[u64;CYCLES],
 }
-impl Default for Report{fn default()->Self{Self{status:0,passed:0,row_count:0,pressure:0,ledger_peak:0,ledger_final:0,footprint_peak:0,worker_batches:0,worker_max_ns:0,worker_records:0,rows:[Row::default();ROWS]}}}
+impl Default for Report{fn default()->Self{Self{status:0,passed:0,row_count:0,pressure:0,ledger_peak:0,ledger_final:0,footprint_peak:0,worker_batches:0,worker_max_ns:0,worker_records:0,rows:[Row::default();ROWS],cycles_completed:0,resource_checks:0,cycle_setup:[0;CYCLES],cycle_first:[0;CYCLES],cycle_footprint:[0;CYCLES],cycle_ledger:[0;CYCLES]}}}
 fn wall()->u64{unsafe{platinum_bench_wall_ns()}}
 fn elapsed(a:u64)->Result<u64,i32>{let b=wall();if a==u64::MAX||b==u64::MAX||b<a{Err(-2)}else{Ok(b-a)}}
 fn guard(deadline:Instant)->Result<(),i32>{
@@ -96,6 +99,128 @@ fn benchmarks(b:&Budget,deadline:Instant,out:&mut Report)->Result<(),i32>{
     }
     out.passed|=1;Ok(())
 }
+/// Keep original 36 rows unchanged. Additional workloads use separately
+/// budgeted reference data and compare exact final records outside timed spans.
+fn extended(b:&Budget,deadline:Instant,out:&mut Report)->Result<(),i32>{
+    let rt=active()?;
+    for n in [8192usize,32768]{
+        let mut seed=m(Scratch::new(b,Class::Persistent,n,record(1)))?;
+        for(i,r)in seed.write().iter_mut().enumerate(){*r=record(i as u32+1);}
+        let mut expected=m(Scratch::new(b,Class::Persistent,n,record(1)))?;
+        let mut changes=m(Scratch::new(b,Class::Frame,512,Change::Remove(record(1).id)))?;
+        let mut src=m(SceneIndex::new(b,n,512,2))?;
+        let mut extractor=m(Extractor::new(b,2,n))?;
+        let mut full=m(Consumer::new(b,n,512))?;
+        let mut delta=m(Consumer::new(b,n,512))?;
+        let stable=b.snapshot().current;let mut rev=0u64;
+        for trial in 0..4u32{for offset in 0..3u32{
+            let kind=3+(trial+offset)%3;
+            guard(deadline)?;rev+=1;
+            m(src.seed(&rt,header(rev),seed.read()))?;expected.write().copy_from_slice(seed.read());
+            let baseline=m(src.baseline(&rt,&mut extractor))?;
+            m(full.accept_baseline(&rt,&baseline))?;m(delta.accept_baseline(&rt,&baseline))?;drop(baseline);
+            let mut row=Row{elements:n as u32,kind,trial,ledger:stable as u64,..Row::default()};
+            for frame in 0..FRAMES{
+                guard(deadline)?;rev+=1;let h=header(rev);
+                let count=if kind==3{
+                    for(j,ch)in changes.write().iter_mut().enumerate(){
+                        let pos=j*n/512;let mut rec=expected.read()[pos];rec.pose_revision=frame as u64+1;
+                        *ch=Change::Upsert(rec);expected.write()[pos]=rec;
+                    }512
+                }else{
+                    let k=if kind==4{256}else{128};
+                    // Cell-sized contiguous prefix replacement or evenly
+                    // scattered membership removal across the whole scene.
+                    let stride=if kind==4{1}else{n/k};
+                    let last=expected.read()[n-1].id.reference;
+                    for j in 0..k{
+                        changes.write()[j]=Change::Remove(expected.read()[j*stride].id);
+                        changes.write()[k+j]=Change::Upsert(record(last+j as u32+1));
+                    }
+                    // Independent reference compaction: choose survivors by
+                    // fixture positions, not production edit-plan logic.
+                    let mut write=0usize;
+                    for read in 0..n{
+                        if read%stride==0&&read/stride<k{continue;}
+                        let rec=expected.read()[read];expected.write()[write]=rec;write+=1;
+                    }
+                    if write!=n-k{return Err(-2);}
+                    for j in 0..k{expected.write()[write+j]=record(last+j as u32+1);}
+                    2*k
+                };
+                let start=wall();let change=m(src.apply(&rt,h,black_box(&changes.read()[..count])))?;row.source[frame]=elapsed(start)?;
+                if (trial as usize+frame)%2==0{
+                    let t=wall();let snapshot=m(src.baseline(&rt,&mut extractor))?;m(full.accept_baseline(&rt,&snapshot))?;drop(snapshot);row.full[frame]=elapsed(t)?;
+                    let t=wall();m(delta.accept_delta(&rt,&change))?;row.delta[frame]=elapsed(t)?;
+                }else{
+                    let t=wall();m(delta.accept_delta(&rt,&change))?;row.delta[frame]=elapsed(t)?;
+                    let t=wall();let snapshot=m(src.baseline(&rt,&mut extractor))?;m(full.accept_baseline(&rt,&snapshot))?;drop(snapshot);row.full[frame]=elapsed(t)?;
+                }
+                drop(change);
+                let a=m(full.records(&rt))?;let z=m(delta.records(&rt))?;
+                if black_box(a)!=black_box(expected.read())||z!=expected.read()||src.records()!=expected.read()||
+                    m(full.header(&rt))?!=h||m(delta.header(&rt))?!=h||m(full.revision(&rt))?!=m(delta.revision(&rt))?||
+                    b.snapshot().current!=stable{return Err(-2);}
+                row.digest=mix(row.digest,digest(a));row.frames+=1;
+            }
+            row.footprint=footprint(out);
+            *out.rows.get_mut(out.row_count as usize).ok_or(-2)?=row;out.row_count+=1;
+        }}
+    }
+    out.passed|=16;Ok(())
+}
+fn lifetimes(b:&Budget,deadline:Instant,out:&mut Report)->Result<(),i32>{
+    for cycle in 0..CYCLES{
+        guard(deadline)?;
+        let n=if cycle%2==0{8192usize}else{32768};
+        {
+            let start=wall();
+            let rt=active()?;
+            let mut seed=m(Scratch::new(b,Class::Persistent,n,record(1)))?;
+            for(i,r)in seed.write().iter_mut().enumerate(){*r=record(i as u32+1);}
+            let mut src=m(SceneIndex::new(b,n,4,2))?;
+            let mut x=m(Extractor::new(b,2,n))?;
+            let mut dst=m(Consumer::new(b,n,4))?;
+            let mut rec=record(1);rec.material=Some(AssetKey{key:999,revision:1});seed.write()[0]=rec;
+            m(src.seed(&rt,header(1),seed.read()))?;
+            let baseline=m(src.baseline(&rt,&mut x))?;m(dst.accept_baseline(&rt,&baseline))?;drop(baseline);
+            out.cycle_setup[cycle]=elapsed(start)?;
+            let q=m(dst.request(&rt,rec.id,AssetRole::Mesh))?;
+            let mat=m(dst.request(&rt,rec.id,AssetRole::Material))?;
+            let neighbor=m(dst.request(&rt,record(2).id,AssetRole::Mesh))?;
+            let bound=m(dst.accept_resource(&rt,q,q.key()))?;
+            let mut changed=rec;changed.mesh=Some(AssetKey{key:q.key().key,revision:2});
+            let t=wall();let d=m(src.apply(&rt,header(2),&[Change::Upsert(changed)]))?;
+            m(dst.accept_delta(&rt,&d))?;drop(d);out.cycle_first[cycle]=elapsed(t)?;
+            if dst.validate_binding(&rt,&bound)!=Err(CError::Stale){return Err(-2);}out.resource_checks+=1;
+            if dst.accept_resource(&rt,mat,mat.key()).is_err(){return Err(-2);}out.resource_checks+=1;
+            let d=m(src.apply(&rt,header(3),&[Change::Upsert(rec)]))?;m(dst.accept_delta(&rt,&d))?;drop(d);
+            if dst.accept_resource(&rt,q,q.key())!=Err(CError::Stale){return Err(-2);}out.resource_checks+=1;
+            let q=m(dst.request(&rt,rec.id,AssetRole::Mesh))?;
+            let d=m(src.apply(&rt,header(4),&[Change::Remove(rec.id)]))?;m(dst.accept_delta(&rt,&d))?;drop(d);
+            let d=m(src.apply(&rt,header(5),&[Change::Upsert(rec)]))?;m(dst.accept_delta(&rt,&d))?;drop(d);
+            if dst.accept_resource(&rt,q,q.key())!=Err(CError::Stale)||dst.accept_resource(&rt,mat,mat.key())!=Err(CError::Stale){return Err(-2);}out.resource_checks+=2;
+            if dst.accept_resource(&rt,neighbor,neighbor.key()).is_err(){return Err(-2);}out.resource_checks+=1;
+            if dst.records(&rt).map_err(|_|-2)?!=seed.read()||src.records()!=seed.read(){return Err(-2);}
+            let q=m(dst.request(&rt,rec.id,AssetRole::Mesh))?;dst.reset();
+            m(dst.accept_baseline(&rt,&m(src.baseline(&rt,&mut x))?))?;
+            if dst.accept_resource(&rt,q,q.key())!=Err(CError::Stale){return Err(-2);}out.resource_checks+=1;
+            // Hold a snapshot across owner destruction; verify retained data
+            // and charge, then release before recording post-cycle footprint.
+            let held=m(src.baseline(&rt,&mut x))?;
+            footprint(out);drop(dst);drop(src);drop(seed);drop(x);
+            if held.snapshot().records().len()!=n||held.snapshot().records()[0]!=rec||
+                b.snapshot().current!=n*std::mem::size_of::<Record>(){return Err(-2);}
+            drop(held);
+        }
+        if b.snapshot().current!=0{return Err(-2);}
+        thread::sleep(Duration::from_millis(25));guard(deadline)?;
+        out.cycle_ledger[cycle]=b.snapshot().current as u64;out.cycle_footprint[cycle]=footprint(out);
+        out.cycles_completed+=1;
+    }
+    if out.resource_checks!=7*CYCLES as u64{return Err(-2);}
+    out.passed|=32;Ok(())
+}
 fn retry<T>(deadline:Instant,mut f:impl FnMut()->Result<T,SError>)->Result<T,i32>{
     loop{guard(deadline)?;match f(){Ok(v)=>return Ok(v),Err(SError::Busy|SError::Pending)=>thread::yield_now(),_=>return Err(-2)}}
 }
@@ -152,8 +277,8 @@ fn reliability(b:&Budget,out:&mut Report)->Result<(),i32>{
 }
 fn run(b:&Budget,out:&mut Report)->Result<(),i32>{
     let deadline=Instant::now()+Duration::from_secs(45);
-    guard(deadline)?;benchmarks(b,deadline,out)?;workers(b,deadline,out)?;reliability(b,out)?;guard(deadline)?;
-    if out.row_count!=ROWS as u32||out.worker_batches!=64||out.worker_records!=524288||b.snapshot().current!=0{return Err(-2);}
+    guard(deadline)?;benchmarks(b,deadline,out)?;workers(b,deadline,out)?;reliability(b,out)?;extended(b,deadline,out)?;lifetimes(b,deadline,out)?;guard(deadline)?;
+    if out.row_count!=ROWS as u32||out.worker_batches!=64||out.worker_records!=524288||out.cycles_completed!=CYCLES as u64||out.resource_checks!=112||b.snapshot().current!=0{return Err(-2);}
     for row in &out.rows{if row.frames!=FRAMES as u32{return Err(-2);}}
     out.passed|=8;Ok(())
 }

@@ -34,9 +34,9 @@ _Static_assert(sizeof(MemoryRow)==64,"memory row ABI");
 _Static_assert(sizeof(MemoryReport)==5080,"memory report ABI");
 extern MemoryReport platinum_memory_bench(void);
 typedef struct {uint32_t elements,kind,trial,frames;uint64_t digest,ledger,footprint;uint64_t source[16],full[16],delta[16];} SceneRow;
-typedef struct {int32_t status;uint32_t passed,row_count,pressure;uint64_t ledger_peak,ledger_final,footprint_peak,worker_batches,worker_max_ns,worker_records;SceneRow rows[36];} SceneReport;
+typedef struct {int32_t status;uint32_t passed,row_count,pressure;uint64_t ledger_peak,ledger_final,footprint_peak,worker_batches,worker_max_ns,worker_records;SceneRow rows[60];uint64_t cycles_completed,resource_checks,cycle_setup[16],cycle_first[16],cycle_footprint[16],cycle_ledger[16];} SceneReport;
 _Static_assert(sizeof(SceneRow)==424,"scene row ABI");
-_Static_assert(sizeof(SceneReport)==15328,"scene report ABI");
+_Static_assert(sizeof(SceneReport)==26032,"scene report ABI");
 extern SceneReport platinum_scene_bench(void);
 static atomic_uint MemoryPressure=ATOMIC_VAR_INIT(0);
 static void raisePressure(unsigned value){
@@ -240,10 +240,10 @@ static uint64_t digestFor(uint32_t count,uint32_t iterations,uint32_t batches){
             unsigned pressure=MAX(result.pressure,platinum_memory_pressure());
             if(pressure&&result.status==0)result.status=-6;
             if(platinum_bench_cancelled()&&result.status==0)result.status=-1;
-            NSString *status=result.status==-6?@"memory_pressure":result.status==-5?@"thermal_guard":result.status==-1?@"cancelled":result.status==0&&result.passed==15&&result.row_count==36&&result.ledger_final==0?@"complete":@"failed";
-            NSArray *names=@[@"camera_only",@"sparse_32",@"membership_swap"];
-            NSMutableArray *rows=[NSMutableArray arrayWithCapacity:36];
-            for(size_t i=0;i<MIN(result.row_count,36u);++i){
+            NSString *status=result.status==-6?@"memory_pressure":result.status==-5?@"thermal_guard":result.status==-1?@"cancelled":result.status==0&&result.passed==63&&result.row_count==60&&result.cycles_completed==16&&result.resource_checks==112&&result.worker_batches==64&&result.worker_records==524288&&result.ledger_final==0?@"complete":@"failed";
+            NSArray *names=@[@"camera_only",@"sparse_32",@"membership_swap",@"dense_512",@"cell_swap_256",@"scattered_swap_128"];
+            NSMutableArray *rows=[NSMutableArray arrayWithCapacity:60];
+            for(size_t i=0;i<MIN(result.row_count,60u);++i){
                 const SceneRow *r=&result.rows[i];
                 NSMutableArray *src=[NSMutableArray array],*full=[NSMutableArray array],*delta=[NSMutableArray array];
                 for(size_t j=0;j<MIN(r->frames,16u);++j){[src addObject:@(r->source[j])];[full addObject:@(r->full[j])];[delta addObject:@(r->delta[j])];}
@@ -251,12 +251,18 @@ static uint64_t digestFor(uint32_t count,uint32_t iterations,uint32_t batches){
                     @"digest":[NSString stringWithFormat:@"%016llx",(unsigned long long)r->digest],@"managed_bytes":@(r->ledger),@"sampled_footprint_bytes":known(r->footprint),
                     @"source_ns":src,@"full_publish_consume_ns":full,@"delta_consume_ns":delta}];
             }
-            NSDictionary *log=@{@"schema":@1,@"stage":@"1.5",@"commit":commit,@"build":build,@"status":status,@"error":@(result.status),@"passed_mask":@(result.passed),
+            NSMutableArray *cycles=[NSMutableArray arrayWithCapacity:16];
+            for(size_t i=0;i<MIN(result.cycles_completed,16ull);++i){
+                [cycles addObject:@{@"cycle":@(i+1),@"elements":@(i%2==0?8192:32768),
+                    @"setup_ns":@(result.cycle_setup[i]),@"first_update_ns":@(result.cycle_first[i]),
+                    @"footprint_bytes":known(result.cycle_footprint[i]),@"ledger_bytes":@(result.cycle_ledger[i])}];
+            }
+            NSDictionary *log=@{@"schema":@2,@"stage":@"1.5",@"commit":commit,@"build":build,@"status":status,@"error":@(result.status),@"passed_mask":@(result.passed),
                 @"scheduler_status":@(scheduler.status),@"scheduler_passed_mask":@(scheduler.passed),@"memory_ran":@(memoryRan),@"memory_status":@(memory.status),@"memory_passed_mask":@(memory.passed),@"memory_final_bytes":@(memory.ledger_final),@"scene_ran":@(ran),
                 @"pressure_event":@(pressure),@"pressure_source_installed":@(source!=nil),@"thermal_before":@(before),@"thermal_after":@(after),@"process_before":pre,@"process_after":post,
                 @"ledger_peak_bytes":@(result.ledger_peak),@"ledger_final_bytes":@(result.ledger_final),@"sampled_footprint_peak_bytes":@(result.footprint_peak),
-                @"worker_batches":@(result.worker_batches),@"worker_records":@(result.worker_records),@"worker_max_ns":@(result.worker_max_ns),@"rows":rows,
-                @"note":@"Mask 1 matched scene comparisons,2 worker ranges/stale guard,4 gap/resource/spatial checks,8 exact totals/zero ledger. Source apply includes validation and delta publication; full path additionally extracts baseline and copies consumer; incremental path adds delta consumer. Both share same source update, compare downstream times or source+path. Excludes source dirty discovery and fixture parity checks, includes baseline drop. Alternating path order. Footprint sampled, ledger includes both comparison consumers and fixture seed. Synthetic CPU wall times, not gameplay/Metal. No forced pressure."};
+                @"worker_batches":@(result.worker_batches),@"worker_records":@(result.worker_records),@"worker_max_ns":@(result.worker_max_ns),@"rows":rows,@"lifetime_cycles":cycles,@"resource_checks":@(result.resource_checks),
+                @"note":@"Mask 1 matched scene comparisons,2 worker ranges/stale guard,4 gap/resource/spatial checks,8 exact totals/zero ledger,16 extended dense/cell/scattered parity,32 repeated lifetimes and resource guards. First 36 rows retain Build25 workload and ordering, additional 24 rows compare independent reference data. First-use timings are new allocations after earlier tests, not cold process launch. Extended ledger includes reference scratch. Cycle footprint sampled after 25ms release. Source apply includes validation and delta publication; full path additionally extracts baseline and copies consumer; incremental path adds delta consumer. Both share same source update, compare downstream times or source+path. Excludes source dirty discovery and fixture parity checks, includes baseline drop. Alternating path order. Footprint sampled, ledger includes both comparison consumers and fixture seed. Synthetic CPU wall times, not gameplay/Metal. No forced pressure."};
             NSError *error=nil;NSData *data=[NSJSONSerialization dataWithJSONObject:log options:NSJSONWritingPrettyPrinted|NSJSONWritingSortedKeys error:&error];
             BOOL written=data&&[data writeToURL:output options:NSDataWritingAtomic error:&error];
             NSString *message=written?[NSString stringWithFormat:@"Scene: %@ (mask %u). Export Platinum-Scene.txt.",status,result.passed]:@"Scene log export failed";

@@ -198,7 +198,7 @@ static const NSInteger Rates[] = {30,60,120};
     self.displayLink.paused=YES; _hasLastCallback=NO;
 }
 - (void)toggleMode {
-    if (!self.foregroundActive || self.failed || self.schedulerProbe.running) return;
+    if (!self.foregroundActive || self.failed || self.schedulerProbe.running || self.graphicsRunning) return;
     uint64_t now;
     if (!nowNS(&now)) { [self report:@"clock/error" phase:-9]; return; }
     // Sample old and new modes at the same boundary: no unaccounted menu edge.
@@ -208,12 +208,12 @@ static const NSInteger Rates[] = {30,60,120};
     [self refreshTimingStatus]; [self writeTiming];
 }
 - (void)cycleRate {
-    if (!self.foregroundActive || self.failed || self.schedulerProbe.running) return;
+    if (!self.foregroundActive || self.failed || self.schedulerProbe.running || self.graphicsRunning) return;
     self.rateIndex=(self.rateIndex+1)%3; ++self.rateChanges;
     [self applyRate]; [self refreshTimingStatus]; [self writeTiming];
 }
 - (void)holdCallbacks {
-    if (!self.foregroundActive || self.failed || self.holdTimer || !self.displayLink || self.menuMode || self.schedulerProbe.running) return;
+    if (!self.foregroundActive || self.failed || self.holdTimer || !self.displayLink || self.menuMode || self.schedulerProbe.running || self.graphicsRunning) return;
     if (![self sampleNow]) return;
     ++self.holdRequests;
     // Deliberately skip callbacks, never block the main thread or sleep the CPU.
@@ -287,7 +287,8 @@ static const NSInteger Rates[] = {30,60,120};
     if(NSProcessInfo.processInfo.thermalState>=NSProcessInfoThermalStateSerious){self.schedulerStatus.text=@"Graphics fixture refused: thermal pressure";return;}
     NSURL *output=[self document:@"Platinum-Graphics.txt"];if(!output)return;
     // A prior successful file must not masquerade as this test's result.
-    [[NSFileManager defaultManager] removeItemAtURL:output error:nil];
+    NSFileManager *files=NSFileManager.defaultManager;
+    if([files fileExistsAtPath:output.path]&&![files removeItemAtURL:output error:NULL]){self.schedulerStatus.text=@"Cannot clear previous graphics diagnostic";return;}
     self.graphicsRunning=YES;self.graphicsCancelled=NO;[self pauseDisplay];
     self.schedulerStatus.text=@"Phase 4 GPU fixture running";
     NSString *commit=[self sourceCommit],*build=[self buildNumber];

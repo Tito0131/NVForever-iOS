@@ -4,6 +4,8 @@
 use super::{Runtime,WorkTicket,memory::{Budget,Error as MemError,frame::{FrameRing,PrefixLease}}};
 pub mod index;
 pub mod jobs;
+pub mod spatial;
+pub mod consumer;
 pub const SCHEMA_VERSION:u32=1;
 /// Fixture safety ceiling, not a production scene capacity or memory target.
 pub const MAX_RECORDS:usize=65536;

@@ -1,7 +1,7 @@
 //! Separate opt-in draw-only terrain/LOD sidecar. Does not enter the validated
 //! gameplay reference registry or control source LOD selection / readiness.
 use bevy::{prelude::*,asset::{AssetId,AssetEvent},ecs::message::{MessageCursor,Messages},mesh::{Indices,PrimitiveTopology,VertexAttributeValues}};
-use platinum_runtime::{Runtime,memory::{Budget,Limits,CLASS_COUNT,Class,typed::Scratch},scene::{AssetKey,Camera,legacy,spatial},world_asset::{self,GeometryOnly},world_draw::{Frustum,clip_rows}};
+use platinum_runtime::{Runtime,memory::{Budget,Limits,CLASS_COUNT,Class,typed::Scratch},scene::{AssetKey,legacy,spatial},world_asset::{self,GeometryOnly},world_draw::FrameView};
 use crate::platinum_game_metal::{Uploads,DrawGroup,TEXTURE_DOMAIN};
 use crate::terrain::TerrainMaterial;
 use platinum_runtime::world_texture::PreparedTexture;
@@ -113,15 +113,15 @@ pub(crate) fn events(runtime:&Runtime,messages:&Messages<AssetEvent<Mesh>>,image
         let entries=&s.entries;s.uploads.poll(runtime,|k|entries.iter().any(|e|e.selected&&e.key==k));
     });
 }
-pub(crate) fn sample(runtime:&Runtime,camera:Camera,land:&LandQuery,meshes:&Assets<Mesh>,images:&Assets<Image>,materials:Option<&Assets<TerrainMaterial>>){
+pub(crate) fn sample(runtime:&Runtime,view:&FrameView,land:&LandQuery,meshes:&Assets<Mesh>,images:&Assets<Image>,materials:Option<&Assets<TerrainMaterial>>){
     LAND.with(|slot|{
         let mut state=slot.borrow_mut();let Some(s)=state.as_mut()else{return;};
-        if let (Some(f),Some(materials))=(&mut s.folded,materials){f.sample(runtime,camera,land,meshes,images,materials);}
+        if let (Some(f),Some(materials))=(&mut s.folded,materials){f.sample(runtime,view,land,meshes,images,materials);}
         if s.stopped{return;}
         let Some(ticket)=runtime.admit_work()else{return;};
         if !s.uploads.allow_sample(){for c in &mut s.credits{c.refill(0);}return;}
         s.sample=s.sample.saturating_add(1);for c in &mut s.credits{c.refill(SOURCE_CREDITS);}
-        let Some(frustum)=Frustum::new(camera)else{return;};
+        let frustum=view;
         let uploads=&mut s.uploads;
         s.entries.retain(|e|{if meshes.get(e.id).is_some(){true}else{uploads.invalidate(e.key);false}});
         let mut groups:[Option<DrawGroup>;SLOTS]=std::array::from_fn(|_|None);
@@ -136,7 +136,7 @@ pub(crate) fn sample(runtime:&Runtime,camera:Camera,land:&LandQuery,meshes:&Asse
             let layout=e.payload.layout();
             let Ok(bounds)=spatial::transform_bounds(affine,layout.bounds)else{excluded+=1;continue;};
             if !frustum.intersects(bounds){continue;}
-            let Some(matrix)=clip_rows(camera,affine)else{excluded+=1;continue;};
+            let Some(matrix)=view.clip_rows(affine)else{excluded+=1;continue;};
             let g=groups[j].get_or_insert_with(||DrawGroup{key:e.key,texture:None,material:None,layers:[None;6],layer_count:0,billboard_camera:None,source_mesh:Some(e.id),layout,matrices:[[[0.;4];4];8],count:0});
             if g.count<8{g.matrices[g.count]=matrix;g.count+=1;selected[i]+=1;}
         }
@@ -199,11 +199,11 @@ impl FoldedStore{
         let entry=&self.entry;
         self.uploads.poll(r,|k|entry.as_ref().is_some_and(|e|e.key==k||e.keys.contains(&Some(k))));
     }
-    fn sample(&mut self,r:&Runtime,camera:Camera,land:&LandQuery,meshes:&Assets<Mesh>,images:&Assets<Image>,materials:&Assets<TerrainMaterial>){
+    fn sample(&mut self,r:&Runtime,view:&FrameView,land:&LandQuery,meshes:&Assets<Mesh>,images:&Assets<Image>,materials:&Assets<TerrainMaterial>){
         if self.stopped{return;}
         let Some(ticket)=r.admit_work()else{return;};
         if !self.uploads.allow_sample(){return;}
-        let Some(frustum)=Frustum::new(camera)else{return;};
+        let frustum=view;
         let mut candidates=[None;8];let mut n=0usize;let mut selected=None;let mut overflow=false;
         for (i,(source,mesh,transform,visible,material)) in land.iter().enumerate(){
             if i==VISITS{overflow=true;break;}
@@ -212,7 +212,7 @@ impl FoldedStore{
             let id=mesh.0.id();let mid=material.0.id();
             let a=transform.affine();
             let Ok(affine)=legacy::game_affine([a.matrix3.x_axis.to_array(),a.matrix3.y_axis.to_array(),a.matrix3.z_axis.to_array(),a.translation.to_array()])else{continue;};
-            let Some(matrix)=clip_rows(camera,affine)else{continue;};
+            let Some(matrix)=view.clip_rows(affine)else{continue;};
             if let Some(e)=self.entry.as_ref().filter(|e|e.id==id&&e.material==mid){
                 if spatial::transform_bounds(affine,e.mesh.layout().bounds).is_ok_and(|b|frustum.intersects(b)){selected=Some(matrix);}
             }else if n<candidates.len()&&meshes.get(id).is_some_and(|m|m.try_attributes().is_ok())&&materials.get(mid).is_some(){

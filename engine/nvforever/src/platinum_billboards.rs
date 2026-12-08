@@ -2,7 +2,7 @@
 //! Only fully visible, unfaded, translation-only distant cards. Legacy rendering unchanged.
 use bevy::{prelude::*,asset::{AssetEvent,AssetId},ecs::message::{MessageCursor,Messages},mesh::{PrimitiveTopology,Indices,VertexAttributeValues},camera::visibility::VisibilityRange};
 use crate::{tree::BillboardMaterial,platinum_game_metal::{Uploads,DrawGroup,TEXTURE_DOMAIN}};
-use platinum_runtime::{Runtime,memory::{Budget,Limits,CLASS_COUNT},scene::{AssetKey,Camera,legacy,spatial},world_asset::{self,BillboardMesh},world_texture::PreparedTexture,world_draw::{Frustum,clip_rows},streaming::Credits};
+use platinum_runtime::{Runtime,memory::{Budget,Limits,CLASS_COUNT},scene::{AssetKey,legacy,spatial},world_asset::{self,BillboardMesh},world_texture::PreparedTexture,world_draw::FrameView,streaming::Credits};
 use nvf_assets::texture::TextureUsage;
 use std::cell::RefCell;
 const LIMIT:usize=1024*1024;
@@ -85,14 +85,15 @@ pub(crate) fn events(r:&Runtime,meshes:&Messages<AssetEvent<Mesh>>,images:&Messa
         let entries=&s.entries;s.uploads.poll(r,|k|entries.iter().any(|e|e.selected&&(e.key==k||e.texture==k)));
     });
 }
-pub(crate) fn sample(r:&Runtime,camera:Camera,boards:&BoardQuery,meshes:&Assets<Mesh>){
+pub(crate) fn sample(r:&Runtime,view:&FrameView,boards:&BoardQuery,meshes:&Assets<Mesh>){
+    let camera=view.camera();
     STORE.with(|slot|{
         let mut state=slot.borrow_mut();let Some(s)=state.as_mut()else{return;};
         if s.stopped{return;}
         let Some(ticket)=r.admit_work()else{return;};
         if !s.uploads.allow_sample(){s.credits.refill(0);return;}
         s.credits.refill(2);
-        let Some(frustum)=Frustum::new(camera)else{return;};
+        let frustum=view;
         let uploads=&mut s.uploads;s.entries.retain(|e|{if meshes.get(e.id).is_some(){true}else{uploads.invalidate(e.key);uploads.invalidate(e.texture);false}});
         let mut selected=None;let mut nearest=f64::INFINITY;let mut observed=0usize;let mut fade_excluded=0usize;let mut transform_excluded=0usize;let mut overflow=false;
         let full=crate::fade::complement(0);
@@ -107,7 +108,7 @@ pub(crate) fn sample(r:&Runtime,camera:Camera,boards:&BoardQuery,meshes:&Assets<
             if (0..3).any(|i|(0..3).any(|j|(affine.rows[i][j]-if i==j{1.}else{0.}).abs()>0.0001)){transform_excluded+=1;continue;}
             let Ok(bounds)=spatial::transform_bounds(affine,e.mesh.layout().bounds)else{continue;};
             if !frustum.intersects(bounds){continue;}
-            let Some(matrix)=clip_rows(camera,affine)else{continue;};
+            let Some(matrix)=view.clip_rows(affine)else{continue;};
             let local=std::array::from_fn(|i|(f64::from(camera.position[i])-f64::from(affine.rows[i][3]))as f32);
             if !local.iter().all(|v|v.is_finite()){continue;}
             let d=(0..3).map(|i|{let x=f64::from(camera.position[i]);let v=(f64::from(bounds.min[i])-x).max(x-f64::from(bounds.max[i])).max(0.);v*v}).sum::<f64>();

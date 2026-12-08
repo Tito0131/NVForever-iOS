@@ -529,7 +529,7 @@ fn capture(mut shadow:NonSendMut<Shadow>,
     let previous_count=s.previous.len();let asset_keys=s.assets.len();let dependency_edges=s.dependencies.len();
     let candidate_count=s.candidates.len();let candidate_incomplete=s.candidates.incomplete();let object_collect_us=s.object_collect_us;let residency_changed=s.residency_changed;
     if result.is_ok(){
-        if let Some(camera)=committed_camera{crate::platinum_game_metal::world_begin(&s.runtime,camera.aspect);crate::platinum_published_assets::match_scene(&s.runtime,&s.assets,&s.rows,&meshes,&materials,&images,camera);crate::platinum_land::sample(&s.runtime,camera,&land,&meshes,&images,folded.as_deref());crate::platinum_billboards::sample(&s.runtime,camera,&boards,&meshes);crate::platinum_game_metal::world_finish(&s.runtime);}
+        if let Some(view)=committed_camera.and_then(platinum_runtime::world_draw::FrameView::new){crate::platinum_game_metal::world_begin(&s.runtime,view.camera().aspect);crate::platinum_published_assets::match_scene(&s.runtime,&s.assets,&s.rows,&meshes,&materials,&images,&view);crate::platinum_land::sample(&s.runtime,&view,&land,&meshes,&images,folded.as_deref());crate::platinum_billboards::sample(&s.runtime,&view,&boards,&meshes);crate::platinum_game_metal::world_finish(&s.runtime);}
         s.bridge.withdraw_presentation();
         std::mem::swap(&mut s.rows,&mut s.previous);std::mem::swap(&mut s.handles,&mut s.previous_handles);
         s.candidates.clear();s.object_collect_us=0;s.residency_changed=false;s.prior_unready=counts.unready;

@@ -230,7 +230,8 @@ fn identity(id:AssetId<Mesh>)->AssetIdentity{
         AssetId::Uuid{uuid}=>AssetIdentity{namespace:2,bits:uuid.as_u128()},
     }
 }
-pub(crate) fn match_scene(runtime:&Runtime,assets:&AssetChanges,rows:&[Record],meshes:&Assets<Mesh>,materials:&Assets<NifMaterial>,images:&Assets<Image>,camera:platinum_runtime::scene::Camera){
+pub(crate) fn match_scene(runtime:&Runtime,assets:&AssetChanges,rows:&[Record],meshes:&Assets<Mesh>,materials:&Assets<NifMaterial>,images:&Assets<Image>,view:&platinum_runtime::world_draw::FrameView){
+    let camera=view.camera();
     STORE.with(|slot|{
         let mut state=slot.borrow_mut();let Some(s)=state.as_mut()else{return;};
         let Some(ticket)=runtime.admit_work()else{return;};
@@ -239,7 +240,7 @@ pub(crate) fn match_scene(runtime:&Runtime,assets:&AssetChanges,rows:&[Record],m
         // Owner-side catch-up: only exact current committed visible mesh keys.
         // At most two new payload attempts per sample; no source file reads.
         let mut desired=[None;SLOTS];let mut distances=[f64::INFINITY;SLOTS];
-        if let Some(f)=platinum_runtime::world_draw::Frustum::new(camera){
+        {let f=view;
             for row in rows{
                 if !row.presence.logical_visible||row.kind!=platinum_runtime::scene::VisualKind::Static||!f.intersects(row.bounds){continue;}
                 let Some(k)=row.mesh.filter(|k|k.revision==1&&k.key<TEXTURE_DOMAIN)else{continue;};
@@ -355,7 +356,7 @@ pub(crate) fn match_scene(runtime:&Runtime,assets:&AssetChanges,rows:&[Record],m
         // Exact identities, no LOD substitutions or per-frame sorting.
         let mut scores=[f64::INFINITY;SLOTS];
         let mut best_material=[None;SLOTS];
-        if let Some(f)=platinum_runtime::world_draw::Frustum::new(camera){
+        {let f=view;
             for row in rows{
                 if !row.presence.logical_visible||row.kind!=platinum_runtime::scene::VisualKind::Static||!f.intersects(row.bounds){continue;}
                 let Some((i,_))=s.entries.iter().enumerate().find(|(_,e)|e.bound.is_some_and(|(k,_)|row.mesh==Some(k)))else{continue;};
@@ -393,7 +394,7 @@ pub(crate) fn match_scene(runtime:&Runtime,assets:&AssetChanges,rows:&[Record],m
         // committed rows, with fixed group and instance capacities.
         let mut visible_candidates=0usize;let mut frustum_rejected=0usize;
         let mut group_overflow=0usize;let mut instance_overflow=0usize;let mut material_missing=0usize;let mut dependency_missing=0usize;
-        if let Some(frustum)=platinum_runtime::world_draw::Frustum::new(camera){
+        {let frustum=view;
             use platinum_runtime::scene::VisualKind;
             use crate::platinum_game_metal::DrawGroup;
             let mut groups=Vec::new();let mut pairs=[None;8];
@@ -407,7 +408,7 @@ pub(crate) fn match_scene(runtime:&Runtime,assets:&AssetChanges,rows:&[Record],m
                     if !ready[i]{continue;}
                     let Some((k,_))=e.bound else{continue;};
                     let pair=(k,row.material);
-                    let Some(matrix)=platinum_runtime::world_draw::clip_rows(camera,row.transform)else{continue;};
+                    let Some(matrix)=view.clip_rows(row.transform)else{continue;};
                     let j=if let Some(j)=pairs[..groups.len()].iter().position(|p|*p==Some(pair)){j}else{
                         if groups.len()==8{group_overflow+=1;continue;}
                         let Some((_,diffuse,base,cutoff))=surface[..surface_count].iter().flatten().find(|(m,_,_,_)|row.material==Some(*m))else{material_missing+=1;continue;};

@@ -1,0 +1,143 @@
+name: Platinum Engine - Fast iOS Integration Check
+
+on:
+  push:
+    branches: [platinum-native-reconstruction]
+    paths:
+      - 'engine/**'
+      - 'crates/**'
+      - 'schemas/**'
+      - 'vendor/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - '.cargo/**'
+      - '.github/scripts/mojave-cache.py'
+      - '.github/scripts/platinum-ios-preflight.py'
+      - '.github/scripts/platinum-ios-policy-tests.rs'
+      - '.github/workflows/platinum-ios-check.yml'
+      - '.github/workflows/ios-engine-smoke.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  ios-integration-check:
+    runs-on: macos-15-intel
+    timeout-minutes: 90
+    env:
+      CARGO_TARGET_DIR: ${{ github.workspace }}/engine/target/platinum-check
+      CARGO_INCREMENTAL: '0'
+      CARGO_BUILD_JOBS: '3'
+      IPHONEOS_DEPLOYMENT_TARGET: '16.0'
+      CARGO_TARGET_AARCH64_APPLE_IOS_RUSTFLAGS: '-C target-cpu=apple-a11'
+      PLATINUM_IOS_CPU: apple-a11
+      PLATINUM_IOS_PROFILE: ios-performance
+      MOJAVE_BUILD_ID: typecheck-only-not-an-IPA
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+          persist-credentials: false
+      - name: Preflight optimized profile and shader dispatch
+        run: python3 .github/scripts/platinum-ios-preflight.py
+      - name: Select Xcode 26.3
+        run: sudo xcode-select -s /Applications/Xcode_26.3.app
+      - name: Configure pinned Rust with bounded retry
+        shell: bash
+        run: |
+          set -euo pipefail
+          for attempt in 1 2 3; do
+            if rustup toolchain install 1.100.1 --profile minimal --target aarch64-apple-ios; then
+              break
+            fi
+            if [[ "$attempt" == 3 ]]; then exit 1; fi
+            echo "Rust toolchain download failed; retry $attempt/2"
+            sleep "$((attempt * 10))"
+          done
+          rustup default 1.100.1
+      - name: Validate exact iOS toolchain and configuration
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ -n "${RUSTFLAGS:-}" || -n "${CARGO_ENCODED_RUSTFLAGS:-}" ]]; then
+            echo "Unexpected global Rust flags override target flags" >&2
+            exit 1
+          fi
+          test "$CARGO_TARGET_AARCH64_APPLE_IOS_RUSTFLAGS" = '-C target-cpu=apple-a11'
+          rustc -Vv | tee ios-check-toolchain.txt
+          grep -Fx 'release: 1.100.1' ios-check-toolchain.txt
+          xcodebuild -version | tee -a ios-check-toolchain.txt
+          xcrun --sdk iphoneos --show-sdk-path | tee -a ios-check-toolchain.txt
+          rustc --print cfg --target aarch64-apple-ios -C target-cpu=apple-a11 > ios-check-target-cfg.txt
+          grep -Fx 'target_feature="neon"' ios-check-target-cfg.txt
+          cargo metadata --locked --no-deps --format-version 1 --manifest-path engine/Cargo.toml > ios-check-workspace.json
+          printf 'source=%s\nprofile=ios-performance\nmode=cargo-check-only\n' "$GITHUB_SHA" | tee ios-check-identity.txt
+      - name: Validate standalone runtime policies
+        shell: bash
+        run: |
+          set -euo pipefail
+          TEST_DIR="$(mktemp -d)"
+          trap 'rm -rf "$TEST_DIR"' EXIT
+          rustc --edition=2021 --test .github/scripts/platinum-ios-policy-tests.rs -o "$TEST_DIR/policies"
+          "$TEST_DIR/policies" --nocapture | tee ios-check-policies.txt
+      - name: Restore isolated iOS type-check cache
+        id: check-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: engine/target/platinum-check
+          key: platinum-ios-check-v1-${{ runner.os }}-${{ runner.arch }}-rust1.100.1-xcode26.3-${{ hashFiles('engine/Cargo.lock', 'Cargo.lock') }}-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            platinum-ios-check-v1-${{ runner.os }}-${{ runner.arch }}-rust1.100.1-xcode26.3-${{ hashFiles('engine/Cargo.lock', 'Cargo.lock') }}-${{ github.sha }}-
+            platinum-ios-check-v1-${{ runner.os }}-${{ runner.arch }}-rust1.100.1-xcode26.3-${{ hashFiles('engine/Cargo.lock', 'Cargo.lock') }}-
+      - name: Restore byte-identical source timestamps
+        if: ${{ steps.check-cache.outputs.cache-matched-key != '' }}
+        run: python3 .github/scripts/mojave-cache.py restore --check
+      - name: Type-check actual iOS game entry point
+        id: integration-check
+        shell: bash
+        working-directory: engine
+        run: |
+          set -euo pipefail
+          start=$(date +%s)
+          set +e
+          CARGO_LOG=cargo::core::compiler::fingerprint=info cargo check --locked --timings \
+            --target aarch64-apple-ios \
+            --profile ios-performance \
+            -p nvforever \
+            --bin mojave-ios \
+            --features sysinfo/unknown-ci \
+            2>&1 | tee ../ios-integration-check.log
+          status=$?
+          set -e
+          printf 'elapsed_seconds=%s\nexit_code=%s\n' "$(( $(date +%s) - start ))" "$status" | tee ../ios-check-result.txt
+          exit "$status"
+      - name: Record source timestamps for isolated cache
+        id: check-mtimes
+        if: ${{ !cancelled() && (steps.integration-check.outcome == 'success' || steps.integration-check.outcome == 'failure') }}
+        run: |
+          python3 .github/scripts/mojave-cache.py save --check
+          du -sh engine/target/platinum-check
+      - name: Save isolated type-check cache
+        if: ${{ !cancelled() && steps.check-mtimes.outcome == 'success' && steps.check-cache.outputs.cache-hit != 'true' }}
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: engine/target/platinum-check
+          key: platinum-ios-check-v1-${{ runner.os }}-${{ runner.arch }}-rust1.100.1-xcode26.3-${{ hashFiles('engine/Cargo.lock', 'Cargo.lock') }}-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+      - name: Upload integration check diagnostics
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: Platinum-iOS-Check-${{ github.run_number }}-${{ github.run_attempt }}
+          path: |
+            ios-check-toolchain.txt
+            ios-check-target-cfg.txt
+            ios-check-workspace.json
+            ios-check-identity.txt
+            ios-check-policies.txt
+            ios-integration-check.log
+            ios-check-result.txt
+            engine/target/platinum-check/cargo-timings/
+          if-no-files-found: warn

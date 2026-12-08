@@ -6,7 +6,9 @@ including failures, to preserve successfully built dependencies.
 """
 import hashlib, json, os, pathlib, subprocess, sys
 root=pathlib.Path.cwd()
-manifest=root/"engine/target/mojave-source-mtimes.json"
+if sys.argv[2:] not in ([], ["--check"]):
+    raise SystemExit("Usage: mojave-cache.py restore|save [--check]")
+manifest=root/("engine/target/platinum-check/source-mtimes.json" if sys.argv[2:] else "engine/target/mojave-source-mtimes.json")
 paths=subprocess.check_output(["git","ls-files","-z"]).split(b"\0")
 def digest(p):
     return hashlib.sha256(p.read_bytes()).hexdigest()

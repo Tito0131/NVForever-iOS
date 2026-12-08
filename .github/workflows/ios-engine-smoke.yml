@@ -16,6 +16,7 @@ on:
     branches: [mojave-engine-integration, mojave-0.0.29-dev, mojave-0.0.30-dev, mojave-0.0.31-dev, platinum-native-reconstruction]
     paths:
       - '.github/workflows/ios-engine-smoke.yml'
+      - 'docs/platinum-ipa-milestone.txt'
       - 'engine/nvforever/src/ios_smoke.rs'
       - 'engine/nvforever/src/ios_data.rs'
       - 'engine/nvforever/src/ios_assets.rs'
@@ -44,6 +45,10 @@ permissions:
 
 jobs:
   ios-native-build:
+    # Reconstruction commits normally use the independent cargo-check workflow.
+    # Explicit marker on the pushed head commit or a manual dispatch requests
+    # an optimized device IPA. Other existing development branches are unchanged.
+    if: ${{ github.event_name == 'workflow_dispatch' || github.ref_name != 'platinum-native-reconstruction' || contains(github.event.head_commit.message, '[platinum-ipa]') }}
     runs-on: ${{ inputs.runner || 'macos-15-intel' }}
     timeout-minutes: 350
     env:
@@ -68,7 +73,15 @@ jobs:
 
       - name: Configure Rust
         run: |
-          rustup toolchain install 1.100.1 --profile minimal --target aarch64-apple-ios
+          set -euo pipefail
+          for attempt in 1 2 3; do
+            if rustup toolchain install 1.100.1 --profile minimal --target aarch64-apple-ios; then
+              break
+            fi
+            if [[ "$attempt" == 3 ]]; then exit 1; fi
+            echo "Rust toolchain download failed; retry $attempt/2"
+            sleep "$((attempt * 10))"
+          done
           rustup default 1.100.1
 
       - name: Validate Apple CPU target and SIMD before cache restore

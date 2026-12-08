@@ -1,0 +1,4 @@
+Platinum explicit IPA milestone trigger.
+Update this file only for an approved device validation build.
+Include [platinum-ipa] in the pushed head commit message to request the full optimized build.
+Current initial state: no new milestone requested; Build 55 already running.

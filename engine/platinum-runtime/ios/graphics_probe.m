@@ -416,11 +416,28 @@ static id<MTLTexture> unifiedDepth(id<MTLDevice> device,BOOL sample){
     d.storageMode=MTLStorageModePrivate;d.usage=MTLTextureUsageRenderTarget|(sample?MTLTextureUsageShaderRead:0);
     return [device newTextureWithDescriptor:d];
 }
-static NSDictionary *unifiedFrame(id<MTLDevice> device,id<MTLCommandQueue> queue,id<MTLLibrary> library,BOOL hdr){
+// Single preparation and encoding path used by both the legacy synchronous
+// reference runner and the asynchronous ledger-owned runner.
+@interface PGUnifiedPrepared:NSObject{
+@public
+    PGUnifiedFixture f;
+    PGLightRasterFixture l;
+    PGWaterRasterFixture w;
+    BOOL hdr;
+    id<MTLRenderPipelineState> shadowPipe,mirrorPipe,lightPipe,skinPipe,waterPipe,particlePipe,postPipe,brightPipe,blurPipe,resolvePipe;
+    id<MTLDepthStencilState> writeDepth,readDepth;
+    id<MTLTexture> atlas;
+    id<MTLSamplerState> sampler;
+    id<MTLBuffer> indices,positions,normals,influences,instances,readback;
+}
+@end
+@implementation PGUnifiedPrepared
+@end
+static PGUnifiedPrepared *prepareUnified(id<MTLDevice> device,id<MTLLibrary> library,BOOL hdr,NSDictionary **problem){
     PGUnifiedFixture f=hdr?platinum_unified_hdr_fixture():platinum_unified_frame_fixture();
     PGLightRasterFixture l=platinum_light_raster_fixture();PGWaterRasterFixture w=platinum_water_raster_fixture();PGRasterFixture particles=platinum_particle_raster_fixture();
     const uint32_t order[7]={1,2,3,4,5,6,7};
-    if(f.status||l.status||w.status||particles.status||memcmp(f.passes,order,sizeof(order))||f.payload!=(hdr?32768:20480))return failure(@"unified_cpu",@"Invalid shared frame plan or fixture");
+    if(f.status||l.status||w.status||particles.status||memcmp(f.passes,order,sizeof(order))||f.payload!=(hdr?32768:20480)){if(problem)*problem=failure(@"unified_cpu",@"Invalid shared frame plan or fixture");return nil;}
     NSError *error=nil;
     MTLPixelFormat format=hdr?MTLPixelFormatRGBA16Float:MTLPixelFormatRGBA8Unorm;
     id<MTLRenderPipelineState> shadowPipe=unifiedPipeline(device,library,@"pg4_shadow_caster",nil,MTLPixelFormatInvalid,YES,NO,NO,NO,&error);
@@ -430,29 +447,14 @@ static NSDictionary *unifiedFrame(id<MTLDevice> device,id<MTLCommandQueue> queue
     id<MTLRenderPipelineState> waterPipe=unifiedPipeline(device,library,@"pg4_water_plane",@"pg4_water_composite",format,YES,NO,NO,NO,&error);
     id<MTLRenderPipelineState> particlePipe=unifiedPipeline(device,library,@"pg4_particle_vertex",@"pg4_particle_fragment",format,YES,NO,YES,hdr,&error);
     id<MTLRenderPipelineState> postPipe=unifiedPipeline(device,library,@"pg4_screen_vertex",@"pg4_ldr_sharpen",MTLPixelFormatRGBA8Unorm,NO,NO,NO,NO,&error);
-    if(!shadowPipe||!mirrorPipe||!lightPipe||!skinPipe||!waterPipe||!particlePipe||!postPipe)return failure(@"unified_pipeline",error.localizedDescription?:@"Missing pipeline");
+    if(!shadowPipe||!mirrorPipe||!lightPipe||!skinPipe||!waterPipe||!particlePipe||!postPipe){if(problem)*problem=failure(@"unified_pipeline",error.localizedDescription?:@"Missing pipeline");return nil;}
     id<MTLRenderPipelineState> brightPipe=nil,blurPipe=nil,resolvePipe=nil;
     if(hdr){
         brightPipe=unifiedPipeline(device,library,@"pg4_screen_vertex",@"pg4_hdr_bright",format,NO,NO,NO,NO,&error);
         blurPipe=unifiedPipeline(device,library,@"pg4_screen_vertex",@"pg4_hdr_blur",format,NO,NO,NO,NO,&error);
         resolvePipe=unifiedPipeline(device,library,@"pg4_screen_vertex",@"pg4_hdr_resolve",MTLPixelFormatRGBA8Unorm,NO,NO,NO,NO,&error);
-        if(!brightPipe||!blurPipe||!resolvePipe)return failure(@"unified_hdr_pipeline",error.localizedDescription?:@"Missing HDR pipeline");
+        if(!brightPipe||!blurPipe||!resolvePipe){if(problem)*problem=failure(@"unified_hdr_pipeline",error.localizedDescription?:@"Missing HDR pipeline");return nil;}
     }
-    // Fixed 32x32 bundle, allocated once, reused only after real completion.
-    // This cap is local to the probe, not a production memory ledger.
-    const NSUInteger ceiling=6*1024*1024;
-    id<MTLTexture> scene=postTexture(device,32,format),mirror=postTexture(device,32,format);
-    id<MTLTexture> snapshot=postTexture(device,32,format),output=postTexture(device,32,MTLPixelFormatRGBA8Unorm);
-    id<MTLTexture> ldr=hdr?postTexture(device,32,MTLPixelFormatRGBA8Unorm):nil;
-    id<MTLTexture> glowA=hdr?postTexture(device,8,format):nil,glowB=hdr?postTexture(device,8,format):nil;
-    id<MTLTexture> depth=unifiedDepth(device,NO),shadow=unifiedDepth(device,YES);
-    if(!scene||!mirror||!snapshot||!output||!depth||!shadow||(hdr&&(!ldr||!glowA||!glowB)))return failure(@"unified_attachments",@"Shared frame allocation failed");
-    NSUInteger actual=0;
-    NSArray<id<MTLTexture>> *attachments=hdr?@[scene,mirror,snapshot,output,depth,shadow,ldr,glowA,glowB]:@[scene,mirror,snapshot,output,depth,shadow];
-    for(id<MTLTexture> t in attachments){
-        if(t.allocatedSize>ceiling-actual)return failure(@"unified_budget",@"Attachment ceiling exceeded");actual+=t.allocatedSize;
-    }
-    if(actual<f.payload+4096+(hdr?5120:0))return failure(@"unified_budget",@"Reported attachment bytes below logical payload");
     MTLDepthStencilDescriptor *ds=[MTLDepthStencilDescriptor new];ds.depthCompareFunction=MTLCompareFunctionGreaterEqual;ds.depthWriteEnabled=YES;
     id<MTLDepthStencilState> writeDepth=[device newDepthStencilStateWithDescriptor:ds];ds.depthWriteEnabled=NO;
     id<MTLDepthStencilState> readDepth=[device newDepthStencilStateWithDescriptor:ds];
@@ -470,17 +472,57 @@ static NSDictionary *unifiedFrame(id<MTLDevice> device,id<MTLCommandQueue> queue
     id<MTLBuffer> instances=[device newBufferWithBytes:particles.particles length:sizeof(particles.particles) options:MTLResourceStorageModeShared];
     const NSUInteger row=256,imageBytes=32*row;
     id<MTLBuffer> readback=[device newBufferWithLength:2*imageBytes options:MTLResourceStorageModeShared];
-    if(!writeDepth||!readDepth||!atlas||!sampler||!indices||!positions||!normals||!influences||!instances||!readback)return failure(@"unified_resources",@"Geometry or readback allocation failed");
+    if(!writeDepth||!readDepth||!atlas||!sampler||!indices||!positions||!normals||!influences||!instances||!readback){if(problem)*problem=failure(@"unified_resources",@"Geometry or readback allocation failed");return nil;}
     [atlas replaceRegion:MTLRegionMake2D(0,0,2,2) mipmapLevel:0 withBytes:particles.atlas bytesPerRow:8];
+
+    PGUnifiedPrepared *p=[PGUnifiedPrepared new];
+    p->f=f;
+    p->l=l;
+    p->w=w;
+    p->hdr=hdr;
+    p->shadowPipe=shadowPipe;
+    p->mirrorPipe=mirrorPipe;
+    p->lightPipe=lightPipe;
+    p->skinPipe=skinPipe;
+    p->waterPipe=waterPipe;
+    p->particlePipe=particlePipe;
+    p->postPipe=postPipe;
+    p->brightPipe=brightPipe;
+    p->blurPipe=blurPipe;
+    p->resolvePipe=resolvePipe;
+    p->writeDepth=writeDepth;
+    p->readDepth=readDepth;
+    p->atlas=atlas;
+    p->sampler=sampler;
+    p->indices=indices;
+    p->positions=positions;
+    p->normals=normals;
+    p->influences=influences;
+    p->instances=instances;
+    p->readback=readback;
+    return p;
+}
+static NSDictionary *encodeUnified(PGUnifiedPrepared *p,NSArray<id<MTLTexture>> *attachments,uint32_t frame,id<MTLCommandBuffer> command){
+    PGUnifiedFixture f=p->f;
+    PGLightRasterFixture l=p->l;
+    PGWaterRasterFixture w=p->w;
+    BOOL hdr=p->hdr;
+    id<MTLRenderPipelineState> shadowPipe=p->shadowPipe,mirrorPipe=p->mirrorPipe,lightPipe=p->lightPipe,skinPipe=p->skinPipe,waterPipe=p->waterPipe,particlePipe=p->particlePipe,postPipe=p->postPipe,brightPipe=p->brightPipe,blurPipe=p->blurPipe,resolvePipe=p->resolvePipe;
+    id<MTLDepthStencilState> writeDepth=p->writeDepth,readDepth=p->readDepth;
+    id<MTLTexture> atlas=p->atlas;
+    id<MTLSamplerState> sampler=p->sampler;
+    id<MTLBuffer> indices=p->indices,positions=p->positions,normals=p->normals,influences=p->influences,instances=p->instances,readback=p->readback;
+    if(!command||frame>=2||attachments.count!=(hdr?9:6))return failure(@"unified_encode",@"Invalid frame or attachment layout");
+    id<MTLTexture> scene=attachments[0],mirror=attachments[1],snapshot=attachments[2],output=attachments[3],depth=attachments[4],shadow=attachments[5];
+    id<MTLTexture> ldr=hdr?attachments[6]:nil,glowA=hdr?attachments[7]:nil,glowB=hdr?attachments[8]:nil;
+    const NSUInteger row=256,imageBytes=32*row;
+    memset(readback.contents,0xCD,readback.length);
     const PGView view={{{1,0,0,0},{0,1,0,0},{0,0,1,0},{0,0,0,1}},{0,0,0,0},{0,0,32,32}};
     const float basis[2][4]={{1,0,0,0},{0,1,0,0}};const float sharp=0.5;
     const uint32_t paletteCount=1,mirrorMode=1,alphaMode=hdr?1:0;
     const float postParams[4]={7,0.25,0.8,0.5},zeroGlow=0;
     const uint32_t horizontal=0,vertical=1;
-    NSMutableArray *reports=[NSMutableArray array];BOOL passed=YES;double gpuTotal=0;
-    for(uint32_t frame=0;frame<2;frame++){
-        memset(readback.contents,0xCD,readback.length);
-        id<MTLCommandBuffer> command=[queue commandBuffer];if(!command)return failure(@"unified_command",@"Command unavailable");
+
         // 1. Refresh the shadow depth map.
         MTLRenderPassDescriptor *pass=[MTLRenderPassDescriptor renderPassDescriptor];
         pass.depthAttachment.texture=shadow;pass.depthAttachment.clearDepth=0;pass.depthAttachment.loadAction=MTLLoadActionClear;pass.depthAttachment.storeAction=MTLStoreActionStore;
@@ -534,15 +576,18 @@ static NSDictionary *unifiedFrame(id<MTLDevice> device,id<MTLCommandQueue> queue
             id<MTLTexture> image=stage==0?(hdr?ldr:snapshot):output;
             [blit copyFromTexture:image sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0,0,0) sourceSize:MTLSizeMake(32,32,1) toBuffer:readback destinationOffset:stage*imageBytes destinationBytesPerRow:row destinationBytesPerImage:imageBytes];
         }
-        [blit endEncoding];[command commit];[command waitUntilCompleted];
-        if(command.status!=MTLCommandBufferStatusCompleted)return failure(@"unified_gpu",command.error.localizedDescription);
-        double gpu=command.GPUEndTime-command.GPUStartTime;if(isfinite(gpu)&&gpu>0)gpuTotal+=gpu;
+        [blit endEncoding];
+    return nil;
+}
+static NSDictionary *compareUnified(PGUnifiedPrepared *p,uint32_t frame,double gpu){
+    const PGUnifiedFixture *f=&p->f;BOOL hdr=p->hdr;id<MTLBuffer> readback=p->readback;
+    const NSUInteger row=256,imageBytes=32*row;BOOL passed=YES;
         NSMutableArray *stages=[NSMutableArray array];
         for(NSUInteger stage=0;stage<2;stage++){
             const uint8_t *actual=(const uint8_t *)readback.contents+stage*imageBytes;
             NSUInteger failed=0,worst=0;NSMutableArray *errors=[NSMutableArray array];
             for(NSUInteger y=0;y<32;y++)for(NSUInteger x=0;x<32;x++){
-                const uint8_t *px=actual+y*row+x*4,*expected=f.expected[frame][stage]+(y*32+x)*4;
+                const uint8_t *px=actual+y*row+x*4,*expected=f->expected[frame][stage]+(y*32+x)*4;
                 BOOL bad=px[3]!=255;
                 for(NSUInteger c=0;c<3;c++){NSUInteger delta=(NSUInteger)abs((int)px[c]-(int)expected[c]);worst=MAX(worst,delta);bad|=delta>3;}
                 if(bad){failed++;if(errors.count<8)[errors addObject:@{@"x":@(x),@"y":@(y),@"actual":@[@(px[0]),@(px[1]),@(px[2]),@(px[3])],@"expected":@[@(expected[0]),@(expected[1]),@(expected[2]),@(expected[3])]}];}
@@ -550,11 +595,41 @@ static NSDictionary *unifiedFrame(id<MTLDevice> device,id<MTLCommandQueue> queue
             passed&=failed==0;
             [stages addObject:@{@"stage":stage?@"final_post":(hdr?@"opaque_snapshot_tonemapped":@"opaque_snapshot"),@"pixels":@1024,@"failed_pixels":@(failed),@"max_rgb_error":@(worst),@"first_mismatches":errors}];
         }
-        [reports addObject:@{@"frame":@(frame),@"gpu_seconds":@(isfinite(gpu)&&gpu>0?gpu:0),@"stages":stages}];
-    }
-    return @{@"passed":@(passed),@"pixels":@4096,@"channel_tolerance":@3,@"gpu_seconds":@(gpuTotal),@"logical_frame_payload_bytes":@(f.payload),@"allocated_frame_attachment_bytes":@(actual),@"attachment_count":@(attachments.count),@"attachment_reuses":@1,@"opaque_copies":@2,@"commands":@2,@"stored_opaque_depth":@YES,@"frames":reports,@"pass_order":@[@"shadow",@"mirror",@"opaque",@"snapshot",@"water_then_particles",@"post",@"terminal_readback"],@"color_mode":hdr?@"RGBA16Float_HDR":@"RGBA8Unorm_LDR",@"scope":hdr?@"unified synthetic HDR frame with additive particle radiance and pre-tone-map glow, offscreen comparison, not gameplay integration":@"unified synthetic LDR frame, offscreen terminal comparison, not gameplay integration or HDR"};
-}
 
+    return @{@"passed":@(passed),@"frame":@(frame),@"gpu_seconds":@(isfinite(gpu)&&gpu>0?gpu:0),@"stages":stages};
+}
+static NSDictionary *unifiedFrame(id<MTLDevice> device,id<MTLCommandQueue> queue,id<MTLLibrary> library,BOOL hdr){
+    NSDictionary *problem=nil;PGUnifiedPrepared *p=prepareUnified(device,library,hdr,&problem);
+    if(!p)return problem?:failure(@"unified_prepare",@"Preparation failed");
+    MTLPixelFormat format=hdr?MTLPixelFormatRGBA16Float:MTLPixelFormatRGBA8Unorm;
+    // Fixed 32x32 bundle, allocated once, reused only after real completion.
+    // This cap is local to the probe, not a production memory ledger.
+    const NSUInteger ceiling=6*1024*1024;
+    id<MTLTexture> scene=postTexture(device,32,format),mirror=postTexture(device,32,format);
+    id<MTLTexture> snapshot=postTexture(device,32,format),output=postTexture(device,32,MTLPixelFormatRGBA8Unorm);
+    id<MTLTexture> ldr=hdr?postTexture(device,32,MTLPixelFormatRGBA8Unorm):nil;
+    id<MTLTexture> glowA=hdr?postTexture(device,8,format):nil,glowB=hdr?postTexture(device,8,format):nil;
+    id<MTLTexture> depth=unifiedDepth(device,NO),shadow=unifiedDepth(device,YES);
+    if(!scene||!mirror||!snapshot||!output||!depth||!shadow||(hdr&&(!ldr||!glowA||!glowB)))return failure(@"unified_attachments",@"Shared frame allocation failed");
+    NSUInteger actual=0;
+    NSArray<id<MTLTexture>> *attachments=hdr?@[scene,mirror,snapshot,output,depth,shadow,ldr,glowA,glowB]:@[scene,mirror,snapshot,output,depth,shadow];
+    for(id<MTLTexture> t in attachments){
+        if(t.allocatedSize>ceiling-actual)return failure(@"unified_budget",@"Attachment ceiling exceeded");actual+=t.allocatedSize;
+    }
+    if(actual<p->f.payload+4096+(hdr?5120:0))return failure(@"unified_budget",@"Reported attachment bytes below logical payload");
+
+    NSMutableArray *reports=[NSMutableArray array];BOOL passed=YES;double gpuTotal=0;
+    for(uint32_t frame=0;frame<2;frame++){
+        id<MTLCommandBuffer> command=[queue commandBuffer];
+        NSDictionary *error=encodeUnified(p,attachments,frame,command);if(error)return error;
+        [command commit];[command waitUntilCompleted];
+        if(command.status!=MTLCommandBufferStatusCompleted)return failure(@"unified_gpu",command.error.localizedDescription);
+        double gpu=command.GPUEndTime-command.GPUStartTime;if(isfinite(gpu)&&gpu>0)gpuTotal+=gpu;
+        NSDictionary *report=compareUnified(p,frame,gpu);
+        passed&=[report[@"passed"] boolValue];[reports addObject:report];
+    }
+    return @{@"passed":@(passed),@"pixels":@4096,@"channel_tolerance":@3,@"gpu_seconds":@(gpuTotal),@"logical_frame_payload_bytes":@(p->f.payload),@"allocated_frame_attachment_bytes":@(actual),@"attachment_count":@(attachments.count),@"attachment_reuses":@1,@"opaque_copies":@2,@"commands":@2,@"stored_opaque_depth":@YES,@"frames":reports,@"pass_order":@[@"shadow",@"mirror",@"opaque",@"snapshot",@"water_then_particles",@"post",@"terminal_readback"],@"color_mode":hdr?@"RGBA16Float_HDR":@"RGBA8Unorm_LDR",@"scope":hdr?@"unified synthetic HDR frame with additive particle radiance and pre-tone-map glow, offscreen comparison, not gameplay integration":@"unified synthetic LDR frame, offscreen terminal comparison, not gameplay integration or HDR"};
+}
 
 typedef struct{int32_t status;uint32_t reserved;uint64_t serial;void *resource;size_t charged,actual;} PGOwnerLease;
 _Static_assert(sizeof(PGOwnerLease)==40,"frame owner ABI");
@@ -577,6 +652,7 @@ extern int32_t platinum_graphics_owner_release(void);
 @property(nonatomic,strong) id<MTLDevice> device;
 @property(nonatomic,strong) id<MTLCommandQueue> queue;
 @property(nonatomic,strong) NSArray<id<MTLRenderPipelineState>> *pipelines;
+@property(nonatomic,strong) NSArray<PGUnifiedPrepared *> *unified;
 @property(nonatomic,strong) NSMutableArray *reports;
 @property(nonatomic,copy) BOOL (^allowed)(void);
 @property(nonatomic,copy) void (^completion)(NSDictionary *);
@@ -621,7 +697,7 @@ static void *allocateBundle(void *ctx,uint32_t mode,size_t cap,size_t *actual){
     int32_t released=self.owns?platinum_graphics_owner_release():-1;
     self.owns=NO;
     BOOL passed=!error&&released==0&&self.frame==5&&self.allocations==3;
-    NSDictionary *r=@{@"passed":@(passed),@"error":error?:@"",@"release_status":@(released),@"commands":@(self.frame),@"allocations":@(self.allocations),@"pipeline_entries":@(self.pipelines.count),@"peak_reserved_bytes":@(self.peakCharge),@"peak_allocated_attachment_bytes":@(self.peakActual),@"frames":self.reports?:@[],@"scope":@"asynchronous main-owner Metal resource lease exercise, not unified gameplay renderer or presentation"};
+    NSDictionary *r=@{@"passed":@(passed),@"error":error?:@"",@"release_status":@(released),@"commands":@(self.frame),@"allocations":@(self.allocations),@"pipeline_entries":@(self.unified?17:self.pipelines.count),@"unified_encoder":@(self.unified!=nil),@"peak_reserved_bytes":@(self.peakCharge),@"peak_allocated_attachment_bytes":@(self.peakActual),@"frames":self.reports?:@[],@"scope":self.unified?@"actual unified LDR/HDR encoder under asynchronous ledger ownership; synthetic offscreen, not gameplay or presentation":@"asynchronous main-owner Metal resource lease exercise, not unified gameplay renderer or presentation"};
     void (^callback)(NSDictionary *)=self.completion;self.completion=nil;self.allowed=nil;
     if(callback)callback(r);
 }
@@ -651,7 +727,13 @@ static void *allocateBundle(void *ctx,uint32_t mode,size_t cap,size_t *actual){
     if(busy.status==0){platinum_graphics_owner_finish(lease.serial,0);[self end:@"Busy slot admitted"];return;}
     id<MTLCommandBuffer> command=[self.queue commandBuffer];
     const NSUInteger row=256,imageBytes=32*row;
-    id<MTLBuffer> readback=[self.device newBufferWithLength:imageBytes options:MTLResourceStorageModeShared];
+    PGUnifiedPrepared *prepared=self.unified?self.unified[mode]:nil;
+    const uint32_t pose=(uint32_t)(frame==1||frame==3);
+    id<MTLBuffer> readback=prepared?prepared->readback:[self.device newBufferWithLength:imageBytes options:MTLResourceStorageModeShared];
+    if(prepared){
+        NSDictionary *problem=encodeUnified(prepared,bundle.textures,pose,command);
+        if(problem){platinum_graphics_owner_finish(lease.serial,0);[self end:problem[@"error"]?:@"Unified encode failed"];return;}
+    }else{
     const uint32_t kind=0;const float zero=0;
     id<MTLTexture> scene=bundle.textures[0],output=bundle.textures[3];
     if(!command||!readback||!postPass(command,self.pipelines[mode],scene,nil,nil,&kind,sizeof(kind))||
@@ -662,6 +744,7 @@ static void *allocateBundle(void *ctx,uint32_t mode,size_t cap,size_t *actual){
     if(!blit){platinum_graphics_owner_finish(lease.serial,0);[self end:@"Readback encoder unavailable"];return;}
     [blit copyFromTexture:output sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0,0,0) sourceSize:MTLSizeMake(32,32,1) toBuffer:readback destinationOffset:0 destinationBytesPerRow:row destinationBytesPerImage:imageBytes];
     [blit endEncoding];
+    }
     BOOL revoke=frame==1;
     [command addCompletedHandler:^(id<MTLCommandBuffer> completed){
         BOOL gpuOK=completed.status==MTLCommandBufferStatusCompleted;
@@ -669,8 +752,14 @@ static void *allocateBundle(void *ctx,uint32_t mode,size_t cap,size_t *actual){
         dispatch_async(dispatch_get_main_queue(),^{
             BOOL allowed=self.allowed()&&NSProcessInfo.processInfo.thermalState<NSProcessInfoThermalStateSerious;
             if(!allowed)platinum_graphics_owner_pressure(1);
-            NSUInteger bad=0,worst=0;
-            if(gpuOK){
+            NSUInteger bad=0,worst=0;NSDictionary *unifiedResult=nil;
+            if(gpuOK&&prepared){
+                unifiedResult=compareUnified(prepared,pose,gpu);
+                for(NSDictionary *stage in unifiedResult[@"stages"]){
+                    bad+=[stage[@"failed_pixels"] unsignedIntegerValue];worst=MAX(worst,[stage[@"max_rgb_error"] unsignedIntegerValue]);
+                }
+                if(![unifiedResult[@"passed"] boolValue]&&!bad)bad=1;
+            }else if(gpuOK){
                 for(NSUInteger y=0;y<32;y++)for(NSUInteger x=0;x<32;x++){
                     const uint8_t *px=(const uint8_t *)readback.contents+y*row+x*4;
                     uint8_t rgb[3]={32+5*x,64+3*y,200-4*x};BOOL mismatch=px[3]!=255;
@@ -684,7 +773,7 @@ static void *allocateBundle(void *ctx,uint32_t mode,size_t cap,size_t *actual){
             }
             int32_t accepted=platinum_graphics_owner_finish(lease.serial,gpuOK&&bad==0?1:0);
             NSUInteger charged=platinum_graphics_owner_charged();
-            [self.reports addObject:@{@"frame":@(frame),@"mode":mode?@"HDR":@"LDR",@"actual_bytes":@(lease.actual),@"charged_before":@(lease.charged),@"charged_after":@(charged),@"retirement_accepted":@(accepted),@"revoked":@(revoke||!allowed),@"pixels":@1024,@"failed_pixels":@(bad),@"max_channel_error":@(worst),@"gpu_seconds":@(isfinite(gpu)&&gpu>0?gpu:0)}];
+            [self.reports addObject:@{@"frame":@(frame),@"mode":mode?@"HDR":@"LDR",@"actual_bytes":@(lease.actual),@"charged_before":@(lease.charged),@"charged_after":@(charged),@"retirement_accepted":@(accepted),@"revoked":@(revoke||!allowed),@"pixels":@(gpuOK?(prepared?2048:1024):0),@"failed_pixels":@(bad),@"max_channel_error":@(worst),@"unified_comparison":unifiedResult?:@{},@"gpu_seconds":@(isfinite(gpu)&&gpu>0?gpu:0)}];
             if(!allowed||!gpuOK||bad||accepted!=(revoke?0:1)||charged!=(revoke?0:cap)){
                 [self end:@"GPU, comparison or retirement check failed"];return;
             }
@@ -708,7 +797,7 @@ static void *allocateBundle(void *ctx,uint32_t mode,size_t cap,size_t *actual){
 }
 @end
 
-void PlatinumGraphicsOwnershipRun(BOOL (^allowed)(void),void (^completion)(NSDictionary *)){
+static void ownershipRun(BOOL full,BOOL (^allowed)(void),void (^completion)(NSDictionary *)){
     // Pipeline/library setup stays off the UI thread. The cache has four
     // fixed entries keyed by shader and color format, reused across commands.
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0),^{
@@ -722,8 +811,13 @@ void PlatinumGraphicsOwnershipRun(BOOL (^allowed)(void),void (^completion)(NSDic
                 MTLCompileOptions *options=[MTLCompileOptions new];options.fastMathEnabled=NO;
                 if(source)library=[device newLibraryWithSource:source options:options error:&error];
             }
-            NSMutableArray *pipelines=[NSMutableArray array];
-            if(library){
+            NSMutableArray *pipelines=[NSMutableArray array];NSArray<PGUnifiedPrepared *> *prepared=nil;
+            NSDictionary *problem=nil;
+            if(library&&full){
+                PGUnifiedPrepared *a=prepareUnified(device,library,NO,&problem);
+                PGUnifiedPrepared *b=a?prepareUnified(device,library,YES,&problem):nil;
+                if(a&&b)prepared=@[a,b];
+            }else if(library){
                 NSArray *names=@[@"pg4_water_source",@"pg4_water_source",@"pg4_ldr_sharpen",@"pg4_hdr_resolve"];
                 for(NSUInteger i=0;i<4;i++){
                     MTLPixelFormat format=i==1?MTLPixelFormatRGBA16Float:MTLPixelFormatRGBA8Unorm;
@@ -731,15 +825,26 @@ void PlatinumGraphicsOwnershipRun(BOOL (^allowed)(void),void (^completion)(NSDic
                     if(!p)break;[pipelines addObject:p];
                 }
             }
-            NSString *message=error.localizedDescription?:@"Ownership pipeline preparation failed";
+            NSString *message=problem[@"error"]?:error.localizedDescription?:@"Ownership pipeline preparation failed";
             dispatch_async(dispatch_get_main_queue(),^{
-                if(pipelines.count!=4||!allowed()){completion(failure(@"ownership_prepare",message));return;}
-                PGOwnershipProbe *owner=[PGOwnershipProbe new];owner.device=device;owner.queue=[device newCommandQueue];owner.pipelines=pipelines;
+                if((full?prepared.count!=2:pipelines.count!=4)||!allowed()){completion(failure(@"ownership_prepare",message));return;}
+                PGOwnershipProbe *owner=[PGOwnershipProbe new];owner.device=device;owner.queue=[device newCommandQueue];owner.pipelines=pipelines;owner.unified=prepared;
                 owner.reports=[NSMutableArray array];owner.allowed=allowed;owner.completion=completion;
                 if(!owner.queue||platinum_graphics_owner_init()!=0){completion(failure(@"ownership_init",@"Resource owner unavailable"));return;}
                 owner.owns=YES;[owner next];
             });
         }
+    });
+}
+
+void PlatinumGraphicsOwnershipRun(BOOL (^allowed)(void),void (^completion)(NSDictionary *)){
+    ownershipRun(NO,allowed,^(NSDictionary *simple){
+        if(![simple[@"passed"] boolValue]||!allowed()){completion(simple);return;}
+        ownershipRun(YES,allowed,^(NSDictionary *full){
+            NSMutableDictionary *result=[simple mutableCopy];
+            result[@"unified_owned"]=full;result[@"passed"]=@([simple[@"passed"] boolValue]&&[full[@"passed"] boolValue]);
+            completion(result);
+        });
     });
 }
 

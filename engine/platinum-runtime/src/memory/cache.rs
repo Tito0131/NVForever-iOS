@@ -35,6 +35,7 @@ impl<T:Copy+Send+Sync+'static> Reclaimer<T>{
     /// Never drop rejected value; caller retains ownership. Capacity includes
     /// the one value currently being destroyed, not just the queue.
     pub fn try_retire(&mut self,value:ReadLease<T>)->Result<(),(Error,ReadLease<T>)>{
+        if !value.same_ledger(&self.shared._metadata){return Err((Error::InvalidConfig,value));}
         if !value.is_unique(){return Err((Error::Busy,value));}
         let mut s=match self.shared.state.try_lock(){Ok(s)=>s,Err(TryLockError::WouldBlock)=>return Err((Error::Busy,value)),Err(TryLockError::Poisoned(_))=>return Err((Error::Busy,value))};
         if s.closed{return Err((Error::InvalidConfig,value));}
@@ -73,7 +74,9 @@ impl<K:Copy+Eq,T:Copy+Send+Sync+'static> Cache<K,T>{
     }
     /// Explicit insertion; never automatically evict or lose supplied storage.
     pub fn try_insert(&mut self,key:K,value:ReadLease<T>)->Result<(),(Error,ReadLease<T>)>{
-        if value.class()!=Class::Cache||self.entries.iter().flatten().any(|e|e.key==key){return Err((Error::InvalidConfig,value));}
+        if value.class()!=Class::Cache||!value.same_ledger(&self._metadata)||self.entries.iter().flatten().any(|e|e.key==key){return Err((Error::InvalidConfig,value));}
+        // Unique transfer prevents two cache entries permanently pinning one another.
+        if !value.is_unique(){return Err((Error::Busy,value));}
         let Some(next)=self.clock.checked_add(1)else{return Err((Error::Overflow,value));};
         let Some(bytes)=self.bytes.checked_add(value.reserved_bytes())else{return Err((Error::Overflow,value));};
         if bytes>self.byte_limit{return Err((Error::Full,value));}
@@ -119,6 +122,18 @@ mod tests{
         let v=Buffer::new(&b,Class::Cache,16,7u64).unwrap().into_lease();assert!(cache.try_insert(1,v).is_ok());
         let before=b.snapshot();assert_eq!(retry(||cache.try_evict(&mut retire)),Err(Error::Full));assert_eq!(b.snapshot(),before);
         assert_eq!(cache.get(1).unwrap().unwrap().read(),[7;16]);
+    }
+    #[test] fn rejects_foreign_ledger_and_aliased_insert(){
+        let b=budget();let foreign=budget();let mut c=Cache::new(&b,2,1024).unwrap();
+        let mut retire=Reclaimer::new(&foreign,2,1024).unwrap();
+        let v=Buffer::new(&foreign,Class::Cache,8,7u64).unwrap().into_lease();
+        let (e,v)=c.try_insert(1,v).err().unwrap();assert_eq!(e,Error::InvalidConfig);assert_eq!(v.read(),[7;8]);drop(v);
+        let owner=Buffer::new(&b,Class::Cache,8,9u64).unwrap();let v=owner.lease();
+        let (e,v)=c.try_insert(1,v).err().unwrap();assert_eq!(e,Error::Busy);drop(v);
+        assert!(c.try_insert(1,owner.into_lease()).is_ok());
+        let pin=c.get(1).unwrap().unwrap();let (e,pin)=c.try_insert(2,pin).err().unwrap();assert_eq!(e,Error::Busy);drop(pin);
+        let before=b.snapshot();assert_eq!(c.try_evict(&mut retire),Err(Error::InvalidConfig));assert_eq!(b.snapshot(),before);
+        assert_eq!(c.get(1).unwrap().unwrap().read(),[9;8]);assert_eq!(c.bytes(),64);
     }
     #[test] fn cache_capacity_and_duplicate_keep_value(){
         let b=budget();let mut c=Cache::new(&b,1,128).unwrap();

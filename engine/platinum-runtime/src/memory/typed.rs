@@ -42,6 +42,7 @@ impl<T:Copy+Send+Sync+'static> ReadLease<T>{
     pub fn read(&self)->&[T]{&self.storage.values}
     pub fn reserved_bytes(&self)->usize{self.storage.reservation.bytes()}
     pub fn class(&self)->Class{self.storage.reservation.class()}
+    pub(super) fn same_ledger(&self,other:&Reservation)->bool{self.storage.reservation.same_ledger(other)}
     pub fn is_unique(&self)->bool{Arc::strong_count(&self.storage)==1}
     pub(crate) fn context(&self)->Arc<super::super::scheduler::Context>{self.storage.clone()}
     pub fn read_context(context:&super::super::scheduler::Context)->Option<&[T]>{

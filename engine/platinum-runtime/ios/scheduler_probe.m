@@ -29,9 +29,9 @@ typedef struct {int32_t status;uint32_t passed;uint64_t samples[3],max_ns[3],his
 _Static_assert(sizeof(HardeningReport)==312,"hardening ABI");
 extern HardeningReport platinum_bench_hardening(void);
 typedef struct {uint32_t kind,trial,elements,iterations;uint64_t elapsed_ns,cpu_ns,digest,explicit_allocs,copied_bytes,footprint;} MemoryRow;
-typedef struct {int32_t status;uint32_t passed,row_count,pressure;uint64_t ledger_peak,ledger_final,footprint_peak,frame_max_ns,reclaim_ns,ring_batches,retired,held_bytes;MemoryRow rows[64];} MemoryReport;
+typedef struct {int32_t status;uint32_t passed,row_count,pressure;uint64_t ledger_peak,ledger_final,footprint_peak,frame_max_ns,reclaim_ns,ring_batches,retired,held_bytes;MemoryRow rows[72];uint64_t cycles_completed,cycle_footprint[24],cycle_ledger[24];} MemoryReport;
 _Static_assert(sizeof(MemoryRow)==64,"memory row ABI");
-_Static_assert(sizeof(MemoryReport)==4176,"memory report ABI");
+_Static_assert(sizeof(MemoryReport)==5080,"memory report ABI");
 extern MemoryReport platinum_memory_bench(void);
 static atomic_uint MemoryPressure=ATOMIC_VAR_INIT(0);
 static void raisePressure(unsigned value){
@@ -178,9 +178,9 @@ static uint64_t digestFor(uint32_t count,uint32_t iterations,uint32_t batches){
             else result.status=platinum_memory_pressure()?-6:platinum_bench_cancelled()?-1:scheduler.status?scheduler.status:-2;
             NSDictionary *post=processSample();
             NSInteger after=NSProcessInfo.processInfo.thermalState;
-            NSArray *names=@[@"aos_x",@"soa_x",@"aos_xyz",@"soa_xyz",@"fresh_vec",@"block_arena",@"copy_to_scratch",@"shared_lease"];
-            NSMutableArray *rows=[NSMutableArray arrayWithCapacity:64];
-            for(size_t i=0;i<MIN(result.row_count,64u);++i){
+            NSArray *names=@[@"aos_x",@"soa_x",@"aos_xyz",@"soa_xyz",@"fresh_vec",@"block_arena",@"copy_to_scratch",@"shared_lease",@"clear_then_copy",@"complete_overwrite"];
+            NSMutableArray *rows=[NSMutableArray arrayWithCapacity:72];
+            for(size_t i=0;i<MIN(result.row_count,72u);++i){
                 MemoryRow r=result.rows[i];
                 [rows addObject:@{@"kind":r.kind<names.count?names[r.kind]:@"unknown",@"trial":@(r.trial),@"elements":@(r.elements),@"iterations":@(r.iterations),
                     @"elapsed_ns":known(r.elapsed_ns),@"process_cpu_ns":known(r.cpu_ns),@"digest":[NSString stringWithFormat:@"%016llx",(unsigned long long)r.digest],
@@ -189,13 +189,16 @@ static uint64_t digestFor(uint32_t count,uint32_t iterations,uint32_t batches){
             unsigned pressure=MAX(result.pressure,platinum_memory_pressure());
             if(pressure&&result.status==0)result.status=-6;
             if(platinum_bench_cancelled()&&result.status==0)result.status=-1;
-            NSString *status=result.status==-6?@"memory_pressure":result.status==-5?@"thermal_guard":result.status==-1?@"cancelled":result.status==0&&result.passed==63&&result.row_count==64&&result.ledger_final==0?@"complete":@"failed";
-            NSDictionary *log=@{@"schema":@1,@"stage":@"1.4",@"commit":commit,@"build":build,@"status":status,@"error":@(result.status),@"passed_mask":@(result.passed),
+            NSString *status=result.status==-6?@"memory_pressure":result.status==-5?@"thermal_guard":result.status==-1?@"cancelled":result.status==0&&result.passed==255&&result.row_count==72&&result.cycles_completed==24&&result.ledger_final==0?@"complete":@"failed";
+            NSMutableArray *cycles=[NSMutableArray arrayWithCapacity:24];
+            for(size_t i=0;i<MIN(result.cycles_completed,24u);++i)
+                [cycles addObject:@{@"cycle":@(i+1),@"ledger_bytes":@(result.cycle_ledger[i]),@"footprint_bytes":known(result.cycle_footprint[i])}];
+            NSDictionary *log=@{@"schema":@2,@"stage":@"1.4",@"commit":commit,@"build":build,@"status":status,@"error":@(result.status),@"passed_mask":@(result.passed),
                 @"scheduler_status":@(scheduler.status),@"scheduler_passed_mask":@(scheduler.passed),@"memory_ran":@(ran),@"pressure_event":@(pressure),@"pressure_source_installed":@(source!=nil),
                 @"thermal_before":@(before),@"thermal_after":@(after),@"process_before":pre,@"process_after":post,
                 @"ledger_peak_bytes":@(result.ledger_peak),@"ledger_final_bytes":@(result.ledger_final),@"sampled_footprint_peak_bytes":@(result.footprint_peak),
                 @"rotation_max_ns":@(result.frame_max_ns),@"rotation_batches":@(result.ring_batches),@"retirement_ns":@(result.reclaim_ns),@"retired_entries":@(result.retired),@"pinned_bytes":@(result.held_bytes),
-                @"rows":rows,@"note":@"Mask 1 layout,2 allocation,4 sharing,8 ring scheduler,16 simulated pressure and cache,32 parity and zero final ledger. Explicit allocation calls and logical copied bytes, not instrumented malloc counts or physical bus traffic. Footprint sampled, not OS peak. Actual pressure stops test at bounded checkpoints; owner releases scoped resources; no forced pressure. Matched synthetic CPU workloads, not gameplay or Metal."};
+                @"rows":rows,@"lifetime_cycles":cycles,@"note":@"Mask 1 layout,2 allocation,4 sharing,8 ring scheduler,16 simulated pressure and cache,32 parity and zero final ledger,64 full overwrite,128 repeated lifetimes. Explicit allocation calls and logical copied bytes, not instrumented malloc counts or physical bus traffic. Footprint sampled, not OS peak. Actual pressure stops test at bounded checkpoints; owner releases scoped resources; no forced pressure. Matched synthetic CPU workloads, not gameplay or Metal."};
             NSError *error=nil;NSData *data=[NSJSONSerialization dataWithJSONObject:log options:NSJSONWritingPrettyPrinted|NSJSONWritingSortedKeys error:&error];
             BOOL written=data&&[data writeToURL:output options:NSDataWritingAtomic error:&error];
             NSString *message=written?[NSString stringWithFormat:@"Memory: %@ (mask %u). Export Platinum-Memory.txt.",status,result.passed]:@"Memory log export failed";

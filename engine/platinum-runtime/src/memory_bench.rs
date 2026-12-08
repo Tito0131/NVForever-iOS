@@ -11,7 +11,8 @@ extern "C"{
     fn platinum_memory_pressure()->u32;
     fn platinum_memory_footprint()->u64;
 }
-const ROWS:usize=64;
+const ROWS:usize=72;
+const CYCLES:usize=24;
 #[repr(C)]
 #[derive(Clone,Copy,Default)]
 pub struct Row{
@@ -24,9 +25,10 @@ pub struct Report{
     pub ledger_peak:u64,pub ledger_final:u64,pub footprint_peak:u64,pub frame_max_ns:u64,
     pub reclaim_ns:u64,pub ring_batches:u64,pub retired:u64,pub held_bytes:u64,
     pub rows:[Row;ROWS],
+    pub cycles_completed:u64,pub cycle_footprint:[u64;CYCLES],pub cycle_ledger:[u64;CYCLES],
 }
 impl Default for Report{
-    fn default()->Self{Self{status:0,passed:0,row_count:0,pressure:0,ledger_peak:0,ledger_final:0,footprint_peak:0,frame_max_ns:0,reclaim_ns:0,ring_batches:0,retired:0,held_bytes:0,rows:[Row::default();ROWS]}}
+    fn default()->Self{Self{status:0,passed:0,row_count:0,pressure:0,ledger_peak:0,ledger_final:0,footprint_peak:0,frame_max_ns:0,reclaim_ns:0,ring_batches:0,retired:0,held_bytes:0,rows:[Row::default();ROWS],cycles_completed:0,cycle_footprint:[0;CYCLES],cycle_ledger:[0;CYCLES]}}
 }
 fn wall()->u64{unsafe{platinum_bench_wall_ns()}}
 fn cpu()->u64{unsafe{platinum_bench_process_cpu_ns()}}
@@ -54,7 +56,8 @@ fn row(out:&mut Report,kind:u32,trial:u32,elements:usize,iterations:u32,start:u6
     *slot=Row{kind,trial,elements:elements as u32,iterations,elapsed_ns:dt,cpu_ns:dc,digest,explicit_allocs:alloc,copied_bytes:copies,footprint};
     out.row_count+=1;Ok(())
 }
-fn mix(d:u64,v:u64)->u64{d.rotate_left(7)^v.wrapping_mul(0x94d049bb133111eb)}
+// Nonlinear rolling accumulator; repeated identical values no longer XOR away.
+fn mix(d:u64,v:u64)->u64{let x=d.wrapping_add(v).wrapping_add(0x9e3779b97f4a7c15);let x=(x^(x>>30)).wrapping_mul(0xbf58476d1ce4e5b9);let x=(x^(x>>27)).wrapping_mul(0x94d049bb133111eb);x^(x>>31)}
 #[repr(C)]
 #[derive(Clone,Copy)]
 struct Point{x:f32,y:f32,z:f32}
@@ -115,6 +118,30 @@ fn allocations(b:&Budget,deadline:Instant,out:&mut Report)->Result<(),i32>{
     }
     out.passed|=2;Ok(())
 }
+fn overwrite(b:&Budget,deadline:Instant,out:&mut Report)->Result<(),i32>{
+    let n=65536usize;let rounds=512u32;
+    let mut src=m(Scratch::new(b,Class::Frame,n,0u8))?;
+    for(i,v)in src.write().iter_mut().enumerate(){*v=(i%251) as u8;}
+    let mut arena=m(BlockArena::new(b,Class::Frame,1,n))?;
+    for trial in 0..4u32{for off in 0..2u32{
+        let kind=8+(off+trial)%2;let mut digest=0;
+        guard(b,deadline)?;let start=wall();let c0=cpu();
+        for i in 0..rounds{
+            src.write()[0]=(i%251) as u8;
+            let source=black_box(src.read());
+            let h=if kind==8{let h=m(arena.acquire())?;m(arena.write(h))?.copy_from_slice(source);h}else{m(arena.acquire_copy(source))?};
+            let data=black_box(m(arena.read(h))?);
+            if data[0]!=source[0]||data[n-1]!=source[n-1]{return Err(-2);}
+            digest=mix(digest,u64::from(data[0])+u64::from(data[n-1]));
+            m(arena.release(h))?;
+        }
+        row(out,kind,trial,n,rounds,start,c0,digest,0,n as u64*u64::from(rounds))?;
+        let h=m(arena.acquire_copy(src.read()))?;
+        if m(arena.read(h))?!=src.read(){return Err(-2);}
+        m(arena.release(h))?;
+    }}
+    out.passed|=64;Ok(())
+}
 fn sharing(b:&Budget,deadline:Instant,out:&mut Report)->Result<(),i32>{
     for n in [16384usize,262144]{
         let mut src=m(Buffer::new(b,Class::Persistent,n,0u32))?;
@@ -153,6 +180,7 @@ fn rotation(b:&Budget,deadline:Instant,out:&mut Report)->Result<(),i32>{
         Ok(block.iter().sum::<u64>())
     })).map_err(|_|-2)?;
     let input:[u32;64]=std::array::from_fn(|i|i as u32);let mut values=[0u64;64];
+    let work=(||->Result<(),i32>{
     for round in 0..64u64{
         guard(b,deadline)?;let start=wall();
         let a=m(ring.try_publish(&rt,|v|{v.fill(round+1);Ok(())}))?;
@@ -176,7 +204,12 @@ fn rotation(b:&Budget,deadline:Instant,out:&mut Report)->Result<(),i32>{
         Err(SError::Busy)=>thread::yield_now(),Err(SError::Stale)=>break,_=>return Err(-2)
     }}
     if values!=[99;64]{return Err(-2);}drop(a);
-    retry(b,deadline,||pool.try_shutdown())?;retry(b,deadline,||pool.try_join())?;drop(pool);
+    Ok(())})();
+    // Cleanup must not reuse a cancelled/pressure-gated retry helper.
+    let cleanup=Instant::now()+Duration::from_secs(3);
+    loop{match pool.try_shutdown(){Ok(())=>break,Err(SError::Busy) if Instant::now()<cleanup=>thread::yield_now(),_=>return Err(-4)}}
+    loop{match pool.try_join(){Ok(())=>break,Err(SError::Busy|SError::Pending) if Instant::now()<cleanup=>thread::yield_now(),_=>return Err(-4)}}
+    drop(pool);work?;
     if ring.available()!=2{return Err(-2);}out.passed|=8;Ok(())
 }
 fn cache_pressure(b:&Budget,deadline:Instant,out:&mut Report)->Result<(),i32>{
@@ -185,6 +218,7 @@ fn cache_pressure(b:&Budget,deadline:Instant,out:&mut Report)->Result<(),i32>{
         let value=m(Buffer::new(b,Class::Cache,65536,key))?.into_lease();
         cache.try_insert(key,value).map_err(|_|-2)?;
     }
+    let work=(||->Result<(),i32>{
     let pin=m(cache.get(1))?.ok_or(-2)?;out.held_bytes=pin.reserved_bytes() as u64;sample(out);
     b.set_pressure(Pressure::Warning);
     // Optional request larger than warning limit, but within full configured cap.
@@ -198,16 +232,43 @@ fn cache_pressure(b:&Budget,deadline:Instant,out:&mut Report)->Result<(),i32>{
     if m(cache.try_evict(&mut retire))?.is_some()||pin.read()[0]!=1||cache.bytes()!=out.held_bytes as usize{return Err(-2);}
     drop(pin);
     loop{guard(b,deadline)?;match cache.try_evict(&mut retire){Ok(Some(1))=>break,Err(Error::Busy|Error::Full)=>thread::yield_now(),_=>return Err(-2)}}
-    retire.close();
-    loop{guard(b,deadline)?;match retire.try_join(){Ok(())=>break,Err(Error::Busy)=>thread::yield_now(),_=>return Err(-2)}}
-    let stats=m(retire.try_stats())?;out.retired=stats.reclaimed;out.reclaim_ns=elapsed(start,wall())?;
+    out.reclaim_ns=elapsed(start,wall())?;Ok(())})();
+    let join_start=wall();retire.close();
+    let cleanup=Instant::now()+Duration::from_secs(3);
+    loop{match retire.try_join(){Ok(())=>break,Err(Error::Busy) if Instant::now()<cleanup=>thread::yield_now(),_=>return Err(-4)}}
+    work?;
+    let stats=m(retire.try_stats())?;out.retired=stats.reclaimed;out.reclaim_ns=out.reclaim_ns.saturating_add(elapsed(join_start,wall())?);
     if stats.pending!=0||stats.bytes!=0||stats.reclaimed!=4||cache.bytes()!=0||b.snapshot().classes[Class::Cache as usize]!=0{return Err(-2);}
     b.set_pressure(Pressure::Normal);
     let v=m(b.reserve(Class::Streaming,1024))?;drop(v);out.passed|=16;Ok(())
 }
+fn repeated_lifetimes(b:&Budget,deadline:Instant,out:&mut Report)->Result<(),i32>{
+    for cycle in 0..CYCLES{
+        guard(b,deadline)?;
+        {
+            // Recreate matched 6 MiB resident storage, touch each page via fill,
+            // retain a shared lease beyond owner lifetime, then release it.
+            let mut a=m(Buffer::new(b,Class::Persistent,262144,Point{x:0.0,y:0.0,z:0.0}))?;
+            let mut z=m(Positions::new(b,Class::Persistent,262144))?;
+            let p=Point{x:cycle as f32+1.0,y:2.0,z:3.0};
+            m(a.try_write())?.fill(p);
+            let columns=m(z.try_columns_mut())?;columns.x.fill(p.x);columns.y.fill(p.y);columns.z.fill(p.z);
+            let l=a.lease();let q=z.lease();drop(a);drop(z);
+            if b.snapshot().current!=6291456||black_box(l.read())[262143].x!=p.x||black_box(q.columns().z)[262143]!=3.0{return Err(-2);}
+            sample(out);drop(l);drop(q);
+        }
+        // Let deferred OS accounting settle, without forcing allocator purge.
+        thread::sleep(Duration::from_millis(25));guard(b,deadline)?;
+        let current=b.snapshot().current;let physical=sample(out);
+        if current!=0||physical==u64::MAX{return Err(-2);}
+        out.cycle_ledger[cycle]=current as u64;out.cycle_footprint[cycle]=physical;
+        out.cycles_completed+=1;
+    }
+    out.passed|=128;Ok(())
+}
 fn run(b:&Budget,out:&mut Report)->Result<(),i32>{
     let deadline=Instant::now()+Duration::from_secs(30);
-    guard(b,deadline)?;layout(b,deadline,out)?;allocations(b,deadline,out)?;sharing(b,deadline,out)?;rotation(b,deadline,out)?;cache_pressure(b,deadline,out)?;
+    guard(b,deadline)?;layout(b,deadline,out)?;allocations(b,deadline,out)?;sharing(b,deadline,out)?;overwrite(b,deadline,out)?;rotation(b,deadline,out)?;cache_pressure(b,deadline,out)?;repeated_lifetimes(b,deadline,out)?;
     guard(b,deadline)?;
     if out.row_count!=ROWS as u32||b.snapshot().current!=0{return Err(-2);}
     // Verify all paired measured digests independent of timing.

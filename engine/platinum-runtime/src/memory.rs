@@ -83,6 +83,7 @@ pub struct Reservation{ledger:Arc<Ledger>,class:Class,bytes:usize}
 impl Reservation{
     pub fn bytes(&self)->usize{self.bytes}
     pub fn class(&self)->Class{self.class}
+    fn same_ledger(&self,other:&Reservation)->bool{Arc::ptr_eq(&self.ledger,&other.ledger)}
     fn extend_to(&mut self,bytes:usize)->Result<(),Error>{
         if bytes<self.bytes{return Err(Error::InvalidConfig);}
         if bytes==self.bytes{return Ok(());}
@@ -132,11 +133,20 @@ impl BlockArena{
     }
     pub fn stats(&self)->ArenaStats{ArenaStats{capacity:self.generations.len(),live:self.generations.len()-self.free.len(),peak_live:self.peak_live,block_bytes:self.block_bytes,reserved_bytes:self.reservation.bytes()}}
     pub fn acquire(&mut self)->Result<BlockHandle,Error>{
+        let h=self.checkout()?;
+        self.write(h)?.fill(0);Ok(h)
+    }
+    /// Complete overwrite of already initialized storage, without a redundant
+    /// zero pass. No old contents exposed; wrong length consumes no slot.
+    pub fn acquire_copy(&mut self,source:&[u8])->Result<BlockHandle,Error>{
+        if source.len()!=self.block_bytes{return Err(Error::InvalidConfig);}
+        let h=self.checkout()?;self.write(h)?.copy_from_slice(source);Ok(h)
+    }
+    fn checkout(&mut self)->Result<BlockHandle,Error>{
         let index=*self.free.last().ok_or(Error::Full)?;
         let generation=self.next_generation;
         let next=generation.checked_add(1).ok_or(Error::Overflow)?;
         self.free.pop();self.next_generation=next;self.generations[index]=generation;
-        self.data[index*self.block_bytes..(index+1)*self.block_bytes].fill(0);
         self.peak_live=self.peak_live.max(self.generations.len()-self.free.len());
         Ok(BlockHandle{pool:self.id,index,generation})
     }
@@ -211,6 +221,14 @@ mod tests{
         assert!(matches!(BlockArena::new(&b,Class::Frame,64,256),Err(Error::Budget)));assert_eq!(b.snapshot(),before);
         let mut a=BlockArena::new(&b,Class::Frame,2,32).unwrap();let h=a.acquire().unwrap();let j=a.acquire().unwrap();
         a.write(h).unwrap().fill(1);a.write(j).unwrap().fill(2);assert_eq!(a.read(h).unwrap(),[1;32]);assert_eq!(a.read(j).unwrap(),[2;32]);
+    }
+    #[test] fn complete_overwrite_and_zeroed_reuse(){
+        let b=budget(4096);let mut a=BlockArena::new(&b,Class::Frame,1,32).unwrap();
+        let before=a.stats();assert_eq!(a.acquire_copy(&[1;31]),Err(Error::InvalidConfig));assert_eq!(a.stats(),before);
+        let h=a.acquire_copy(&[7;32]).unwrap();assert_eq!(a.read(h).unwrap(),[7;32]);
+        a.release(h).unwrap();let j=a.acquire_copy(&[9;32]).unwrap();assert_ne!(h,j);
+        assert_eq!(a.read(h),Err(Error::InvalidHandle));assert_eq!(a.read(j).unwrap(),[9;32]);
+        a.release(j).unwrap();let k=a.acquire().unwrap();assert_eq!(a.read(k).unwrap(),[0;32]);
     }
     #[test] fn generation_exhaustion_does_not_consume_slot(){
         let b=budget(4096);let mut a=BlockArena::new(&b,Class::Frame,1,16).unwrap();

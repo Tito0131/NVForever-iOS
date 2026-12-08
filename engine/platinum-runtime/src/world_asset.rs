@@ -103,7 +103,7 @@ pub fn prepare_billboard(b:&Budget,key:AssetKey,positions:&[[f32;3]],uv:&[[f32;2
         for i in 0..2{layout.bounds.min[i]=layout.bounds.min[i].min(p[i]-radius);layout.bounds.max[i]=layout.bounds.max[i].max(p[i]+radius);}
         layout.bounds.max[2]=layout.bounds.max[2].max(p[2]+c[1]);
     }
-    if !layout.bounds.valid(){return Err(Error::NonFinite);}
+    if !(0..3).all(|i|layout.bounds.min[i].is_finite()&&layout.bounds.max[i].is_finite()&&layout.bounds.min[i]<=layout.bounds.max[i]){return Err(Error::NonFinite);}
     let mut out=Buffer::new(b,Class::Streaming,layout.total_bytes,0u8)?;
     if out.reserved_bytes()>limit{return Err(Error::Capacity);}
     let (vertices,dst)=out.try_write()?.split_at_mut(layout.index_offset);

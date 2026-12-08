@@ -1,4 +1,5 @@
 #import "metal_probe.h"
+#import "world_probe.h"
 #import <MetalKit/MetalKit.h>
 #import <QuartzCore/CAMetalLayer.h>
 #import <QuartzCore/QuartzCore.h>
@@ -216,6 +217,7 @@ _Static_assert(UploadRowBytes%256==0 && UploadBufferBytes%256==0,"blit alignment
 @property(nonatomic,strong) id<MTLDevice> device;
 @property(nonatomic,strong) id<MTLCommandQueue> queue;
 @property(nonatomic,strong) PlatinumGPUResources *resources;
+@property(nonatomic,strong) PlatinumWorldProbe *worldProbe;
 @property(nonatomic,strong) id<MTLLibrary> shaderLibrary;
 @property(nonatomic,strong) id<MTLRenderPipelineState> pipeline;
 @property(nonatomic,strong) id<MTLDepthStencilState> depthState;
@@ -265,6 +267,7 @@ _Static_assert(UploadRowBytes%256==0 && UploadBufferBytes%256==0,"blit alignment
     bar.distribution=UIStackViewDistributionFillEqually;bar.axis=UILayoutConstraintAxisHorizontal;
     UIStackView *actions=[[UIStackView alloc]initWithArrangedSubviews:@[
       [self button:@"Recovery" action:@selector(testRecovery)],
+      [self button:@"Asset ABI" action:@selector(testWorldAsset)],
       [self button:@"Export" action:@selector(exportLog)],
       [self button:@"Close" action:@selector(closeProbe)]]];
     actions.distribution=UIStackViewDistributionFillEqually;actions.axis=UILayoutConstraintAxisHorizontal;
@@ -294,6 +297,7 @@ _Static_assert(UploadRowBytes%256==0 && UploadBufferBytes%256==0,"blit alignment
     if(!library||!self.queue){[self fail:error.localizedDescription?:@"Library or queue creation failed"];return;}
     self.shaderLibrary=library;
     self.resources=[[PlatinumGPUResources alloc]initWithDevice:self.device queue:self.queue];
+    self.worldProbe=[[PlatinumWorldProbe alloc]initWithDevice:self.device queue:self.queue library:library];
     self.pipeline=[self.resources pipelineForLibrary:library color:self.metalView.colorPixelFormat error:&error];
     MTLDepthStencilDescriptor *ds=[MTLDepthStencilDescriptor new];ds.depthCompareFunction=MTLCompareFunctionLess;ds.depthWriteEnabled=YES;
     self.depthState=[self.device newDepthStencilStateWithDescriptor:ds];
@@ -343,14 +347,24 @@ _Static_assert(UploadRowBytes%256==0 && UploadBufferBytes%256==0,"blit alignment
     self.metalView.paused=!(_visible&&_foreground&&_requested&&!_failed&&!_closing);
 }
 - (void)toggle {
-    if(_failed||!_foreground||_closing||self.resources.active)return;
+    if(_failed||!_foreground||_closing||self.resources.active||self.worldProbe.active)return;
     if(NSProcessInfo.processInfo.thermalState>=NSProcessInfoThermalStateSerious){[self refresh];return;}
     _requested=!_requested;[self updateRun];[self refresh];if(!_requested)[self exportLog];
+}
+- (void)testWorldAsset {
+    if(_requested||[self inFlight]||_pendingPresent||_failed||_closing||!_visible||!_foreground||self.resources.active||self.worldProbe.active){
+        self.status.text=@"Pause and drain before asset ABI test.";return;
+    }
+    if(NSProcessInfo.processInfo.thermalState>=NSProcessInfoThermalStateSerious){[self refresh];return;}
+    __weak PlatinumMetalProbe *weakSelf=self;
+    BOOL accepted=[self.worldProbe run:^{PlatinumMetalProbe *owner=weakSelf;if(owner){[owner refresh];[owner exportLog];}}];
+    [self refresh];[self exportLog];
+    if(!accepted)self.status.text=@"Asset ABI test failed or rejected; export log.";
 }
 - (void)testResources { [self startResourceTestWithPressure:NO]; }
 - (void)testRecovery { [self startResourceTestWithPressure:YES]; }
 - (void)startResourceTestWithPressure:(BOOL)pressure {
-    if(_requested||[self inFlight]||_pendingPresent||_failed||_closing||!_visible||!_foreground||self.resources.active){
+    if(_requested||[self inFlight]||_pendingPresent||_failed||_closing||!_visible||!_foreground||self.resources.active||self.worldProbe.active){
         self.status.text=@"Pause and drain rendering before the resource test.";return;
     }
     if(NSProcessInfo.processInfo.thermalState>=NSProcessInfoThermalStateSerious){[self refresh];return;}
@@ -372,12 +386,12 @@ _Static_assert(UploadRowBytes%256==0 && UploadBufferBytes%256==0,"blit alignment
 }
 - (void)cycle {
     // Keep modes separate; require no outstanding command buffers.
-    if(_requested||[self inFlight]!=0||_failed||self.resources.active)return;
+    if(_requested||[self inFlight]!=0||_failed||self.resources.active||self.worldProbe.active)return;
     _mode=(_mode+1)%ModeCount;self.metalView.preferredFramesPerSecond=Rates[_mode/3];_lastAttempt=0;[self refresh];
 }
 - (void)closeProbe {
     if(_closing||_dismissIssued)return;
-    if(self.resources.active){self.status.text=@"Resource commands draining; close after completion.";return;}
+    if(self.resources.active||self.worldProbe.active){self.status.text=@"Resource commands draining; close after completion.";return;}
     _closing=YES;_requested=NO;[self updateRun];[self exportLog];
     if([self inFlight]==0)[self finishClose];else [self refresh];
 }
@@ -404,6 +418,8 @@ _Static_assert(UploadRowBytes%256==0 && UploadBufferBytes%256==0,"blit alignment
         self.status.text=[self.status.text stringByAppendingFormat:@"\nUploads %@/%@ | trims %@ | rebuilds %@ | %@",
             r[@"upload_verified"],r[@"upload_submitted"],r[@"upload_trims"],r[@"upload_arena_rebuilds"],
             self.resources.active?@"Draining":@"Idle"];
+        NSDictionary *world=[self.worldProbe report];
+        self.status.text=[self.status.text stringByAppendingFormat:@"\nAsset ABI %@/%@ | %@",world[@"verified"],world[@"submitted"],self.worldProbe.active?@"Draining":@"Idle"];
     }
 }
 - (void)mtkView:(MTKView *)view drawableSizeWillChange:(CGSize)size {(void)view;(void)size;_lastAttempt=0;}
@@ -545,6 +561,7 @@ _Static_assert(UploadRowBytes%256==0 && UploadBufferBytes%256==0,"blit alignment
       @"persistent_buffer_bytes":@(self.vertices.length+self.indices.length+Slots*256),@"modes":modes,
       @"depth_allocated_bytes":@(self.depth.allocatedSize),
       @"resources":[self.resources report]?:@{},
+      @"world_asset_backend":[self.worldProbe report]?:@{},
       @"measurement_note":@"Synthetic workload; callback and GPU completion rates are not displayed FPS. Presented timestamps measure reported drawable presentation, excluding pauses and out-of-order callbacks; gaps from untracked/invalid presentations can bias rates. CPU submit includes acquisition; latency is callback entry to presentation, not input latency. Histograms are 0.5 ms upper bounds, null if empty or percentile exceeds 128 ms."};
     NSError *error=nil;NSData *data=[NSJSONSerialization dataWithJSONObject:log options:NSJSONWritingPrettyPrinted|NSJSONWritingSortedKeys error:&error];
     if(!data||![data writeToURL:self.output options:NSDataWritingAtomic error:&error]){NSLog(@"Platinum Metal export failed: %@",error);self.status.text=@"Metal export failed";}

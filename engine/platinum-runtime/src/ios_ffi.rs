@@ -109,3 +109,33 @@ pub extern "C" fn platinum_timing_sample(now_ns: u64, mode: u32) -> TimingReadin
     });
     out
 }
+
+// Phase3 standalone native asset backend fixture. By-value ABI, no raw pointer
+// ownership across language boundary. Uses the same checked packers as game capture.
+#[repr(C)]
+pub struct WorldFixture {
+    pub status:i32,pub mesh_bytes:u32,pub texture_bytes:u32,pub index_offset:u32,
+    pub mesh:[u8;198],pub texture:[u8;84],
+}
+#[no_mangle]
+pub extern "C" fn platinum_world_fixture()->WorldFixture{
+    use runtime::{memory::{Budget,Limits,CLASS_COUNT},scene::AssetKey,world_asset::{self,StaticTriangles},world_texture::{self,Descriptor,Format,Role}};
+    let mut out=WorldFixture{status:-1,mesh_bytes:0,texture_bytes:0,index_offset:0,mesh:[0;198],texture:[0;84]};
+    if !on_main(){return out;}
+    let Ok(b)=Budget::new(Limits{total:4096,classes:[4096;CLASS_COUNT]})else{return out;};
+    let k=AssetKey{key:1,revision:1};
+    let p=[[-1.,-1.,0.5],[3.,-1.,0.5],[-1.,3.,0.5]];
+    let n=[[0.,0.,1.];3];let t=[[1.,0.,0.,1.];3];let uv=[[0.,0.],[2.,0.],[0.,2.]];let c=[[1.;4];3];
+    let input=StaticTriangles{positions:&p,normals:&n,tangents:&t,uv0:&uv,colors:&c,indices:&[0,1,2]};
+    let Ok(mesh)=world_asset::prepare(&b,k,&input,4096)else{return out;};
+    let mut tex=[0u8;84];
+    for p in tex[..64].chunks_exact_mut(4){p.copy_from_slice(&[16,32,48,255]);}
+    for p in tex[64..80].chunks_exact_mut(4){p.copy_from_slice(&[80,96,112,255]);}
+    tex[80..].copy_from_slice(&[64,128,192,64]);
+    let desc=Descriptor{key:AssetKey{key:2,revision:1},width:4,height:4,mip_count:3,format:Format::Rgba8,role:Role::Linear};
+    let Ok(texture)=world_texture::prepare(&b,desc,&tex,4096,|f|f==Format::Rgba8)else{return out;};
+    if mesh.bytes().len()!=out.mesh.len()||texture.bytes().len()!=out.texture.len()||mesh.layout().index_format!=world_asset::IndexFormat::U16{return out;}
+    out.mesh.copy_from_slice(mesh.bytes());out.texture.copy_from_slice(texture.bytes());
+    out.mesh_bytes=out.mesh.len() as u32;out.texture_bytes=out.texture.len() as u32;
+    out.index_offset=mesh.layout().index_offset as u32;out.status=0;out
+}

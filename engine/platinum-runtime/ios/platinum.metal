@@ -25,3 +25,20 @@ vertex Varying platinum_vertex(const device float4 *vertices [[buffer(0)]],
     return out;
 }
 fragment half4 platinum_fragment(Varying in [[stage_in]]) { return half4(in.color,1.0h); }
+
+// Explicit 64-byte world_asset ABI; packed vector fields avoid float3 padding.
+struct WorldVertex {
+    packed_float3 position; packed_float3 normal; packed_float4 tangent;
+    packed_float2 uv; packed_float4 color;
+};
+struct WorldVarying { float4 position [[position]]; float2 uv; float4 color; };
+vertex WorldVarying platinum_world_vertex(const device WorldVertex *vertices [[buffer(0)]],uint v [[vertex_id]]) {
+    WorldVarying o; o.position=float4(float3(vertices[v].position),1.0);
+    o.uv=float2(vertices[v].uv); o.color=float4(vertices[v].color); return o;
+}
+fragment float4 platinum_world_fragment(WorldVarying in [[stage_in]],texture2d<float> diffuse [[texture(0)]],constant float &cutoff [[buffer(0)]]) {
+    constexpr sampler s(coord::normalized,address::clamp_to_edge,filter::nearest,mip_filter::nearest);
+    float4 c=diffuse.sample(s,in.uv,level(2.0))*in.color;
+    if(c.a<cutoff)discard_fragment();
+    return c;
+}

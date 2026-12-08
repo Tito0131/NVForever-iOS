@@ -162,10 +162,11 @@ fragment float4 pg4_skin_normal_fragment(PG4SkinVarying in [[stage_in]]){
 // Two-pass fixture: a real depth attachment written by rasterization and
 // sampled by the receiver. The light projection is deliberately identity;
 // the future game adapter owns actual cascade transforms and map lifetimes.
-vertex float4 pg4_shadow_caster(constant float4& rect [[buffer(0)]],
-    constant float& depth [[buffer(1)]],uint id [[vertex_id]]) [[position]]{
+struct PG4ShadowPosition{float4 position [[position]];};
+vertex PG4ShadowPosition pg4_shadow_caster(constant float4& rect [[buffer(0)]],
+    constant float& depth [[buffer(1)]],uint id [[vertex_id]]){
     const uint corners[6]={0,1,2,0,2,3};uint c=corners[id];
-    return float4((c==1||c==2)?rect.z:rect.x,c>=2?rect.w:rect.y,depth,1.0);
+    return {float4((c==1||c==2)?rect.z:rect.x,c>=2?rect.w:rect.y,depth,1.0)};
 }
 struct PG4LightVarying{float4 position [[position]];float3 world;};
 vertex PG4LightVarying pg4_light_receiver(constant float4* p [[buffer(0)]],uint id [[vertex_id]]){

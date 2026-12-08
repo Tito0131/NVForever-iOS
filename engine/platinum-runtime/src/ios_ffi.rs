@@ -139,3 +139,7 @@ pub extern "C" fn platinum_world_fixture()->WorldFixture{
     out.mesh_bytes=out.mesh.len() as u32;out.texture_bytes=out.texture.len() as u32;
     out.index_offset=mesh.layout().index_offset as u32;out.status=0;out
 }
+
+// Pure by-value fixture; no owner access or pointer crossing. Worker-safe.
+#[no_mangle]
+pub extern "C" fn platinum_graphics_fixture()->runtime::graphics_fixture::GraphicsFixture{runtime::graphics_fixture::fixture()}

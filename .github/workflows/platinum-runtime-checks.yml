@@ -45,7 +45,7 @@ jobs:
           trap 'rm -rf "$out"' EXIT
           rustc +1.100.1 --edition=2021 --target aarch64-apple-ios -C target-cpu=apple-a11 -C opt-level=3 -C panic=unwind --crate-type staticlib engine/platinum-runtime/src/ios_ffi.rs -o "$out/libplatinum_runtime.a"
           xcrun --sdk iphoneos clang -target arm64-apple-ios16.0 -fobjc-arc -O2 -Wall -Wextra \
-            engine/platinum-runtime/ios/main.m engine/platinum-runtime/ios/scheduler_probe.m engine/platinum-runtime/ios/metal_probe.m engine/platinum-runtime/ios/world_probe.m "$out/libplatinum_runtime.a" \
+            engine/platinum-runtime/ios/main.m engine/platinum-runtime/ios/scheduler_probe.m engine/platinum-runtime/ios/metal_probe.m engine/platinum-runtime/ios/world_probe.m engine/platinum-runtime/ios/graphics_probe.m "$out/libplatinum_runtime.a" \
             -framework UIKit -framework Foundation -framework CoreGraphics -framework QuartzCore -framework Metal -framework MetalKit -framework Security -framework SystemConfiguration -lresolv -liconv -o "$out/PlatinumProbe"
           lipo "$out/PlatinumProbe" -verify_arch arm64
           xcrun vtool -show-build "$out/PlatinumProbe"
@@ -61,13 +61,14 @@ jobs:
           if xcrun --sdk iphoneos -f metal >/dev/null 2>&1 && xcrun --sdk iphoneos metal --version >/dev/null 2>&1; then
             xcrun --sdk iphoneos metal -c -mios-version-min=16.0 engine/platinum-runtime/ios/platinum.metal -o "$out/platinum.air"
             xcrun --sdk iphoneos metallib "$out/platinum.air" -o "$app/platinum.metallib"
-            # Compile the separate Phase 4 shader fixtures; do not activate or bundle them yet.
-            xcrun --sdk iphoneos metal -c -mios-version-min=16.0 engine/platinum-runtime/ios/graphics_reference.metal -o "$out/graphics_reference.air"
-            xcrun --sdk iphoneos metallib "$out/graphics_reference.air" -o "$out/graphics_reference.metallib"
+            # Compile separate Phase 4 compute fixtures for the explicit probe action.
+            xcrun --sdk iphoneos metal -c -fno-fast-math -mios-version-min=16.0 engine/platinum-runtime/ios/graphics_reference.metal -o "$out/graphics_reference.air"
+            xcrun --sdk iphoneos metallib "$out/graphics_reference.air" -o "$app/graphics_reference.metallib"
             echo "Phase 4 shader fixtures: offline Metal compile and link passed"
           else
             echo "Optional offline Metal compiler unavailable; device compiles existing probe MSL once"
-            echo "::warning::Phase 4 shader fixtures NOT compiled; require offline compiler or separate device harness"
+            echo "::warning::Phase 4 shader fixtures NOT compiled offline; bundled source requires device verification"
+            cp engine/platinum-runtime/ios/graphics_reference.metal "$app/graphics_reference.metal"
             cp engine/platinum-runtime/ios/platinum.metal "$app/platinum.metal"
           fi
           /usr/libexec/PlistBuddy -c "Set :CFBundleVersion ${GITHUB_RUN_NUMBER}.${GITHUB_RUN_ATTEMPT}" "$app/Info.plist"
@@ -89,6 +90,7 @@ jobs:
               assert not p['UIApplicationSceneManifest']['UIApplicationSupportsMultipleScenes']
               assert prefix + 'PlatinumProbe' in z.namelist()
               assert (prefix + 'platinum.metallib' in z.namelist()) != (prefix + 'platinum.metal' in z.namelist())
+              assert (prefix + 'graphics_reference.metallib' in z.namelist()) != (prefix + 'graphics_reference.metal' in z.namelist())
               assert prefix + '_CodeSignature/CodeResources' in z.namelist()
           PY
       - name: Upload cumulative Platinum probe

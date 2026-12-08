@@ -5,6 +5,7 @@
 #import "platinum_runtime.h"
 #import "scheduler_probe.h"
 #import "metal_probe.h"
+#import "graphics_probe.h"
 
 typedef struct {
     uint64_t samples, callbacks, worldSamples, menuSamples, rebases, blocked, first;
@@ -41,6 +42,8 @@ static const NSInteger Rates[] = {30,60,120};
 @property(nonatomic,assign) BOOL failed;
 @property(nonatomic,assign) BOOL foregroundActive;
 @property(nonatomic,assign) BOOL menuMode;
+@property(nonatomic,assign) BOOL graphicsRunning;
+@property(nonatomic,assign) BOOL graphicsCancelled;
 @property(nonatomic,assign) NSInteger rateIndex;
 @property(nonatomic,assign) NSUInteger holdRequests;
 @property(nonatomic,assign) NSUInteger holdCompleted;
@@ -180,7 +183,7 @@ static const NSInteger Rates[] = {30,60,120};
     _hasLastCallback=NO;
 }
 - (void)startDisplay {
-    if (self.failed || !self.ownsRuntime || self.metalProbe.visible) return;
+    if (self.failed || !self.ownsRuntime || self.metalProbe.visible || self.graphicsRunning) return;
     if (!self.displayLink) {
         self.displayLink=[CADisplayLink displayLinkWithTarget:self selector:@selector(displayTick:)];
         [self applyRate];
@@ -227,7 +230,7 @@ static const NSInteger Rates[] = {30,60,120};
     }];
 }
 - (void)runScheduler {
-    if (!self.foregroundActive || self.failed || self.schedulerProbe.running || self.holdTimer) return;
+    if (!self.foregroundActive || self.failed || self.schedulerProbe.running || self.holdTimer || self.graphicsRunning) return;
     NSURL *output=[self document:@"Platinum-Scheduler.txt"];
     if (!output) { self.schedulerStatus.text=@"Documents unavailable"; return; }
     self.schedulerStatus.text=@"Scheduler benchmark running. Keep app foreground; avoid other tests.";
@@ -237,7 +240,7 @@ static const NSInteger Rates[] = {30,60,120};
     }]) self.schedulerStatus.text=@"Scheduler already running";
 }
 - (void)runHardening {
-    if (!self.foregroundActive || self.failed || self.schedulerProbe.running || self.holdTimer) return;
+    if (!self.foregroundActive || self.failed || self.schedulerProbe.running || self.holdTimer || self.graphicsRunning) return;
     NSURL *output=[self document:@"Platinum-Hardening.txt"];
     if (!output) { self.schedulerStatus.text=@"Documents unavailable"; return; }
     self.schedulerStatus.text=@"Running final hardening checks.";
@@ -247,7 +250,7 @@ static const NSInteger Rates[] = {30,60,120};
     }]) self.schedulerStatus.text=@"Scheduler already running";
 }
 - (void)runScene {
-    if (!self.foregroundActive || self.failed || self.schedulerProbe.running || self.holdTimer) return;
+    if (!self.foregroundActive || self.failed || self.schedulerProbe.running || self.holdTimer || self.graphicsRunning) return;
     NSURL *output=[self document:@"Platinum-Scene.txt"];
     if (!output) { self.schedulerStatus.text=@"Documents unavailable"; return; }
     self.schedulerStatus.text=@"Running Stage 1.5 scene checks.";
@@ -257,7 +260,7 @@ static const NSInteger Rates[] = {30,60,120};
     }]) self.schedulerStatus.text=@"Probe already running";
 }
 - (void)runMemory {
-    if (!self.foregroundActive || self.failed || self.schedulerProbe.running || self.holdTimer) return;
+    if (!self.foregroundActive || self.failed || self.schedulerProbe.running || self.holdTimer || self.graphicsRunning) return;
     NSURL *output=[self document:@"Platinum-Memory.txt"];
     if (!output) { self.schedulerStatus.text=@"Documents unavailable"; return; }
     self.schedulerStatus.text=@"Running Stage 1.4 memory checks.";
@@ -267,7 +270,7 @@ static const NSInteger Rates[] = {30,60,120};
     }]) self.schedulerStatus.text=@"Probe already running";
 }
 - (void)runMetal {
-    if(!self.foregroundActive||self.failed||self.schedulerProbe.running||self.holdTimer||self.metalProbe.visible)return;
+    if(!self.foregroundActive||self.failed||self.schedulerProbe.running||self.holdTimer||self.metalProbe.visible||self.graphicsRunning)return;
     NSURL *output=[self document:@"Platinum-Metal.txt"];if(!output)return;
     [self pauseDisplay];
     if(!self.metalProbe){
@@ -279,7 +282,32 @@ static const NSInteger Rates[] = {30,60,120};
     [self.metalProbe setForegroundActive:self.foregroundActive];
     [self.window.rootViewController presentViewController:self.metalProbe animated:YES completion:nil];
 }
-- (void)memoryWarning:(NSNotification *)notification { (void)notification; [self.schedulerProbe noteMemoryWarning];[self.metalProbe noteMemoryWarning]; }
+- (void)runGraphicsFixture {
+    if(!self.foregroundActive||self.failed||self.schedulerProbe.running||self.holdTimer||self.metalProbe.visible||self.graphicsRunning)return;
+    if(NSProcessInfo.processInfo.thermalState>=NSProcessInfoThermalStateSerious){self.schedulerStatus.text=@"Graphics fixture refused: thermal pressure";return;}
+    NSURL *output=[self document:@"Platinum-Graphics.txt"];if(!output)return;
+    // A prior successful file must not masquerade as this test's result.
+    [[NSFileManager defaultManager] removeItemAtURL:output error:nil];
+    self.graphicsRunning=YES;self.graphicsCancelled=NO;[self pauseDisplay];
+    self.schedulerStatus.text=@"Phase 4 GPU fixture running";
+    NSString *commit=[self sourceCommit],*build=[self buildNumber];
+    __weak PlatinumProbeScene *weakSelf=self;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0),^{
+        NSDictionary *result=PlatinumGraphicsFixtureRun();
+        dispatch_async(dispatch_get_main_queue(),^{
+            PlatinumProbeScene *owner=weakSelf;if(!owner)return;
+            BOOL cancelled=owner.graphicsCancelled||!owner.foregroundActive||owner.failed;
+            owner.graphicsRunning=NO;
+            NSMutableDictionary *log=[NSMutableDictionary dictionaryWithDictionary:cancelled?@{@"passed":@NO,@"cancelled":@YES}:result];
+            log[@"build"]=build;log[@"commit"]=commit;log[@"stage"]=cancelled?@"cancelled":(log[@"stage"]?:@"phase4_fixture");
+            NSError *error=nil;NSData *data=[NSJSONSerialization dataWithJSONObject:log options:NSJSONWritingPrettyPrinted|NSJSONWritingSortedKeys error:&error];
+            BOOL written=data&&[data writeToURL:output options:NSDataWritingAtomic error:&error];
+            owner.schedulerStatus.text=!written?@"Graphics diagnostic export failed":cancelled?@"Graphics fixture cancelled":([result[@"passed"] boolValue]?@"Phase 4 GPU fixture PASSED":@"Phase 4 GPU fixture FAILED");
+            if(owner.foregroundActive&&!owner.failed){[owner sampleNow];[owner startDisplay];}
+        });
+    });
+}
+- (void)memoryWarning:(NSNotification *)notification { (void)notification; if(self.graphicsRunning)self.graphicsCancelled=YES; [self.schedulerProbe noteMemoryWarning];[self.metalProbe noteMemoryWarning]; }
 - (void)cancelScheduler { [self.schedulerProbe cancel]; }
 - (void)exportTiming { [self refreshTimingStatus]; [self writeTiming]; }
 - (UIButton *)button:(NSString *)title action:(SEL)action {
@@ -306,6 +334,7 @@ static const NSInteger Rates[] = {30,60,120};
     [vc.view addSubview:scroll];
     UIStackView *stack=[[UIStackView alloc] initWithArrangedSubviews:@[
         [self button:@"Native Metal renderer" action:@selector(runMetal)],
+        [self button:@"Phase 4 GPU shader fixtures" action:@selector(runGraphicsFixture)],
         self.schedulerStatus,[self button:@"Run CPU scheduler benchmark" action:@selector(runScheduler)],
         [self button:@"Run scene benchmark" action:@selector(runScene)],
         [self button:@"Run memory benchmark" action:@selector(runMemory)],
@@ -361,15 +390,15 @@ static const NSInteger Rates[] = {30,60,120};
 - (void)sceneWillResignActive:(UIScene *)scene {
     (void)scene;
     if (self.foregroundActive && !self.failed) [self sampleNow];
-    self.foregroundActive=NO; [self.metalProbe setForegroundActive:NO]; [self pauseDisplay]; [self handle:@"inactive" state:1];
+    self.graphicsCancelled=YES; self.foregroundActive=NO; [self.metalProbe setForegroundActive:NO]; [self pauseDisplay]; [self handle:@"inactive" state:1];
 }
 - (void)sceneDidEnterBackground:(UIScene *)scene {
-    (void)scene; self.foregroundActive=NO; [self.metalProbe setForegroundActive:NO]; [self pauseDisplay]; [self handle:@"background" state:2];
+    (void)scene; self.graphicsCancelled=YES; self.foregroundActive=NO; [self.metalProbe setForegroundActive:NO]; [self pauseDisplay]; [self handle:@"background" state:2];
 }
 - (void)sceneWillEnterForeground:(UIScene *)scene { (void)scene; [self handle:@"foreground" state:1]; }
 - (void)sceneDidDisconnect:(UIScene *)scene {
     [[NSNotificationCenter defaultCenter] removeObserver:self name:UIApplicationDidReceiveMemoryWarningNotification object:nil];
-    (void)scene; self.foregroundActive=NO; [self.metalProbe setForegroundActive:NO]; [self pauseDisplay];
+    (void)scene; self.graphicsCancelled=YES; self.foregroundActive=NO; [self.metalProbe setForegroundActive:NO]; [self pauseDisplay];
     [self.displayLink invalidate]; self.displayLink=nil;
     if (self.ownsRuntime) {
         [self report:@"disconnect/stop" phase:platinum_runtime_stop()];

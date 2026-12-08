@@ -1,0 +1,6 @@
+#import <Foundation/Foundation.h>
+NS_ASSUME_NONNULL_BEGIN
+/// Runs a single bounded fixture batch on the caller's worker queue.
+/// No UIKit/game/runtime state; result contains per-kernel numeric comparison.
+NSDictionary *PlatinumGraphicsFixtureRun(void);
+NS_ASSUME_NONNULL_END

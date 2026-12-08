@@ -18,6 +18,11 @@ pub struct PrefixLease<T:Copy+Send+Sync+'static>{frame:FrameLease<T>,len:usize}
 impl<T:Copy+Send+Sync+'static> PrefixLease<T>{
     pub fn read(&self)->&[T]{&self.frame.read()[..self.len]}
     pub fn sequence(&self)->u64{self.frame.sequence()}
+    // Internal trusted scene adapter supplies checked logical range descriptors.
+    // No public raw context or full-capacity slice on PrefixLease.
+    pub(crate) fn submit_checked<I:Copy+Send+'static,O:Copy+Send+'static>(&self,pool:&mut Pool<I,O>,runtime:&Runtime,lane:Lane,inputs:&[I])->Result<BatchHandle,SError>{
+        self.frame.submit(pool,runtime,lane,inputs)
+    }
 }
 impl<T:Copy+Send+Sync+'static> FrameRing<T>{
     pub fn new(budget:&Budget,slots:usize,len:usize,initial:T)->Result<Self,Error>{

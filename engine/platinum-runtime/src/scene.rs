@@ -2,6 +2,8 @@
 //! No gameplay mutation, asset IO, GPU handles, visibility culling or clock advancement.
 //! Source adapter must observe one committed simulation/visual sync boundary.
 use super::{Runtime,WorkTicket,memory::{Budget,Error as MemError,frame::{FrameRing,PrefixLease}}};
+pub mod index;
+pub mod jobs;
 pub const SCHEMA_VERSION:u32=1;
 /// Fixture safety ceiling, not a production scene capacity or memory target.
 pub const MAX_RECORDS:usize=65536;
@@ -157,10 +159,10 @@ impl Snapshot{
 mod tests{
     use super::*;
     use super::super::{Event,memory::{Limits,CLASS_COUNT}};
-    fn budget()->Budget{Budget::new(Limits{total:16*1024*1024,classes:[16*1024*1024;CLASS_COUNT]}).unwrap()}
-    fn active()->Runtime{let mut r=Runtime::new().unwrap();r.transition(Event::Ready).unwrap();r.transition(Event::BecomeActive).unwrap();r}
-    fn header(rev:u64)->Header{Header{simulation_revision:rev,space:Space::Exterior{worldspace:1},camera:Camera{position:[0.0;3],forward:[0.0,1.0,0.0],up:[0.0,0.0,1.0],vertical_fov_rad:1.0,aspect:2.0,near:1.0,far:10000.0}}}
-    fn record(id:u32,part:u32)->Record{Record{id:VisualId{kind:IdentityKind::Placed,reference:id,incarnation:0,part},cell:Cell::Exterior{x:-2,y:3},kind:VisualKind::Static,presence:Presence{gameplay_resident:true,logical_visible:true,draw_only:false,prepared:true,drawable:true,pick_proxy:true},transform:Affine::IDENTITY,bounds:Bounds{min:[-1.0;3],max:[1.0;3]},mesh:Some(AssetKey{key:1,revision:1}),material:None,pose_revision:0}}
+    pub(super) fn budget()->Budget{Budget::new(Limits{total:16*1024*1024,classes:[16*1024*1024;CLASS_COUNT]}).unwrap()}
+    pub(super) fn active()->Runtime{let mut r=Runtime::new().unwrap();r.transition(Event::Ready).unwrap();r.transition(Event::BecomeActive).unwrap();r}
+    pub(super) fn header(rev:u64)->Header{Header{simulation_revision:rev,space:Space::Exterior{worldspace:1},camera:Camera{position:[0.0;3],forward:[0.0,1.0,0.0],up:[0.0,0.0,1.0],vertical_fov_rad:1.0,aspect:2.0,near:1.0,far:10000.0}}}
+    pub(super) fn record(id:u32,part:u32)->Record{Record{id:VisualId{kind:IdentityKind::Placed,reference:id,incarnation:0,part},cell:Cell::Exterior{x:-2,y:3},kind:VisualKind::Static,presence:Presence{gameplay_resident:true,logical_visible:true,draw_only:false,prepared:true,drawable:true,pick_proxy:true},transform:Affine::IDENTITY,bounds:Bounds{min:[-1.0;3],max:[1.0;3]},mesh:Some(AssetKey{key:1,revision:1}),material:None,pose_revision:0}}
     #[test] fn ordered_parts_and_zero_copy_lookup(){
         let b=budget();let rt=active();let mut x=Extractor::new(&b,2,8).unwrap();
         let r=[record(1,0),record(1,1),record(2,0)];let s=x.extract(&rt,header(1),3,r).unwrap();

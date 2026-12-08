@@ -48,7 +48,11 @@ fn linear_low(src:&[Rgb;LOW*LOW],x:usize,y:usize)->Rgb{
 }
 pub fn fixture()->PostRasterFixture{
     let mut f=PostRasterFixture{status:-1,params:[7.,0.25,0.8,0.5],expected:[[0;BYTES];2]};
-    let p=f.params;
+    f.expected=render_modes(source,f.params);
+    f.status=0;f
+}
+pub(crate) fn render_modes(source:impl Fn(usize,usize)->Rgb,p:[f32;4])->[[u8;BYTES];2]{
+    let mut expected=[[0;BYTES];2];
     // Quarter-size bright pass: the four bilinear taps exactly cover each
     // 4x4 source block. Cap the brightest component of each TAP at 16.
     let extracted:[Rgb;LOW*LOW]=std::array::from_fn(|i|{
@@ -79,10 +83,10 @@ pub fn fixture()->PostRasterFixture{
             let t=((contrast-0.1)/0.5).clamp(0.,1.);
             let amount=if mode==1{p[3]*0.25*(1.-t*t*(3.-2.*t))}else{0.};
             let out:[u8;3]=std::array::from_fn(|i|quant((c[i]+(4.*c[i]-n[i]-w[i]-e[i]-s[i])*amount).clamp(lo[i]*0.85,hi[i]*1.15)));
-            f.expected[mode][at*4..at*4+4].copy_from_slice(&[out[0],out[1],out[2],255]);
+            expected[mode][at*4..at*4+4].copy_from_slice(&[out[0],out[1],out[2],255]);
         }}
     }
-    f.status=0;f
+    expected
 }
 #[cfg(test)]
 mod tests{

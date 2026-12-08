@@ -28,14 +28,16 @@ fn sharpen(im:&[u8;BYTES],x:usize,y:usize)->[u8;4]{
     let q:[u8;3]=std::array::from_fn(|i|quant((c[i]+(4.*c[i]-n[i]-w[i]-e[i]-s[i])*amount).clamp(lo[i]*0.85,hi[i]*1.15)));
     [q[0],q[1],q[2],255]
 }
-pub fn fixture()->UnifiedFixture{
+pub fn fixture()->UnifiedFixture{fixture_mode(false)}
+pub fn hdr_fixture()->UnifiedFixture{fixture_mode(true)}
+fn fixture_mode(hdr:bool)->UnifiedFixture{
     let inf=Influence{joints:[0;4],weights:[1.,0.,0.,0.]};
     let mut f=UnifiedFixture{status:-1,passes:[0;7],payload:0,
         positions:[[-0.25,-0.25,0.875,1.],[0.25,-0.25,0.875,1.],[0.25,0.25,0.875,1.],[-0.25,0.25,0.875,1.]],
         normals:[[0.,0.,1.,0.];4],influences:[inf;4],
         palettes:[Matrix::IDENTITY,Matrix([[1.,0.,0.,0.25],[0.,1.,0.,0.125],[0.,0.,1.,0.],[0.,0.,0.,1.]])],expected:[[[0;BYTES];2];2]};
     let size=Size{width:32,height:32};
-    let Ok(plan)=Plan::new(Request{size,color:ColorMode::LdrLinear,shadows:Shadows::Refresh,water:true,mirror:Some(size),transparent:true,post:true})else{return f;};
+    let Ok(plan)=Plan::new(Request{size,color:if hdr{ColorMode::HdrLinear}else{ColorMode::LdrLinear},shadows:Shadows::Refresh,water:true,mirror:Some(size),transparent:true,post:true})else{return f;};
     if plan.depth!=Depth::Stored||plan.passes().len()!=7{return f;}
     let Ok(payload)=plan.payload.total()else{return f;};let Ok(payload)=u32::try_from(payload)else{return f;};f.payload=payload;
     for (i,p) in plan.passes().iter().enumerate(){f.passes[i]=match p{
@@ -63,6 +65,44 @@ pub fn fixture()->UnifiedFixture{
                 opaque[at*4..at*4+4].copy_from_slice(&[c[0],c[1],c[2],255]);
             }
         }}
+        if hdr{
+            let mut linear=[[0.;3];SIDE*SIDE];
+            for y in 0..SIDE{for x in 0..SIDE{
+                let at=y*SIDE+x;
+                if depth[at]>0.75{linear[at]=normal.map(|n|n*0.5+0.5);}
+                else{let Some((c,_))=light::pixel(l.params,l.caster[frame],x,y)else{return f;};linear[at]=c;}
+                let c=linear[at].map(|v|quant(v/(1.+v)));
+                f.expected[frame][0][at*4..at*4+4].copy_from_slice(&[c[0],c[1],c[2],255]);
+            }}
+            let mut scene=linear;
+            for y in 0..SIDE{for x in 0..SIDE{
+                let at=y*SIDE+x;
+                if depth[at]>0.75{continue;}
+                let Some(c)=water::compose_linear(w.params,frame==0,x,y,|ix,iy|linear[iy*SIDE+ix])else{return f;};
+                scene[at]=c;
+            }}
+            // Additive HDR particles, not scaled LDR pixels. The first two
+            // emitters use authored fixture radiance above display white.
+            for (i,mut inst) in p.particles.into_iter().enumerate(){
+                if i==0{inst.color=[48.,24.,12.,0.5];}
+                if i==1{inst.color=[12.,36.,18.,0.75];}
+                let Ok(v)=inst.expand(basis)else{return f;};let lo=v[0].position;let hi=v[2].position;
+                for y in 0..SIDE{for x in 0..SIDE{
+                    let at=y*SIDE+x;let vx=(x as f32+0.5)*2./SIDE as f32-1.;let vy=1.-(y as f32+0.5)*2./SIDE as f32;
+                    if lo[2]<depth[at]||vx<=lo[0]||vx>=hi[0]||vy<=lo[1]||vy>=hi[1]{continue;}
+                    let u=v[0].uv[0]+(v[1].uv[0]-v[0].uv[0])*(vx-lo[0])/(hi[0]-lo[0]);
+                    let t=v[3].uv[1]+(v[0].uv[1]-v[3].uv[1])*(hi[1]-vy)/(hi[1]-lo[1]);
+                    let ix=((u*2.).floor()as usize).min(1);let iy=((t*2.).floor()as usize).min(1);
+                    let src:[f32;4]=std::array::from_fn(|k|f32::from(p.atlas[(iy*2+ix)*4+k])/255.*v[0].color[k]);
+                    for k in 0..3{scene[at][k]+=src[k]*src[3];}
+                }}
+            }
+            if !scene.iter().any(|c|c.iter().any(|&v|v>7.)){return f;}
+            let outputs=super::post_raster_reference::render_modes(|x,y|scene[y*SIDE+x],[7.,0.25,0.8,0.5]);
+            if outputs[0]==outputs[1]{return f;}
+            f.expected[frame][1]=outputs[1];
+            continue;
+        }
         f.expected[frame][0]=opaque;
         let mut scene=opaque;
         for y in 0..SIDE{for x in 0..SIDE{
@@ -93,6 +133,12 @@ pub fn fixture()->UnifiedFixture{
 #[cfg(test)]
 mod tests{
     use super::*;
+    #[test]fn hdr_frame_retains_radiance_and_resolves_once(){
+        let f=hdr_fixture();assert_eq!(f.status,0);assert_eq!(f.payload,32768);
+        assert_eq!(f.passes,[1,2,3,4,5,6,7]);
+        assert_ne!(f.expected[0][0],f.expected[0][1]);assert_ne!(f.expected[0][1],f.expected[1][1]);
+        assert!(f.expected.iter().flatten().all(|im|im.chunks_exact(4).all(|p|p[3]==255)));
+    }
     #[test]fn full_frame_plan_and_two_pose_outputs(){
         let f=fixture();assert_eq!(f.status,0);assert_eq!(f.passes,[1,2,3,4,5,6,7]);assert_eq!(f.payload,20480);
         for frame in 0..2{

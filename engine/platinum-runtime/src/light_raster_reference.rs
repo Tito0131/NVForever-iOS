@@ -22,25 +22,26 @@ pub fn fixture()->LightRasterFixture{
                 [0.,0.,1.5,2.],[0.25,0.12,0.06,0.],
                 [0.5,-0.25,1.25,1.75],[0.08,0.18,0.35,0.],[0.,0.,-1.,0.95],[0.7,0.5,0.75,0.]],
         expected:[[0;IMAGE_BYTES];2]};
-    let p=f.params;let sun=Directional{toward:[0.,0.,1.],display:xyz(p[2])};
+    for frame in 0..2{for y in 0..SIDE{for x in 0..SIDE{
+        let Some((rgb,visibility))=pixel(f.params,f.caster[frame],x,y)else{return f;};
+        let at=(y*SIDE+x)*4;
+        f.expected[frame][at..at+4].copy_from_slice(&[unorm(rgb[0]),unorm(rgb[1]),unorm(rgb[2]),unorm(visibility)]);
+    }}}
+    f.status=0;f
+}
+pub(crate) fn pixel(p:[[f32;4];9],b:[f32;4],x:usize,y:usize)->Option<([f32;3],f32)>{
+    let sun=Directional{toward:[0.,0.,1.],display:xyz(p[2])};
     let point=LocalLight{position:xyz(p[3]),range:p[3][3],display:xyz(p[4]),cone:None};
     let spot=LocalLight{position:xyz(p[5]),range:p[5][3],display:xyz(p[6]),cone:Some(Cone{axis:xyz(p[7]),inner_cos:p[7][3],outer_cos:p[8][0]})};
     let n=[0.,0.,1.];
-    for frame in 0..2{let b=f.caster[frame];
-        for y in 0..SIDE{for x in 0..SIDE{
             let v=[(x as f32+0.5)*2./SIDE as f32-1.,1.-(y as f32+0.5)*2./SIDE as f32,p[8][1]];
             // The caster covers exact whole texels. Pixel centers never tie.
             let depth=if v[0]>b[0]&&v[0]<b[2]&&v[1]>b[1]&&v[1]<b[3]{p[8][2]}else{0.};
             let visibility=if v[2]>=depth{1.}else{0.};
-            let (Ok(a),Ok(q),Ok(s))=(sun.diffuse(n,visibility),point.diffuse(v,n,1.,1.),spot.diffuse(v,n,1.,1.))else{return f;};
+            let (Ok(a),Ok(q),Ok(s))=(sun.diffuse(n,visibility),point.diffuse(v,n,1.,1.),spot.diffuse(v,n,1.,1.))else{return None;};
             let direct=std::array::from_fn(|i|a[i]+q[i]+s[i]);
-            let Ok(rgb)=light::compose_diffuse(xyz(p[0]),xyz(p[1]),direct,1.,1.)else{return f;};
-            // Alpha is a diagnostic visibility mask, NOT material alpha.
-            let at=(y*SIDE+x)*4;
-            f.expected[frame][at..at+4].copy_from_slice(&[unorm(rgb[0]),unorm(rgb[1]),unorm(rgb[2]),unorm(visibility)]);
-        }}
-    }
-    f.status=0;f
+            let Ok(rgb)=light::compose_diffuse(xyz(p[0]),xyz(p[1]),direct,1.,1.)else{return None;};
+    Some((rgb,visibility))
 }
 #[cfg(test)]
 mod tests{

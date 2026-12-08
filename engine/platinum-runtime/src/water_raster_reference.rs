@@ -28,6 +28,11 @@ pub fn fixture()->WaterRasterFixture{
 }
 /// Use the same verified water reference with a caller-owned opaque snapshot.
 pub(crate) fn compose_pixel(p:[[f32;4];7],above:bool,x:usize,y:usize,opaque:impl FnOnce(usize,usize)->[f32;3])->Option<[u8;4]>{
+    let c=compose_linear(p,above,x,y,opaque)?;
+    Some([quant(c[0]),quant(c[1]),quant(c[2]),255])
+}
+/// Linear scene-space composite, prior to attachment quantization or tone mapping.
+pub(crate) fn compose_linear(p:[[f32;4];7],above:bool,x:usize,y:usize,opaque:impl FnOnce(usize,usize)->[f32;3])->Option<[f32;3]>{
     let body=WaterBody{shallow:rgb(p[0]),deep:rgb(p[1]),near:p[2][0],far:p[2][1],amount:p[2][2]};
             let uv=[(x as f32+0.5)/SIDE as f32,(y as f32+0.5)/SIDE as f32];
             let depth=if above{5.+80.*uv[0]}else{10.+70.*uv[1]};
@@ -49,8 +54,7 @@ pub(crate) fn compose_pixel(p:[[f32;4];7],above:bool,x:usize,y:usize,opaque:impl
             let straight=surface.premultiplied.map(|c|c/surface.alpha.max(1e-4));
             let Ok(share)=env::fog_share(p[5][0],p[5][1],p[5][2],distance,p[5][3])else{return None;};
             let Ok(fogged)=env::fog_blend(straight,rgb(p[4]),share,above)else{return None;};
-            let color:[u8;3]=std::array::from_fn(|i|quant(fogged[i]*surface.alpha+transmitted[i]*(1.-surface.alpha)));
-            Some([color[0],color[1],color[2],255])
+            Some(std::array::from_fn(|i|fogged[i]*surface.alpha+transmitted[i]*(1.-surface.alpha)))
 }
 #[cfg(test)]
 mod tests{

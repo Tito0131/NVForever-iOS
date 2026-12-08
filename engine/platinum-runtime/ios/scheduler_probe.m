@@ -28,6 +28,21 @@ extern AdaptiveReport platinum_bench_adaptive(void);
 typedef struct {int32_t status;uint32_t passed;uint64_t samples[3],max_ns[3],histogram[3][10],balanced_ns,abandonment_ns;} HardeningReport;
 _Static_assert(sizeof(HardeningReport)==312,"hardening ABI");
 extern HardeningReport platinum_bench_hardening(void);
+typedef struct {uint32_t kind,trial,elements,iterations;uint64_t elapsed_ns,cpu_ns,digest,explicit_allocs,copied_bytes,footprint;} MemoryRow;
+typedef struct {int32_t status;uint32_t passed,row_count,pressure;uint64_t ledger_peak,ledger_final,footprint_peak,frame_max_ns,reclaim_ns,ring_batches,retired,held_bytes;MemoryRow rows[64];} MemoryReport;
+_Static_assert(sizeof(MemoryRow)==64,"memory row ABI");
+_Static_assert(sizeof(MemoryReport)==4176,"memory report ABI");
+extern MemoryReport platinum_memory_bench(void);
+static atomic_uint MemoryPressure=ATOMIC_VAR_INIT(0);
+static void raisePressure(unsigned value){
+    unsigned old=atomic_load_explicit(&MemoryPressure,memory_order_acquire);
+    while(old<value&&!atomic_compare_exchange_weak_explicit(&MemoryPressure,&old,value,memory_order_acq_rel,memory_order_acquire)){}
+}
+uint32_t platinum_memory_pressure(void){return atomic_load_explicit(&MemoryPressure,memory_order_acquire);}
+uint64_t platinum_memory_footprint(void){
+    task_vm_info_data_t vm={0};mach_msg_type_number_t n=TASK_VM_INFO_COUNT;
+    return task_info(mach_task_self(),TASK_VM_INFO,(task_info_t)&vm,&n)==KERN_SUCCESS?vm.phys_footprint:UINT64_MAX;
+}
 static atomic_bool Cancelled=ATOMIC_VAR_INIT(false);
 static atomic_bool Running=ATOMIC_VAR_INIT(false);
 static const uint64_t Bins[12]={1000,5000,10000,25000,50000,100000,250000,500000,1000000,2000000,5000000,10000000};
@@ -133,6 +148,61 @@ static uint64_t digestFor(uint32_t count,uint32_t iterations,uint32_t batches){
     return s.status==0?s.digest:0;
 }
 @implementation PlatinumSchedulerProbe
+- (void)noteMemoryWarning{raisePressure(1);[self cancel];}
+- (BOOL)startMemoryWithCommit:(NSString *)commit build:(NSString *)build output:(NSURL *)output completion:(void (^)(NSString *))completion{
+    bool expected=false;
+    if(!atomic_compare_exchange_strong_explicit(&Running,&expected,true,memory_order_acq_rel,memory_order_acquire))return NO;
+    atomic_store_explicit(&Cancelled,false,memory_order_release);
+    atomic_store_explicit(&MemoryPressure,0,memory_order_release);
+    // Main queue delivery, monotonic escalation for this run; never create pressure.
+    dispatch_source_t source=dispatch_source_create(DISPATCH_SOURCE_TYPE_MEMORYPRESSURE,0,DISPATCH_MEMORYPRESSURE_WARN|DISPATCH_MEMORYPRESSURE_CRITICAL,dispatch_get_main_queue());
+    if(source){
+        __weak dispatch_source_t weakSource=source;
+        dispatch_source_set_event_handler(source,^{
+            dispatch_source_t activeSource=weakSource;if(!activeSource)return;
+            unsigned long flags=dispatch_source_get_data(activeSource);
+            raisePressure((flags&DISPATCH_MEMORYPRESSURE_CRITICAL)?2:1);
+        });
+        dispatch_resume(source);
+    }
+    dispatch_queue_t coordinator=dispatch_queue_create("platinum.memory",dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL,QOS_CLASS_USER_INITIATED,0));
+    dispatch_async(coordinator,^{
+        @autoreleasepool{
+            NSInteger before=NSProcessInfo.processInfo.thermalState;
+            NSDictionary *pre=processSample();
+            // Regression of updated scheduler context machinery, then memory suite.
+            HardeningReport scheduler=platinum_bench_hardening();
+            MemoryReport result={0};
+            BOOL ran=scheduler.status==0&&scheduler.passed==63&&!platinum_memory_pressure()&&!platinum_bench_cancelled();
+            if(ran)result=platinum_memory_bench();
+            else result.status=platinum_memory_pressure()?-6:platinum_bench_cancelled()?-1:scheduler.status?scheduler.status:-2;
+            NSDictionary *post=processSample();
+            NSInteger after=NSProcessInfo.processInfo.thermalState;
+            NSArray *names=@[@"aos_x",@"soa_x",@"aos_xyz",@"soa_xyz",@"fresh_vec",@"block_arena",@"copy_to_scratch",@"shared_lease"];
+            NSMutableArray *rows=[NSMutableArray arrayWithCapacity:64];
+            for(size_t i=0;i<MIN(result.row_count,64u);++i){
+                MemoryRow r=result.rows[i];
+                [rows addObject:@{@"kind":r.kind<names.count?names[r.kind]:@"unknown",@"trial":@(r.trial),@"elements":@(r.elements),@"iterations":@(r.iterations),
+                    @"elapsed_ns":known(r.elapsed_ns),@"process_cpu_ns":known(r.cpu_ns),@"digest":[NSString stringWithFormat:@"%016llx",(unsigned long long)r.digest],
+                    @"explicit_allocations":@(r.explicit_allocs),@"copied_bytes":@(r.copied_bytes),@"sampled_footprint_bytes":known(r.footprint)}];
+            }
+            unsigned pressure=MAX(result.pressure,platinum_memory_pressure());
+            if(pressure&&result.status==0)result.status=-6;
+            if(platinum_bench_cancelled()&&result.status==0)result.status=-1;
+            NSString *status=result.status==-6?@"memory_pressure":result.status==-5?@"thermal_guard":result.status==-1?@"cancelled":result.status==0&&result.passed==63&&result.row_count==64&&result.ledger_final==0?@"complete":@"failed";
+            NSDictionary *log=@{@"schema":@1,@"stage":@"1.4",@"commit":commit,@"build":build,@"status":status,@"error":@(result.status),@"passed_mask":@(result.passed),
+                @"scheduler_status":@(scheduler.status),@"scheduler_passed_mask":@(scheduler.passed),@"memory_ran":@(ran),@"pressure_event":@(pressure),@"pressure_source_installed":@(source!=nil),
+                @"thermal_before":@(before),@"thermal_after":@(after),@"process_before":pre,@"process_after":post,
+                @"ledger_peak_bytes":@(result.ledger_peak),@"ledger_final_bytes":@(result.ledger_final),@"sampled_footprint_peak_bytes":@(result.footprint_peak),
+                @"rotation_max_ns":@(result.frame_max_ns),@"rotation_batches":@(result.ring_batches),@"retirement_ns":@(result.reclaim_ns),@"retired_entries":@(result.retired),@"pinned_bytes":@(result.held_bytes),
+                @"rows":rows,@"note":@"Mask 1 layout,2 allocation,4 sharing,8 ring scheduler,16 simulated pressure and cache,32 parity and zero final ledger. Explicit allocation calls and logical copied bytes, not instrumented malloc counts or physical bus traffic. Footprint sampled, not OS peak. Actual pressure stops test at bounded checkpoints; owner releases scoped resources; no forced pressure. Matched synthetic CPU workloads, not gameplay or Metal."};
+            NSError *error=nil;NSData *data=[NSJSONSerialization dataWithJSONObject:log options:NSJSONWritingPrettyPrinted|NSJSONWritingSortedKeys error:&error];
+            BOOL written=data&&[data writeToURL:output options:NSDataWritingAtomic error:&error];
+            NSString *message=written?[NSString stringWithFormat:@"Memory: %@ (mask %u). Export Platinum-Memory.txt.",status,result.passed]:@"Memory log export failed";
+            dispatch_async(dispatch_get_main_queue(),^{if(source)dispatch_source_cancel(source);atomic_store_explicit(&Running,false,memory_order_release);completion(message);});
+        }
+    });return YES;
+}
 - (BOOL)isRunning{return atomic_load_explicit(&Running,memory_order_acquire);}
 - (void)cancel{if(self.running)atomic_store_explicit(&Cancelled,true,memory_order_release);}
 - (BOOL)startHardeningWithCommit:(NSString *)commit build:(NSString *)build output:(NSURL *)output completion:(void (^)(NSString *))completion{

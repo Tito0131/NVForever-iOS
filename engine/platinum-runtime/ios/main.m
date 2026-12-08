@@ -244,6 +244,17 @@ static const NSInteger Rates[] = {30,60,120};
         weakSelf.schedulerStatus.text=message;
     }]) self.schedulerStatus.text=@"Scheduler already running";
 }
+- (void)runMemory {
+    if (!self.foregroundActive || self.failed || self.schedulerProbe.running || self.holdTimer) return;
+    NSURL *output=[self document:@"Platinum-Memory.txt"];
+    if (!output) { self.schedulerStatus.text=@"Documents unavailable"; return; }
+    self.schedulerStatus.text=@"Running Stage 1.4 memory checks.";
+    __weak PlatinumProbeScene *weakSelf=self;
+    if (![self.schedulerProbe startMemoryWithCommit:[self sourceCommit] build:[self buildNumber] output:output completion:^(NSString *message){
+        weakSelf.schedulerStatus.text=message;
+    }]) self.schedulerStatus.text=@"Probe already running";
+}
+- (void)memoryWarning:(NSNotification *)notification { (void)notification; [self.schedulerProbe noteMemoryWarning]; }
 - (void)cancelScheduler { [self.schedulerProbe cancel]; }
 - (void)exportTiming { [self refreshTimingStatus]; [self writeTiming]; }
 - (UIButton *)button:(NSString *)title action:(SEL)action {
@@ -262,6 +273,7 @@ static const NSInteger Rates[] = {30,60,120};
     self.status=[UILabel new]; self.timingStatus=[UILabel new];
     self.schedulerStatus=[UILabel new]; self.schedulerStatus.text=@"Stage 1.3 — CPU scheduler benchmark ready";
     self.schedulerProbe=[PlatinumSchedulerProbe new];
+    [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(memoryWarning:) name:UIApplicationDidReceiveMemoryWarningNotification object:nil];
     for (UILabel *label in @[self.status,self.timingStatus,self.schedulerStatus]) {
         label.numberOfLines=0; label.font=[UIFont monospacedSystemFontOfSize:13 weight:UIFontWeightRegular];
     }
@@ -269,6 +281,7 @@ static const NSInteger Rates[] = {30,60,120};
     [vc.view addSubview:scroll];
     UIStackView *stack=[[UIStackView alloc] initWithArrangedSubviews:@[
         self.schedulerStatus,[self button:@"Run CPU scheduler benchmark" action:@selector(runScheduler)],
+        [self button:@"Run memory benchmark" action:@selector(runMemory)],
         [self button:@"Run final hardening checks" action:@selector(runHardening)],
         [self button:@"Cancel CPU benchmark" action:@selector(cancelScheduler)],
         self.timingStatus,[self button:@"Toggle World / Menu" action:@selector(toggleMode)],
@@ -327,6 +340,7 @@ static const NSInteger Rates[] = {30,60,120};
 }
 - (void)sceneWillEnterForeground:(UIScene *)scene { (void)scene; [self handle:@"foreground" state:1]; }
 - (void)sceneDidDisconnect:(UIScene *)scene {
+    [[NSNotificationCenter defaultCenter] removeObserver:self name:UIApplicationDidReceiveMemoryWarningNotification object:nil];
     (void)scene; self.foregroundActive=NO; [self pauseDisplay];
     [self.displayLink invalidate]; self.displayLink=nil;
     if (self.ownsRuntime) {

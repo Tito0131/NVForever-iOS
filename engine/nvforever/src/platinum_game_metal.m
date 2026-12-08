@@ -159,8 +159,8 @@ void platinum_game_upload_release(void *handle){
 
 // One bounded offscreen scene sample. No visible surface or gameplay mutation.
 enum { DrawSide=128, DrawRow=512, DrawLimit=512*1024, DrawInstances=8, DrawGroups=8 };
-typedef struct {void *mesh,*texture;const float *rows;size_t instances,indexOffset,indexCount;int32_t wide;float cutoff;float base[4];uint32_t material,pad;} PGGroup;
-_Static_assert(sizeof(PGGroup)==80,"PGGroup ABI");
+typedef struct {void *mesh,*texture;const float *rows;size_t instances,indexOffset,indexCount;int32_t wide;float cutoff;float base[4];uint32_t material,layerCount;void *layers[6];} PGGroup;
+_Static_assert(sizeof(PGGroup)==128,"PGGroup ABI");
 @interface PGDraw : NSObject {
 @public
     atomic_int status;
@@ -170,26 +170,37 @@ _Static_assert(sizeof(PGGroup)==80,"PGGroup ABI");
 @end
 @implementation PGDraw
 @end
-static id<MTLRenderPipelineState> DrawPipeline(BOOL textured){
-    static id<MTLRenderPipelineState> flat,tex;static dispatch_once_t once;
+static id<MTLRenderPipelineState> DrawPipeline(NSUInteger kind){
+    static id<MTLRenderPipelineState> flat,tex,terrain;static dispatch_once_t once;
     dispatch_once(&once,^{
         NSString *source=@"#include <metal_stdlib>\nusing namespace metal;\n"
         "struct V{packed_float3 p;packed_float3 n;packed_float4 t;packed_float2 uv;packed_float4 c;};"
-        "struct O{float4 p [[position]];float2 uv;float4 c;};struct S{packed_float4 base;float cut;uint material;};"
+        "struct O{float4 p [[position]];float2 uv;float4 c;};struct S{packed_float4 base;float cut;uint material;uint layers;};"
         "vertex O vmain(const device V* v [[buffer(0)]],constant float4* m [[buffer(1)]],uint i [[vertex_id]],uint instance [[instance_id]]){O o;float4 p=float4(float3(v[i].p),1);uint k=instance*4;o.p=float4(dot(m[k],p),dot(m[k+1],p),dot(m[k+2],p),dot(m[k+3],p));o.uv=float2(v[i].uv);o.c=float4(v[i].c);return o;}"
         "fragment float4 flatmain(O o [[stage_in]],constant S& p [[buffer(0)]]){if(p.material==0)return float4(1,0.5,0,1);float4 c=float4(p.base)*o.c;if(c.a<p.cut)discard_fragment();return float4(c.rgb,1);}"
-        "fragment float4 texmain(O o [[stage_in]],texture2d<float> t [[texture(0)]],constant S& p [[buffer(0)]]){constexpr sampler s(coord::normalized,address::repeat,filter::linear,mip_filter::linear);float4 c=t.sample(s,o.uv)*float4(p.base)*o.c;if(c.a<p.cut)discard_fragment();return float4(c.rgb,1);}";
+        "fragment float4 texmain(O o [[stage_in]],texture2d<float> t [[texture(0)]],constant S& p [[buffer(0)]]){constexpr sampler s(coord::normalized,address::repeat,filter::linear,mip_filter::linear);float4 c=t.sample(s,o.uv)*float4(p.base)*o.c;if(c.a<p.cut)discard_fragment();return float4(c.rgb,1);}"
+        "struct TV{packed_float3 p;packed_float2 uv;packed_float4 a;packed_float2 b;packed_float3 tint;packed_float2 unused;};"
+        "struct TO{float4 p [[position]];float2 uv;float4 a;float2 b;float3 tint;};"
+        "vertex TO terrainv(const device TV* v [[buffer(0)]],constant float4* m [[buffer(1)]],uint i [[vertex_id]],uint instance [[instance_id]]){TO o;float4 p=float4(float3(v[i].p),1);uint k=instance*4;o.p=float4(dot(m[k],p),dot(m[k+1],p),dot(m[k+2],p),dot(m[k+3],p));o.uv=float2(v[i].uv);o.a=float4(v[i].a);o.b=float2(v[i].b);o.tint=float3(v[i].tint);return o;}"
+        "fragment float4 terrainf(TO o [[stage_in]],constant S& p [[buffer(0)]],texture2d<float> base [[texture(0)]],texture2d<float> l0 [[texture(1)]],texture2d<float> l1 [[texture(2)]],texture2d<float> l2 [[texture(3)]],texture2d<float> l3 [[texture(4)]],texture2d<float> l4 [[texture(5)]],texture2d<float> l5 [[texture(6)]]){constexpr sampler s(coord::normalized,address::repeat,filter::linear,mip_filter::linear);float2 dx=dfdx(o.uv),dy=dfdy(o.uv);gradient2d grad(dx,dy);float3 c=0;float remain=1;"
+        "if(p.layers>5){float a=saturate(o.b.y);if(a>0)c+=l5.sample(s,o.uv,grad).rgb*a;remain*=1-a;}"
+        "if(p.layers>4&&remain>0){float a=saturate(o.b.x);if(a>0)c+=l4.sample(s,o.uv,grad).rgb*(a*remain);remain*=1-a;}"
+        "if(p.layers>3&&remain>0){float a=saturate(o.a.w);if(a>0)c+=l3.sample(s,o.uv,grad).rgb*(a*remain);remain*=1-a;}"
+        "if(p.layers>2&&remain>0){float a=saturate(o.a.z);if(a>0)c+=l2.sample(s,o.uv,grad).rgb*(a*remain);remain*=1-a;}"
+        "if(p.layers>1&&remain>0){float a=saturate(o.a.y);if(a>0)c+=l1.sample(s,o.uv,grad).rgb*(a*remain);remain*=1-a;}"
+        "if(p.layers>0&&remain>0){float a=saturate(o.a.x);if(a>0)c+=l0.sample(s,o.uv,grad).rgb*(a*remain);remain*=1-a;}"
+        "if(remain>0)c+=base.sample(s,o.uv,grad).rgb*remain;return float4(c*o.tint*float4(p.base).rgb,1);}";
         NSError *error=nil;id<MTLLibrary> library=[Device() newLibraryWithSource:source options:nil error:&error];
         if(!library)return;
-        for(NSUInteger i=0;i<2;i++){
-            MTLRenderPipelineDescriptor *p=[MTLRenderPipelineDescriptor new];p.vertexFunction=[library newFunctionWithName:@"vmain"];
-            p.fragmentFunction=[library newFunctionWithName:i?@"texmain":@"flatmain"];
+        for(NSUInteger i=0;i<3;i++){
+            MTLRenderPipelineDescriptor *p=[MTLRenderPipelineDescriptor new];p.vertexFunction=[library newFunctionWithName:i==2?@"terrainv":@"vmain"];
+            p.fragmentFunction=[library newFunctionWithName:i==2?@"terrainf":(i?@"texmain":@"flatmain")];
             p.colorAttachments[0].pixelFormat=MTLPixelFormatRGBA8Unorm;
             p.depthAttachmentPixelFormat=MTLPixelFormatDepth32Float;
             id<MTLRenderPipelineState> pipeline=[Device() newRenderPipelineStateWithDescriptor:p error:&error];
-            if(i)tex=pipeline;else flat=pipeline;
+            if(i==2)terrain=pipeline;else if(i)tex=pipeline;else flat=pipeline;
         }
-    });return textured?tex:flat;
+    });return kind==2?terrain:(kind?tex:flat);
 }
 void *platinum_game_draw(const PGGroup *groups,size_t count){
     @autoreleasepool{
@@ -202,9 +213,10 @@ void *platinum_game_draw(const PGGroup *groups,size_t count){
             NSUInteger stride=q.wide?4:2;
             if(q.indexOffset>=g->destination.length||q.indexCount>(g->destination.length-q.indexOffset)/stride)return NULL;
             if(t&&(!t->texture||atomic_load_explicit(&t->status,memory_order_acquire)!=2))return NULL;
-            if(q.material>1||!isfinite(q.cutoff)||q.cutoff<0||q.cutoff>1||(!q.material&&t))return NULL;
+            if(q.material>2||!isfinite(q.cutoff)||q.cutoff<0||q.cutoff>1||(!q.material&&t)||q.layerCount>6||(q.material==2?(!t||!q.layerCount):q.layerCount!=0))return NULL;
+            for(NSUInteger j=0;j<q.layerCount;j++){PGUpload *layer=(__bridge PGUpload *)q.layers[j];if(!layer||!layer->texture||atomic_load_explicit(&layer->status,memory_order_acquire)!=2)return NULL;}
             for(int a=0;a<4;a++)if(!isfinite(q.base[a])||q.base[a]<0)return NULL;
-            if(!DrawPipeline(t!=nil))return NULL;
+            if(!DrawPipeline(q.material==2?2:(t!=nil)))return NULL;
         }
         id<MTLDevice> dev=Device();
         MTLTextureDescriptor *cd=[MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:DrawSide height:DrawSide mipmapped:NO];
@@ -229,11 +241,12 @@ void *platinum_game_draw(const PGGroup *groups,size_t count){
         for(NSUInteger i=0;i<count;i++){
             PGGroup q=groups[i];
             PGUpload *g=(__bridge PGUpload *)q.mesh,*t=(__bridge PGUpload *)q.texture;
-            id<MTLRenderPipelineState> pipeline=DrawPipeline(t!=nil);
+            id<MTLRenderPipelineState> pipeline=DrawPipeline(q.material==2?2:(t!=nil));
             if(last!=pipeline){[e setRenderPipelineState:pipeline];last=pipeline;}
             [e setVertexBuffer:g->destination offset:0 atIndex:0];[e setVertexBytes:q.rows length:64*q.instances atIndex:1];
             [e setFragmentTexture:t?t->texture:nil atIndex:0];
-            struct {float base[4];float cut;uint32_t material;} params={{q.base[0],q.base[1],q.base[2],q.base[3]},q.cutoff,q.material};
+            if(q.material==2){for(NSUInteger j=0;j<6;j++){PGUpload *layer=j<q.layerCount?(__bridge PGUpload *)q.layers[j]:t;[e setFragmentTexture:layer->texture atIndex:j+1];}}
+            struct {float base[4];float cut;uint32_t material,layers;} params={{q.base[0],q.base[1],q.base[2],q.base[3]},q.cutoff,q.material,q.layerCount};
             [e setFragmentBytes:&params length:sizeof(params) atIndex:0];
             [e drawIndexedPrimitives:MTLPrimitiveTypeTriangle indexCount:q.indexCount indexType:q.wide?MTLIndexTypeUInt32:MTLIndexTypeUInt16 indexBuffer:g->destination indexBufferOffset:q.indexOffset instanceCount:q.instances];
         }

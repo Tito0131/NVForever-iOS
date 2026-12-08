@@ -2,7 +2,10 @@
 //! gameplay reference registry or control source LOD selection / readiness.
 use bevy::{prelude::*,asset::{AssetId,AssetEvent},ecs::message::{MessageCursor,Messages},mesh::{Indices,PrimitiveTopology,VertexAttributeValues}};
 use platinum_runtime::{Runtime,memory::{Budget,Limits,CLASS_COUNT,Class,typed::Scratch},scene::{AssetKey,Camera,legacy,spatial},world_asset::{self,GeometryOnly},world_draw::{Frustum,clip_rows}};
-use crate::platinum_game_metal::{Uploads,DrawGroup};
+use crate::platinum_game_metal::{Uploads,DrawGroup,TEXTURE_DOMAIN};
+use crate::terrain::TerrainMaterial;
+use platinum_runtime::world_texture::PreparedTexture;
+use nvf_assets::texture::TextureUsage;
 use std::cell::RefCell;
 const SLOTS:usize=6;
 const PER_SOURCE:usize=2;
@@ -13,17 +16,17 @@ const VISITS:usize=32768;
 #[derive(Component,Clone,Copy,Debug,Eq,PartialEq)]
 pub(crate) enum Source{Near,DistantTerrain,DistantObject}
 impl Source{fn index(self)->usize{match self{Self::Near=>0,Self::DistantTerrain=>1,Self::DistantObject=>2}}}
-pub(crate) type LandQuery<'w,'s>=Query<'w,'s,(&'static Source,&'static Mesh3d,&'static GlobalTransform,&'static InheritedVisibility)>;
+pub(crate) type LandQuery<'w,'s>=Query<'w,'s,(&'static Source,&'static Mesh3d,&'static GlobalTransform,&'static InheritedVisibility,Option<&'static MeshMaterial3d<TerrainMaterial>>)>;
 struct Entry{id:AssetId<Mesh>,source:Source,key:AssetKey,payload:GeometryOnly,added:bool,selected:bool}
 struct Store{
     entries:Vec<Entry>,budget:Budget,uploads:Uploads,cursor:MessageCursor<AssetEvent<Mesh>>,
-    attempts:[usize;3],packed:[usize;3],excluded:[usize;3],serial:u64,gaps:u64,stopped:bool,paint_attempts:u64,paint_valid:u64,paint_vertices:u64,
+    attempts:[usize;3],packed:[usize;3],excluded:[usize;3],serial:u64,gaps:u64,stopped:bool,paint_attempts:u64,paint_valid:u64,paint_vertices:u64,folded:Option<FoldedStore>,
 }
 thread_local!{static LAND:RefCell<Option<Store>>=const{RefCell::new(None)};}
 pub(crate) fn install(){
     let Ok(budget)=Budget::new(Limits{total:BUDGET,classes:[BUDGET;CLASS_COUNT]})else{return;};
     let Some(uploads)=Uploads::new("terrain_lod")else{return;};let mut entries=Vec::new();if entries.try_reserve_exact(SLOTS).is_err(){return;}
-    LAND.with(|s|*s.borrow_mut()=Some(Store{entries,budget,uploads,cursor:MessageCursor::default(),attempts:[0;3],packed:[0;3],excluded:[0;3],serial:0,gaps:0,stopped:false,paint_attempts:0,paint_valid:0,paint_vertices:0}));
+    LAND.with(|s|*s.borrow_mut()=Some(Store{entries,budget,uploads,cursor:MessageCursor::default(),attempts:[0;3],packed:[0;3],excluded:[0;3],serial:0,gaps:0,stopped:false,paint_attempts:0,paint_valid:0,paint_vertices:0,folded:FoldedStore::new()}));
     crate::ios_platform::append_diagnostics("Platinum land geometry-only diagnostic enabled near+distant, CPU=8MiB GPU ledger=13MiB legacy_renderer=true\n".to_string());
 }
 pub(crate) fn folded_paint(mesh:&Mesh,mat:&crate::terrain::TerrainMaterial){
@@ -45,7 +48,9 @@ pub(crate) fn folded_paint(mesh:&Mesh,mat:&crate::terrain::TerrainMaterial){
     });
 }
 pub(crate) fn mark(commands:&mut Commands,e:Entity,source:Source){
-    if LAND.with(|s|s.borrow().as_ref().is_some_and(|s|!s.stopped)){commands.entity(e).insert(source);}
+    // Source publication can run on another ECS worker. Tagging must not
+    // depend on that thread having an installed owner-local capture store.
+    if crate::ios_platform::platinum_shadow_enabled()&&crate::ios_platform::platinum_asset_capture_enabled(){commands.entity(e).insert(source);}
 }
 pub(crate) fn published(meshes:&Assets<Mesh>,id:AssetId<Mesh>,source:Source){observe(meshes,id,source,false)}
 pub(crate) fn existing(meshes:&Assets<Mesh>,id:AssetId<Mesh>,source:Source){observe(meshes,id,source,true)}
@@ -75,10 +80,11 @@ fn pack(b:&Budget,key:AssetKey,mesh:&Mesh)->Option<GeometryOnly>{
     };
     world_asset::prepare_geometry_only(b,key,pos,indices,PAYLOAD).ok()
 }
-pub(crate) fn reset(){LAND.with(|slot|{if let Some(s)=slot.borrow_mut().as_mut(){for e in &mut s.entries{e.selected=false;}s.uploads.reset();}});}
-pub(crate) fn events(runtime:&Runtime,messages:&Messages<AssetEvent<Mesh>>){
+pub(crate) fn reset(){LAND.with(|slot|{if let Some(s)=slot.borrow_mut().as_mut(){for e in &mut s.entries{e.selected=false;}s.uploads.reset();if let Some(f)=&mut s.folded{f.clear();}}});}
+pub(crate) fn events(runtime:&Runtime,messages:&Messages<AssetEvent<Mesh>>,images:&Messages<AssetEvent<Image>>,materials:Option<&Messages<AssetEvent<TerrainMaterial>>>){
     LAND.with(|slot|{
         let mut state=slot.borrow_mut();let Some(s)=state.as_mut()else{return;};
+        if let Some(f)=&mut s.folded{f.events(runtime,messages,images,materials);}
         if s.stopped{s.uploads.poll(runtime,|_|false);return;}
         if s.cursor.missed_messages(messages)!=0||s.cursor.len(messages)>VISITS{
             s.cursor.clear(messages);s.entries.clear();s.uploads.reset();s.uploads.poll(runtime,|_|false);s.gaps+=1;s.stopped=true;return;
@@ -95,9 +101,10 @@ pub(crate) fn events(runtime:&Runtime,messages:&Messages<AssetEvent<Mesh>>){
         let entries=&s.entries;s.uploads.poll(runtime,|k|entries.iter().any(|e|e.selected&&e.key==k));
     });
 }
-pub(crate) fn sample(runtime:&Runtime,camera:Camera,land:&LandQuery,meshes:&Assets<Mesh>){
+pub(crate) fn sample(runtime:&Runtime,camera:Camera,land:&LandQuery,meshes:&Assets<Mesh>,images:&Assets<Image>,materials:Option<&Assets<TerrainMaterial>>){
     LAND.with(|slot|{
         let mut state=slot.borrow_mut();let Some(s)=state.as_mut()else{return;};
+        if let (Some(f),Some(materials))=(&mut s.folded,materials){f.sample(runtime,camera,land,meshes,images,materials);}
         if s.stopped{return;}
         let Some(ticket)=runtime.admit_work()else{return;};
         if !s.uploads.allow_sample(){return;}
@@ -106,7 +113,7 @@ pub(crate) fn sample(runtime:&Runtime,camera:Camera,land:&LandQuery,meshes:&Asse
         s.entries.retain(|e|{if meshes.get(e.id).is_some(){true}else{uploads.invalidate(e.key);false}});
         let mut groups:[Option<DrawGroup>;SLOTS]=std::array::from_fn(|_|None);
         let mut observed=[0usize;3];let mut selected=[0usize;3];let mut excluded=0usize;let mut overflow=false;
-        for (visit,(source,mesh,transform,visible)) in land.iter().enumerate(){
+        for (visit,(source,mesh,transform,visible,_)) in land.iter().enumerate(){
             if visit==VISITS{overflow=true;break;}
             let i=source.index();observed[i]+=1;
             if !visible.get(){continue;}
@@ -117,7 +124,7 @@ pub(crate) fn sample(runtime:&Runtime,camera:Camera,land:&LandQuery,meshes:&Asse
             let Ok(bounds)=spatial::transform_bounds(affine,layout.bounds)else{excluded+=1;continue;};
             if !frustum.intersects(bounds){continue;}
             let Some(matrix)=clip_rows(camera,affine)else{excluded+=1;continue;};
-            let g=groups[j].get_or_insert_with(||DrawGroup{key:e.key,texture:None,material:None,layout,matrices:[[[0.;4];4];8],count:0});
+            let g=groups[j].get_or_insert_with(||DrawGroup{key:e.key,texture:None,material:None,layers:[None;6],layer_count:0,layout,matrices:[[[0.;4];4];8],count:0});
             if g.count<8{g.matrices[g.count]=matrix;g.count+=1;selected[i]+=1;}
         }
         if overflow{s.uploads.reset();for e in &mut s.entries{e.selected=false;}return;}
@@ -139,4 +146,117 @@ pub(crate) fn sample(runtime:&Runtime,camera:Camera,land:&LandQuery,meshes:&Asse
         }
         crate::ios_platform::append_diagnostics(format!("Platinum land geometry_only=true observed_near={} observed_far_terrain={} observed_far_objects={} selected_near={} selected_far_terrain={} selected_far_objects={} attempts={:?} packed={:?} excluded={:?} retained={} invalid_transforms={excluded} event_gaps={} cpu_bytes={} cpu_peak={} paint_attempts={} paint_valid={} paint_vertices={} {} legacy_renderer=true\n",observed[0],observed[1],observed[2],selected[0],selected[1],selected[2],s.attempts,s.packed,s.excluded,s.entries.len(),s.gaps,s.budget.snapshot().current,s.budget.snapshot().peak,s.paint_attempts,s.paint_valid,s.paint_vertices,s.uploads.report()));
     });
+}
+
+// One complete folded quadrant at a time; independent ledger, exact dependency
+// set, immutable payloads until invalidation. Never changes source draw order.
+struct FoldedEntry{
+    id:AssetId<Mesh>,material:AssetId<TerrainMaterial>,mesh:world_asset::FoldedMesh,key:AssetKey,
+    images:[Option<(AssetId<Image>,PreparedTexture)>;7],keys:[Option<AssetKey>;7],count:u32,base:[f32;4],simplified:bool,
+}
+struct FoldedStore{
+    entry:Option<FoldedEntry>,budget:Budget,uploads:Uploads,mesh_cursor:MessageCursor<AssetEvent<Mesh>>,
+    image_cursor:MessageCursor<AssetEvent<Image>>,material_cursor:MessageCursor<AssetEvent<TerrainMaterial>>,
+    attempts:u64,packed:u64,excluded:u64,gaps:u64,invalidated:u64,stopped:bool,
+}
+fn event_id<A:Asset>(e:&AssetEvent<A>)->AssetId<A>{
+    match *e{AssetEvent::Added{id}|AssetEvent::Modified{id}|AssetEvent::LoadedWithDependencies{id}|AssetEvent::Removed{id}|AssetEvent::Unused{id}=>id}
+}
+impl FoldedStore{
+    fn new()->Option<Self>{
+        let n=9*1024*1024;let budget=Budget::new(Limits{total:n,classes:[n;CLASS_COUNT]}).ok()?;
+        Some(Self{entry:None,budget,uploads:Uploads::with_slots("folded_terrain",8)?,mesh_cursor:MessageCursor::default(),image_cursor:MessageCursor::default(),material_cursor:MessageCursor::default(),attempts:0,packed:0,excluded:0,gaps:0,invalidated:0,stopped:false})
+    }
+    fn clear(&mut self){self.entry=None;self.uploads.reset();}
+    fn events(&mut self,r:&Runtime,meshes:&Messages<AssetEvent<Mesh>>,images:&Messages<AssetEvent<Image>>,materials:Option<&Messages<AssetEvent<TerrainMaterial>>>){
+        let Some(materials)=materials else{self.clear();self.uploads.poll(r,|_|false);return;};
+        if !self.stopped{
+            let gap=self.mesh_cursor.missed_messages(meshes)!=0||self.image_cursor.missed_messages(images)!=0||self.material_cursor.missed_messages(materials)!=0
+                ||self.mesh_cursor.len(meshes)>VISITS||self.image_cursor.len(images)>VISITS||self.material_cursor.len(materials)>VISITS;
+            if gap{self.gaps+=1;self.stopped=true;self.clear();}
+            else{
+                let entry=&self.entry;
+                let mesh_changed=self.mesh_cursor.read(meshes).any(|e|entry.as_ref().is_some_and(|p|event_id(e)==p.id));
+                let image_changed=self.image_cursor.read(images).any(|e|entry.as_ref().is_some_and(|p|p.images.iter().flatten().any(|(id,_)|*id==event_id(e))));
+                let material_changed=self.material_cursor.read(materials).any(|e|entry.as_ref().is_some_and(|p|event_id(e)==p.material));
+                if mesh_changed||image_changed||material_changed{self.invalidated+=1;self.clear();}
+            }
+            self.mesh_cursor.clear(meshes);self.image_cursor.clear(images);self.material_cursor.clear(materials);
+        }
+        let entry=&self.entry;
+        self.uploads.poll(r,|k|entry.as_ref().is_some_and(|e|e.key==k||e.keys.contains(&Some(k))));
+    }
+    fn sample(&mut self,r:&Runtime,camera:Camera,land:&LandQuery,meshes:&Assets<Mesh>,images:&Assets<Image>,materials:&Assets<TerrainMaterial>){
+        if self.stopped{return;}
+        let Some(ticket)=r.admit_work()else{return;};
+        if !self.uploads.allow_sample(){return;}
+        let Some(frustum)=Frustum::new(camera)else{return;};
+        let mut candidates=[None;8];let mut n=0usize;let mut selected=None;let mut overflow=false;
+        for (i,(source,mesh,transform,visible,material)) in land.iter().enumerate(){
+            if i==VISITS{overflow=true;break;}
+            if *source!=Source::Near||!visible.get(){continue;}
+            let Some(material)=material else{continue;};
+            let id=mesh.0.id();let mid=material.0.id();
+            let a=transform.affine();
+            let Ok(affine)=legacy::game_affine([a.matrix3.x_axis.to_array(),a.matrix3.y_axis.to_array(),a.matrix3.z_axis.to_array(),a.translation.to_array()])else{continue;};
+            let Some(matrix)=clip_rows(camera,affine)else{continue;};
+            if let Some(e)=self.entry.as_ref().filter(|e|e.id==id&&e.material==mid){
+                if spatial::transform_bounds(affine,e.mesh.layout().bounds).is_ok_and(|b|frustum.intersects(b)){selected=Some(matrix);}
+            }else if n<candidates.len()&&meshes.get(id).is_some()&&materials.get(mid).is_some(){
+                candidates[n]=Some((id,mid,affine,matrix));n+=1;
+            }
+        }
+        if overflow{self.clear();return;}
+        if selected.is_none(){
+            self.clear();
+            if n>0&&self.attempts<96{
+                let (id,mid,affine,matrix)=candidates[self.attempts as usize%n].unwrap();
+                self.attempts+=1;
+                if let Some(entry)=meshes.get(id).zip(materials.get(mid)).and_then(|(mesh,mat)|capture_folded(&self.budget,self.attempts,id,mid,mesh,mat,images)){
+                    if spatial::transform_bounds(affine,entry.mesh.layout().bounds).is_ok_and(|b|frustum.intersects(b)){
+                        self.packed+=1;self.entry=Some(entry);selected=Some(matrix);
+                    }else{self.excluded+=1;}
+                }else{self.excluded+=1;}
+            }
+        }
+        if let (Some(e),Some(matrix))=(&self.entry,selected){
+            self.uploads.mesh(r,ticket,e.key,e.mesh.bytes());
+            for (_,texture) in e.images.iter().flatten(){self.uploads.texture(r,ticket,texture.layout().desc.key,texture);}
+            if self.uploads.ready(r,ticket,e.key)&&e.keys.iter().flatten().all(|&k|self.uploads.ready(r,ticket,k)){
+                let mut matrices=[[[0.;4];4];8];matrices[0]=matrix;
+                let layers=std::array::from_fn(|i|e.keys[i+1]);
+                self.uploads.draw(r,ticket,&[DrawGroup{key:e.key,texture:e.keys[0],material:Some((e.base,0.)),layers,layer_count:e.count,layout:e.mesh.layout(),matrices,count:1}]);
+            }
+        }
+        crate::ios_platform::append_diagnostics(format!("Platinum folded terrain attempts={} packed={} excluded={} event_gaps={} invalidated={} retained={} layers={} simplified={} cpu_bytes={} cpu_peak={} {} legacy_renderer=true\n",
+            self.attempts,self.packed,self.excluded,self.gaps,self.invalidated,usize::from(self.entry.is_some()),self.entry.as_ref().map_or(0,|e|e.count),self.entry.as_ref().is_some_and(|e|e.simplified),self.budget.snapshot().current,self.budget.snapshot().peak,self.uploads.report()));
+    }
+}
+fn capture_folded(b:&Budget,serial:u64,id:AssetId<Mesh>,material:AssetId<TerrainMaterial>,mesh:&Mesh,mat:&TerrainMaterial,images:&Assets<Image>)->Option<FoldedEntry>{
+    let x=&mat.extension;let n=x.count as usize;
+    if !(1..=6).contains(&n)||mesh.primitive_topology()!=PrimitiveTopology::TriangleList{return None;}
+    let (Some(VertexAttributeValues::Float32x3(pos)),Some(VertexAttributeValues::Float32x4(color)),Some(VertexAttributeValues::Float32x2(uv)),Some(VertexAttributeValues::Float32x2(uv1)),Some(VertexAttributeValues::Float32x4(tan)))=
+        (mesh.attribute(Mesh::ATTRIBUTE_POSITION),mesh.attribute(Mesh::ATTRIBUTE_COLOR),mesh.attribute(Mesh::ATTRIBUTE_UV_0),mesh.attribute(Mesh::ATTRIBUTE_UV_1),mesh.attribute(Mesh::ATTRIBUTE_TANGENT))else{return None;};
+    let raw=mesh.indices()?;
+    if pos.len().checked_mul(world_asset::VERTEX_STRIDE)?.checked_add(raw.len().checked_mul(2)?)?>PAYLOAD{return None;}
+    let widened;
+    let indices:&[u32]=match raw{
+        Indices::U32(v)=>v,
+        Indices::U16(v)=>{let mut scratch=Scratch::new(b,Class::Streaming,v.len(),0u32).ok()?;for (d,&v) in scratch.write().iter_mut().zip(v){*d=u32::from(v);}widened=scratch;widened.read()}
+    };
+    let key=AssetKey{key:serial,revision:1};
+    let mesh=world_asset::prepare_folded(b,key,&world_asset::FoldedTriangles{positions:pos,colors:color,uv0:uv,uv1,tangents:tan,indices,count:x.count,tile:x.tile},PAYLOAD).ok()?;
+    let c=mat.base.base_color.to_linear();let base=[c.red,c.green,c.blue,c.alpha];
+    if !base.iter().all(|v|v.is_finite()&&*v>=0.)||base[3]>1.{return None;}
+    let handles=[&mat.base.base_color_texture,&x.diffuse0,&x.diffuse1,&x.diffuse2,&x.diffuse3,&x.diffuse4,&x.diffuse5];
+    let mut retained:[Option<(AssetId<Image>,PreparedTexture)>;7]=std::array::from_fn(|_|None);
+    let mut keys=[None;7];
+    for (i,h) in handles.iter().take(n+1).enumerate(){
+        let id=h.as_ref()?.id();
+        if let Some((_,t))=retained.iter().flatten().find(|(other,_)|*other==id){keys[i]=Some(t.layout().desc.key);continue;}
+        let tk=AssetKey{key:TEXTURE_DOMAIN|(serial*8+i as u64),revision:1};
+        let t=crate::platinum_published_assets::prepare_image(b,tk,images.get(id)?,TextureUsage::Color)?;
+        retained[i]=Some((id,t));keys[i]=Some(tk);
+    }
+    Some(FoldedEntry{id,material,mesh,key,images:retained,keys,count:x.count,base,simplified:x.height_blend||x.anti_tiling||x.parallax||x.burn.is_some()})
 }

@@ -102,7 +102,7 @@ fn observe_image(id:AssetId<Image>,image:&Image,usage:TextureUsage){
         else{s.texture_excluded+=1;}
     });
 }
-fn prepare_image(b:&Budget,key:AssetKey,image:&Image,usage:TextureUsage)->Option<PreparedTexture>{
+pub(crate) fn prepare_image(b:&Budget,key:AssetKey,image:&Image,usage:TextureUsage)->Option<PreparedTexture>{
             let td=&image.texture_descriptor;
             if td.dimension!=TextureDimension::D2||td.size.depth_or_array_layers!=1||td.sample_count!=1{return None;}
             let format=match td.format{
@@ -345,7 +345,7 @@ pub(crate) fn match_scene(runtime:&Runtime,assets:&AssetChanges,rows:&[Record],m
                             Some(x.key)
                         }else{None};
                         let j=groups.len();pairs[j]=Some(pair);
-                        groups.push(DrawGroup{key:k,texture,material:Some((*base,*cutoff)),layout:e.payload.layout(),matrices:[[[0.;4];4];8],count:0});j
+                        groups.push(DrawGroup{key:k,texture,material:Some((*base,*cutoff)),layers:[None;6],layer_count:0,layout:e.payload.layout(),matrices:[[[0.;4];4];8],count:0});j
                     };
                     let g=&mut groups[j];if g.count==8{instance_overflow+=1;continue;}
                     g.matrices[g.count]=matrix;g.count+=1;

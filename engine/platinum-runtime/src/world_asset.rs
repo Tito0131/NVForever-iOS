@@ -86,6 +86,34 @@ pub fn prepare_geometry_only(budget:&Budget,key:AssetKey,positions:&[[f32;3]],in
     }
     Ok(GeometryOnly(PreparedMesh{layout,bytes:out.into_lease()}))
 }
+/// Distinct 64-byte folded terrain ABI: position3, UV2, opacity6, tint3,
+/// two zero lanes. Decode raw LAND paint, not precomputed vertex shares.
+pub struct FoldedTriangles<'a>{
+    pub positions:&'a [[f32;3]],pub colors:&'a [[f32;4]],pub uv0:&'a [[f32;2]],pub uv1:&'a [[f32;2]],
+    pub tangents:&'a [[f32;4]],pub indices:&'a [u32],pub count:u32,pub tile:f32,
+}
+pub struct FoldedMesh(PreparedMesh);
+impl FoldedMesh{
+    pub fn layout(&self)->Layout{self.0.layout()}
+    pub fn bytes(&self)->&[u8]{self.0.bytes()}
+}
+pub fn prepare_folded(budget:&Budget,key:AssetKey,input:&FoldedTriangles<'_>,limit:usize)->Result<FoldedMesh,Error>{
+    let layout=inspect_geometry(key,input.positions,input.indices,limit)?;
+    if [input.colors.len(),input.uv0.len(),input.uv1.len(),input.tangents.len()].iter().any(|&n|n!=input.positions.len()){return Err(Error::AttributeCount);}
+    let mut out=Buffer::new(budget,Class::Streaming,layout.total_bytes,0u8)?;
+    if out.reserved_bytes()>limit{return Err(Error::Capacity);}
+    let (vertices,indices)=out.try_write()?.split_at_mut(layout.index_offset);
+    for (i,v) in vertices.chunks_exact_mut(VERTEX_STRIDE).enumerate(){
+        let p=super::terrain_paint::decode(input.count,input.tile,input.positions[i],input.colors[i],input.uv0[i],input.uv1[i],input.tangents[i][3]).ok_or(Error::NonFinite)?;
+        let values=input.positions[i].iter().chain(&p.uv).chain(&p.opacity).chain(&p.tint);
+        for (bytes,&value) in v.chunks_exact_mut(4).zip(values){bytes.copy_from_slice(&value.to_le_bytes());}
+    }
+    match layout.index_format{
+        IndexFormat::U16=>for (dst,&i) in indices.chunks_exact_mut(2).zip(input.indices){dst.copy_from_slice(&(i as u16).to_le_bytes());},
+        IndexFormat::U32=>for (dst,&i) in indices.chunks_exact_mut(4).zip(input.indices){dst.copy_from_slice(&i.to_le_bytes());},
+    }
+    Ok(FoldedMesh(PreparedMesh{layout,bytes:out.into_lease()}))
+}
 /// No intermediate copy/Vec beyond the existing charged byte allocation.
 /// Validation failure or allocation denial cannot publish partial output.
 pub fn prepare(budget:&Budget,key:AssetKey,input:&StaticTriangles<'_>,limit:usize)->Result<PreparedMesh,Error>{
@@ -126,6 +154,17 @@ mod tests{
         }
         assert_eq!(&g.bytes()[192..],&[2,0,0,0,1,0]);
         assert!(matches!(prepare_geometry_only(&b,KEY,&POS,&[0,1,3],4096),Err(Error::InvalidIndex)));
+    }
+    #[test] fn folded_abi_preserves_opacity_and_coordinates(){
+        let b=budget(4096);
+        let color=[[0.8,0.7,0.6,0.25];3];let uv0=[[0.5,1.];3];let uv1=[[0.5,0.75];3];let tangents=[[1.,0.,0.,-1.5];3];
+        let input=FoldedTriangles{positions:&POS,colors:&color,uv0:&uv0,uv1:&uv1,tangents:&tangents,indices:&INDEX,count:6,tile:2.};
+        let mesh=prepare_folded(&b,KEY,&input,4096).unwrap();
+        let first:Vec<f32>=mesh.bytes()[..64].chunks_exact(4).map(|x|f32::from_le_bytes(x.try_into().unwrap())).collect();
+        assert_eq!(first,[0.,1.,0.,0.,0.5,0.25,0.5,0.75,0.5,0.5,1.,0.8,0.7,0.6,0.,0.]);
+        assert_eq!(&mesh.bytes()[192..],&[2,0,0,0,1,0]);
+        drop(mesh);assert_eq!(b.snapshot().current,0);
+        let bad=FoldedTriangles{count:7,..input};assert!(prepare_folded(&b,KEY,&bad,4096).is_err());assert_eq!(b.snapshot().current,0);
     }
     #[test] fn exact_abi_and_lease(){
         let b=budget(4096);let mesh=prepare(&b,KEY,&input(),4096).unwrap();let l=mesh.layout();

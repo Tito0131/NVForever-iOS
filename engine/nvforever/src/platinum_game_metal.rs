@@ -51,10 +51,10 @@ impl Drop for Resource{fn drop(&mut self){unsafe{platinum_game_upload_release(se
 struct Pending{token:UploadToken,key:AssetKey,compressed:bool}
 const DRAW_GROUPS:usize=8;
 #[repr(C)]
-struct NativeGroup{mesh:*mut c_void,texture:*mut c_void,rows:*const f32,instances:usize,index_offset:usize,index_count:usize,wide:i32,cutoff:f32,base:[f32;4],material:u32,pad:u32}
-const _:()=assert!(std::mem::size_of::<NativeGroup>()==80);
-pub(crate) struct DrawGroup{pub key:AssetKey,pub texture:Option<AssetKey>,pub material:Option<([f32;4],f32)>,pub layout:platinum_runtime::world_asset::Layout,pub matrices:[[[f32;4];4];8],pub count:usize}
-struct Pins{mesh:AssetKey,texture:Option<AssetKey>,_mesh:FrameLease<Resource>,_texture:Option<FrameLease<Resource>>}
+struct NativeGroup{mesh:*mut c_void,texture:*mut c_void,rows:*const f32,instances:usize,index_offset:usize,index_count:usize,wide:i32,cutoff:f32,base:[f32;4],material:u32,layer_count:u32,layers:[*mut c_void;6]}
+const _:()=assert!(std::mem::size_of::<NativeGroup>()==128);
+pub(crate) struct DrawGroup{pub key:AssetKey,pub texture:Option<AssetKey>,pub material:Option<([f32;4],f32)>,pub layers:[Option<AssetKey>;6],pub layer_count:u32,pub layout:platinum_runtime::world_asset::Layout,pub matrices:[[[f32;4];4];8],pub count:usize}
+struct Pins{mesh:AssetKey,texture:Option<AssetKey>,layers:[Option<AssetKey>;6],_mesh:FrameLease<Resource>,_texture:Option<FrameLease<Resource>>,_layers:[Option<FrameLease<Resource>>;6]}
 struct Draw{
     raw:NonNull<c_void>,ticket:WorkTicket,pins:[Option<Pins>;DRAW_GROUPS],_charge:Reservation,
     revoked:bool,
@@ -63,14 +63,18 @@ impl Drop for Draw{fn drop(&mut self){unsafe{platinum_game_draw_release(self.raw
 pub(crate) struct Uploads{
     scope:&'static str,paused:bool,pause_count:u64,compressed_verified:u64,upload_gpu_us:u64,upload_timed:u64,draw_gpu_us:u64,draw_timed:u64,
     draw:Option<Draw>,draw_submitted:u64,draw_completed:u64,draw_pixels:u64,draw_nonempty:u64,draw_failed:u64,draw_revoked:u64,draw_textured:u64,draw_instances:u64,draw_multi:u64,draw_groups:u64,draw_multigroup:u64,
-    table:Residency<Resource>,pending:Vec<Pending>,budget:Budget,
+    table:Residency<Resource>,pending:Vec<Pending>,budget:Budget,slots:usize,
     submitted:u64,verified:u64,failed:u64,revoked:u64,denied:u64,texture_submitted:u64,texture_verified:u64,allocation_attempts:u64,evicted:u64,
 }
 impl Uploads{
     pub(crate) fn new(scope:&'static str)->Option<Self>{
-        let n=13*1024*1024;let budget=Budget::new(Limits{total:n,classes:[n;CLASS_COUNT]}).ok()?;
-        let table=Residency::new(&budget,SLOTS).ok()?;let mut pending=Vec::new();pending.try_reserve_exact(MAX_PENDING).ok()?;
-        Some(Self{scope,paused:false,pause_count:0,compressed_verified:0,upload_gpu_us:0,upload_timed:0,draw_gpu_us:0,draw_timed:0,draw:None,draw_submitted:0,draw_completed:0,draw_pixels:0,draw_nonempty:0,draw_failed:0,draw_revoked:0,draw_textured:0,draw_instances:0,draw_multi:0,draw_groups:0,draw_multigroup:0,table,pending,budget,submitted:0,verified:0,failed:0,revoked:0,denied:0,texture_submitted:0,texture_verified:0,allocation_attempts:0,evicted:0})
+        Self::with_slots(scope,SLOTS)
+    }
+    pub(crate) fn with_slots(scope:&'static str,slots:usize)->Option<Self>{
+        if !(1..=8).contains(&slots){return None;}
+        let n=slots*CEILING+1024*1024;let budget=Budget::new(Limits{total:n,classes:[n;CLASS_COUNT]}).ok()?;
+        let table=Residency::new(&budget,slots).ok()?;let mut pending=Vec::new();pending.try_reserve_exact(MAX_PENDING).ok()?;
+        Some(Self{scope,paused:false,pause_count:0,compressed_verified:0,upload_gpu_us:0,upload_timed:0,draw_gpu_us:0,draw_timed:0,draw:None,draw_submitted:0,draw_completed:0,draw_pixels:0,draw_nonempty:0,draw_failed:0,draw_revoked:0,draw_textured:0,draw_instances:0,draw_multi:0,draw_groups:0,draw_multigroup:0,table,pending,budget,slots,submitted:0,verified:0,failed:0,revoked:0,denied:0,texture_submitted:0,texture_verified:0,allocation_attempts:0,evicted:0})
     }
     /// Sample-boundary guard; no per-frame system memory queries. Preserve
     /// completion polling while suspended, with conservative recovery hysteresis.
@@ -84,12 +88,12 @@ impl Uploads{
     }
     pub(crate) fn revoke_draw(&mut self){if let Some(d)=&mut self.draw{d.revoked=true;}}
     pub(crate) fn reset(&mut self){if let Some(d)=&mut self.draw{d.revoked=true;}self.table.trim_all();while self.table.collect_one(){}}
-    pub(crate) fn invalidate(&mut self,key:AssetKey){if let Some(d)=&mut self.draw{if d.pins.iter().flatten().any(|p|p.mesh.key==key.key||p.texture.is_some_and(|t|t.key==key.key)){d.revoked=true;}}self.table.invalidate_asset(key.key);while self.table.collect_one(){}}
+    pub(crate) fn invalidate(&mut self,key:AssetKey){if let Some(d)=&mut self.draw{if d.pins.iter().flatten().any(|p|p.mesh.key==key.key||p.texture.is_some_and(|t|t.key==key.key)||p.layers.iter().flatten().any(|t|t.key==key.key)){d.revoked=true;}}self.table.invalidate_asset(key.key);while self.table.collect_one(){}}
     pub(crate) fn poll(&mut self,r:&Runtime,mut current:impl FnMut(AssetKey)->bool){
         let mut changed=false;
         self.table.invalidate_stale(r);
         if let Some(d)=&mut self.draw{
-            if !r.accepts(d.ticket)||d.pins.iter().flatten().any(|p|!current(p.mesh)||p.texture.is_some_and(|k|!current(k))){d.revoked=true;}
+            if !r.accepts(d.ticket)||d.pins.iter().flatten().any(|p|!current(p.mesh)||p.texture.is_some_and(|k|!current(k))||p.layers.iter().flatten().any(|&k|!current(k))){d.revoked=true;}
             let mut covered=0;let mut us=0;let status=unsafe{platinum_game_draw_status(d.raw.as_ptr(),&mut covered,&mut us)};
             if status!=1{
                 changed=true;self.draw_completed+=1;
@@ -121,7 +125,7 @@ impl Uploads{
         self.evicted+=self.table.retain_wanted(t,wanted) as u64;while self.table.collect_one(){}
     }
     fn admit(&mut self,r:&Runtime,t:WorkTicket,key:AssetKey,compressed:bool,make:impl FnOnce()->Result<(Resource,usize),gpu_residency::Error>){
-        if self.paused||self.allocation_attempts>=96||self.pending.len()>=MAX_PENDING||self.table.stats().occupied>=SLOTS||self.table.contains(t,key){return;}
+        if self.paused||self.allocation_attempts>=96||self.pending.len()>=MAX_PENDING||self.table.stats().occupied>=self.slots||self.table.contains(t,key){return;}
         self.allocation_attempts+=1;
         match self.table.begin(r,t,key,CEILING,make){
             Ok(token)=>{
@@ -136,7 +140,7 @@ impl Uploads{
     pub(crate) fn draw(&mut self,r:&Runtime,t:WorkTicket,groups:&[DrawGroup])->bool{
         if self.paused||groups.is_empty()||groups.len()>DRAW_GROUPS||self.draw.is_some()||self.draw_submitted>=48||self.draw_failed>=3{return false;}
         let mut pins:[Option<Pins>;DRAW_GROUPS]=std::array::from_fn(|_|None);
-        let mut native:[NativeGroup;DRAW_GROUPS]=std::array::from_fn(|_|NativeGroup{mesh:std::ptr::null_mut(),texture:std::ptr::null_mut(),rows:std::ptr::null(),instances:0,index_offset:0,index_count:0,wide:0,cutoff:0.,base:[1.;4],material:0,pad:0});
+        let mut native:[NativeGroup;DRAW_GROUPS]=std::array::from_fn(|_|NativeGroup{mesh:std::ptr::null_mut(),texture:std::ptr::null_mut(),rows:std::ptr::null(),instances:0,index_offset:0,index_count:0,wide:0,cutoff:0.,base:[1.;4],material:0,layer_count:0,layers:[std::ptr::null_mut();6]});
         let mut instances=0u64;let mut textured=0u64;let mut multi=false;
         for (i,g) in groups.iter().enumerate(){
             if g.count==0||g.count>8{return false;}
@@ -144,11 +148,15 @@ impl Uploads{
             // Required material dependencies cannot silently become flat geometry.
             let texture=match g.texture{Some(k)=>{let Some(pin)=self.table.pin(r,t,k)else{return false;};Some((k,pin))},None=>None};
             let (base,cutoff)=g.material.unwrap_or(([1.;4],0.));
-            native[i]=NativeGroup{mesh:mesh.resource().raw.as_ptr(),texture:texture.as_ref().map_or(std::ptr::null_mut(),|(_,p)|p.resource().raw.as_ptr()),rows:g.matrices.as_ptr().cast(),instances:g.count,index_offset:g.layout.index_offset,index_count:g.layout.index_count as usize,wide:i32::from(g.layout.index_format==platinum_runtime::world_asset::IndexFormat::U32),cutoff,base,material:u32::from(g.material.is_some()),pad:0};
+            let n=g.layer_count as usize;if n>6||n>0&&(g.material.is_none()||texture.is_none())||g.layers[n..].iter().any(Option::is_some){return false;}
+            let mut layer_pins:[Option<FrameLease<Resource>>;6]=std::array::from_fn(|_|None);
+            let mut layer_ptrs=[std::ptr::null_mut();6];
+            for j in 0..n{let Some(k)=g.layers[j]else{return false;};let Some(pin)=self.table.pin(r,t,k)else{return false;};layer_ptrs[j]=pin.resource().raw.as_ptr();layer_pins[j]=Some(pin);}
+            native[i]=NativeGroup{mesh:mesh.resource().raw.as_ptr(),texture:texture.as_ref().map_or(std::ptr::null_mut(),|(_,p)|p.resource().raw.as_ptr()),rows:g.matrices.as_ptr().cast(),instances:g.count,index_offset:g.layout.index_offset,index_count:g.layout.index_count as usize,wide:i32::from(g.layout.index_format==platinum_runtime::world_asset::IndexFormat::U32),cutoff,base,material:if n>0{2}else{u32::from(g.material.is_some())},layer_count:g.layer_count,layers:layer_ptrs};
             instances+=g.count as u64;multi|=g.count>1;
             if texture.is_some(){textured+=1;}
             let (texture_key,texture)=match texture{Some((k,p))=>(Some(k),Some(p)),None=>(None,None)};
-            pins[i]=Some(Pins{mesh:g.key,texture:texture_key,_mesh:mesh,_texture:texture});
+            pins[i]=Some(Pins{mesh:g.key,texture:texture_key,layers:g.layers,_mesh:mesh,_texture:texture,_layers:layer_pins});
         }
         let Ok(charge)=self.budget.reserve(Class::Frame,512*1024)else{return false;};
         // Native encoder copies all matrices and retains resource references

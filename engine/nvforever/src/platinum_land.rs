@@ -187,7 +187,7 @@ struct FoldedStore{
     entry:Option<FoldedEntry>,budget:Budget,uploads:Uploads,mesh_cursor:MessageCursor<AssetEvent<Mesh>>,
     image_cursor:MessageCursor<AssetEvent<Image>>,material_cursor:MessageCursor<AssetEvent<TerrainMaterial>>,
     attempts:u64,packed:u64,excluded:u64,gaps:u64,invalidated:u64,stopped:bool,
-    publication_credit:bool,publication_attempts:u64,publication_packed:u64,last_rejection:&'static str,
+    publication_credit:bool,publication_attempts:u64,publication_packed:u64,last_rejection:&'static str,dependency_wait:u8,dependency_timeouts:u64,
 }
 fn event_id<A:Asset>(e:&AssetEvent<A>)->AssetId<A>{
     match *e{AssetEvent::Added{id}|AssetEvent::Modified{id}|AssetEvent::LoadedWithDependencies{id}|AssetEvent::Removed{id}|AssetEvent::Unused{id}=>id}
@@ -195,9 +195,9 @@ fn event_id<A:Asset>(e:&AssetEvent<A>)->AssetId<A>{
 impl FoldedStore{
     fn new()->Option<Self>{
         let n=9*1024*1024;let budget=Budget::new(Limits{total:n,classes:[n;CLASS_COUNT]}).ok()?;
-        Some(Self{entry:None,budget,uploads:Uploads::with_slots("folded_terrain",8)?,mesh_cursor:MessageCursor::default(),image_cursor:MessageCursor::default(),material_cursor:MessageCursor::default(),attempts:0,packed:0,excluded:0,gaps:0,invalidated:0,stopped:false,publication_credit:true,publication_attempts:0,publication_packed:0,last_rejection:"none"})
+        Some(Self{entry:None,budget,uploads:Uploads::with_slots("folded_terrain",8)?,mesh_cursor:MessageCursor::default(),image_cursor:MessageCursor::default(),material_cursor:MessageCursor::default(),attempts:0,packed:0,excluded:0,gaps:0,invalidated:0,stopped:false,publication_credit:true,publication_attempts:0,publication_packed:0,last_rejection:"none",dependency_wait:0,dependency_timeouts:0})
     }
-    fn clear(&mut self){self.entry=None;self.uploads.reset();}
+    fn clear(&mut self){self.entry=None;self.dependency_wait=0;self.uploads.reset();}
     fn events(&mut self,r:&Runtime,meshes:&Messages<AssetEvent<Mesh>>,images:&Messages<AssetEvent<Image>>,materials:Option<&Messages<AssetEvent<TerrainMaterial>>>){
         let Some(materials)=materials else{self.clear();self.uploads.poll(r,|_|false);return;};
         if !self.stopped{
@@ -265,8 +265,11 @@ impl FoldedStore{
             // Post-event-drain only: retry exact missing color dependencies without
             // asking Bevy to retain extracted mesh data or repacking geometry.
             e.resolve_textures(&self.budget,images,true);
-            self.last_rejection=if e.complete(){"none"}else{"texture_dependencies_pending"};
+            if e.complete(){self.dependency_wait=0;self.last_rejection="none";}else{self.dependency_wait=self.dependency_wait.saturating_add(1);self.last_rejection="texture_dependencies_pending";}
         }}
+        // Do not let one permanently unavailable layer block future captures.
+        // Eight eligible samples, not eight frames; old GPU work retires normally.
+        if !resident&&self.dependency_wait>=8{self.dependency_timeouts=self.dependency_timeouts.saturating_add(1);self.clear();self.last_rejection="texture_dependency_timeout";selected=None;}
         if let (Some(e),Some(matrix))=(&self.entry,selected){
             if !e.complete(){if !resident{crate::ios_platform::append_diagnostics(format!("Platinum folded dependencies pending={} geometry_retained=true\n",e.required.iter().zip(e.keys.iter()).filter(|(id,k)|id.is_some()&&k.is_none()).count()));}}
             else{
@@ -281,8 +284,8 @@ impl FoldedStore{
             }
         }
         if resident{return;}
-        crate::ios_platform::append_diagnostics(format!("Platinum folded terrain attempts={} packed={} excluded={} publication_attempts={} publication_packed={} last_rejection={} event_gaps={} invalidated={} retained={} layers={} simplified={} cpu_bytes={} cpu_peak={} {} legacy_renderer=true\n",
-            self.attempts,self.packed,self.excluded,self.publication_attempts,self.publication_packed,self.last_rejection,self.gaps,self.invalidated,usize::from(self.entry.is_some()),self.entry.as_ref().map_or(0,|e|e.count),self.entry.as_ref().is_some_and(|e|e.simplified),self.budget.snapshot().current,self.budget.snapshot().peak,self.uploads.report()));
+        crate::ios_platform::append_diagnostics(format!("Platinum folded terrain attempts={} packed={} excluded={} publication_attempts={} publication_packed={} last_rejection={} dependency_wait={} dependency_timeouts={} event_gaps={} invalidated={} retained={} layers={} simplified={} cpu_bytes={} cpu_peak={} {} legacy_renderer=true\n",
+            self.attempts,self.packed,self.excluded,self.publication_attempts,self.publication_packed,self.last_rejection,self.dependency_wait,self.dependency_timeouts,self.gaps,self.invalidated,usize::from(self.entry.is_some()),self.entry.as_ref().map_or(0,|e|e.count),self.entry.as_ref().is_some_and(|e|e.simplified),self.budget.snapshot().current,self.budget.snapshot().peak,self.uploads.report()));
     }
 }
 fn capture_folded(b:&Budget,serial:u64,id:AssetId<Mesh>,material:AssetId<TerrainMaterial>,mesh:&Mesh,mat:&TerrainMaterial,images:&Assets<Image>,allow_observed:bool)->Result<FoldedEntry,&'static str>{

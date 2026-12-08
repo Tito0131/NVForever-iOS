@@ -35,6 +35,7 @@ struct HeldTexture{id:AssetId<Image>,payload:PreparedTexture,key:AssetKey,added:
 struct MeshJob{id:AssetId<Mesh>,key:AssetKey,ticket:WorkTicket,valid:bool,task:Task<(Option<PreparedMesh>,u64)>}
 struct Store{
     resident_rows:[Option<Record>;RESIDENT_ROWS],resident_surface:[Option<Surface>;MATERIAL_LIMIT],resident_groups:Vec<DrawGroup>,
+    material_ids:[Option<AssetId<NifMaterial>>;MATERIAL_LIMIT],material_revocations:u64,unrelated_material_events:u64,
     textures:Vec<HeldTexture>,image_cursor:MessageCursor<AssetEvent<Image>>,
     texture_attempts:u64,texture_packed:u64,texture_excluded:u64,priority_requests:u64,priority_packed:u64,priority_hits:u64,priority_credits:Credits,
     uploads:Uploads,
@@ -51,7 +52,7 @@ pub(crate) fn install(){
     let Some(uploads)=Uploads::new("objects")else{return;};
     let mut textures=Vec::new();if textures.try_reserve_exact(TEXTURE_SLOTS).is_err(){return;}
     let mut resident_groups=Vec::new();if resident_groups.try_reserve_exact(8).is_err(){return;}
-    STORE.with(|s|*s.borrow_mut()=Some(Store{resident_rows:[None;RESIDENT_ROWS],resident_surface:[None;MATERIAL_LIMIT],resident_groups,textures,image_cursor:MessageCursor::default(),texture_attempts:0,texture_packed:0,texture_excluded:0,priority_requests:0,priority_packed:0,priority_hits:0,priority_credits:Credits::new(INITIAL_CREDITS),uploads,budget,entries,cursor:MessageCursor::default(),attempts:0,packed:0,excluded:0,invalidated:0,resets:0,gaps:0,pack_us:0,mesh_job:None,mesh_ready:None,worker_submitted:0,worker_finished:0,worker_stale:0,worker_failed:0,worker_us:0,snapshot_us:0,sample:0,publication_mesh:Credits::new(INITIAL_CREDITS),publication_texture:Credits::new(INITIAL_CREDITS),mesh_retry:RetryWindow::new(),texture_retry:RetryWindow::new(),publication_evictions:0,stopped:false,rolling_mesh_attempts:0,rolling_mesh_packed:0,rolling_texture_attempts:0,rolling_texture_packed:0}));
+    STORE.with(|s|*s.borrow_mut()=Some(Store{resident_rows:[None;RESIDENT_ROWS],resident_surface:[None;MATERIAL_LIMIT],resident_groups,material_ids:[None;MATERIAL_LIMIT],material_revocations:0,unrelated_material_events:0,textures,image_cursor:MessageCursor::default(),texture_attempts:0,texture_packed:0,texture_excluded:0,priority_requests:0,priority_packed:0,priority_hits:0,priority_credits:Credits::new(INITIAL_CREDITS),uploads,budget,entries,cursor:MessageCursor::default(),attempts:0,packed:0,excluded:0,invalidated:0,resets:0,gaps:0,pack_us:0,mesh_job:None,mesh_ready:None,worker_submitted:0,worker_finished:0,worker_stale:0,worker_failed:0,worker_us:0,snapshot_us:0,sample:0,publication_mesh:Credits::new(INITIAL_CREDITS),publication_texture:Credits::new(INITIAL_CREDITS),mesh_retry:RetryWindow::new(),texture_retry:RetryWindow::new(),publication_evictions:0,stopped:false,rolling_mesh_attempts:0,rolling_mesh_packed:0,rolling_texture_attempts:0,rolling_texture_packed:0}));
     if !nvf_assets::model::geometry::install_platinum_published_observer(observe){
         STORE.with(|s|*s.borrow_mut()=None);return;
     }
@@ -255,11 +256,18 @@ pub(crate) fn events(runtime:&Runtime,messages:&Messages<AssetEvent<Mesh>>,image
                 else{let e=s.textures.swap_remove(i);s.uploads.invalidate(e.key);}
             }
         }
-        // Conservatively revoke texture dependencies on material mutation.
-        // Current committed materials will rebind on a later sampled scene.
-        if material_cursor.read(materials).any(|e|!matches!(e,AssetEvent::Added{..})){
-            s.uploads.revoke_draw();
-            for e in &mut s.textures{if e.matched{s.uploads.invalidate(e.key);e.matched=false;}}
+        // Only source materials represented by the sampled packet can revoke
+        // that packet. Images have their own exact independent event cursor.
+        let mut dirty=false;
+        for event in material_cursor.read(materials){
+            let id=match *event{AssetEvent::Added{id}|AssetEvent::Modified{id}|AssetEvent::LoadedWithDependencies{id}|AssetEvent::Removed{id}|AssetEvent::Unused{id}=>id};
+            if s.material_ids.contains(&Some(id)){dirty=true;}else{s.unrelated_material_events=s.unrelated_material_events.saturating_add(1);}
+        }
+        if dirty{
+            s.material_revocations=s.material_revocations.saturating_add(1);
+            s.uploads.revoke_draw();s.resident_rows.fill(None);s.resident_surface.fill(None);
+            // Material change does not mutate image bytes. Keep verified
+            // textures until the next exact dependency census reselects them.
         }
         material_cursor.clear(materials);
         s.poll_worker(runtime);
@@ -273,7 +281,7 @@ pub(crate) fn reset(){
         // Revoke every scene binding and GPU allocation at reset. Immutable
         // publication bytes may remain unbound; the uninterrupted event cursors
         // still revoke stale CPU content, and the next scene must re-admit IDs.
-        s.revoke_all_jobs();s.mesh_retry.clear();s.texture_retry.clear();s.resident_rows.fill(None);s.resident_surface.fill(None);s.resident_groups.clear();
+        s.revoke_all_jobs();s.mesh_retry.clear();s.texture_retry.clear();s.resident_rows.fill(None);s.resident_surface.fill(None);s.resident_groups.clear();s.material_ids.fill(None);
         for e in &mut s.entries{e.bound=None;e.replaceable=false;}
         for e in &mut s.textures{e.matched=false;e.replaceable=false;}
         s.uploads.reset();s.resets+=1;
@@ -289,6 +297,9 @@ pub(crate) fn match_scene(runtime:&Runtime,assets:&AssetChanges,rows:&[Record],s
     let camera=view.camera();
     STORE.with(|slot|{
         let mut state=slot.borrow_mut();let Some(s)=state.as_mut()else{return;};
+        // Revoke any still-running object packet before replacing its exact
+        // material identity set. Completed packets were polled before sampling.
+        s.uploads.revoke_draw();s.material_ids.fill(None);
         s.resident_rows.fill(None);s.resident_surface.fill(None);
         let Some(ticket)=runtime.admit_work()else{return;};
         if s.stopped||!s.uploads.allow_sample(){s.publication_mesh.refill(0);s.publication_texture.refill(0);s.priority_credits.refill(0);s.revoke_all_jobs();return;}
@@ -384,7 +395,7 @@ pub(crate) fn match_scene(runtime:&Runtime,assets:&AssetChanges,rows:&[Record],s
                 let base=[c.red,c.green,c.blue,c.alpha];
                 if !base.iter().all(|v|v.is_finite()&&*v>=0.)||base[3]>1.{continue;}
                 let diffuse=mat.base.base_color_texture.as_ref().map(|h|h.id());
-                if surface_count<MATERIAL_LIMIT{surface[surface_count]=Some((k,diffuse,base,cutoff));surface_count+=1;}
+                if surface_count<MATERIAL_LIMIT{surface[surface_count]=Some((k,diffuse,base,cutoff));s.material_ids[surface_count]=Some(id);surface_count+=1;}
                 if let Some(id)=diffuse{if n<TEXTURE_SLOTS&&!wanted[..n].contains(&Some(id)){wanted[n]=Some(id);n+=1;}}
             }
         }
@@ -498,7 +509,7 @@ pub(crate) fn match_scene(runtime:&Runtime,assets:&AssetChanges,rows:&[Record],s
                 s.uploads.draw(runtime,ticket,&groups);
             }
         }
-        crate::ios_platform::append_diagnostics(format!("Platinum source diffuse requests={} captured={} cache_hits={} priority_retained={}\n",s.priority_requests,s.priority_packed,s.priority_hits,s.textures.iter().filter(|e|e.priority).count()));
+        crate::ios_platform::append_diagnostics(format!("Platinum source diffuse requests={} captured={} cache_hits={} priority_retained={} material_revocations={} unrelated_material_events={}\n",s.priority_requests,s.priority_packed,s.priority_hits,s.textures.iter().filter(|e|e.priority).count(),s.material_revocations,s.unrelated_material_events));
         crate::ios_platform::append_diagnostics(format!("Platinum published assets attempts={} packed={} excluded={} retained={} pending_added={pending} matched_meshes={matched} visible_instances={instances} matched_bytes={bytes} managed_bytes={} peak_bytes={} invalidated={} resets={} event_gaps={} stopped={} pack_total_us={} textures_attempted={} textures_packed={} textures_excluded={} texture_matches={texture_matches} compressed_retained={compressed_retained} preferred_assets={preferred_count} frustum_candidates={visible_candidates} frustum_rejected={frustum_rejected} group_overflow={group_overflow} instance_overflow={instance_overflow} material_missing={material_missing} dependency_missing={dependency_missing} rolling_mesh_attempts={} rolling_mesh_packed={} rolling_texture_attempts={} rolling_texture_packed={} worker_submitted={} worker_finished={} worker_stale={} worker_failed={} worker_us={} snapshot_us={} worker_pending={} worker_ready={} streaming_samples={} publication_evictions={} {} native_gpu_upload_diagnostic=true legacy_renderer=true\n",
             s.attempts,s.packed,s.excluded,s.entries.len(),s.budget.snapshot().current,s.budget.snapshot().peak,s.invalidated,s.resets,s.gaps,s.stopped,s.pack_us,s.texture_attempts,s.texture_packed,s.texture_excluded,s.rolling_mesh_attempts,s.rolling_mesh_packed,s.rolling_texture_attempts,s.rolling_texture_packed,s.worker_submitted,s.worker_finished,s.worker_stale,s.worker_failed,s.worker_us,s.snapshot_us,usize::from(s.mesh_job.is_some()),usize::from(s.mesh_ready.is_some()),s.sample,s.publication_evictions,s.uploads.report()));
     });

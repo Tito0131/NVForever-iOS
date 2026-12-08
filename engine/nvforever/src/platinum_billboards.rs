@@ -12,8 +12,8 @@ const SLOTS:usize=2;
 pub(crate) struct DistantBoard;
 pub(crate) type BoardQuery<'w,'s>=Query<'w,'s,(&'static Mesh3d,&'static MeshMaterial3d<BillboardMaterial>,&'static GlobalTransform,&'static InheritedVisibility,&'static VisibilityRange),With<DistantBoard>>;
 struct Entry{
-    id:AssetId<Mesh>,material:AssetId<BillboardMaterial>,image:AssetId<Image>,mesh:BillboardMesh,tex:PreparedTexture,
-    key:AssetKey,texture:AssetKey,added:bool,selected:bool,replaceable:bool,material_added:bool,image_added:bool,
+    id:AssetId<Mesh>,material:AssetId<BillboardMaterial>,image:AssetId<Image>,mesh:BillboardMesh,tex:Option<PreparedTexture>,
+    key:AssetKey,texture:AssetKey,added:bool,selected:bool,replaceable:bool,material_added:bool,image_added:bool,dependency_wait:u8,
 }
 struct Store{
     entries:Vec<Entry>,budget:Budget,uploads:Uploads,mesh_cursor:MessageCursor<AssetEvent<Mesh>>,image_cursor:MessageCursor<AssetEvent<Image>>,mat_cursor:MessageCursor<AssetEvent<BillboardMaterial>>,
@@ -35,8 +35,8 @@ fn capture(b:&Budget,id:AssetId<Mesh>,mesh:&Mesh,mid:AssetId<BillboardMaterial>,
     let image=mat.base.base_color_texture.as_ref()?.id();
     let key=AssetKey{key:serial,revision:1};let texture=AssetKey{key:TEXTURE_DOMAIN|serial,revision:1};
     let mesh=world_asset::prepare_billboard(b,key,pos,uv,corner,idx,LIMIT).ok()?;
-    let tex=crate::platinum_published_assets::prepare_image(b,texture,images.get(image)?,TextureUsage::Color)?;
-    Some(Entry{id,material:mid,image,mesh,tex,key,texture,added:false,selected:false,replaceable:false,material_added:false,image_added:false})
+    let tex=images.get(image).and_then(|im|crate::platinum_published_assets::prepare_image(b,texture,im,TextureUsage::Color));
+    Some(Entry{id,material:mid,image,mesh,tex,key,texture,added:false,selected:false,replaceable:false,material_added:false,image_added:false,dependency_wait:0})
 }
 pub(crate) fn published(id:AssetId<Mesh>,meshes:&Assets<Mesh>,mid:AssetId<BillboardMaterial>,materials:&Assets<BillboardMaterial>,images:&Assets<Image>){
     STORE.with(|slot|{
@@ -85,7 +85,7 @@ pub(crate) fn events(r:&Runtime,meshes:&Messages<AssetEvent<Mesh>>,images:&Messa
         let entries=&s.entries;s.uploads.poll(r,|k|entries.iter().any(|e|e.selected&&(e.key==k||e.texture==k)));
     });
 }
-pub(crate) fn sample(r:&Runtime,view:&FrameView,boards:&BoardQuery,meshes:&Assets<Mesh>,resident:bool){
+pub(crate) fn sample(r:&Runtime,view:&FrameView,boards:&BoardQuery,meshes:&Assets<Mesh>,images:&Assets<Image>,resident:bool){
     let camera=view.camera();
     STORE.with(|slot|{
         let mut state=slot.borrow_mut();let Some(s)=state.as_mut()else{return;};
@@ -94,19 +94,19 @@ pub(crate) fn sample(r:&Runtime,view:&FrameView,boards:&BoardQuery,meshes:&Asset
         if !resident{if !s.uploads.allow_sample(){s.credits.refill(0);return;}s.credits.refill(2);}
         let frustum=view;
         let uploads=&mut s.uploads;if !resident{s.entries.retain(|e|{if meshes.get(e.id).is_some(){true}else{uploads.invalidate(e.key);uploads.invalidate(e.texture);false}});}
-        let mut selected=None;let mut nearest=f64::INFINITY;let mut observed=0usize;let mut fade_excluded=0usize;let mut transform_excluded=0usize;let mut overflow=false;
+        let mut selected=None;let mut nearest=f64::INFINITY;let mut observed=0usize;let mut unmatched=0usize;let mut outside=0usize;let mut pending_textures=0usize;let mut fade_excluded=0usize;let mut transform_excluded=0usize;let mut overflow=false;
         let full=crate::fade::complement(0);
         for (i,(mesh,mat,transform,visible,range)) in boards.iter().enumerate(){
             if i==EVENTS{overflow=true;break;}observed+=1;
             if !visible.get(){continue;}
             if range.start_margin!=full.start_margin||range.end_margin!=full.end_margin||range.use_aabb!=full.use_aabb{fade_excluded+=1;continue;}
-            let Some((j,e))=s.entries.iter().enumerate().find(|(_,e)|e.added&&(!resident||e.selected)&&e.id==mesh.0.id()&&e.material==mat.0.id()&&meshes.get(e.id).is_some())else{continue;};
+            let Some((j,e))=s.entries.iter().enumerate().find(|(_,e)|e.added&&(!resident||e.selected)&&e.id==mesh.0.id()&&e.material==mat.0.id()&&meshes.get(e.id).is_some())else{unmatched+=1;continue;};
             let a=transform.affine();let Ok(affine)=legacy::game_affine([a.matrix3.x_axis.to_array(),a.matrix3.y_axis.to_array(),a.matrix3.z_axis.to_array(),a.translation.to_array()])else{continue;};
             // Cards are local game-space z-up under the world root. Reject other
             // transforms rather than guess the camera's inverse.
             if (0..3).any(|i|(0..3).any(|j|(affine.rows[i][j]-if i==j{1.}else{0.}).abs()>0.0001)){transform_excluded+=1;continue;}
             let Ok(bounds)=spatial::transform_bounds(affine,e.mesh.layout().bounds)else{continue;};
-            if !frustum.intersects(bounds){continue;}
+            if !frustum.intersects(bounds){outside+=1;continue;}
             let Some(matrix)=view.clip_rows(affine)else{continue;};
             let local=std::array::from_fn(|i|(f64::from(camera.position[i])-f64::from(affine.rows[i][3]))as f32);
             if !local.iter().all(|v|v.is_finite()){continue;}
@@ -114,23 +114,30 @@ pub(crate) fn sample(r:&Runtime,view:&FrameView,boards:&BoardQuery,meshes:&Asset
             if d<nearest{nearest=d;selected=Some((j,matrix,local));}
         }
         if overflow{if !resident{for e in &mut s.entries{e.selected=false;e.replaceable=false;}s.uploads.reset();}return;}
+        if !resident{if let Some((j,_,_))=selected{
+            let e=&mut s.entries[j];
+            if e.tex.is_none(){e.tex=images.get(e.image).and_then(|im|crate::platinum_published_assets::prepare_color_dependency(&s.budget,e.texture,e.image,im));}
+            if e.tex.is_none(){e.dependency_wait=e.dependency_wait.saturating_add(1);pending_textures+=1;if e.dependency_wait>=8{let e=s.entries.swap_remove(j);s.uploads.invalidate(e.key);s.uploads.invalidate(e.texture);selected=None;}}else{e.dependency_wait=0;}
+        }}
         let mut wanted=[AssetKey{key:0,revision:0};2];let mut n=0;
         if !resident{for (j,e) in s.entries.iter_mut().enumerate(){
             let live=selected.as_ref().is_some_and(|v|v.0==j);
             if e.selected&&!live{s.uploads.invalidate(e.key);s.uploads.invalidate(e.texture);}
             e.selected=live;e.replaceable=e.added&&!live;
-            if live{wanted=[e.key,e.texture];n=2;}
+            if live&&e.tex.is_some(){wanted=[e.key,e.texture];n=2;}
         }
         s.uploads.prefer(ticket,&wanted[..n]);}
         if let Some((j,matrix,local))=selected{
-            let e=&s.entries[j];if !resident{s.uploads.mesh(r,ticket,e.key,e.mesh.bytes());s.uploads.texture(r,ticket,e.texture,&e.tex);}
+            let e=&s.entries[j];if let Some(tex)=e.tex.as_ref(){
+            if !resident{s.uploads.mesh(r,ticket,e.key,e.mesh.bytes());s.uploads.texture(r,ticket,e.texture,tex);}
             if s.uploads.ready(r,ticket,e.key)&&s.uploads.ready(r,ticket,e.texture){
                 let mut matrices=[[[0.;4];4];8];matrices[0]=matrix;
                 let groups=[DrawGroup{key:e.key,texture:Some(e.texture),material:Some(([1.;4],0.5)),layers:[None;6],layer_count:0,billboard_camera:Some(local),source_mesh:None,layout:e.mesh.layout(),matrices,count:1}];
                 if resident{s.uploads.draw_resident(r,ticket,&groups);}else{s.uploads.draw(r,ticket,&groups);}
             }
+            }
         }
         if resident{return;}
-        crate::ios_platform::append_diagnostics(format!("Platinum distant billboards observed={observed} fade_excluded={fade_excluded} transform_excluded={transform_excluded} selected={} attempts={} packed={} excluded={} evicted={} gaps={} cpu_bytes={} cpu_peak={} {} legacy_renderer=true\n",usize::from(selected.is_some()),s.attempts,s.packed,s.excluded,s.evicted,s.gaps,s.budget.snapshot().current,s.budget.snapshot().peak,s.uploads.report()));
+        crate::ios_platform::append_diagnostics(format!("Platinum distant billboards observed={observed} fade_excluded={fade_excluded} transform_excluded={transform_excluded} unmatched={unmatched} outside_frustum={outside} pending_textures={pending_textures} selected={} attempts={} packed={} excluded={} evicted={} gaps={} cpu_bytes={} cpu_peak={} {} legacy_renderer=true\n",usize::from(selected.is_some()),s.attempts,s.packed,s.excluded,s.evicted,s.gaps,s.budget.snapshot().current,s.budget.snapshot().peak,s.uploads.report()));
     });
 }

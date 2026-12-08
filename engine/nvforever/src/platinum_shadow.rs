@@ -388,7 +388,7 @@ fn capture(mut shadow:NonSendMut<Shadow>,
                             if crate::platinum_game_metal::world_begin_resident(&s.runtime,h.camera.aspect){
                                 if stable{s.resident_with_objects=s.resident_with_objects.saturating_add(1);crate::platinum_published_assets::draw_resident(&s.runtime,&view);}else{s.resident_live_only=s.resident_live_only.saturating_add(1);}
                                 crate::platinum_land::sample(&s.runtime,&view,&land,&meshes,&images,folded.as_deref(),true);
-                                crate::platinum_billboards::sample(&s.runtime,&view,&boards,&meshes,true);
+                                crate::platinum_billboards::sample(&s.runtime,&view,&boards,&meshes,&images,true);
                                 crate::platinum_game_metal::world_finish(&s.runtime);
                             }
                         }
@@ -582,7 +582,7 @@ fn capture(mut shadow:NonSendMut<Shadow>,
             let objects_us=t.elapsed().as_micros();let t=Instant::now();
             crate::platinum_land::sample(&s.runtime,&view,&land,&meshes,&images,folded.as_deref(),false);
             let terrain_us=t.elapsed().as_micros();let t=Instant::now();
-            crate::platinum_billboards::sample(&s.runtime,&view,&boards,&meshes,false);
+            crate::platinum_billboards::sample(&s.runtime,&view,&boards,&meshes,&images,false);
             let boards_us=t.elapsed().as_micros();let t=Instant::now();crate::platinum_game_metal::world_finish(&s.runtime);
             let encode_us=t.elapsed().as_micros();
             crate::ios_platform::append_diagnostics(format!("Platinum sample breakdown frame={} begin_us={begin_us} objects_us={objects_us} terrain_us={terrain_us} boards_us={boards_us} encode_us={encode_us} duplicate_notices={} dynamic_notices={} meaning=cpu_wall_time_including_diagnostics_not_gpu_time\n",s.frame,s.object_duplicate_notices,s.object_dynamic_notices));

@@ -1,7 +1,8 @@
-//! Stage 1.4 A: owner-confined memory ledger and reusable CPU block storage.
-//! No global allocator replacement, worker data leases or Metal resources yet.
+//! Stage 1.4: owner-controlled memory ledger, reusable CPU blocks and typed leases.
+//! No global allocator replacement or Metal resources yet.
 //! All accounting is for explicitly registered reserved capacities, not RSS.
-use std::{cell::Cell,rc::Rc,sync::atomic::{AtomicU64,Ordering}};
+use std::{marker::PhantomData,rc::Rc,sync::{Arc,Mutex,MutexGuard,atomic::{AtomicU64,Ordering}}};
+pub mod typed;
 static NEXT_POOL:AtomicU64=AtomicU64::new(1);
 pub const CLASS_COUNT:usize=5;
 pub const MAX_BLOCKS:usize=4096;
@@ -18,7 +19,7 @@ impl Class{
 #[derive(Clone,Copy,Debug,Eq,PartialEq)]
 pub enum Pressure{Normal,Warning,Critical}
 #[derive(Clone,Copy,Debug,Eq,PartialEq)]
-pub enum Error{InvalidConfig,Overflow,Budget,Pressure,Allocation,Full,InvalidHandle}
+pub enum Error{InvalidConfig,Overflow,Budget,Pressure,Allocation,Full,InvalidHandle,Busy}
 #[derive(Clone,Copy,Debug,Eq,PartialEq)]
 pub struct Limits{pub total:usize,pub classes:[usize;CLASS_COUNT]}
 #[derive(Clone,Copy,Debug,Eq,PartialEq)]
@@ -26,59 +27,67 @@ pub struct Snapshot{
     pub current:usize,pub peak:usize,pub classes:[usize;CLASS_COUNT],
     pub class_peaks:[usize;CLASS_COUNT],pub pressure:Pressure,
 }
-struct Ledger{limits:Limits,state:Cell<Snapshot>}
-/// Owner-confined by Rc. Move neither ledger nor reservation to a worker.
-/// Reservation/release are control-plane actions; no mutex or atomics on hot path.
+struct Ledger{limits:Limits,state:Mutex<Snapshot>}
+impl Ledger{
+    // No user callbacks while locked; only checked accounting transitions.
+    fn lock(&self)->MutexGuard<'_,Snapshot>{self.state.lock().unwrap_or_else(|p|p.into_inner())}
+}
+/// Admission/pressure changes remain owner-confined. The internal ledger can
+/// outlive the owner so the final cross-thread lease releases its own charge.
+/// Lock only at allocation, accounting queries, pressure changes and final
+/// reclamation, never when reading leased elements or acquiring arena blocks.
 #[derive(Clone)]
-pub struct Budget{ledger:Rc<Ledger>}
+pub struct Budget{ledger:Arc<Ledger>,_owner:PhantomData<Rc<()>>}
 impl Budget{
     pub fn new(limits:Limits)->Result<Self,Error>{
         if limits.total==0||limits.classes.iter().any(|&n|n>limits.total){return Err(Error::InvalidConfig);}
-        Ok(Self{ledger:Rc::new(Ledger{limits,state:Cell::new(Snapshot{current:0,peak:0,classes:[0;CLASS_COUNT],class_peaks:[0;CLASS_COUNT],pressure:Pressure::Normal})})})
+        Ok(Self{ledger:Arc::new(Ledger{limits,state:Mutex::new(Snapshot{current:0,peak:0,classes:[0;CLASS_COUNT],class_peaks:[0;CLASS_COUNT],pressure:Pressure::Normal})}),_owner:PhantomData})
     }
-    pub fn snapshot(&self)->Snapshot{self.ledger.state.get()}
+    pub fn snapshot(&self)->Snapshot{*self.ledger.lock()}
     pub fn limits(&self)->Limits{self.ledger.limits}
     /// Pressure never invalidates live resources. Owner may drop optional pools.
     /// Warning lowers optional class admission to half its configured ceiling;
     /// critical denies new optional reservations. Existing charges remain intact.
     pub fn set_pressure(&self,pressure:Pressure){
-        let mut s=self.snapshot();s.pressure=pressure;self.ledger.state.set(s);
+        self.ledger.lock().pressure=pressure;
     }
     pub fn reserve(&self,class:Class,bytes:usize)->Result<Reservation,Error>{
         if bytes==0{return Err(Error::InvalidConfig);}
-        self.charge(class,bytes)?;
-        Ok(Reservation{budget:self.clone(),class,bytes})
+        self.ledger.charge(class,bytes)?;
+        Ok(Reservation{ledger:Arc::clone(&self.ledger),class,bytes})
     }
+}
+impl Ledger{
     fn charge(&self,class:Class,bytes:usize)->Result<(),Error>{
-        let mut s=self.snapshot();let i=class.index();
+        let mut s=self.lock();let i=class.index();
         let total=s.current.checked_add(bytes).ok_or(Error::Overflow)?;
         let local=s.classes[i].checked_add(bytes).ok_or(Error::Overflow)?;
-        if total>self.ledger.limits.total||local>self.ledger.limits.classes[i]{return Err(Error::Budget);}
+        if total>self.limits.total||local>self.limits.classes[i]{return Err(Error::Budget);}
         if class.optional()&&(s.pressure==Pressure::Critical||
-            s.pressure==Pressure::Warning&&local>self.ledger.limits.classes[i]/2){return Err(Error::Pressure);}
+            s.pressure==Pressure::Warning&&local>self.limits.classes[i]/2){return Err(Error::Pressure);}
         s.current=total;s.classes[i]=local;s.peak=s.peak.max(total);s.class_peaks[i]=s.class_peaks[i].max(local);
-        self.ledger.state.set(s);Ok(())
+        Ok(())
     }
     fn uncharge(&self,class:Class,bytes:usize){
-        let mut s=self.snapshot();let i=class.index();
+        let mut s=self.lock();let i=class.index();
         // Invariant: only a live non-Copy reservation can uncharge its own bytes.
-        s.current-=bytes;s.classes[i]-=bytes;self.ledger.state.set(s);
+        s.current-=bytes;s.classes[i]-=bytes;
     }
 }
 /// Non-Copy RAII accounting token. Drop backing storage before releasing charge.
 /// External resource owners must retain the token for the entire resource lifetime.
 #[must_use]
-pub struct Reservation{budget:Budget,class:Class,bytes:usize}
+pub struct Reservation{ledger:Arc<Ledger>,class:Class,bytes:usize}
 impl Reservation{
     pub fn bytes(&self)->usize{self.bytes}
     pub fn class(&self)->Class{self.class}
     fn extend_to(&mut self,bytes:usize)->Result<(),Error>{
         if bytes<self.bytes{return Err(Error::InvalidConfig);}
         if bytes==self.bytes{return Ok(());}
-        self.budget.charge(self.class,bytes-self.bytes)?;self.bytes=bytes;Ok(())
+        self.ledger.charge(self.class,bytes-self.bytes)?;self.bytes=bytes;Ok(())
     }
 }
-impl Drop for Reservation{fn drop(&mut self){self.budget.uncharge(self.class,self.bytes);}}
+impl Drop for Reservation{fn drop(&mut self){self.ledger.uncharge(self.class,self.bytes);}}
 
 #[derive(Clone,Copy,Debug,Eq,PartialEq)]
 pub struct BlockHandle{pool:u64,index:usize,generation:u64}
@@ -94,6 +103,7 @@ pub struct BlockArena{
     peak_live:usize,
     // Declared last so backing allocations are dropped before accounting.
     reservation:Reservation,
+    _owner:PhantomData<Rc<()>>,
 }
 fn storage_bytes(blocks:usize,block_bytes:usize)->Result<usize,Error>{
     blocks.checked_mul(block_bytes.checked_add(std::mem::size_of::<u64>()).and_then(|n|n.checked_add(std::mem::size_of::<usize>())).ok_or(Error::Overflow)?).ok_or(Error::Overflow)
@@ -116,7 +126,7 @@ impl BlockArena{
         reservation.extend_to(actual)?;
         data.resize(len,0);generations.resize(blocks,0);
         free.extend((0..blocks).rev());
-        Ok(Self{id,next_generation:1,block_bytes,data,generations,free,peak_live:0,reservation})
+        Ok(Self{id,next_generation:1,block_bytes,data,generations,free,peak_live:0,reservation,_owner:PhantomData})
     }
     pub fn stats(&self)->ArenaStats{ArenaStats{capacity:self.generations.len(),live:self.generations.len()-self.free.len(),peak_live:self.peak_live,block_bytes:self.block_bytes,reserved_bytes:self.reservation.bytes()}}
     pub fn acquire(&mut self)->Result<BlockHandle,Error>{

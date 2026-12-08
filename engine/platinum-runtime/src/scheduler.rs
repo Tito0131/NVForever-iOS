@@ -114,7 +114,6 @@ struct Shared<I,O> {
     claims: [AtomicU64;2],
     claim_groups:AtomicU64,
     cancel: [AtomicBool;2],
-    kernel: Kernel<I,O>,
 }
 /// Owner confined. Startup and Drop are control-plane operations, not frame-loop
 /// calls. All normal owner methods use try_lock; Busy is explicit backpressure.
@@ -126,7 +125,7 @@ pub struct Pool<I:Copy+Send+'static,O:Copy+Send+'static> {
     _owner: PhantomData<Rc<()>>,
 }
 
-fn worker<I:Copy+Send+'static,O:Copy+Send+'static>(shared: Arc<Shared<I,O>>,worker_index:usize) {
+fn worker<I:Copy+Send+'static,O:Copy+Send+'static,K:FnMut(I,&AtomicBool)->Result<O,JobError>>(shared: Arc<Shared<I,O>>,worker_index:usize,mut kernel:K) {
     loop {
         let mut inputs:[Option<I>;MAX_CHUNK]=[None;MAX_CHUNK];
         let (lane,start,count)={
@@ -163,7 +162,7 @@ fn worker<I:Copy+Send+'static,O:Copy+Send+'static>(shared: Arc<Shared<I,O>>,work
         let mut results:[Option<Result<O,JobError>>;MAX_CHUNK]=[None;MAX_CHUNK];
         for (slot,input) in results[..count].iter_mut().zip(inputs[..count].iter().copied()){
             *slot=Some(if flag.load(Ordering::Acquire) { Err(JobError::Cancelled) } else if let Some(input)=input{
-                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| (shared.kernel)(input,flag)))
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| kernel(input,flag)))
                     .unwrap_or(Err(JobError::Panicked))
             }else{Err(JobError::Failed)});
         }
@@ -186,6 +185,16 @@ impl<I:Copy+Send+'static,O:Copy+Send+'static> Pool<I,O> {
     }
     /// Chunk and counter settings are explicit; production can disable diagnostics.
     pub fn configured(workers:usize,frame_capacity:usize,streaming_capacity:usize,kernel:Kernel<I,O>,chunk:usize,diagnostics:bool)->Result<Self,Error>{
+        Self::configured_with_workers(workers,frame_capacity,streaming_capacity,chunk,diagnostics,|_|Ok(kernel))
+    }
+    /// Control-plane factory creates each worker's immutable data leases and
+    /// private reusable scratch exactly once, before any threads start. Factory
+    /// errors roll back all contexts. No per-job closures, heap growth or extra
+    /// synchronization introduced by dispatch. Kernels must remain bounded,
+    /// pure with respect to authoritative state and cancellation-aware. Mutable
+    /// scratch must be reinitialized as necessary after a recovered panic.
+    pub fn configured_with_workers<K,F>(workers:usize,frame_capacity:usize,streaming_capacity:usize,chunk:usize,diagnostics:bool,mut factory:F)->Result<Self,Error>
+    where K:FnMut(I,&AtomicBool)->Result<O,JobError>+Send+'static,F:FnMut(usize)->Result<K,Error>{
         if !(1..=MAX_CHUNK).contains(&chunk)|| !(1..=MAX_WORKERS).contains(&workers) ||
             !(1..=MAX_BATCH).contains(&frame_capacity) ||
             !(1..=MAX_BATCH).contains(&streaming_capacity) { return Err(Error::InvalidConfig); }
@@ -194,13 +203,16 @@ impl<I:Copy+Send+'static,O:Copy+Send+'static> Pool<I,O> {
         let id=NEXT_POOL.try_update(Ordering::Relaxed,Ordering::Relaxed,|n| n.checked_add(1)).map_err(|_|Error::Overflow)?;
         let shared=Arc::new(Shared {
             state:Mutex::new(State { lanes:[Batch::new(frame_capacity)?,Batch::new(streaming_capacity)?],foreground_streak:0,closed:false,worker_limit:workers,chunk,thermal_limit:workers,streaming_allowed:true }),
-            wake:std::array::from_fn(|_|Condvar::new()), completed:Condvar::new(), diagnostics, claim_groups:AtomicU64::new(0), idle_waits:AtomicU64::new(0), idle_returns:AtomicU64::new(0), claims:[AtomicU64::new(0),AtomicU64::new(0)], cancel:[AtomicBool::new(false),AtomicBool::new(false)],kernel,
+            wake:std::array::from_fn(|_|Condvar::new()), completed:Condvar::new(), diagnostics, claim_groups:AtomicU64::new(0), idle_waits:AtomicU64::new(0), idle_returns:AtomicU64::new(0), claims:[AtomicU64::new(0),AtomicU64::new(0)], cancel:[AtomicBool::new(false),AtomicBool::new(false)],
         });
         let mut threads=Vec::new();
         threads.try_reserve_exact(workers).map_err(|_|Error::Allocation)?;
-        for n in 0..workers {
+        let mut kernels=Vec::new();
+        kernels.try_reserve_exact(workers).map_err(|_|Error::Allocation)?;
+        for n in 0..workers{kernels.push(factory(n)?);}
+        for (n,kernel) in kernels.into_iter().enumerate() {
             let s=Arc::clone(&shared);
-            match thread::Builder::new().name(format!("platinum-{n}")).spawn(move || worker(s,n)) {
+            match thread::Builder::new().name(format!("platinum-{n}")).spawn(move || worker(s,n,kernel)) {
                 Ok(t)=>threads.push(t),
                 Err(_)=>{
                     // Startup only; no jobs have been admitted.

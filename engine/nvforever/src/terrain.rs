@@ -2167,6 +2167,8 @@ impl NearDraw<'_, '_, '_> {
         let id = mesh.id();
         #[cfg(target_os = "ios")]
         crate::platinum_land::published(&tm.assets.meshes,id,crate::platinum_land::Source::Near);
+        #[cfg(target_os = "ios")]
+        if let MeshMaterialAny::Folded(h)=&mat{crate::platinum_land::published_folded(&tm.assets.meshes,id,h.id(),&tm.tm.folded,&tm.assets.images);}
         let land = (Mesh3d(mesh), Transform::IDENTITY, self.visibility, LandMesh, LandQuadrant(q));
         let e = match mat {
             MeshMaterialAny::Folded(m) => self.commands.spawn((land, MeshMaterial3d(m))).id(),

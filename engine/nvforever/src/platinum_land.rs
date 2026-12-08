@@ -58,6 +58,22 @@ pub(crate) fn mark(commands:&mut Commands,e:Entity,source:Source){
     if crate::ios_platform::platinum_shadow_enabled()&&crate::ios_platform::platinum_asset_capture_enabled(){commands.entity(e).insert(source);}
 }
 pub(crate) fn published(meshes:&Assets<Mesh>,id:AssetId<Mesh>,source:Source){observe(meshes,id,source,false)}
+// Owner-local bounded capture before legacy GPU extraction. Never extend
+// the legacy CPU asset lifetime or capture on an unregistered worker.
+pub(crate) fn published_folded(meshes:&Assets<Mesh>,id:AssetId<Mesh>,mid:AssetId<TerrainMaterial>,materials:&Assets<TerrainMaterial>,images:&Assets<Image>){
+    LAND.with(|slot|{
+        let Ok(mut state)=slot.try_borrow_mut()else{return;};
+        let Some(f)=state.as_mut().and_then(|s|s.folded.as_mut())else{return;};
+        if f.stopped||f.entry.is_some()||!f.publication_credit||f.attempts>=(1u64<<59)-1{return;}
+        f.publication_credit=false;f.attempts+=1;f.publication_attempts+=1;
+        let result=meshes.get(id).zip(materials.get(mid)).ok_or("source_missing")
+            .and_then(|(mesh,mat)|capture_folded(&f.budget,f.attempts,id,mid,mesh,mat,images));
+        match result{
+            Ok(mut entry)=>{entry.mesh_added=false;f.entry=Some(entry);f.packed+=1;f.publication_packed+=1;}
+            Err(reason)=>{f.excluded+=1;f.last_rejection=reason;}
+        }
+    });
+}
 pub(crate) fn existing(meshes:&Assets<Mesh>,id:AssetId<Mesh>,source:Source){observe(meshes,id,source,true)}
 fn observe(meshes:&Assets<Mesh>,id:AssetId<Mesh>,source:Source,existing:bool){
     LAND.with(|slot|{
@@ -165,12 +181,13 @@ pub(crate) fn sample(runtime:&Runtime,view:&FrameView,land:&LandQuery,meshes:&As
 // set, immutable payloads until invalidation. Never changes source draw order.
 struct FoldedEntry{
     id:AssetId<Mesh>,material:AssetId<TerrainMaterial>,mesh:world_asset::FoldedMesh,key:AssetKey,
-    images:[Option<(AssetId<Image>,PreparedTexture)>;7],keys:[Option<AssetKey>;7],count:u32,base:[f32;4],simplified:bool,
+    images:[Option<(AssetId<Image>,PreparedTexture)>;7],keys:[Option<AssetKey>;7],count:u32,base:[f32;4],simplified:bool,mesh_added:bool,
 }
 struct FoldedStore{
     entry:Option<FoldedEntry>,budget:Budget,uploads:Uploads,mesh_cursor:MessageCursor<AssetEvent<Mesh>>,
     image_cursor:MessageCursor<AssetEvent<Image>>,material_cursor:MessageCursor<AssetEvent<TerrainMaterial>>,
     attempts:u64,packed:u64,excluded:u64,gaps:u64,invalidated:u64,stopped:bool,
+    publication_credit:bool,publication_attempts:u64,publication_packed:u64,last_rejection:&'static str,
 }
 fn event_id<A:Asset>(e:&AssetEvent<A>)->AssetId<A>{
     match *e{AssetEvent::Added{id}|AssetEvent::Modified{id}|AssetEvent::LoadedWithDependencies{id}|AssetEvent::Removed{id}|AssetEvent::Unused{id}=>id}
@@ -178,7 +195,7 @@ fn event_id<A:Asset>(e:&AssetEvent<A>)->AssetId<A>{
 impl FoldedStore{
     fn new()->Option<Self>{
         let n=9*1024*1024;let budget=Budget::new(Limits{total:n,classes:[n;CLASS_COUNT]}).ok()?;
-        Some(Self{entry:None,budget,uploads:Uploads::with_slots("folded_terrain",8)?,mesh_cursor:MessageCursor::default(),image_cursor:MessageCursor::default(),material_cursor:MessageCursor::default(),attempts:0,packed:0,excluded:0,gaps:0,invalidated:0,stopped:false})
+        Some(Self{entry:None,budget,uploads:Uploads::with_slots("folded_terrain",8)?,mesh_cursor:MessageCursor::default(),image_cursor:MessageCursor::default(),material_cursor:MessageCursor::default(),attempts:0,packed:0,excluded:0,gaps:0,invalidated:0,stopped:false,publication_credit:true,publication_attempts:0,publication_packed:0,last_rejection:"none"})
     }
     fn clear(&mut self){self.entry=None;self.uploads.reset();}
     fn events(&mut self,r:&Runtime,meshes:&Messages<AssetEvent<Mesh>>,images:&Messages<AssetEvent<Image>>,materials:Option<&Messages<AssetEvent<TerrainMaterial>>>){
@@ -188,8 +205,14 @@ impl FoldedStore{
                 ||self.mesh_cursor.len(meshes)>VISITS||self.image_cursor.len(images)>VISITS||self.material_cursor.len(materials)>VISITS;
             if gap{self.gaps+=1;self.stopped=true;self.clear();}
             else{
+                let mut mesh_changed=false;
+                for event in self.mesh_cursor.read(meshes){
+                    if let Some(p)=self.entry.as_mut().filter(|p|event_id(event)==p.id){
+                        // Only first Added of a freshly published exact ID is expected.
+                        if matches!(event,AssetEvent::Added{..})&&!p.mesh_added{p.mesh_added=true;}else{mesh_changed=true;}
+                    }
+                }
                 let entry=&self.entry;
-                let mesh_changed=self.mesh_cursor.read(meshes).any(|e|entry.as_ref().is_some_and(|p|event_id(e)==p.id));
                 let image_changed=self.image_cursor.read(images).any(|e|entry.as_ref().is_some_and(|p|p.images.iter().flatten().any(|(id,_)|*id==event_id(e))));
                 let material_changed=self.material_cursor.read(materials).any(|e|entry.as_ref().is_some_and(|p|event_id(e)==p.material));
                 if mesh_changed||image_changed||material_changed{self.invalidated+=1;self.clear();}
@@ -202,7 +225,7 @@ impl FoldedStore{
     fn sample(&mut self,r:&Runtime,view:&FrameView,land:&LandQuery,meshes:&Assets<Mesh>,images:&Assets<Image>,materials:&Assets<TerrainMaterial>,resident:bool){
         if self.stopped{return;}
         let Some(ticket)=r.admit_work()else{return;};
-        if !resident&&!self.uploads.allow_sample(){return;}
+        if !resident{if !self.uploads.allow_sample(){self.publication_credit=false;return;}self.publication_credit=true;}
         let frustum=view;
         let mut candidates=[None;8];let mut n=0usize;let mut selected=None;let mut overflow=false;
         for (i,(source,mesh,transform,visible,material)) in land.iter().enumerate(){
@@ -213,7 +236,7 @@ impl FoldedStore{
             let a=transform.affine();
             let Ok(affine)=legacy::game_affine([a.matrix3.x_axis.to_array(),a.matrix3.y_axis.to_array(),a.matrix3.z_axis.to_array(),a.translation.to_array()])else{continue;};
             let Some(matrix)=view.clip_rows(affine)else{continue;};
-            if let Some(e)=self.entry.as_ref().filter(|e|e.id==id&&e.material==mid){
+            if let Some(e)=self.entry.as_ref().filter(|e|e.mesh_added&&e.id==id&&e.material==mid){
                 if spatial::transform_bounds(affine,e.mesh.layout().bounds).is_ok_and(|b|frustum.intersects(b)){selected=Some(matrix);}
             }else if !resident&&n<candidates.len()&&meshes.get(id).is_some_and(|m|m.try_attributes().is_ok())&&materials.get(mid).is_some(){
                 candidates[n]=Some((id,mid,affine,matrix));n+=1;
@@ -225,11 +248,11 @@ impl FoldedStore{
             if n>0&&self.attempts<(1u64<<59)-1{
                 let (id,mid,affine,matrix)=candidates[self.attempts as usize%n].unwrap();
                 self.attempts+=1;
-                if let Some(entry)=meshes.get(id).zip(materials.get(mid)).and_then(|(mesh,mat)|capture_folded(&self.budget,self.attempts,id,mid,mesh,mat,images)){
-                    if spatial::transform_bounds(affine,entry.mesh.layout().bounds).is_ok_and(|b|frustum.intersects(b)){
-                        self.packed+=1;self.entry=Some(entry);selected=Some(matrix);
-                    }else{self.excluded+=1;}
-                }else{self.excluded+=1;}
+                match meshes.get(id).zip(materials.get(mid)).ok_or("source_missing").and_then(|(mesh,mat)|capture_folded(&self.budget,self.attempts,id,mid,mesh,mat,images)){
+                    Ok(entry) if spatial::transform_bounds(affine,entry.mesh.layout().bounds).is_ok_and(|b|frustum.intersects(b))=>{self.packed+=1;self.entry=Some(entry);selected=Some(matrix);}
+                    Ok(_)=>{self.excluded+=1;self.last_rejection="outside_frustum";}
+                    Err(reason)=>{self.excluded+=1;self.last_rejection=reason;}
+                }
             }
         }
         if let (Some(e),Some(matrix))=(&self.entry,selected){
@@ -243,38 +266,40 @@ impl FoldedStore{
             }
         }
         if resident{return;}
-        crate::ios_platform::append_diagnostics(format!("Platinum folded terrain attempts={} packed={} excluded={} event_gaps={} invalidated={} retained={} layers={} simplified={} cpu_bytes={} cpu_peak={} {} legacy_renderer=true\n",
-            self.attempts,self.packed,self.excluded,self.gaps,self.invalidated,usize::from(self.entry.is_some()),self.entry.as_ref().map_or(0,|e|e.count),self.entry.as_ref().is_some_and(|e|e.simplified),self.budget.snapshot().current,self.budget.snapshot().peak,self.uploads.report()));
+        crate::ios_platform::append_diagnostics(format!("Platinum folded terrain attempts={} packed={} excluded={} publication_attempts={} publication_packed={} last_rejection={} event_gaps={} invalidated={} retained={} layers={} simplified={} cpu_bytes={} cpu_peak={} {} legacy_renderer=true\n",
+            self.attempts,self.packed,self.excluded,self.publication_attempts,self.publication_packed,self.last_rejection,self.gaps,self.invalidated,usize::from(self.entry.is_some()),self.entry.as_ref().map_or(0,|e|e.count),self.entry.as_ref().is_some_and(|e|e.simplified),self.budget.snapshot().current,self.budget.snapshot().peak,self.uploads.report()));
     }
 }
-fn capture_folded(b:&Budget,serial:u64,id:AssetId<Mesh>,material:AssetId<TerrainMaterial>,mesh:&Mesh,mat:&TerrainMaterial,images:&Assets<Image>)->Option<FoldedEntry>{
-    if mesh.try_attributes().is_err(){return None;}
+fn capture_folded(b:&Budget,serial:u64,id:AssetId<Mesh>,material:AssetId<TerrainMaterial>,mesh:&Mesh,mat:&TerrainMaterial,images:&Assets<Image>)->Result<FoldedEntry,&'static str>{
+    if mesh.try_attributes().is_err(){return Err("mesh_cpu_unavailable");}
     let x=&mat.extension;let n=x.count as usize;
-    if !(1..=6).contains(&n)||mesh.primitive_topology()!=PrimitiveTopology::TriangleList{return None;}
+    if !(1..=6).contains(&n)||mesh.primitive_topology()!=PrimitiveTopology::TriangleList{return Err("layer_count_or_topology");}
     let (Some(VertexAttributeValues::Float32x3(pos)),Some(VertexAttributeValues::Float32x4(color)),Some(VertexAttributeValues::Float32x2(uv)),Some(VertexAttributeValues::Float32x2(uv1)),Some(VertexAttributeValues::Float32x4(tan)))=
-        (mesh.try_attribute_option(Mesh::ATTRIBUTE_POSITION).ok().flatten(),mesh.try_attribute_option(Mesh::ATTRIBUTE_COLOR).ok().flatten(),mesh.try_attribute_option(Mesh::ATTRIBUTE_UV_0).ok().flatten(),mesh.try_attribute_option(Mesh::ATTRIBUTE_UV_1).ok().flatten(),mesh.try_attribute_option(Mesh::ATTRIBUTE_TANGENT).ok().flatten())else{return None;};
-    let raw=mesh.try_indices_option().ok().flatten()?;
-    if pos.len().checked_mul(world_asset::VERTEX_STRIDE)?.checked_add(raw.len().checked_mul(2)?)?>PAYLOAD{return None;}
+        (mesh.try_attribute_option(Mesh::ATTRIBUTE_POSITION).ok().flatten(),mesh.try_attribute_option(Mesh::ATTRIBUTE_COLOR).ok().flatten(),mesh.try_attribute_option(Mesh::ATTRIBUTE_UV_0).ok().flatten(),mesh.try_attribute_option(Mesh::ATTRIBUTE_UV_1).ok().flatten(),mesh.try_attribute_option(Mesh::ATTRIBUTE_TANGENT).ok().flatten())else{return Err("vertex_attributes");};
+    let raw=mesh.try_indices_option().ok().flatten().ok_or("indices_unavailable")?;
+    if pos.len().checked_mul(world_asset::VERTEX_STRIDE).and_then(|n|raw.len().checked_mul(2).and_then(|m|n.checked_add(m))).ok_or("payload_size")?>PAYLOAD{return Err("payload_limit");}
     let widened;
     let indices:&[u32]=match raw{
         Indices::U32(v)=>v,
-        Indices::U16(v)=>{let mut scratch=Scratch::new(b,Class::Streaming,v.len(),0u32).ok()?;for (d,&v) in scratch.write().iter_mut().zip(v){*d=u32::from(v);}widened=scratch;widened.read()}
+        Indices::U16(v)=>{let mut scratch=Scratch::new(b,Class::Streaming,v.len(),0u32).map_err(|_|"index_scratch_budget")?;for (d,&v) in scratch.write().iter_mut().zip(v){*d=u32::from(v);}widened=scratch;widened.read()}
     };
     let key=AssetKey{key:serial,revision:1};
-    let mesh=world_asset::prepare_folded(b,key,&world_asset::FoldedTriangles{positions:pos,colors:color,uv0:uv,uv1,tangents:tan,indices,count:x.count,tile:x.tile},PAYLOAD).ok()?;
+    let mesh=world_asset::prepare_folded(b,key,&world_asset::FoldedTriangles{positions:pos,colors:color,uv0:uv,uv1,tangents:tan,indices,count:x.count,tile:x.tile},PAYLOAD).map_err(|_|"folded_mesh_prepare")?;
     let c=mat.base.base_color.to_linear();let base=[c.red,c.green,c.blue,c.alpha];
-    if !base.iter().all(|v|v.is_finite()&&*v>=0.)||base[3]>1.{return None;}
+    if !base.iter().all(|v|v.is_finite()&&*v>=0.)||base[3]>1.{return Err("base_color");}
     let handles=[&mat.base.base_color_texture,&x.diffuse0,&x.diffuse1,&x.diffuse2,&x.diffuse3,&x.diffuse4,&x.diffuse5];
     let mut retained:[Option<(AssetId<Image>,PreparedTexture)>;7]=std::array::from_fn(|_|None);
     let mut keys=[None;7];
     for (i,h) in handles.iter().take(n+1).enumerate(){
-        let id=h.as_ref()?.id();
+        let id=h.as_ref().ok_or("missing_diffuse_handle")?.id();
         if let Some((_,t))=retained.iter().flatten().find(|(other,_)|*other==id){keys[i]=Some(t.layout().desc.key);continue;}
         let tk=AssetKey{key:TEXTURE_DOMAIN|(serial*8+i as u64),revision:1};
-        let t=crate::platinum_published_assets::prepare_image(b,tk,images.get(id)?,TextureUsage::Color)?;
+        let image=images.get(id).ok_or("image_missing")?;
+        if image.data.is_none(){return Err("image_cpu_unavailable");}
+        let t=crate::platinum_published_assets::prepare_image(b,tk,image,TextureUsage::Color).ok_or("texture_prepare")?;
         retained[i]=Some((id,t));keys[i]=Some(tk);
     }
-    Some(FoldedEntry{id,material,mesh,key,images:retained,keys,count:x.count,base,simplified:x.height_blend||x.anti_tiling||x.parallax||x.burn.is_some()})
+    Ok(FoldedEntry{id,material,mesh,key,images:retained,keys,count:x.count,base,simplified:x.height_blend||x.anti_tiling||x.parallax||x.burn.is_some(),mesh_added:true})
 }
 
 #[cfg(test)]

@@ -47,7 +47,7 @@ pub(crate) fn install(app:&mut App){
     let shadow=match Shadow::new(){Ok(s)=>s,Err(e)=>{crate::ios_platform::append_diagnostics(format!("Platinum shadow C1 disabled: {e}\n"));return;}};
     crate::ios_platform::append_diagnostics(format!("Platinum shadow C1 enabled scope=rigid_placed_physics_cell capacity={CAP} stride={STRIDE} setup_us={} managed_bytes={} mesh_map_capacity={} material_map_capacity={}\n",
         start.elapsed().as_micros(),shadow.budget.snapshot().current,shadow.meshes.capacity(),shadow.materials.capacity()));
-    app.insert_non_send_resource(shadow);
+    app.insert_non_send(shadow);
     app.add_schedule(Schedule::new(ShadowCapture));
     app.world_mut().resource_mut::<MainScheduleOrder>().insert_after(Last,ShadowCapture);
     app.add_systems(First,begin);

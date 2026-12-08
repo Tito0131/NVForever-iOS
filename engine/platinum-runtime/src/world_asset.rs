@@ -1,0 +1,122 @@
+//! Phase 3 preparation: lossless, bounded static triangle payload contract.
+//! No asset IO, Bevy dependency, gameplay mutation, Metal handle or render takeover.
+//! The caller supplies the admitted loader arrays and authoritative revision.
+//! Deliberately rejects unsupported/missing attributes rather than fabricating them.
+use super::{memory::{self,Budget,Class,typed::{Buffer,ReadLease}},scene::{AssetKey,Bounds}};
+
+pub const SCHEMA_VERSION:u32=1;
+/// Explicit little-endian ABI: position3, normal3, tangent4, uv2, color4 f32.
+/// 64 bytes; not a Rust struct layout. A later measured compact format is separate.
+pub const VERTEX_STRIDE:usize=64;
+#[derive(Clone,Copy,Debug,Eq,PartialEq)]
+pub enum IndexFormat{U16,U32}
+impl IndexFormat{pub fn bytes(self)->usize{match self{Self::U16=>2,Self::U32=>4}}}
+#[derive(Clone,Copy,Debug,Eq,PartialEq)]
+pub enum Error{InvalidKey,Empty,AttributeCount,NonFinite,InvalidIndex,InvalidTriangles,Overflow,Capacity,Memory(memory::Error)}
+impl From<memory::Error> for Error{fn from(e:memory::Error)->Self{Self::Memory(e)}}
+pub struct StaticTriangles<'a>{
+    pub positions:&'a [[f32;3]],pub normals:&'a [[f32;3]],pub tangents:&'a [[f32;4]],
+    pub uv0:&'a [[f32;2]],pub colors:&'a [[f32;4]],pub indices:&'a [u32],
+}
+#[derive(Clone,Copy,Debug,PartialEq)]
+pub struct Layout{
+    pub key:AssetKey,pub vertex_count:u32,pub index_count:u32,pub index_format:IndexFormat,
+    pub index_offset:usize,pub total_bytes:usize,pub bounds:Bounds,
+}
+/// Owning immutable byte lease: accounting lives until the last consumer drops it.
+#[derive(Clone)]
+pub struct PreparedMesh{layout:Layout,bytes:ReadLease<u8>}
+impl PreparedMesh{
+    pub fn layout(&self)->Layout{self.layout}
+    pub fn bytes(&self)->&[u8]{self.bytes.read()}
+    pub fn vertices(&self)->&[u8]{&self.bytes()[..self.layout.index_offset]}
+    pub fn indices(&self)->&[u8]{&self.bytes()[self.layout.index_offset..]}
+    pub fn reserved_bytes(&self)->usize{self.bytes.reserved_bytes()}
+}
+fn finite<const N:usize>(v:&[[f32;N]])->bool{v.iter().flatten().all(|x|x.is_finite())}
+/// Validate lengths, indices and finiteness before any allocation. No topology
+/// changes, vertex welding, winding conversion or coordinate transform here.
+pub fn inspect(key:AssetKey,input:&StaticTriangles<'_>,limit:usize)->Result<Layout,Error>{
+    if key.key==0||key.revision==0{return Err(Error::InvalidKey);}
+    let n=input.positions.len();let count=input.indices.len();
+    if n==0||count==0{return Err(Error::Empty);}
+    if count%3!=0{return Err(Error::InvalidTriangles);}
+    if [input.normals.len(),input.tangents.len(),input.uv0.len(),input.colors.len()].iter().any(|&m|m!=n){return Err(Error::AttributeCount);}
+    let vertex_count=u32::try_from(n).map_err(|_|Error::Overflow)?;
+    let index_count=u32::try_from(count).map_err(|_|Error::Overflow)?;
+    let index_offset=n.checked_mul(VERTEX_STRIDE).ok_or(Error::Overflow)?;
+    // Reject obviously oversized input before walking its arrays.
+    let minimum=index_offset.checked_add(count.checked_mul(2).ok_or(Error::Overflow)?).ok_or(Error::Overflow)?;
+    let limit=limit.min(memory::MAX_ARENA_BYTES);
+    if minimum>limit{return Err(Error::Capacity);}
+    let mut max_index=0;
+    for &i in input.indices{if i>=vertex_count{return Err(Error::InvalidIndex);}max_index=max_index.max(i);}
+    let index_format=if max_index<=u16::MAX as u32{IndexFormat::U16}else{IndexFormat::U32};
+    let total_bytes=index_offset.checked_add(count.checked_mul(index_format.bytes()).ok_or(Error::Overflow)?).ok_or(Error::Overflow)?;
+    if total_bytes>limit{return Err(Error::Capacity);}
+    if !finite(input.positions)||!finite(input.normals)||!finite(input.tangents)||!finite(input.uv0)||!finite(input.colors){return Err(Error::NonFinite);}
+    let mut bounds=Bounds{min:input.positions[0],max:input.positions[0]};
+    for p in input.positions{for (i,&value) in p.iter().enumerate(){bounds.min[i]=bounds.min[i].min(value);bounds.max[i]=bounds.max[i].max(value);}}
+    Ok(Layout{key,vertex_count,index_count,index_format,index_offset,total_bytes,bounds})
+}
+/// No intermediate copy/Vec beyond the existing charged byte allocation.
+/// Validation failure or allocation denial cannot publish partial output.
+pub fn prepare(budget:&Budget,key:AssetKey,input:&StaticTriangles<'_>,limit:usize)->Result<PreparedMesh,Error>{
+    let layout=inspect(key,input,limit)?;
+    let mut out=Buffer::new(budget,Class::Streaming,layout.total_bytes,0u8)?;
+    if out.reserved_bytes()>limit{return Err(Error::Capacity);}
+    let (vertices,indices)=out.try_write()?.split_at_mut(layout.index_offset);
+    for (i,dst) in vertices.chunks_exact_mut(VERTEX_STRIDE).enumerate(){
+        let values=input.positions[i].iter().chain(&input.normals[i]).chain(&input.tangents[i]).chain(&input.uv0[i]).chain(&input.colors[i]);
+        for (bytes,&v) in dst.chunks_exact_mut(4).zip(values){bytes.copy_from_slice(&v.to_le_bytes());}
+    }
+    match layout.index_format{
+        IndexFormat::U16=>for (dst,&i) in indices.chunks_exact_mut(2).zip(input.indices){dst.copy_from_slice(&(i as u16).to_le_bytes());},
+        IndexFormat::U32=>for (dst,&i) in indices.chunks_exact_mut(4).zip(input.indices){dst.copy_from_slice(&i.to_le_bytes());},
+    }
+    Ok(PreparedMesh{layout,bytes:out.into_lease()})
+}
+
+#[cfg(test)]
+mod tests{
+    use super::*;
+    use super::super::memory::{Limits,CLASS_COUNT,Pressure};
+    const KEY:AssetKey=AssetKey{key:3,revision:2};
+    const POS:[[f32;3];3]=[[0.0,1.0,0.0],[-1.0,0.0,2.0],[3.0,-2.0,1.0]];
+    const NORMAL:[[f32;3];3]=[[0.0,0.0,1.0];3];
+    const TANGENT:[[f32;4];3]=[[1.0,0.0,0.0,-1.0];3];
+    const UV:[[f32;2];3]=[[0.0,1.0],[0.5,0.5],[1.0,0.0]];
+    const COLOR:[[f32;4];3]=[[1.0,0.5,0.25,0.125];3];
+    const INDEX:[u32;3]=[2,0,1];
+    fn input()->StaticTriangles<'static>{StaticTriangles{positions:&POS,normals:&NORMAL,tangents:&TANGENT,uv0:&UV,colors:&COLOR,indices:&INDEX}}
+    fn budget(n:usize)->Budget{Budget::new(Limits{total:n,classes:[n;CLASS_COUNT]}).unwrap()}
+    #[test] fn exact_abi_and_lease(){
+        let b=budget(4096);let mesh=prepare(&b,KEY,&input(),4096).unwrap();let l=mesh.layout();
+        assert_eq!(l.index_offset,192);assert_eq!(l.total_bytes,198);assert_eq!(l.index_format,IndexFormat::U16);
+        assert_eq!(l.bounds,Bounds{min:[-1.0,-2.0,0.0],max:[3.0,1.0,2.0]});
+        let first:Vec<f32>=mesh.vertices()[..64].chunks_exact(4).map(|x|f32::from_le_bytes(x.try_into().unwrap())).collect();
+        assert_eq!(first,[0.0,1.0,0.0,0.0,0.0,1.0,1.0,0.0,0.0,-1.0,0.0,1.0,1.0,0.5,0.25,0.125]);
+        assert_eq!(mesh.indices(),[2,0,0,0,1,0]);let held=mesh.clone();let n=mesh.reserved_bytes();drop(mesh);
+        assert_eq!(b.snapshot().current,n);drop(held);assert_eq!(b.snapshot().current,0);
+    }
+    #[test] fn malformed_rejected_without_allocation(){
+        let b=budget(4096);let mut a=input();a.indices=&[0,1,3];assert_eq!(inspect(KEY,&a,4096),Err(Error::InvalidIndex));
+        a.indices=&[0,1];assert_eq!(inspect(KEY,&a,4096),Err(Error::InvalidTriangles));
+        a=input();a.normals=&[];assert_eq!(inspect(KEY,&a,4096),Err(Error::AttributeCount));
+        let bad=[[f32::NAN,0.0,0.0];3];a=input();a.positions=&bad;assert!(matches!(prepare(&b,KEY,&a,4096),Err(Error::NonFinite)));
+        assert_eq!(inspect(AssetKey{key:0,revision:1},&input(),4096),Err(Error::InvalidKey));
+        assert_eq!(inspect(KEY,&input(),197),Err(Error::Capacity));assert_eq!(b.snapshot().current,0);
+    }
+    #[test] fn budget_and_pressure(){
+        let b=budget(197);assert!(matches!(prepare(&b,KEY,&input(),4096),Err(Error::Memory(memory::Error::Budget))));
+        let b=budget(4096);b.set_pressure(Pressure::Critical);
+        assert!(matches!(prepare(&b,KEY,&input(),4096),Err(Error::Memory(memory::Error::Pressure))));assert_eq!(b.snapshot().current,0);
+    }
+    #[test] fn wide_indices_never_truncate(){
+        let n=65537;let p=vec![[0.0;3];n];let t=vec![[0.0;4];n];let uv=vec![[0.0;2];n];
+        let a=StaticTriangles{positions:&p,normals:&p,tangents:&t,uv0:&uv,colors:&t,indices:&[65536,1,0]};
+        let b=budget(8*1024*1024);let m=prepare(&b,KEY,&a,8*1024*1024).unwrap();assert_eq!(m.layout().index_format,IndexFormat::U32);
+        assert_eq!(&m.indices()[..4],&65536u32.to_le_bytes());
+        let a=StaticTriangles{indices:&[65535,1,0],..a};assert_eq!(inspect(KEY,&a,8*1024*1024).unwrap().index_format,IndexFormat::U16);
+    }
+}

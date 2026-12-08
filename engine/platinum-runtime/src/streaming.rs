@@ -37,8 +37,36 @@ impl<K:Copy+Eq,const N:usize> Nearest<K,N>{
         order.map(|i|self.keys[i])
     }
 }
+/// A fixed-size handoff of publication identities, never of borrowed source
+/// bytes. Exactly one Added in the owner's event drain authorizes recovery;
+/// a conflicting notification or another event makes that identity ambiguous.
+pub struct PublicationBatch<K:Copy+Eq,V:Copy+Eq,const N:usize>{items:[Option<(K,V,u8)>;N]}
+impl<K:Copy+Eq,V:Copy+Eq,const N:usize> PublicationBatch<K,V,N>{
+    pub const fn new()->Self{Self{items:[None;N]}}
+    pub fn push(&mut self,key:K,value:V)->bool{
+        if let Some((_,v,state))=self.items.iter_mut().flatten().find(|(k,_,_)|*k==key){
+            if *v!=value{*state=2;}return true;
+        }
+        if let Some(slot)=self.items.iter_mut().find(|v|v.is_none()){*slot=Some((key,value,0));true}else{false}
+    }
+    pub fn event(&mut self,key:K,added:bool){
+        if let Some((_,_,state))=self.items.iter_mut().flatten().find(|(k,_,_)|*k==key){*state=if added&&*state==0{1}else{2};}
+    }
+    pub fn is_empty(&self)->bool{self.items.iter().all(Option::is_none)}
+    pub fn accepted(&self)->impl Iterator<Item=(K,V)>+'_{
+        self.items.iter().flatten().filter(|(_,_,state)|*state==1).map(|&(k,v,_)|(k,v))
+    }
+}
 #[cfg(test)]
 mod tests{
+    #[test]fn publication_requires_one_exact_added_and_fails_closed(){
+        let mut b=PublicationBatch::<u32,u32,5>::new();assert!(b.is_empty());
+        assert!(b.push(1,11));assert!(b.push(2,22));assert!(b.push(3,33));assert!(b.push(4,44));assert!(b.push(5,55));assert!(!b.push(6,66));
+        b.event(1,true);b.event(2,true);b.event(2,false);b.event(3,false);b.event(3,true);b.event(4,true);b.event(4,true);
+        assert_eq!(b.accepted().collect::<Vec<_>>(),vec![(1,11)]);
+        b.push(1,99);assert_eq!(b.accepted().count(),0);
+        let mut c=PublicationBatch::<u32,u32,1>::new();c.push(1,11);c.push(1,11);c.event(1,true);assert_eq!(c.accepted().next(),Some((1,11)));
+    }
     #[test]fn nearest_distinct_keys_are_bounded_and_ranked(){
         let mut n=Nearest::<u32,2>::new();
         n.offer(1,9.);n.offer(2,5.);n.offer(3,10.);n.offer(1,2.);

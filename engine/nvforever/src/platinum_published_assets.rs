@@ -19,8 +19,29 @@ const INITIAL_PRIORITY_CREDITS:u8=32;
 const MESH_RETAIN_LIMIT:usize=8*1024*1024;
 const PUBLICATION_CREDITS:u8=4;
 const RETRY_SAMPLES:u64=8;
-use platinum_runtime::streaming::{Credits,RetryWindow,Nearest};
-use std::sync::atomic::{AtomicU64,Ordering};
+use platinum_runtime::streaming::{Credits,RetryWindow,Nearest,PublicationBatch};
+use std::sync::{Mutex,atomic::{AtomicBool,AtomicU64,Ordering}};
+const HANDOFF_SLOTS:usize=64;
+type MeshBatch=PublicationBatch<AssetId<Mesh>,Option<AssetId<Image>>,HANDOFF_SLOTS>;
+type ColorBatch=PublicationBatch<AssetId<Image>,(),HANDOFF_SLOTS>;
+static MESH_HANDOFF:Mutex<MeshBatch>=Mutex::new(MeshBatch::new());
+static COLOR_HANDOFF:Mutex<ColorBatch>=Mutex::new(ColorBatch::new());
+static HANDOFF_ENABLED:AtomicBool=AtomicBool::new(false);
+static HANDOFF_DROPS:AtomicU64=AtomicU64::new(0);
+fn handoff_mesh(id:AssetId<Mesh>,diffuse:Option<AssetId<Image>>){
+    if !HANDOFF_ENABLED.load(Ordering::Acquire){return;}
+    if !MESH_HANDOFF.try_lock().is_ok_and(|mut q|q.push(id,diffuse)){HANDOFF_DROPS.fetch_add(1,Ordering::Relaxed);}
+}
+fn handoff_color(id:AssetId<Image>){
+    if !HANDOFF_ENABLED.load(Ordering::Acquire){return;}
+    if !COLOR_HANDOFF.try_lock().is_ok_and(|mut q|q.push(id,())){HANDOFF_DROPS.fetch_add(1,Ordering::Relaxed);}
+}
+fn take_handoffs()->(MeshBatch,ColorBatch){
+    // Never hold either lock while processing asset events or allocating.
+    let meshes=MESH_HANDOFF.try_lock().map(|mut q|std::mem::replace(&mut *q,MeshBatch::new())).unwrap_or_else(|_|MeshBatch::new());
+    let colors=COLOR_HANDOFF.try_lock().map(|mut q|std::mem::replace(&mut *q,ColorBatch::new())).unwrap_or_else(|_|ColorBatch::new());
+    (meshes,colors)
+}
 static OFF_OWNER_MESH:AtomicU64=AtomicU64::new(0);
 static OFF_OWNER_COLOR:AtomicU64=AtomicU64::new(0);
 const MAX_PAYLOAD:usize=1024*1024;
@@ -49,7 +70,7 @@ struct Store{
     uploads:Uploads,
     budget:Budget,entries:Vec<Held>,cursor:MessageCursor<AssetEvent<Mesh>>,
     attempts:u64,packed:u64,excluded:u64,invalidated:u64,resets:u64,gaps:u64,pack_us:u64,
-    mesh_job:Option<MeshJob>,mesh_ready:Option<(AssetId<Mesh>,AssetKey,WorkTicket,PreparedMesh)>,worker_submitted:u64,worker_finished:u64,worker_stale:u64,worker_failed:u64,worker_us:u64,snapshot_us:u64,snapshot_reject:[u64;6],
+    mesh_job:Option<MeshJob>,mesh_ready:Option<(AssetId<Mesh>,AssetKey,WorkTicket,PreparedMesh)>,worker_submitted:u64,worker_finished:u64,worker_stale:u64,worker_failed:u64,worker_us:u64,snapshot_us:u64,snapshot_reject:[u64;6],handoff_mesh_added:u64,handoff_color_added:u64,handoff_mesh_packed:u64,handoff_color_packed:u64,
     sample:u64,publication_mesh:Credits,publication_texture:Credits,mesh_retry:RetryWindow<AssetKey,32>,texture_retry:RetryWindow<AssetId<Image>,32>,publication_evictions:u64,
     stopped:bool,rolling_mesh_attempts:u64,rolling_mesh_packed:u64,rolling_texture_attempts:u64,rolling_texture_packed:u64,
 }
@@ -60,39 +81,47 @@ pub(crate) fn install(){
     let Some(uploads)=Uploads::new("objects")else{return;};
     let mut textures=Vec::new();if textures.try_reserve_exact(TEXTURE_SLOTS).is_err(){return;}
     let mut resident_groups=Vec::new();if resident_groups.try_reserve_exact(8).is_err(){return;}
-    STORE.with(|s|*s.borrow_mut()=Some(Store{resident_rows:[None;RESIDENT_ROWS],resident_surface:[None;MATERIAL_LIMIT],resident_groups,material_ids:[None;MATERIAL_LIMIT],material_revocations:0,unrelated_material_events:0,textures,image_cursor:MessageCursor::default(),texture_attempts:0,texture_packed:0,texture_excluded:0,priority_requests:0,priority_packed:0,priority_hits:0,priority_credits:Credits::new(INITIAL_PRIORITY_CREDITS),uploads,budget,entries,cursor:MessageCursor::default(),attempts:0,packed:0,excluded:0,invalidated:0,resets:0,gaps:0,pack_us:0,mesh_job:None,mesh_ready:None,worker_submitted:0,worker_finished:0,worker_stale:0,worker_failed:0,worker_us:0,snapshot_us:0,snapshot_reject:[0;6],sample:0,publication_mesh:Credits::new(INITIAL_MESH_CREDITS),publication_texture:Credits::new(INITIAL_CREDITS),mesh_retry:RetryWindow::new(),texture_retry:RetryWindow::new(),publication_evictions:0,stopped:false,rolling_mesh_attempts:0,rolling_mesh_packed:0,rolling_texture_attempts:0,rolling_texture_packed:0}));
+    STORE.with(|s|*s.borrow_mut()=Some(Store{resident_rows:[None;RESIDENT_ROWS],resident_surface:[None;MATERIAL_LIMIT],resident_groups,material_ids:[None;MATERIAL_LIMIT],material_revocations:0,unrelated_material_events:0,textures,image_cursor:MessageCursor::default(),texture_attempts:0,texture_packed:0,texture_excluded:0,priority_requests:0,priority_packed:0,priority_hits:0,priority_credits:Credits::new(INITIAL_PRIORITY_CREDITS),uploads,budget,entries,cursor:MessageCursor::default(),attempts:0,packed:0,excluded:0,invalidated:0,resets:0,gaps:0,pack_us:0,mesh_job:None,mesh_ready:None,worker_submitted:0,worker_finished:0,worker_stale:0,worker_failed:0,worker_us:0,snapshot_us:0,snapshot_reject:[0;6],handoff_mesh_added:0,handoff_color_added:0,handoff_mesh_packed:0,handoff_color_packed:0,sample:0,publication_mesh:Credits::new(INITIAL_MESH_CREDITS),publication_texture:Credits::new(INITIAL_CREDITS),mesh_retry:RetryWindow::new(),texture_retry:RetryWindow::new(),publication_evictions:0,stopped:false,rolling_mesh_attempts:0,rolling_mesh_packed:0,rolling_texture_attempts:0,rolling_texture_packed:0}));
     if !nvf_assets::model::geometry::install_platinum_published_observer(observe){
         STORE.with(|s|*s.borrow_mut()=None);return;
     }
     if !nvf_assets::texture::install_platinum_image_observer(observe_image){STORE.with(|s|*s.borrow_mut()=None);return;}
+    HANDOFF_ENABLED.store(true,Ordering::Release);
     crate::ios_platform::append_diagnostics(format!("Platinum published asset capture enabled texture_slots={TEXTURE_SLOTS} slots={SLOTS} working_set={WORKING_SET} initial_mesh_credits={INITIAL_MESH_CREDITS} initial_credits={INITIAL_CREDITS} publication_credits={PUBLICATION_CREDITS} budget={BUDGET_BYTES} native_gpu_upload_diagnostic=true legacy_renderer=true\n"));
 }
 fn observe(id:AssetId<Mesh>,mesh:&Mesh,diffuse:Option<(AssetId<Image>,&Image)>){
     STORE.with(|slot|{
         let Ok(mut state)=slot.try_borrow_mut()else{return;};
-        let Some(s)=state.as_mut()else{OFF_OWNER_MESH.fetch_add(1,Ordering::Relaxed);return;};
-        if s.stopped{return;}
-        s.revoke_mesh_job(id);
-        // A publication replacing an already captured exact ID invalidates it
-        // immediately, even before Bevy's queued event is visible.
-        if let Some(i)=s.entries.iter().position(|e|e.id==id){
-            let e=s.entries.swap_remove(i);if let Some((k,_))=e.bound{s.uploads.invalidate(k);}s.invalidated+=1;return;
-        }
-        let victim=if s.entries.len()>=SLOTS{s.entries.iter().position(|e|e.replaceable&&e.added)}else{None};
-        if s.entries.len()>=SLOTS&&victim.is_none(){return;}
-        if !s.publication_mesh.take(){return;}
-        if s.attempts>=TEXTURE_DOMAIN-1{return;}
-        s.attempts+=1;let start=Instant::now();
-        let payload=pack(&s.budget,mesh,s.attempts);
-        s.pack_us=s.pack_us.saturating_add(start.elapsed().as_micros().min(u64::MAX as u128)as u64);
-        if let Some(payload)=payload{
-            if !s.mesh_room(&payload,victim){s.excluded+=1;return;}
-            if let Some(i)=victim{let e=s.entries.swap_remove(i);if let Some((k,_))=e.bound{s.uploads.invalidate(k);}s.publication_evictions+=1;}
-            s.entries.push(Held{id,payload,added:false,bound:None,replaceable:false});s.packed+=1;
-            if let Some((id,image))=diffuse{s.priority_color(id,image);}
-        }
-        else{s.excluded+=1;}
+        let Some(s)=state.as_mut()else{
+            OFF_OWNER_MESH.fetch_add(1,Ordering::Relaxed);
+            handoff_mesh(id,diffuse.map(|(id,_)|id));return;
+        };
+        s.capture_mesh(id,mesh,diffuse,false);
     });
+}
+impl Store{
+    fn capture_mesh(&mut self,id:AssetId<Mesh>,mesh:&Mesh,diffuse:Option<(AssetId<Image>,&Image)>,added:bool){
+        if self.stopped{return;}
+        self.revoke_mesh_job(id);
+        if let Some(i)=self.entries.iter().position(|e|e.id==id){
+            // An owner handoff follows event validation; no need to replace
+            // an already retained current copy. Direct publication revokes.
+            if added{return;}
+            let e=self.entries.swap_remove(i);if let Some((k,_))=e.bound{self.uploads.invalidate(k);}self.invalidated+=1;return;
+        }
+        let victim=if self.entries.len()>=SLOTS{self.entries.iter().position(|e|e.replaceable&&e.added)}else{None};
+        if self.entries.len()>=SLOTS&&victim.is_none(){return;}
+        if !self.publication_mesh.take()||self.attempts>=TEXTURE_DOMAIN-1{return;}
+        self.attempts+=1;let start=Instant::now();
+        let payload=pack(&self.budget,mesh,self.attempts);
+        self.pack_us=self.pack_us.saturating_add(start.elapsed().as_micros().min(u64::MAX as u128)as u64);
+        if let Some(payload)=payload{
+            if !self.mesh_room(&payload,victim){self.excluded+=1;return;}
+            if let Some(i)=victim{let e=self.entries.swap_remove(i);if let Some((k,_))=e.bound{self.uploads.invalidate(k);}self.publication_evictions+=1;}
+            self.entries.push(Held{id,payload,added,bound:None,replaceable:false});self.packed+=1;
+            if let Some((id,image))=diffuse{self.priority_color(id,image);}
+        }else{self.excluded+=1;}
+    }
 }
 fn pack(b:&Budget,mesh:&Mesh,serial:u64)->Option<PreparedMesh>{
     if mesh.try_attributes().is_err()||mesh.primitive_topology()!=PrimitiveTopology::TriangleList{return None;}
@@ -156,7 +185,7 @@ impl Store{
 }
 fn observe_image(id:AssetId<Image>,image:&Image,usage:TextureUsage){
     STORE.with(|slot|{
-        let Ok(mut state)=slot.try_borrow_mut()else{return;};let Some(s)=state.as_mut()else{if usage==TextureUsage::Color{OFF_OWNER_COLOR.fetch_add(1,Ordering::Relaxed);}return;};
+        let Ok(mut state)=slot.try_borrow_mut()else{return;};let Some(s)=state.as_mut()else{if usage==TextureUsage::Color{OFF_OWNER_COLOR.fetch_add(1,Ordering::Relaxed);handoff_color(id);}return;};
         if s.stopped{return;}
         // This diagnostic only draws diffuse color; never spend its scarce slots on normals/height.
         if usage!=TextureUsage::Color{return;}
@@ -239,21 +268,24 @@ pub(crate) fn prepare_image(b:&Budget,key:AssetKey,image:&Image,usage:TextureUsa
             world_texture::prepare(b,desc,image.data.as_deref()?,MAX_PAYLOAD,crate::platinum_game_metal::texture_supported).ok()
 }
 
-pub(crate) fn events(runtime:&Runtime,messages:&Messages<AssetEvent<Mesh>>,images:&Messages<AssetEvent<Image>>,materials:&Messages<AssetEvent<NifMaterial>>,material_cursor:&mut MessageCursor<AssetEvent<NifMaterial>>){
+pub(crate) fn events(runtime:&Runtime,messages:&Messages<AssetEvent<Mesh>>,images:&Messages<AssetEvent<Image>>,materials:&Messages<AssetEvent<NifMaterial>>,material_cursor:&mut MessageCursor<AssetEvent<NifMaterial>>,live_meshes:&Assets<Mesh>,live_images:&Assets<Image>){
     STORE.with(|slot|{
         let mut state=slot.borrow_mut();let Some(s)=state.as_mut()else{return;};
+        let (mut mesh_handoff,mut color_handoff)=take_handoffs();
         if s.stopped{s.poll_worker(runtime);s.uploads.poll(runtime,|_|false);return;}
         if s.cursor.missed_messages(messages)!=0||s.cursor.len(messages)>EVENT_LIMIT
             ||s.image_cursor.missed_messages(images)!=0||s.image_cursor.len(images)>EVENT_LIMIT
             ||material_cursor.missed_messages(materials)!=0||material_cursor.len(materials)>EVENT_LIMIT{
             s.cursor.clear(messages);s.image_cursor.clear(images);material_cursor.clear(materials);
-            s.revoke_all_jobs();s.poll_worker(runtime);s.entries.clear();s.textures.clear();s.uploads.reset();s.uploads.poll(runtime,|_|false);s.gaps+=1;s.stopped=true;return;
+            s.revoke_all_jobs();s.poll_worker(runtime);s.entries.clear();s.textures.clear();s.uploads.reset();s.uploads.poll(runtime,|_|false);s.gaps+=1;s.stopped=true;HANDOFF_ENABLED.store(false,Ordering::Release);return;
         }
+        let mesh_pending=!mesh_handoff.is_empty();let color_pending=!color_handoff.is_empty();
         for event in s.cursor.read(messages){
             let (id,added)=match *event{
                 AssetEvent::Added{id}=>(id,true),
                 AssetEvent::Modified{id}|AssetEvent::LoadedWithDependencies{id}|AssetEvent::Removed{id}|AssetEvent::Unused{id}=>(id,false),
             };
+            if mesh_pending{mesh_handoff.event(id,added);}
             if let Some(j)=&mut s.mesh_job{if j.id==id{j.valid=false;}}
             if s.mesh_ready.as_ref().is_some_and(|j|j.0==id){s.mesh_ready=None;s.worker_stale+=1;}
             if let Some(i)=s.entries.iter().position(|e|e.id==id){
@@ -266,6 +298,7 @@ pub(crate) fn events(runtime:&Runtime,messages:&Messages<AssetEvent<Mesh>>,image
                 AssetEvent::Added{id}=>(id,true),
                 AssetEvent::Modified{id}|AssetEvent::LoadedWithDependencies{id}|AssetEvent::Removed{id}|AssetEvent::Unused{id}=>(id,false),
             };
+            if color_pending{color_handoff.event(id,added);}
             if let Some(i)=s.textures.iter().position(|e|e.id==id){
                 if added&&(!s.textures[i].added||s.textures[i].allow_added){s.textures[i].added=true;s.textures[i].allow_added=false;}
                 else{let e=s.textures.swap_remove(i);s.uploads.invalidate(e.key);}
@@ -285,6 +318,27 @@ pub(crate) fn events(runtime:&Runtime,messages:&Messages<AssetEvent<Mesh>>,image
             // textures until the next exact dependency census reselects them.
         }
         material_cursor.clear(materials);
+        // Only exact Added receipts in this uninterrupted drain are accepted.
+        // The owner reads still-live CPU arrays before Bevy extraction, using
+        // the same publication credits and memory ledger as direct capture.
+        for (id,diffuse) in mesh_handoff.accepted(){
+            s.handoff_mesh_added+=1;
+            if let Some(mesh)=live_meshes.get(id){
+                let before=s.packed;
+                s.capture_mesh(id,mesh,diffuse.and_then(|i|live_images.get(i).map(|image|(i,image))),true);
+                s.handoff_mesh_packed+=s.packed-before;
+            }
+        }
+        for (id,()) in color_handoff.accepted(){
+            s.handoff_color_added+=1;
+            if let Some(image)=live_images.get(id){
+                let before=s.priority_packed;
+                s.priority_color(id,image);
+                s.handoff_color_packed+=s.priority_packed-before;
+                // This exact Added was already drained.
+                if let Some(e)=s.textures.iter_mut().find(|e|e.id==id){e.allow_added=false;}
+            }
+        }
         s.poll_worker(runtime);
         let entries=&s.entries;let textures=&s.textures;
         s.uploads.poll(runtime,|k|entries.iter().any(|e|e.bound.is_some_and(|(v,t)|v==k&&runtime.accepts(t)))||textures.iter().any(|e|e.matched&&e.key==k));
@@ -522,6 +576,7 @@ pub(crate) fn match_scene(runtime:&Runtime,assets:&AssetChanges,rows:&[Record],s
             }
         }
         crate::ios_platform::append_diagnostics(format!("Platinum source acquisition snapshot_reject_order=cpu_unavailable,layout,attributes,indices,validation_or_limit,memory snapshot_reject={:?} off_owner_mesh={} off_owner_color={} mesh_retained_limit={}\n",s.snapshot_reject,OFF_OWNER_MESH.load(Ordering::Relaxed),OFF_OWNER_COLOR.load(Ordering::Relaxed),MESH_RETAIN_LIMIT));
+        crate::ios_platform::append_diagnostics(format!("Platinum owner handoff mesh_added={} mesh_packed={} color_added={} color_packed={} dropped={}\n",s.handoff_mesh_added,s.handoff_mesh_packed,s.handoff_color_added,s.handoff_color_packed,HANDOFF_DROPS.load(Ordering::Relaxed)));
         crate::ios_platform::append_diagnostics(format!("Platinum source diffuse requests={} captured={} cache_hits={} priority_retained={} material_revocations={} unrelated_material_events={}\n",s.priority_requests,s.priority_packed,s.priority_hits,s.textures.iter().filter(|e|e.priority).count(),s.material_revocations,s.unrelated_material_events));
         crate::ios_platform::append_diagnostics(format!("Platinum published assets attempts={} packed={} excluded={} retained={} pending_added={pending} matched_meshes={matched} visible_instances={instances} matched_bytes={bytes} managed_bytes={} peak_bytes={} invalidated={} resets={} event_gaps={} stopped={} pack_total_us={} textures_attempted={} textures_packed={} textures_excluded={} texture_matches={texture_matches} compressed_retained={compressed_retained} preferred_assets={preferred_count} frustum_candidates={visible_candidates} frustum_rejected={frustum_rejected} group_overflow={group_overflow} instance_overflow={instance_overflow} material_missing={material_missing} dependency_missing={dependency_missing} rolling_mesh_attempts={} rolling_mesh_packed={} rolling_texture_attempts={} rolling_texture_packed={} worker_submitted={} worker_finished={} worker_stale={} worker_failed={} worker_us={} snapshot_us={} worker_pending={} worker_ready={} streaming_samples={} publication_evictions={} {} native_gpu_upload_diagnostic=true legacy_renderer=true\n",
             s.attempts,s.packed,s.excluded,s.entries.len(),s.budget.snapshot().current,s.budget.snapshot().peak,s.invalidated,s.resets,s.gaps,s.stopped,s.pack_us,s.texture_attempts,s.texture_packed,s.texture_excluded,s.rolling_mesh_attempts,s.rolling_mesh_packed,s.rolling_texture_attempts,s.rolling_texture_packed,s.worker_submitted,s.worker_finished,s.worker_stale,s.worker_failed,s.worker_us,s.snapshot_us,usize::from(s.mesh_job.is_some()),usize::from(s.mesh_ready.is_some()),s.sample,s.publication_evictions,s.uploads.report()));

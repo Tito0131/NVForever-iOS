@@ -159,9 +159,10 @@ fn apply_events<T:Asset>(assets:&mut AssetChanges,events:&Messages<AssetEvent<T>
 fn collect_asset_events(mut shadow:NonSendMut<Shadow>,
     mesh_events:Res<Messages<AssetEvent<Mesh>>>,mat_events:Res<Messages<AssetEvent<NifMaterial>>>,
     mut mesh_cursor:Local<MessageCursor<AssetEvent<Mesh>>>,mut mat_cursor:Local<MessageCursor<AssetEvent<NifMaterial>>>,
-    image_events:Res<Messages<AssetEvent<Image>>>,mut upload_mat_cursor:Local<MessageCursor<AssetEvent<NifMaterial>>>,folded_events:Option<Res<Messages<AssetEvent<crate::terrain::TerrainMaterial>>>>,board_events:Option<Res<Messages<AssetEvent<crate::tree::BillboardMaterial>>>>){
+    image_events:Res<Messages<AssetEvent<Image>>>,mut upload_mat_cursor:Local<MessageCursor<AssetEvent<NifMaterial>>>,folded_events:Option<Res<Messages<AssetEvent<crate::terrain::TerrainMaterial>>>>,board_events:Option<Res<Messages<AssetEvent<crate::tree::BillboardMaterial>>>>,
+    (live_meshes,live_images):(Res<Assets<Mesh>>,Res<Assets<Image>>)){
     let s=&mut *shadow;
-    crate::platinum_published_assets::events(&s.runtime,&mesh_events,&image_events,&mat_events,&mut upload_mat_cursor);
+    crate::platinum_published_assets::events(&s.runtime,&mesh_events,&image_events,&mat_events,&mut upload_mat_cursor,&live_meshes,&live_images);
     crate::platinum_land::events(&s.runtime,&mesh_events,&image_events,folded_events.as_deref());
     crate::platinum_billboards::events(&s.runtime,&mesh_events,&image_events,board_events.as_deref());
     // Drain/advance every frame, including non-sample frames. No event

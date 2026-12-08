@@ -14,6 +14,7 @@ pub mod world_draw;
 pub mod terrain_paint;
 pub mod lifecycle_stamp;
 pub mod streaming;
+pub mod display_light_reference;
 
 static NEXT_SESSION: AtomicU64 = AtomicU64::new(1);
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

@@ -320,6 +320,38 @@ mod platinum_world_epoch_tests{
     }
 }
 
+/// Optional bounded notice stream for actual RefVisual replacement/removal.
+/// Existing gameplay hooks remain authoritative. Overflow is explicit; no
+/// additional allocation after construction. Only installed for diagnostics.
+#[derive(Resource)]
+pub struct PlatinumAttachmentEvents{handles:Vec<u64>,limit:usize,overflow:bool}
+impl PlatinumAttachmentEvents{
+    pub fn new(limit:usize)->Result<Self,std::collections::TryReserveError>{
+        let mut handles=Vec::new();handles.try_reserve_exact(limit)?;
+        Ok(Self{handles,limit,overflow:false})
+    }
+    pub fn reserved_bytes(&self)->usize{self.handles.capacity()*std::mem::size_of::<u64>()}
+    pub(crate) fn note(&mut self,handle:u64){
+        if self.handles.len()==self.limit{self.overflow=true;return;}
+        self.handles.push(handle);
+    }
+    pub fn overflowed(&self)->bool{self.overflow}
+    pub fn drain(&mut self)->impl Iterator<Item=u64>+'_{
+        self.overflow=false;self.handles.drain(..)
+    }
+}
+#[cfg(test)]
+mod platinum_attachment_tests{
+    use super::PlatinumAttachmentEvents;
+    #[test]
+    fn bounded_ordered_lifetime_notices_and_recovery(){
+        let mut q=PlatinumAttachmentEvents::new(2).unwrap();let bytes=q.reserved_bytes();
+        q.note(1);q.note(1u64<<32|1);q.note(9);assert!(q.overflowed());
+        assert_eq!(q.drain().collect::<Vec<_>>(),[1,1u64<<32|1]);assert!(!q.overflowed());
+        q.note(7);assert_eq!(q.drain().collect::<Vec<_>>(),[7]);assert_eq!(q.reserved_bytes(),bytes);
+    }
+}
+
 /// Marks the `Camera3d` that is the player's eyes.
 #[derive(Component)]
 pub struct PlayerCamera;
@@ -332,7 +364,7 @@ pub struct PlayerCamera;
 /// Immutable: giving an entity another reference means inserting a new `RefVisual`, so
 /// its hooks see every change and keep [`hitvol::ActorBoundsCandidate`] right.
 #[derive(Component, Clone, Copy, Debug, PartialEq, Eq)]
-#[component(immutable, on_insert = visual_root_cache::ref_visual_inserted, on_remove = hitvol::ref_visual_removed)]
+#[component(immutable, on_insert = visual_root_cache::ref_visual_inserted, on_replace = visual_root_cache::platinum_ref_visual_replaced, on_remove = hitvol::ref_visual_removed)]
 pub struct RefVisual(pub u32);
 
 /// Beside [`RefVisual`] on every entity nvforever's full-detail scenery ring draws (its

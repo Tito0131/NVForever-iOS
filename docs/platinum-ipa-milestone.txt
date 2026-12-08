@@ -1,4 +1,6 @@
-Platinum Phase 3 consolidated native world diagnostic IPA
-Verified source: 98746b49ba44d46c11e010f6c2fd2b2b2515fbce
-Fast iOS integration check #36: success (48083568422).
-Purpose: physical device validation of real game mesh/texture uploads, compressed mip transfers, sampled world-space grouped draws, near/distant terrain geometry, residency and thermal/headroom guards. Legacy renderer remains authoritative. Not production performance or phase closure.
+Platinum Phase 3 crash-repaired consolidated native world diagnostic IPA
+Verified executable source: 1fbc0dd5e5da5ca8425c7c639e3dcd3058e52eac
+Fast iOS integration #41: success (48118364667).
+Runtime foundation checks #56: success (48118364891).
+Crash repair integration #40: success (48115863789).
+Purpose: retest Build81 extracted-to-RenderWorld crash with full capture enabled, verify actual game asset residency, grouped native draw, object albedo, folded terrain and bounded worker preparation. Legacy renderer remains authoritative. Bevy-specific extraction regression test not executed by cargo check; physical validation required.

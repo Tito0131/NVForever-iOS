@@ -60,6 +60,17 @@ impl TextureUsage {
     }
 }
 
+/// Opt-in observer at actual decoded image publication.
+#[cfg(target_os = "ios")]
+type PublishedImageObserver=fn(AssetId<Image>,&Image,TextureUsage);
+#[cfg(target_os = "ios")]
+static PLATINUM_IMAGE_OBSERVER:std::sync::OnceLock<PublishedImageObserver>=std::sync::OnceLock::new();
+#[cfg(target_os = "ios")]
+pub fn install_platinum_image_observer(observer:PublishedImageObserver)->bool{PLATINUM_IMAGE_OBSERVER.set(observer).is_ok()}
+#[cfg(target_os = "ios")]
+fn observe_platinum_image(id:AssetId<Image>,images:&Assets<Image>,usage:TextureUsage){
+    if let Some(observer)=PLATINUM_IMAGE_OBSERVER.get(){if let Some(image)=images.get(id){observer(id,image,usage);}}
+}
 /// The roles a file is read ahead for ([`TextureCache::offer`]; an alpha height reads its own).
 const TEXTURE_USAGES: [TextureUsage; 4] = [TextureUsage::Color, TextureUsage::Linear, TextureUsage::Normal, TextureUsage::NormalTwoChannel];
 
@@ -724,6 +735,8 @@ impl TextureCache {
             let Some(mut image) = w.image.take() else { continue };
             filtering::publish(&mut image);
             if images.insert(w.handle.id(), image).is_ok() {
+                #[cfg(target_os = "ios")]
+                observe_platinum_image(w.handle.id(),images,key.1);
                 self.map.entry(key.clone()).or_insert_with(|| Some((w.handle.clone(), w.lacks_alpha)));
                 n += 1;
             }
@@ -963,7 +976,10 @@ impl TextureCache {
             if let Some(w) = entries.get_mut(&(path.clone(), usage)) {
                 if let Some(mut image) = w.image.take() {
                     filtering::publish(&mut image);
-                    let _ = images.insert(w.handle.id(), image);
+                    let inserted=images.insert(w.handle.id(), image);
+                    #[cfg(target_os = "ios")]
+                    if inserted.is_ok(){observe_platinum_image(w.handle.id(),images,usage);}
+                    let _=inserted;
                     w.stored_at = Some(0.0);
                 }
                 let h = (w.handle.clone(), w.lacks_alpha);
@@ -1011,7 +1027,10 @@ impl TextureCache {
                         d.address_mode_v = ImageAddressMode::ClampToEdge;
                     }
                 }
-                Some((images.add(image), lacks_alpha))
+                let h=images.add(image);
+                #[cfg(target_os = "ios")]
+                observe_platinum_image(h.id(),images,usage);
+                Some((h,lacks_alpha))
             }
             Err(e) => {
                 texture_failed(&mut self.failures, &path, &e);

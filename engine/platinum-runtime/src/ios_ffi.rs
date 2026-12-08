@@ -155,3 +155,6 @@ pub extern "C" fn platinum_light_raster_fixture()->runtime::light_raster_referen
 
 #[no_mangle]
 pub extern "C" fn platinum_water_raster_fixture()->runtime::water_raster_reference::WaterRasterFixture{runtime::water_raster_reference::fixture()}
+
+#[no_mangle]
+pub extern "C" fn platinum_post_raster_fixture()->runtime::post_raster_reference::PostRasterFixture{runtime::post_raster_reference::fixture()}

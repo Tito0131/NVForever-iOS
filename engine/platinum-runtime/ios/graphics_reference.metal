@@ -245,3 +245,54 @@ fragment float4 pg4_water_composite(PG4Screen in [[stage_in]],constant float4* p
     float3 fogged=above?pow(mix(pow(max(straight,0.0),float3(1.0/2.2)),pow(p[4].rgb,float3(1.0/2.2)),share),float3(2.2)):mix(straight,p[4].rgb,share);
     return float4(fogged*alpha+transmitted*(1.0-alpha),1.0);
 }
+
+// Source post.wesl bright_hdr, blur_step and contrast-adaptive sharpening.
+// Neutral grading and explicitly selected RGB Reinhard in this fixture.
+fragment float4 pg4_hdr_source(PG4Screen in [[stage_in]]){
+    uint x=uint(in.position.x),y=uint(in.position.y);
+    float3 c=float3(0.125+float(x)/64.0,0.25+float(y)/64.0,0.5);
+    if(x>=12&&x<16&&y>=12&&y<16)c=float3(24,12,3);
+    else if(x>=20&&x<24&&y>=4&&y<8)c=float3(10,2,0.5);
+    return float4(c,1);
+}
+fragment float4 pg4_hdr_bright(PG4Screen in [[stage_in]],texture2d<float> source [[texture(0)]],constant float4& p [[buffer(0)]]){
+    constexpr sampler smp(coord::normalized,address::clamp_to_edge,filter::linear);
+    float2 texel=1.0/float2(source.get_width(),source.get_height());
+    float2 uv=in.position.xy*texel*4.0;
+    float3 c=float3(0);
+    for(uint i=0;i<4;i++){
+        float2 o=float2(float(i&1)*2.0-1.0,float(i>>1)*2.0-1.0)*texel;
+        float3 s=source.sample(smp,uv+o).rgb;
+        c+=s*min(1.0,16.0/max(max(s.r,max(s.g,s.b)),0.0001));
+    }
+    c*=0.25;float m=max(c.r,max(c.g,c.b)),k=max(p.y,0.0001);
+    float soft=clamp(m-p.x+k,0.0,2.0*k);
+    return float4(c*(max(soft*soft/(4.0*k),m-p.x)/max(m,0.0001)),1);
+}
+fragment float4 pg4_hdr_blur(PG4Screen in [[stage_in]],texture2d<float> source [[texture(0)]],constant uint& axis [[buffer(0)]]){
+    constexpr sampler smp(coord::normalized,address::clamp_to_edge,filter::linear);
+    float2 size=float2(source.get_width(),source.get_height()),uv=in.position.xy/size;
+    float2 texel=(axis==0?float2(1,0):float2(0,1))/size;
+    const float w[5]={0.1964,0.1748,0.1232,0.0688,0.0304};
+    float3 c=source.sample(smp,uv).rgb*w[0];
+    for(uint i=1;i<5;i++){float2 o=texel*float(i);c+=(source.sample(smp,uv+o).rgb+source.sample(smp,uv-o).rgb)*w[i];}
+    return float4(c/(w[0]+2.0*(w[1]+w[2]+w[3]+w[4])),1);
+}
+fragment float4 pg4_hdr_resolve(PG4Screen in [[stage_in]],texture2d<float> source [[texture(0)]],texture2d<float> glow [[texture(1)]],constant float& strength [[buffer(0)]]){
+    constexpr sampler smp(coord::normalized,address::clamp_to_edge,filter::linear);
+    float2 uv=in.position.xy/float2(source.get_width(),source.get_height());
+    float3 c=max(source.read(uint2(in.position.xy)).rgb+glow.sample(smp,uv).rgb*strength,0.0);
+    return float4(c/(1.0+c),1);
+}
+fragment float4 pg4_ldr_sharpen(PG4Screen in [[stage_in]],texture2d<float> source [[texture(0)]],constant float& strength [[buffer(0)]]){
+    int2 xy=int2(in.position.xy),limit=int2(source.get_width(),source.get_height())-1;
+    float4 src=source.read(uint2(xy));float3 c=src.rgb;
+    float3 n=source.read(uint2(clamp(xy+int2(0,-1),int2(0),limit))).rgb;
+    float3 s=source.read(uint2(clamp(xy+int2(0,1),int2(0),limit))).rgb;
+    float3 w=source.read(uint2(clamp(xy+int2(-1,0),int2(0),limit))).rgb;
+    float3 e=source.read(uint2(clamp(xy+int2(1,0),int2(0),limit))).rgb;
+    float3 lo=min(c,min(min(n,w),min(e,s))),hi=max(c,max(max(n,w),max(e,s)));
+    float3 diff=hi-lo;float contrast=max(diff.r,max(diff.g,diff.b));
+    float amount=strength*0.25*(1.0-smoothstep(0.1,0.6,contrast));
+    return float4(clamp(c+(4.0*c-n-w-e-s)*amount,lo*0.85,hi*1.15),src.a);
+}

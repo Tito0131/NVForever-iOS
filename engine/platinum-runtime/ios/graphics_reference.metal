@@ -296,3 +296,10 @@ fragment float4 pg4_ldr_sharpen(PG4Screen in [[stage_in]],texture2d<float> sourc
     float amount=strength*0.25*(1.0-smoothstep(0.1,0.6,contrast));
     return float4(clamp(c+(4.0*c-n-w-e-s)*amount,lo*0.85,hi*1.15),src.a);
 }
+
+// Water occupies a real reverse-depth plane in the unified LDR fixture.
+// Keep opaque depth loaded and disable writes for the transparent pass.
+vertex PG4Screen pg4_water_plane(uint id [[vertex_id]]){
+    const float2 xy[3]={float2(-1,-1),float2(3,-1),float2(-1,3)};
+    return {float4(xy[id],0.75,1)};
+}

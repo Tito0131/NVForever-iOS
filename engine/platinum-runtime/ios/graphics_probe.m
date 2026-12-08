@@ -390,6 +390,146 @@ static NSDictionary *postRaster(id<MTLDevice> device,id<MTLCommandQueue> queue,i
     return @{@"passed":@(passed),@"pixels":@2048,@"channel_tolerance":@2,@"changed_pixels":@(changed),@"gpu_seconds":@(isfinite(gpu)&&gpu>0?gpu:0),@"private_attachments":@5,@"quarter_resolution_pingpong":@YES,@"tonemap":@"reinhard_rgb_neutral_fixture",@"modes":reports,@"scope":@"RGBA16Float HDR bright-pass, two-axis blur, Reinhard resolve and RGBA8 sharpening; not full game post parity"};
 }
 
+
+typedef struct {
+    int32_t status;uint32_t passes[7],payload;float positions[4][4],normals[4][4];
+    PGInfluence influences[4];PGMatrix palettes[2];uint8_t expected[2][2][32*32*4];
+} PGUnifiedFixture;
+_Static_assert(sizeof(PGUnifiedFixture)==16804 && offsetof(PGUnifiedFixture,expected)==420,"unified frame ABI");
+extern PGUnifiedFixture platinum_unified_frame_fixture(void);
+static id<MTLRenderPipelineState> unifiedPipeline(id<MTLDevice> device,id<MTLLibrary> library,NSString *vertex,NSString *fragment,BOOL color,BOOL depth,BOOL alphaMask,BOOL blend,NSError **error){
+    MTLRenderPipelineDescriptor *p=[MTLRenderPipelineDescriptor new];
+    p.vertexFunction=[library newFunctionWithName:vertex];
+    if(fragment)p.fragmentFunction=[library newFunctionWithName:fragment];
+    if(!p.vertexFunction||(fragment&&!p.fragmentFunction))return nil;
+    if(depth)p.depthAttachmentPixelFormat=MTLPixelFormatDepth32Float;
+    if(color){
+        MTLRenderPipelineColorAttachmentDescriptor *a=p.colorAttachments[0];a.pixelFormat=MTLPixelFormatRGBA8Unorm;
+        if(alphaMask)a.writeMask=MTLColorWriteMaskRed|MTLColorWriteMaskGreen|MTLColorWriteMaskBlue;
+        if(blend){a.blendingEnabled=YES;a.sourceRGBBlendFactor=MTLBlendFactorSourceAlpha;a.destinationRGBBlendFactor=MTLBlendFactorOneMinusSourceAlpha;a.sourceAlphaBlendFactor=MTLBlendFactorOne;a.destinationAlphaBlendFactor=MTLBlendFactorOneMinusSourceAlpha;}
+    }
+    return [device newRenderPipelineStateWithDescriptor:p error:error];
+}
+static id<MTLTexture> unifiedDepth(id<MTLDevice> device,BOOL sample){
+    MTLTextureDescriptor *d=[MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatDepth32Float width:32 height:32 mipmapped:NO];
+    d.storageMode=MTLStorageModePrivate;d.usage=MTLTextureUsageRenderTarget|(sample?MTLTextureUsageShaderRead:0);
+    return [device newTextureWithDescriptor:d];
+}
+static NSDictionary *unifiedFrame(id<MTLDevice> device,id<MTLCommandQueue> queue,id<MTLLibrary> library){
+    PGUnifiedFixture f=platinum_unified_frame_fixture();
+    PGLightRasterFixture l=platinum_light_raster_fixture();PGWaterRasterFixture w=platinum_water_raster_fixture();PGRasterFixture particles=platinum_particle_raster_fixture();
+    const uint32_t order[7]={1,2,3,4,5,6,7};
+    if(f.status||l.status||w.status||particles.status||memcmp(f.passes,order,sizeof(order))||f.payload!=20480)return failure(@"unified_cpu",@"Invalid shared frame plan or fixture");
+    NSError *error=nil;
+    id<MTLRenderPipelineState> shadowPipe=unifiedPipeline(device,library,@"pg4_shadow_caster",nil,NO,YES,NO,NO,&error);
+    id<MTLRenderPipelineState> mirrorPipe=unifiedPipeline(device,library,@"pg4_screen_vertex",@"pg4_water_source",YES,NO,NO,NO,&error);
+    id<MTLRenderPipelineState> lightPipe=unifiedPipeline(device,library,@"pg4_light_receiver",@"pg4_light_fragment",YES,YES,YES,NO,&error);
+    id<MTLRenderPipelineState> skinPipe=unifiedPipeline(device,library,@"pg4_skin_vertex",@"pg4_skin_normal_fragment",YES,YES,NO,NO,&error);
+    id<MTLRenderPipelineState> waterPipe=unifiedPipeline(device,library,@"pg4_water_plane",@"pg4_water_composite",YES,YES,NO,NO,&error);
+    id<MTLRenderPipelineState> particlePipe=unifiedPipeline(device,library,@"pg4_particle_vertex",@"pg4_particle_fragment",YES,YES,NO,YES,&error);
+    id<MTLRenderPipelineState> postPipe=unifiedPipeline(device,library,@"pg4_screen_vertex",@"pg4_ldr_sharpen",YES,NO,NO,NO,&error);
+    if(!shadowPipe||!mirrorPipe||!lightPipe||!skinPipe||!waterPipe||!particlePipe||!postPipe)return failure(@"unified_pipeline",error.localizedDescription?:@"Missing pipeline");
+    // Fixed 32x32 bundle, allocated once, reused only after real completion.
+    // This cap is local to the probe, not a production memory ledger.
+    const NSUInteger ceiling=6*1024*1024;
+    id<MTLTexture> scene=postTexture(device,32,MTLPixelFormatRGBA8Unorm),mirror=postTexture(device,32,MTLPixelFormatRGBA8Unorm);
+    id<MTLTexture> snapshot=postTexture(device,32,MTLPixelFormatRGBA8Unorm),output=postTexture(device,32,MTLPixelFormatRGBA8Unorm);
+    id<MTLTexture> depth=unifiedDepth(device,NO),shadow=unifiedDepth(device,YES);
+    if(!scene||!mirror||!snapshot||!output||!depth||!shadow)return failure(@"unified_attachments",@"Shared frame allocation failed");
+    NSUInteger actual=0;
+    for(id<MTLTexture> t in @[scene,mirror,snapshot,output,depth,shadow]){
+        if(t.allocatedSize>ceiling-actual)return failure(@"unified_budget",@"Attachment ceiling exceeded");actual+=t.allocatedSize;
+    }
+    if(actual<f.payload+4096)return failure(@"unified_budget",@"Reported attachment bytes below logical payload");
+    MTLDepthStencilDescriptor *ds=[MTLDepthStencilDescriptor new];ds.depthCompareFunction=MTLCompareFunctionGreaterEqual;ds.depthWriteEnabled=YES;
+    id<MTLDepthStencilState> writeDepth=[device newDepthStencilStateWithDescriptor:ds];ds.depthWriteEnabled=NO;
+    id<MTLDepthStencilState> readDepth=[device newDepthStencilStateWithDescriptor:ds];
+    MTLTextureDescriptor *ad=[MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:2 height:2 mipmapped:NO];
+    ad.storageMode=MTLStorageModeShared;ad.usage=MTLTextureUsageShaderRead;
+    id<MTLTexture> atlas=[device newTextureWithDescriptor:ad];
+    MTLSamplerDescriptor *sd=[MTLSamplerDescriptor new];sd.minFilter=MTLSamplerMinMagFilterNearest;sd.magFilter=MTLSamplerMinMagFilterNearest;sd.sAddressMode=MTLSamplerAddressModeClampToEdge;sd.tAddressMode=MTLSamplerAddressModeClampToEdge;
+    id<MTLSamplerState> sampler=[device newSamplerStateWithDescriptor:sd];
+    const uint16_t ix[6]={0,1,2,0,2,3};
+    id<MTLBuffer> indices=[device newBufferWithBytes:ix length:sizeof(ix) options:MTLResourceStorageModeShared];
+    id<MTLBuffer> positions=[device newBufferWithBytes:f.positions length:sizeof(f.positions) options:MTLResourceStorageModeShared];
+    id<MTLBuffer> normals=[device newBufferWithBytes:f.normals length:sizeof(f.normals) options:MTLResourceStorageModeShared];
+    id<MTLBuffer> influences=[device newBufferWithBytes:f.influences length:sizeof(f.influences) options:MTLResourceStorageModeShared];
+    id<MTLBuffer> instances=[device newBufferWithBytes:particles.particles length:sizeof(particles.particles) options:MTLResourceStorageModeShared];
+    const NSUInteger row=256,imageBytes=32*row;
+    id<MTLBuffer> readback=[device newBufferWithLength:2*imageBytes options:MTLResourceStorageModeShared];
+    if(!writeDepth||!readDepth||!atlas||!sampler||!indices||!positions||!normals||!influences||!instances||!readback)return failure(@"unified_resources",@"Geometry or readback allocation failed");
+    [atlas replaceRegion:MTLRegionMake2D(0,0,2,2) mipmapLevel:0 withBytes:particles.atlas bytesPerRow:8];
+    const PGView view={{{1,0,0,0},{0,1,0,0},{0,0,1,0},{0,0,0,1}},{0,0,0,0},{0,0,32,32}};
+    const float basis[2][4]={{1,0,0,0},{0,1,0,0}};const float sharp=0.5;
+    const uint32_t paletteCount=1,mirrorMode=1,alphaMode=0;
+    NSMutableArray *reports=[NSMutableArray array];BOOL passed=YES;double gpuTotal=0;
+    for(uint32_t frame=0;frame<2;frame++){
+        memset(readback.contents,0xCD,readback.length);
+        id<MTLCommandBuffer> command=[queue commandBuffer];if(!command)return failure(@"unified_command",@"Command unavailable");
+        // 1. Refresh the shadow depth map.
+        MTLRenderPassDescriptor *pass=[MTLRenderPassDescriptor renderPassDescriptor];
+        pass.depthAttachment.texture=shadow;pass.depthAttachment.clearDepth=0;pass.depthAttachment.loadAction=MTLLoadActionClear;pass.depthAttachment.storeAction=MTLStoreActionStore;
+        id<MTLRenderCommandEncoder> enc=[command renderCommandEncoderWithDescriptor:pass];if(!enc)return failure(@"unified_shadow",@"Encoder unavailable");
+        [enc setRenderPipelineState:shadowPipe];[enc setDepthStencilState:writeDepth];[enc setCullMode:MTLCullModeNone];
+        [enc setVertexBytes:l.caster[frame] length:sizeof(l.caster[frame]) atIndex:0];[enc setVertexBytes:&l.params[8][2] length:sizeof(float) atIndex:1];
+        [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6];[enc endEncoding];
+        // 2. Mirror image (synthetic, not a real mirror camera).
+        if(!postPass(command,mirrorPipe,mirror,nil,nil,&mirrorMode,sizeof(mirrorMode)))return failure(@"unified_mirror",@"Encoder unavailable");
+        // 3. Shared opaque scene: lit surface and indexed skinned geometry.
+        pass=[MTLRenderPassDescriptor renderPassDescriptor];
+        pass.colorAttachments[0].texture=scene;pass.colorAttachments[0].loadAction=MTLLoadActionClear;pass.colorAttachments[0].clearColor=MTLClearColorMake(0,0,0,1);pass.colorAttachments[0].storeAction=MTLStoreActionStore;
+        pass.depthAttachment.texture=depth;pass.depthAttachment.loadAction=MTLLoadActionClear;pass.depthAttachment.clearDepth=0;pass.depthAttachment.storeAction=MTLStoreActionStore;
+        enc=[command renderCommandEncoderWithDescriptor:pass];if(!enc)return failure(@"unified_scene",@"Encoder unavailable");
+        [enc setRenderPipelineState:lightPipe];[enc setDepthStencilState:writeDepth];[enc setCullMode:MTLCullModeNone];
+        [enc setVertexBytes:l.params length:sizeof(l.params) atIndex:0];[enc setFragmentBytes:l.params length:sizeof(l.params) atIndex:0];[enc setFragmentTexture:shadow atIndex:0];
+        [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+        [enc setRenderPipelineState:skinPipe];
+        [enc setVertexBuffer:positions offset:0 atIndex:0];[enc setVertexBuffer:normals offset:0 atIndex:1];[enc setVertexBuffer:influences offset:0 atIndex:2];
+        [enc setVertexBytes:&f.palettes[frame] length:sizeof(PGMatrix) atIndex:3];[enc setVertexBytes:&view length:sizeof(view) atIndex:4];[enc setVertexBytes:&paletteCount length:sizeof(paletteCount) atIndex:5];
+        [enc drawIndexedPrimitives:MTLPrimitiveTypeTriangle indexCount:6 indexType:MTLIndexTypeUInt16 indexBuffer:indices indexBufferOffset:0];[enc endEncoding];
+        // 4. Snapshot opaque color without CPU access.
+        id<MTLBlitCommandEncoder> blit=[command blitCommandEncoder];if(!blit)return failure(@"unified_snapshot",@"Encoder unavailable");
+        [blit copyFromTexture:scene sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0,0,0) sourceSize:MTLSizeMake(32,32,1) toTexture:snapshot destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(0,0,0)];[blit endEncoding];
+        // 5. Load shared color AND depth, water before transparent particles.
+        pass=[MTLRenderPassDescriptor renderPassDescriptor];
+        pass.colorAttachments[0].texture=scene;pass.colorAttachments[0].loadAction=MTLLoadActionLoad;pass.colorAttachments[0].storeAction=MTLStoreActionStore;
+        pass.depthAttachment.texture=depth;pass.depthAttachment.loadAction=MTLLoadActionLoad;pass.depthAttachment.storeAction=MTLStoreActionDontCare;
+        enc=[command renderCommandEncoderWithDescriptor:pass];if(!enc)return failure(@"unified_transparent",@"Encoder unavailable");
+        [enc setDepthStencilState:readDepth];[enc setCullMode:MTLCullModeNone];
+        [enc setRenderPipelineState:waterPipe];[enc setFragmentBytes:w.params length:sizeof(w.params) atIndex:0];[enc setFragmentBytes:&frame length:sizeof(frame) atIndex:1];
+        [enc setFragmentTexture:snapshot atIndex:0];[enc setFragmentTexture:mirror atIndex:1];[enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+        [enc setRenderPipelineState:particlePipe];[enc setVertexBuffer:instances offset:0 atIndex:0];[enc setVertexBytes:basis length:sizeof(basis) atIndex:1];[enc setVertexBytes:&view length:sizeof(view) atIndex:2];
+        [enc setFragmentTexture:atlas atIndex:0];[enc setFragmentSamplerState:sampler atIndex:0];[enc setFragmentBytes:&alphaMode length:sizeof(alphaMode) atIndex:0];
+        [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6 instanceCount:3];[enc endEncoding];
+        // 6. Resolve post. No sampling of the active color attachment.
+        if(!postPass(command,postPipe,output,scene,nil,&sharp,sizeof(sharp)))return failure(@"unified_post",@"Encoder unavailable");
+        // 7. Offscreen presentation substitute: terminal readback of opaque and final.
+        blit=[command blitCommandEncoder];if(!blit)return failure(@"unified_terminal",@"Encoder unavailable");
+        for(NSUInteger stage=0;stage<2;stage++){
+            id<MTLTexture> image=stage==0?snapshot:output;
+            [blit copyFromTexture:image sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0,0,0) sourceSize:MTLSizeMake(32,32,1) toBuffer:readback destinationOffset:stage*imageBytes destinationBytesPerRow:row destinationBytesPerImage:imageBytes];
+        }
+        [blit endEncoding];[command commit];[command waitUntilCompleted];
+        if(command.status!=MTLCommandBufferStatusCompleted)return failure(@"unified_gpu",command.error.localizedDescription);
+        double gpu=command.GPUEndTime-command.GPUStartTime;if(isfinite(gpu)&&gpu>0)gpuTotal+=gpu;
+        NSMutableArray *stages=[NSMutableArray array];
+        for(NSUInteger stage=0;stage<2;stage++){
+            const uint8_t *actual=(const uint8_t *)readback.contents+stage*imageBytes;
+            NSUInteger failed=0,worst=0;NSMutableArray *errors=[NSMutableArray array];
+            for(NSUInteger y=0;y<32;y++)for(NSUInteger x=0;x<32;x++){
+                const uint8_t *px=actual+y*row+x*4,*expected=f.expected[frame][stage]+(y*32+x)*4;
+                BOOL bad=px[3]!=255;
+                for(NSUInteger c=0;c<3;c++){NSUInteger delta=(NSUInteger)abs((int)px[c]-(int)expected[c]);worst=MAX(worst,delta);bad|=delta>3;}
+                if(bad){failed++;if(errors.count<8)[errors addObject:@{@"x":@(x),@"y":@(y),@"actual":@[@(px[0]),@(px[1]),@(px[2]),@(px[3])],@"expected":@[@(expected[0]),@(expected[1]),@(expected[2]),@(expected[3])]}];}
+            }
+            passed&=failed==0;
+            [stages addObject:@{@"stage":stage?@"final_post":@"opaque_snapshot",@"pixels":@1024,@"failed_pixels":@(failed),@"max_rgb_error":@(worst),@"first_mismatches":errors}];
+        }
+        [reports addObject:@{@"frame":@(frame),@"gpu_seconds":@(isfinite(gpu)&&gpu>0?gpu:0),@"stages":stages}];
+    }
+    return @{@"passed":@(passed),@"pixels":@4096,@"channel_tolerance":@3,@"gpu_seconds":@(gpuTotal),@"logical_frame_payload_bytes":@(f.payload),@"allocated_frame_attachment_bytes":@(actual),@"attachment_count":@6,@"attachment_reuses":@1,@"opaque_copies":@2,@"commands":@2,@"stored_opaque_depth":@YES,@"frames":reports,@"pass_order":@[@"shadow",@"mirror",@"opaque",@"snapshot",@"water_then_particles",@"post",@"terminal_readback"],@"scope":@"unified synthetic LDR frame, offscreen terminal comparison, not gameplay integration or HDR"};
+}
+
 NSDictionary *PlatinumGraphicsFixtureRun(void){
     @autoreleasepool{
         PGFixture f=platinum_graphics_fixture();
@@ -465,7 +605,8 @@ NSDictionary *PlatinumGraphicsFixtureRun(void){
         NSDictionary *lightImage=lightRaster(device,queue,library);
         NSDictionary *waterImage=waterRaster(device,queue,library);
         NSDictionary *postImage=postRaster(device,queue,library);
-        BOOL passed=[particles[@"passed"] boolValue]&&[skin[@"passed"] boolValue]&&[math[@"passed"] boolValue]&&[raster[@"passed"] boolValue]&&[skinImage[@"passed"] boolValue]&&[lightImage[@"passed"] boolValue]&&[waterImage[@"passed"] boolValue]&&[postImage[@"passed"] boolValue];
-        return @{@"passed":@(passed),@"shader_library":mode,@"device":device.name?:@"unknown",@"gpu_seconds":@(isfinite(gpu)&&gpu>0?gpu:0),@"particle":particles,@"skinning":skin,@"lighting_environment_view":math,@"particle_raster":raster,@"skin_raster":skinImage,@"light_raster":lightImage,@"water_raster":waterImage,@"post_raster":postImage,@"scope":@"isolated compute and raster fixtures, not gameplay graphics parity"};
+        NSDictionary *unified=unifiedFrame(device,queue,library);
+        BOOL passed=[particles[@"passed"] boolValue]&&[skin[@"passed"] boolValue]&&[math[@"passed"] boolValue]&&[raster[@"passed"] boolValue]&&[skinImage[@"passed"] boolValue]&&[lightImage[@"passed"] boolValue]&&[waterImage[@"passed"] boolValue]&&[postImage[@"passed"] boolValue]&&[unified[@"passed"] boolValue];
+        return @{@"passed":@(passed),@"shader_library":mode,@"device":device.name?:@"unknown",@"gpu_seconds":@(isfinite(gpu)&&gpu>0?gpu:0),@"particle":particles,@"skinning":skin,@"lighting_environment_view":math,@"particle_raster":raster,@"skin_raster":skinImage,@"light_raster":lightImage,@"water_raster":waterImage,@"post_raster":postImage,@"unified_frame":unified,@"scope":@"isolated compute and raster fixtures, not gameplay graphics parity"};
     }
 }

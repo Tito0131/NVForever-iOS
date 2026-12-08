@@ -112,6 +112,10 @@ impl Bridge{
             Err(e)=>{self.invalidate();Err(Error::Discovery(e))}
         }
     }
+    /// Withdraw the read view without losing the last committed baseline.
+    /// Diagnostic sampled observations only: no consumer use between samples.
+    /// The caller must still invalidate on uncertain lifecycle or source state.
+    pub fn withdraw_presentation(&mut self){self.ready=None;}
     /// Only a successfully committed observation in the current ticket.
     /// Actual adapter must begin/invalidate every frame and before world
     /// replacement; there is no implicit observation of external ECS writes.

@@ -1,5 +1,7 @@
 #import "graphics_probe.h"
 #import <Metal/Metal.h>
+#import <QuartzCore/CAMetalLayer.h>
+#import <QuartzCore/QuartzCore.h>
 #import <math.h>
 #import <stddef.h>
 #import <stdint.h>
@@ -653,12 +655,19 @@ extern int32_t platinum_graphics_owner_release(void);
 @property(nonatomic,strong) id<MTLCommandQueue> queue;
 @property(nonatomic,strong) NSArray<id<MTLRenderPipelineState>> *pipelines;
 @property(nonatomic,strong) NSArray<PGUnifiedPrepared *> *unified;
+@property(nonatomic,strong) CAMetalLayer *layer;
+@property(nonatomic,strong) id<MTLRenderPipelineState> presentPipeline;
+@property(nonatomic,strong) NSMutableArray *presentations;
+@property(nonatomic,assign) BOOL waitingPresentation,gpuRetired;
+@property(nonatomic,assign) double presentedTime,submitTime;
 @property(nonatomic,strong) NSMutableArray *reports;
 @property(nonatomic,copy) BOOL (^allowed)(void);
 @property(nonatomic,copy) void (^completion)(NSDictionary *);
 @property(nonatomic,assign) NSUInteger allocations,peakCharge,peakActual,frame;
 @property(nonatomic,assign) BOOL owns,done;
 - (void)next;
+- (void)submit:(id<CAMetalDrawable>)drawable;
+- (void)advancePresented;
 - (void)end:(NSString *)error;
 @end
 
@@ -696,8 +705,8 @@ static void *allocateBundle(void *ctx,uint32_t mode,size_t cap,size_t *actual){
     if(self.done)return;self.done=YES;
     int32_t released=self.owns?platinum_graphics_owner_release():-1;
     self.owns=NO;
-    BOOL passed=!error&&released==0&&self.frame==5&&self.allocations==3;
-    NSDictionary *r=@{@"passed":@(passed),@"error":error?:@"",@"release_status":@(released),@"commands":@(self.frame),@"allocations":@(self.allocations),@"pipeline_entries":@(self.unified?17:self.pipelines.count),@"unified_encoder":@(self.unified!=nil),@"peak_reserved_bytes":@(self.peakCharge),@"peak_allocated_attachment_bytes":@(self.peakActual),@"frames":self.reports?:@[],@"scope":self.unified?@"actual unified LDR/HDR encoder under asynchronous ledger ownership; synthetic offscreen, not gameplay or presentation":@"asynchronous main-owner Metal resource lease exercise, not unified gameplay renderer or presentation"};
+    BOOL passed=!error&&released==0&&self.frame==5&&self.allocations==3&&(!self.layer||self.presentations.count==4);
+    NSDictionary *r=@{@"passed":@(passed),@"error":error?:@"",@"release_status":@(released),@"commands":@(self.frame),@"allocations":@(self.allocations),@"pipeline_entries":@(self.unified?(17+(self.presentPipeline?1:0)):self.pipelines.count),@"unified_encoder":@(self.unified!=nil),@"presentation_enabled":@(self.layer!=nil),@"presented_drawables":@(self.presentations.count),@"presentations":self.presentations?:@[],@"drawable_pixel_format":self.layer?@"BGRA8Unorm_sRGB":@"none",@"drawable_width":@(self.layer?self.layer.drawableSize.width:0),@"drawable_height":@(self.layer?self.layer.drawableSize.height:0),@"peak_reserved_bytes":@(self.peakCharge),@"peak_allocated_attachment_bytes":@(self.peakActual),@"frames":self.reports?:@[],@"scope":self.layer?@"actual unified LDR/HDR encoder and native Metal drawable presentation; synthetic 32x32 scene, not gameplay or full-resolution performance":self.unified?@"actual unified LDR/HDR encoder under asynchronous ledger ownership; synthetic offscreen, not gameplay or presentation":@"asynchronous main-owner Metal resource lease exercise, not unified gameplay renderer or presentation"};
     void (^callback)(NSDictionary *)=self.completion;self.completion=nil;self.allowed=nil;
     if(callback)callback(r);
 }
@@ -705,6 +714,36 @@ static void *allocateBundle(void *ctx,uint32_t mode,size_t cap,size_t *actual){
     if(self.done)return;
     if(!self.allowed()||NSProcessInfo.processInfo.thermalState>=NSProcessInfoThermalStateSerious){[self end:@"Lifecycle or thermal admission revoked"];return;}
     if(self.frame==5){[self end:nil];return;}
+    // Acquire at most one drawable, off main. The revoked pressure-test
+    // frame is intentionally never submitted to the display.
+    if(self.layer&&self.frame!=1){
+        CAMetalLayer *layer=self.layer;NSUInteger expected=self.frame;
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0),^{
+            @autoreleasepool{
+                id<CAMetalDrawable> drawable=[layer nextDrawable];
+                dispatch_async(dispatch_get_main_queue(),^{
+                    if(self.done)return;
+                    if(self.frame!=expected||!self.allowed()||NSProcessInfo.processInfo.thermalState>=NSProcessInfoThermalStateSerious||!drawable){
+                        [self end:@"Drawable acquisition failed or admission revoked"];return;
+                    }
+                    [self submit:drawable];
+                });
+            }
+        });
+    }else [self submit:nil];
+}
+- (void)advancePresented{
+    if(self.done||!self.waitingPresentation||!self.gpuRetired||self.presentedTime<=0)return;
+    if(!self.allowed()||NSProcessInfo.processInfo.thermalState>=NSProcessInfoThermalStateSerious){[self end:@"Presentation admission revoked"];return;}
+    double elapsed=self.presentedTime-self.submitTime;
+    if(!isfinite(elapsed)||elapsed<0){[self end:@"Invalid presented timestamp"];return;}
+    [self.presentations addObject:@{@"frame":@(self.frame),@"mode":(self.frame==2||self.frame==3)?@"HDR":@"LDR",@"presented_time":@(self.presentedTime),@"submit_to_present_seconds":@(elapsed)}];
+    self.waitingPresentation=NO;self.gpuRetired=NO;self.presentedTime=0;
+    ++self.frame;[self next];
+}
+- (void)submit:(id<CAMetalDrawable>)drawable{
+    if(self.done)return;
+    if(!self.allowed()||NSProcessInfo.processInfo.thermalState>=NSProcessInfoThermalStateSerious){[self end:@"Submission admission revoked"];return;}
     const NSUInteger cap=6*1024*1024;
     // LDR allocate/reuse, revoke the reused flight, HDR allocate/reuse,
     // then replace the idle HDR bundle with LDR. All commands really execute.
@@ -746,6 +785,32 @@ static void *allocateBundle(void *ctx,uint32_t mode,size_t cap,size_t *actual){
     [blit endEncoding];
     }
     BOOL revoke=frame==1;
+    if(drawable){
+        id<MTLTexture> target=drawable.texture,source=bundle.textures[3];
+        if(revoke||!prepared||!self.presentPipeline||target.pixelFormat!=MTLPixelFormatBGRA8Unorm_sRGB||!target.width||!target.height){
+            platinum_graphics_owner_finish(lease.serial,0);[self end:@"Invalid presentation target"];return;
+        }
+        const float size[2]={(float)target.width,(float)target.height};
+        // Last pass samples the actual final unified image, never its CPU
+        // comparison buffer. Same command retains the lease through sampling.
+        if(!postPass(command,self.presentPipeline,target,source,nil,size,sizeof(size))){
+            platinum_graphics_owner_finish(lease.serial,0);[self end:@"Presentation encode failed"];return;
+        }
+        self.waitingPresentation=YES;self.gpuRetired=NO;self.presentedTime=0;
+        __weak PGOwnershipProbe *weakSelf=self;
+        [drawable addPresentedHandler:^(id<MTLDrawable> displayed){
+            double at=displayed.presentedTime;
+            dispatch_async(dispatch_get_main_queue(),^{
+                PGOwnershipProbe *owner=weakSelf;
+                if(!owner||owner.done||owner.frame!=frame||!owner.waitingPresentation)return;
+                if(isfinite(at)&&at>0)owner.presentedTime=at;
+                [owner advancePresented];
+            });
+        }];
+        [command presentDrawable:drawable];
+    }else if(self.layer&&!revoke){
+        platinum_graphics_owner_finish(lease.serial,0);[self end:@"Required drawable missing"];return;
+    }
     [command addCompletedHandler:^(id<MTLCommandBuffer> completed){
         BOOL gpuOK=completed.status==MTLCommandBufferStatusCompleted;
         double gpu=completed.GPUEndTime-completed.GPUStartTime;
@@ -780,9 +845,22 @@ static void *allocateBundle(void *ctx,uint32_t mode,size_t cap,size_t *actual){
             if(revoke&&platinum_graphics_owner_pressure(0)!=0){[self end:@"Pressure recovery failed"];return;}
             // A completed token can never retire a new lease.
             if(platinum_graphics_owner_finish(lease.serial,1)>=0){[self end:@"Duplicate completion accepted"];return;}
-            ++self.frame;[self next];
+            if(self.waitingPresentation){
+                // Actual GPU completion is the ownership fence. Presented
+                // notification is separate display evidence, not a resource
+                // retirement substitute. Only the display receipt can time out.
+                self.gpuRetired=YES;
+                [self advancePresented];
+                if(!self.done&&self.frame==frame&&self.waitingPresentation){
+                    dispatch_after(dispatch_time(DISPATCH_TIME_NOW,3*NSEC_PER_SEC),dispatch_get_main_queue(),^{
+                        if(!self.done&&self.frame==frame&&self.waitingPresentation&&self.gpuRetired)
+                            [self end:@"No confirmed drawable presentation"];
+                    });
+                }
+            }else{++self.frame;[self next];}
         });
     }];
+    self.submitTime=CACurrentMediaTime();
     [command commit];
     if(revoke){
         // This is an explicit synthetic pressure event before owner retirement,
@@ -797,7 +875,7 @@ static void *allocateBundle(void *ctx,uint32_t mode,size_t cap,size_t *actual){
 }
 @end
 
-static void ownershipRun(BOOL full,BOOL (^allowed)(void),void (^completion)(NSDictionary *)){
+static void ownershipRun(BOOL full,CAMetalLayer *layer,BOOL (^allowed)(void),void (^completion)(NSDictionary *)){
     // Pipeline/library setup stays off the UI thread. The cache has four
     // fixed entries keyed by shader and color format, reused across commands.
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0),^{
@@ -812,11 +890,12 @@ static void ownershipRun(BOOL full,BOOL (^allowed)(void),void (^completion)(NSDi
                 if(source)library=[device newLibraryWithSource:source options:options error:&error];
             }
             NSMutableArray *pipelines=[NSMutableArray array];NSArray<PGUnifiedPrepared *> *prepared=nil;
-            NSDictionary *problem=nil;
+            NSDictionary *problem=nil;id<MTLRenderPipelineState> presentPipeline=nil;
             if(library&&full){
                 PGUnifiedPrepared *a=prepareUnified(device,library,NO,&problem);
                 PGUnifiedPrepared *b=a?prepareUnified(device,library,YES,&problem):nil;
                 if(a&&b)prepared=@[a,b];
+                if(layer)presentPipeline=unifiedPipeline(device,library,@"pg4_screen_vertex",@"pg4_present_fragment",MTLPixelFormatBGRA8Unorm_sRGB,NO,NO,NO,NO,&error);
             }else if(library){
                 NSArray *names=@[@"pg4_water_source",@"pg4_water_source",@"pg4_ldr_sharpen",@"pg4_hdr_resolve"];
                 for(NSUInteger i=0;i<4;i++){
@@ -827,9 +906,15 @@ static void ownershipRun(BOOL full,BOOL (^allowed)(void),void (^completion)(NSDi
             }
             NSString *message=problem[@"error"]?:error.localizedDescription?:@"Ownership pipeline preparation failed";
             dispatch_async(dispatch_get_main_queue(),^{
-                if((full?prepared.count!=2:pipelines.count!=4)||!allowed()){completion(failure(@"ownership_prepare",message));return;}
+                if((full?prepared.count!=2:pipelines.count!=4)||(layer&&!presentPipeline)||!allowed()){completion(failure(@"ownership_prepare",message));return;}
                 PGOwnershipProbe *owner=[PGOwnershipProbe new];owner.device=device;owner.queue=[device newCommandQueue];owner.pipelines=pipelines;owner.unified=prepared;
                 owner.reports=[NSMutableArray array];owner.allowed=allowed;owner.completion=completion;
+                owner.presentations=[NSMutableArray array];owner.layer=layer;owner.presentPipeline=presentPipeline;
+                if(layer){
+                    layer.device=device;layer.pixelFormat=MTLPixelFormatBGRA8Unorm_sRGB;
+                    layer.framebufferOnly=YES;layer.maximumDrawableCount=2;layer.allowsNextDrawableTimeout=YES;
+                    layer.drawableSize=CGSizeMake(192,192);
+                }
                 if(!owner.queue||platinum_graphics_owner_init()!=0){completion(failure(@"ownership_init",@"Resource owner unavailable"));return;}
                 owner.owns=YES;[owner next];
             });
@@ -837,10 +922,11 @@ static void ownershipRun(BOOL full,BOOL (^allowed)(void),void (^completion)(NSDi
     });
 }
 
-void PlatinumGraphicsOwnershipRun(BOOL (^allowed)(void),void (^completion)(NSDictionary *)){
-    ownershipRun(NO,allowed,^(NSDictionary *simple){
+void PlatinumGraphicsOwnershipRun(CAMetalLayer *layer,BOOL (^allowed)(void),void (^completion)(NSDictionary *)){
+    if(!layer){completion(failure(@"presentation_setup",@"No visible presentation layer"));return;}
+    ownershipRun(NO,nil,allowed,^(NSDictionary *simple){
         if(![simple[@"passed"] boolValue]||!allowed()){completion(simple);return;}
-        ownershipRun(YES,allowed,^(NSDictionary *full){
+        ownershipRun(YES,layer,allowed,^(NSDictionary *full){
             NSMutableDictionary *result=[simple mutableCopy];
             result[@"unified_owned"]=full;result[@"passed"]=@([simple[@"passed"] boolValue]&&[full[@"passed"] boolValue]);
             completion(result);

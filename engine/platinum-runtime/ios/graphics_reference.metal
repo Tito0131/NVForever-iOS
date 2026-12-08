@@ -303,3 +303,11 @@ vertex PG4Screen pg4_water_plane(uint id [[vertex_id]]){
     const float2 xy[3]={float2(-1,-1),float2(3,-1),float2(-1,3)};
     return {float4(xy[id],0.75,1)};
 }
+
+// The unified final attachment is linear display-referred RGBA8.
+// Hardware performs the linear-to-sRGB conversion at the drawable.
+// No diagnostic readback or CPU image participates in presentation.
+fragment float4 pg4_present_fragment(PG4Screen in [[stage_in]],texture2d<float> output [[texture(0)]],constant float2& drawableSize [[buffer(0)]]){
+    constexpr sampler smp(coord::normalized,address::clamp_to_edge,filter::nearest);
+    return float4(output.sample(smp,in.position.xy/drawableSize).rgb,1.0);
+}

@@ -44,6 +44,7 @@ static const NSInteger Rates[] = {30,60,120};
 @property(nonatomic,assign) BOOL menuMode;
 @property(nonatomic,assign) BOOL graphicsRunning;
 @property(nonatomic,assign) BOOL graphicsCancelled;
+@property(nonatomic,strong) UIView *graphicsPreview;
 @property(nonatomic,assign) NSInteger rateIndex;
 @property(nonatomic,assign) NSUInteger holdRequests;
 @property(nonatomic,assign) NSUInteger holdCompleted;
@@ -301,6 +302,7 @@ static const NSInteger Rates[] = {30,60,120};
             PlatinumProbeScene *owner=weakSelf;if(!owner)return;
             BOOL cancelled=owner.graphicsCancelled||!owner.foregroundActive||owner.failed;
             owner.graphicsRunning=NO;
+            [owner.graphicsPreview removeFromSuperview];owner.graphicsPreview=nil;
             NSMutableDictionary *log=[NSMutableDictionary dictionaryWithDictionary:cancelled?@{@"passed":@NO,@"cancelled":@YES}:completeResult];
             log[@"build"]=build;log[@"commit"]=commit;log[@"stage"]=cancelled?@"cancelled":(log[@"stage"]?:@"phase4_fixture");
             NSError *error=nil;NSData *data=[NSJSONSerialization dataWithJSONObject:log options:NSJSONWritingPrettyPrinted|NSJSONWritingSortedKeys error:&error];
@@ -309,10 +311,22 @@ static const NSInteger Rates[] = {30,60,120};
             if(owner.foregroundActive&&!owner.failed){[owner sampleNow];[owner startDisplay];}
             };
             if(owner.graphicsCancelled||!owner.foregroundActive||owner.failed||![result[@"passed"] boolValue]){exportResult(result);return;}
-            owner.schedulerStatus.text=@"Phase 4 asynchronous resource ownership test";
-            PlatinumGraphicsOwnershipRun(^BOOL{
+            owner.schedulerStatus.text=@"Phase 4 ownership and Metal presentation test";
+            UIView *host=owner.window.rootViewController.view;
+            if(!host.window||CGRectGetWidth(host.bounds)<64||CGRectGetHeight(host.bounds)<64){
+                exportResult(@{@"passed":@NO,@"stage":@"presentation_setup",@"error":@"Visible host unavailable"});return;
+            }
+            // Fixed-size visible synthetic preview. Scene remains 32x32; the
+            // drawable tests direct GPU presentation, not full game resolution.
+            CGFloat side=MIN(192,MIN(CGRectGetWidth(host.bounds),CGRectGetHeight(host.bounds))-32);
+            UIView *preview=[[UIView alloc]initWithFrame:CGRectMake((CGRectGetWidth(host.bounds)-side)/2,(CGRectGetHeight(host.bounds)-side)/2,side,side)];
+            preview.backgroundColor=UIColor.blackColor;preview.userInteractionEnabled=NO;
+            preview.autoresizingMask=UIViewAutoresizingFlexibleLeftMargin|UIViewAutoresizingFlexibleRightMargin|UIViewAutoresizingFlexibleTopMargin|UIViewAutoresizingFlexibleBottomMargin;
+            CAMetalLayer *layer=[CAMetalLayer layer];layer.frame=preview.bounds;layer.opaque=YES;
+            [preview.layer addSublayer:layer];[host addSubview:preview];owner.graphicsPreview=preview;
+            PlatinumGraphicsOwnershipRun(layer,^BOOL{
                 PlatinumProbeScene *s=weakSelf;
-                return s&&s.graphicsRunning&&!s.graphicsCancelled&&s.foregroundActive&&!s.failed;
+                return s&&s.graphicsRunning&&!s.graphicsCancelled&&s.foregroundActive&&!s.failed&&s.graphicsPreview.window!=nil;
             },^(NSDictionary *ownership){
                 NSMutableDictionary *complete=[result mutableCopy];complete[@"attachment_ownership"]=ownership;
                 complete[@"passed"]=@([result[@"passed"] boolValue]&&[ownership[@"passed"] boolValue]);
@@ -321,7 +335,7 @@ static const NSInteger Rates[] = {30,60,120};
         });
     });
 }
-- (void)memoryWarning:(NSNotification *)notification { (void)notification; if(self.graphicsRunning)self.graphicsCancelled=YES; [self.schedulerProbe noteMemoryWarning];[self.metalProbe noteMemoryWarning]; }
+- (void)memoryWarning:(NSNotification *)notification { (void)notification; if(self.graphicsRunning){self.graphicsCancelled=YES;[self.graphicsPreview removeFromSuperview];self.graphicsPreview=nil;} [self.schedulerProbe noteMemoryWarning];[self.metalProbe noteMemoryWarning]; }
 - (void)cancelScheduler { [self.schedulerProbe cancel]; }
 - (void)exportTiming { [self refreshTimingStatus]; [self writeTiming]; }
 - (UIButton *)button:(NSString *)title action:(SEL)action {
@@ -404,15 +418,15 @@ static const NSInteger Rates[] = {30,60,120};
 - (void)sceneWillResignActive:(UIScene *)scene {
     (void)scene;
     if (self.foregroundActive && !self.failed) [self sampleNow];
-    self.graphicsCancelled=YES; self.foregroundActive=NO; [self.metalProbe setForegroundActive:NO]; [self pauseDisplay]; [self handle:@"inactive" state:1];
+    self.graphicsCancelled=YES; [self.graphicsPreview removeFromSuperview];self.graphicsPreview=nil; self.foregroundActive=NO; [self.metalProbe setForegroundActive:NO]; [self pauseDisplay]; [self handle:@"inactive" state:1];
 }
 - (void)sceneDidEnterBackground:(UIScene *)scene {
-    (void)scene; self.graphicsCancelled=YES; self.foregroundActive=NO; [self.metalProbe setForegroundActive:NO]; [self pauseDisplay]; [self handle:@"background" state:2];
+    (void)scene; self.graphicsCancelled=YES; [self.graphicsPreview removeFromSuperview];self.graphicsPreview=nil; self.foregroundActive=NO; [self.metalProbe setForegroundActive:NO]; [self pauseDisplay]; [self handle:@"background" state:2];
 }
 - (void)sceneWillEnterForeground:(UIScene *)scene { (void)scene; [self handle:@"foreground" state:1]; }
 - (void)sceneDidDisconnect:(UIScene *)scene {
     [[NSNotificationCenter defaultCenter] removeObserver:self name:UIApplicationDidReceiveMemoryWarningNotification object:nil];
-    (void)scene; self.graphicsCancelled=YES; self.foregroundActive=NO; [self.metalProbe setForegroundActive:NO]; [self pauseDisplay];
+    (void)scene; self.graphicsCancelled=YES; [self.graphicsPreview removeFromSuperview];self.graphicsPreview=nil; self.foregroundActive=NO; [self.metalProbe setForegroundActive:NO]; [self pauseDisplay];
     [self.displayLink invalidate]; self.displayLink=nil;
     if (self.ownsRuntime) {
         [self report:@"disconnect/stop" phase:platinum_runtime_stop()];

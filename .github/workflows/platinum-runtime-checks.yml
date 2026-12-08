@@ -61,8 +61,13 @@ jobs:
           if xcrun --sdk iphoneos -f metal >/dev/null 2>&1 && xcrun --sdk iphoneos metal --version >/dev/null 2>&1; then
             xcrun --sdk iphoneos metal -c -mios-version-min=16.0 engine/platinum-runtime/ios/platinum.metal -o "$out/platinum.air"
             xcrun --sdk iphoneos metallib "$out/platinum.air" -o "$app/platinum.metallib"
+            # Compile the separate Phase 4 shader fixtures; do not activate or bundle them yet.
+            xcrun --sdk iphoneos metal -c -mios-version-min=16.0 engine/platinum-runtime/ios/graphics_reference.metal -o "$out/graphics_reference.air"
+            xcrun --sdk iphoneos metallib "$out/graphics_reference.air" -o "$out/graphics_reference.metallib"
+            echo "Phase 4 shader fixtures: offline Metal compile and link passed"
           else
-            echo "Optional offline Metal compiler unavailable; device compiles MSL once"
+            echo "Optional offline Metal compiler unavailable; device compiles existing probe MSL once"
+            echo "::warning::Phase 4 shader fixtures NOT compiled; require offline compiler or separate device harness"
             cp engine/platinum-runtime/ios/platinum.metal "$app/platinum.metal"
           fi
           /usr/libexec/PlistBuddy -c "Set :CFBundleVersion ${GITHUB_RUN_NUMBER}.${GITHUB_RUN_ATTEMPT}" "$app/Info.plist"

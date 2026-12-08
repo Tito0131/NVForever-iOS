@@ -41,6 +41,7 @@ fn main() {
         println!("cargo:rustc-link-lib=framework=Foundation");
         println!("cargo:rustc-link-lib=framework=UIKit");
         println!("cargo:rustc-link-lib=framework=CoreGraphics");
+        println!("cargo:rustc-link-lib=framework=QuartzCore");
     }
     // Official release builds may send player reports to the project's server (reports/mod.rs).
     println!("cargo:rerun-if-env-changed=NVF_OFFICIAL_BUILD");

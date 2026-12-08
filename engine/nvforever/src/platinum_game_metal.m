@@ -2,6 +2,7 @@
 #import <UIKit/UIKit.h>
 #import <CoreGraphics/CoreGraphics.h>
 #import <Metal/Metal.h>
+#import <QuartzCore/CAMetalLayer.h>
 #import <stdatomic.h>
 #import <stdint.h>
 #import <string.h>
@@ -234,7 +235,7 @@ void *platinum_game_target_allocate(size_t *actual){
         id<MTLDevice> dev=Device();if(!dev)return NULL;
         PGTarget *target=[PGTarget new];if(!target)return NULL;atomic_init(&target->busy,0);
         MTLTextureDescriptor *cd=[MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:DrawSide height:DrawSide mipmapped:NO];
-        cd.storageMode=MTLStorageModePrivate;cd.usage=MTLTextureUsageRenderTarget;
+        cd.storageMode=MTLStorageModePrivate;cd.usage=MTLTextureUsageRenderTarget|MTLTextureUsageShaderRead;
         target->color=[dev newTextureWithDescriptor:cd];
         MTLTextureDescriptor *dd=[MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatDepth32Float width:DrawSide height:DrawSide mipmapped:NO];
         dd.storageMode=MTLStorageModeMemoryless;dd.usage=MTLTextureUsageRenderTarget;
@@ -287,7 +288,7 @@ static id<MTLRenderPipelineState> DrawPipeline(NSUInteger kind){
         }
     });return kind==3?billboard:(kind==2?terrain:(kind?tex:flat));
 }
-void *platinum_game_draw(void *targetHandle,const PGGroup *groups,size_t count){
+static void *DrawWorld(void *targetHandle,const PGGroup *groups,size_t count,BOOL readPixels){
     @autoreleasepool{
         PGTarget *target=(__bridge PGTarget *)targetHandle;
         if(!target||atomic_load_explicit(&target->busy,memory_order_acquire)||!groups||!count||count>DrawGroups)return NULL;
@@ -331,14 +332,16 @@ void *platinum_game_draw(void *targetHandle,const PGGroup *groups,size_t count){
             [e drawIndexedPrimitives:MTLPrimitiveTypeTriangle indexCount:q.indexCount indexType:q.wide?MTLIndexTypeUInt32:MTLIndexTypeUInt16 indexBuffer:g->destination indexBufferOffset:q.indexOffset instanceCount:q.instances];
         }
         [e endEncoding];
-        id<MTLBlitCommandEncoder> blit=[cmd blitCommandEncoder];if(!blit)return NULL;
-        [blit copyFromTexture:color sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0,0,0) sourceSize:MTLSizeMake(DrawSide,DrawSide,1) toBuffer:readback destinationOffset:0 destinationBytesPerRow:DrawRow destinationBytesPerImage:DrawRow*DrawSide];
-        [blit endEncoding];
+        if(readPixels){
+            id<MTLBlitCommandEncoder> blit=[cmd blitCommandEncoder];if(!blit)return NULL;
+            [blit copyFromTexture:color sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0,0,0) sourceSize:MTLSizeMake(DrawSide,DrawSide,1) toBuffer:readback destinationOffset:0 destinationBytesPerRow:DrawRow destinationBytesPerImage:DrawRow*DrawSide];
+            [blit endEncoding];
+        }
         PGDraw *d=[PGDraw new];if(!d)return NULL;atomic_init(&d->status,1);atomic_init(&d->covered,0);
         atomic_store_explicit(&target->busy,1,memory_order_release);
         [cmd addCompletedHandler:^(id<MTLCommandBuffer> done){
             BOOL ok=done.status==MTLCommandBufferStatusCompleted;unsigned covered=0;
-            if(ok){const uint8_t *b=readback.contents;for(NSUInteger i=0;i<DrawSide*DrawSide;i++)covered+=b[i*4+3]!=0;}
+            if(ok&&readPixels){const uint8_t *b=readback.contents;for(NSUInteger i=0;i<DrawSide*DrawSide;i++)covered+=b[i*4+3]!=0;}
             d->gpuUS=GPUTimeUS(done);atomic_store(&d->covered,covered);
             // No target access after clearing busy; publish terminal status last.
             atomic_store_explicit(&target->busy,0,memory_order_release);
@@ -347,6 +350,8 @@ void *platinum_game_draw(void *targetHandle,const PGGroup *groups,size_t count){
         [cmd commit];return (__bridge_retained void *)d;
     }
 }
+void *platinum_game_draw(void *targetHandle,const PGGroup *groups,size_t count){return DrawWorld(targetHandle,groups,count,YES);}
+void *platinum_game_draw_gpu_only(void *targetHandle,const PGGroup *groups,size_t count){return DrawWorld(targetHandle,groups,count,NO);}
 int platinum_game_draw_status(void *handle,uint32_t *covered,uint64_t *gpuUS){
     PGDraw *d=(__bridge PGDraw *)handle;if(!d||!covered||!gpuUS)return -1;
     int status=atomic_load_explicit(&d->status,memory_order_acquire);*covered=atomic_load(&d->covered);*gpuUS=(status==2||status==-1)?d->gpuUS:0;return status;
@@ -356,10 +361,11 @@ void platinum_game_draw_release(void *handle){@autoreleasepool{if(handle){PGDraw
 // Optional CPU snapshot of the already completed 128x128 Metal diagnostic.
 // No new drawable acquisition, no second GPU pass, no input interception.
 static UIView *PGPreview=nil;
+static void HideGpuPreview(void);
 void platinum_game_preview_hide(void){
     @autoreleasepool{
         if(![NSThread isMainThread])return;
-        [PGPreview removeFromSuperview];PGPreview=nil;
+        [PGPreview removeFromSuperview];PGPreview=nil;HideGpuPreview();
     }
 }
 static UIWindow *PreviewWindow(void){
@@ -408,3 +414,86 @@ int platinum_game_preview_show(void *targetHandle,void *drawHandle,float aspect)
         return 1;
     }
 }
+
+// GPU-backed diagnostic presentation. No CPU pixel reads, no new UIWindow.
+// Main-thread view ownership, serial worker drawable acquisition, one admitted
+// job at a time. The Rust owner retains its target until terminal status.
+@interface PGGpuPresent : NSObject {
+@public
+    atomic_int status;
+    atomic_bool cancelled;
+    uint64_t gpuUS;
+}
+@end
+@implementation PGGpuPresent
+@end
+static UIView *PGGpuPanel=nil;
+static PGGpuPresent *PGGpuJob=nil;
+static void HideGpuPreview(void){
+    if(PGGpuJob)atomic_store_explicit(&PGGpuJob->cancelled,true,memory_order_release);
+    [PGGpuPanel removeFromSuperview];PGGpuPanel=nil;PGGpuJob=nil;
+}
+static id<MTLRenderPipelineState> PreviewPipeline(void){
+    static id<MTLRenderPipelineState> pipeline;static dispatch_once_t once;
+    dispatch_once(&once,^{
+        NSString *source=@"#include <metal_stdlib>\nusing namespace metal;\n"
+        "struct O{float4 p [[position]];float2 uv;};"
+        "vertex O pv(uint i [[vertex_id]]){float2 u=float2((i<<1)&2,i&2);O o;o.uv=u;o.p=float4(u.x*2-1,1-u.y*2,0,1);return o;}"
+        "fragment float4 pf(O o [[stage_in]],texture2d<float> t [[texture(0)]]){constexpr sampler s(coord::normalized,address::clamp_to_edge,filter::linear);return float4(t.sample(s,o.uv).rgb,1);}";
+        NSError *error=nil;id<MTLLibrary> lib=[Device() newLibraryWithSource:source options:nil error:&error];if(!lib)return;
+        MTLRenderPipelineDescriptor *p=[MTLRenderPipelineDescriptor new];p.vertexFunction=[lib newFunctionWithName:@"pv"];p.fragmentFunction=[lib newFunctionWithName:@"pf"];p.colorAttachments[0].pixelFormat=MTLPixelFormatBGRA8Unorm_sRGB;
+        pipeline=[Device() newRenderPipelineStateWithDescriptor:p error:&error];
+    });return pipeline;
+}
+void *platinum_game_gpu_preview_start(void *targetHandle,void *drawHandle,float aspect){
+    @autoreleasepool{
+        if(![NSThread isMainThread]||!isfinite(aspect)||aspect<0.25f||aspect>4.0f||PGGpuJob)return NULL;
+        PGTarget *target=(__bridge PGTarget *)targetHandle;PGDraw *draw=(__bridge PGDraw *)drawHandle;
+        if(!target||!draw||atomic_load_explicit(&target->busy,memory_order_acquire)||atomic_load_explicit(&draw->status,memory_order_acquire)!=2)return NULL;
+        UIWindow *window=PreviewWindow();if(!window)return NULL;
+        CGRect safe=UIEdgeInsetsInsetRect(window.bounds,window.safeAreaInsets);
+        CGFloat width=MIN(192.0,CGRectGetWidth(safe)*0.27),height=width/(CGFloat)aspect;
+        if(height>CGRectGetHeight(safe)*0.35){height=CGRectGetHeight(safe)*0.35;width=height*(CGFloat)aspect;}
+        if(width<48||height<24)return NULL;
+        UIView *panel=[[UIView alloc] initWithFrame:CGRectMake(CGRectGetMinX(safe)+8,CGRectGetMinY(safe)+8,width,height+22)];
+        PGGpuPresent *job=[PGGpuPresent new];CAMetalLayer *layer=[CAMetalLayer layer];if(!panel||!job||!layer)return NULL;
+        atomic_init(&job->status,1);atomic_init(&job->cancelled,false);
+        panel.backgroundColor=UIColor.blackColor;panel.clipsToBounds=YES;panel.userInteractionEnabled=NO;panel.accessibilityElementsHidden=YES;
+        UILabel *label=[[UILabel alloc] initWithFrame:CGRectMake(0,0,width,22)];label.font=[UIFont systemFontOfSize:10 weight:UIFontWeightSemibold];label.text=@"PLATINUM • GPU SAMPLE";label.textColor=UIColor.whiteColor;label.textAlignment=NSTextAlignmentCenter;label.adjustsFontSizeToFitWidth=YES;label.userInteractionEnabled=NO;
+        layer.device=Device();if(!layer.device)return NULL;
+        layer.pixelFormat=MTLPixelFormatBGRA8Unorm_sRGB;layer.framebufferOnly=YES;layer.opaque=YES;
+        layer.maximumDrawableCount=2;layer.allowsNextDrawableTimeout=YES;layer.presentsWithTransaction=NO;
+        layer.frame=CGRectMake(0,22,width,height);layer.drawableSize=CGSizeMake(DrawSide,DrawSide);
+        CGColorSpaceRef space=CGColorSpaceCreateWithName(kCGColorSpaceSRGB);if(!space)return NULL;layer.colorspace=space;CGColorSpaceRelease(space);
+        [panel.layer addSublayer:layer];[panel addSubview:label];[window addSubview:panel];
+        PGGpuPanel=panel;PGGpuJob=job;
+        static dispatch_queue_t worker;static dispatch_once_t once;dispatch_once(&once,^{worker=dispatch_queue_create("platinum.gpu.preview",DISPATCH_QUEUE_SERIAL);});
+        id<MTLTexture> source=target->color;
+        // Do not hold the game thread on nextDrawable or pipeline compilation.
+        dispatch_async(worker,^{@autoreleasepool{
+            if(atomic_load_explicit(&job->cancelled,memory_order_acquire)){atomic_store_explicit(&job->status,-2,memory_order_release);return;}
+            id<MTLRenderPipelineState> pipeline=PreviewPipeline();
+            id<CAMetalDrawable> drawable=pipeline?[layer nextDrawable]:nil;
+            if(atomic_load_explicit(&job->cancelled,memory_order_acquire)){atomic_store_explicit(&job->status,-2,memory_order_release);return;}
+            if(!drawable||drawable.texture.width!=DrawSide||drawable.texture.height!=DrawSide){atomic_store_explicit(&job->status,-1,memory_order_release);return;}
+            id<MTLCommandBuffer> cmd=[Queue() commandBuffer];if(!cmd){atomic_store_explicit(&job->status,-1,memory_order_release);return;}
+            MTLRenderPassDescriptor *pass=[MTLRenderPassDescriptor renderPassDescriptor];pass.colorAttachments[0].texture=drawable.texture;
+            pass.colorAttachments[0].loadAction=MTLLoadActionDontCare;pass.colorAttachments[0].storeAction=MTLStoreActionStore;
+            id<MTLRenderCommandEncoder> e=[cmd renderCommandEncoderWithDescriptor:pass];if(!e){atomic_store_explicit(&job->status,-1,memory_order_release);return;}
+            [e setRenderPipelineState:pipeline];[e setFragmentTexture:source atIndex:0];[e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];[e endEncoding];
+            if(atomic_load_explicit(&job->cancelled,memory_order_acquire)){atomic_store_explicit(&job->status,-2,memory_order_release);return;}
+            [cmd presentDrawable:drawable];
+            [cmd addCompletedHandler:^(id<MTLCommandBuffer> done){
+                job->gpuUS=GPUTimeUS(done);
+                int result=atomic_load_explicit(&job->cancelled,memory_order_acquire)?-2:(done.status==MTLCommandBufferStatusCompleted?2:-1);
+                atomic_store_explicit(&job->status,result,memory_order_release);
+            }];[cmd commit];
+        }});
+        return (__bridge_retained void *)job;
+    }
+}
+int platinum_game_gpu_preview_status(void *handle,uint64_t *gpuUS){
+    PGGpuPresent *job=(__bridge PGGpuPresent *)handle;if(!job||!gpuUS)return -1;
+    int status=atomic_load_explicit(&job->status,memory_order_acquire);*gpuUS=(status==2||status==-1||status==-2)?job->gpuUS:0;return status;
+}
+void platinum_game_gpu_preview_release(void *handle){@autoreleasepool{if(handle){PGGpuPresent *job=(__bridge_transfer PGGpuPresent *)handle;(void)job;}}}

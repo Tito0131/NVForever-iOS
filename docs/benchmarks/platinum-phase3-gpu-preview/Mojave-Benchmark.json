@@ -1,0 +1,9 @@
+{
+  "fixed_resolution": true,
+  "frame_cap": 60,
+  "drawable_latency": 2,
+  "late_drawable": false,
+  "platinum_shadow": true,
+  "platinum_asset_capture": true,
+  "platinum_gpu_preview": true
+}

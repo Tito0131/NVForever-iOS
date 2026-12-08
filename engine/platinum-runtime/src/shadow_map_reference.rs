@@ -3,7 +3,7 @@
 //! Backend must hold real resource leases through command completion, call
 //! terminal notifications only after completion (or known pre-submit failure),
 //! and supply authoritative identities, revisions and receiver coverage.
-use crate::{Runtime,WorkTicket};
+use super::{Runtime,WorkTicket};
 use std::{marker::PhantomData,rc::Rc};
 #[derive(Clone,Copy,Debug,Eq,PartialEq)]
 pub enum Error{Invalid,Stale,Busy,Exhausted}
@@ -119,7 +119,7 @@ impl Slot{
 #[cfg(test)]
 mod tests{
     use super::*;
-    use crate::Event;
+    use super::super::Event;
     fn active()->Runtime{let mut r=Runtime::new().unwrap();r.transition(Event::Ready).unwrap();r.transition(Event::BecomeActive).unwrap();r}
     fn identity()->Identity{Identity{light:1,view:2,layer:0,target_generation:3,layout_revision:4,light_revision:5,caster_revision:6}}
     fn coverage()->Coverage{Coverage{min:[-10.;3],max:[10.;3]}}

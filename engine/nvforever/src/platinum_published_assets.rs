@@ -21,8 +21,9 @@ const TEXTURE_SLOTS:usize=8;
 const MATERIAL_LIMIT:usize=32;
 const RESIDENT_ROWS:usize=64;
 type Surface=(AssetKey,Option<AssetId<Image>>,[f32;4],f32);
-const MATERIAL_SCAN_LIMIT:usize=4096;
-const ROLLING_MESH_SCAN:usize=4096;
+// Exact source bindings from the already audited scene, not global asset-store prefixes.
+#[derive(Clone,Copy)]
+pub(crate) struct SourceBinding{pub mesh:AssetId<Mesh>,pub mesh_key:AssetKey,pub material:AssetId<NifMaterial>,pub material_key:AssetKey}
 const EVENT_LIMIT:usize=32768;
 struct Held{
     id:AssetId<Mesh>,payload:PreparedMesh,added:bool,bound:Option<(AssetKey,WorkTicket)>,replaceable:bool,
@@ -234,7 +235,7 @@ fn identity(id:AssetId<Mesh>)->AssetIdentity{
         AssetId::Uuid{uuid}=>AssetIdentity{namespace:2,bits:uuid.as_u128()},
     }
 }
-pub(crate) fn match_scene(runtime:&Runtime,assets:&AssetChanges,rows:&[Record],meshes:&Assets<Mesh>,materials:&Assets<NifMaterial>,images:&Assets<Image>,view:&platinum_runtime::world_draw::FrameView){
+pub(crate) fn match_scene(runtime:&Runtime,assets:&AssetChanges,rows:&[Record],sources:&[SourceBinding],meshes:&Assets<Mesh>,materials:&Assets<NifMaterial>,images:&Assets<Image>,view:&platinum_runtime::world_draw::FrameView){
     let camera=view.camera();
     STORE.with(|slot|{
         let mut state=slot.borrow_mut();let Some(s)=state.as_mut()else{return;};
@@ -270,10 +271,15 @@ pub(crate) fn match_scene(runtime:&Runtime,assets:&AssetChanges,rows:&[Record],m
         // arrays copied while CPU-resident, never borrowed across extraction.
         if s.mesh_job.is_none()&&desired.iter().flatten().any(|k|!s.entries.iter().any(|e|assets.key(identity(e.id))==Some(*k))){
             let mut scanned=0;
-            for (id,mesh) in meshes.iter().take(ROLLING_MESH_SCAN){
+            // Walk the nearest desired keys, not arbitrary global store ordering.
+            let mut order:[usize;SLOTS]=std::array::from_fn(|i|i);
+            order.sort_unstable_by(|&a,&b|distances[a].total_cmp(&distances[b]).then(a.cmp(&b)));
+            for i in order{
                 if scanned>=2{break;}
-                let Some(k)=assets.key(identity(id))else{continue;};
-                if !desired.contains(&Some(k))||s.entries.iter().any(|e|e.id==id){continue;}
+                let Some(k)=desired[i]else{continue;};
+                let Some(id)=sources.iter().find(|v|v.mesh_key==k).map(|v|v.mesh)else{continue;};
+                if assets.key(identity(id))!=Some(k)||s.entries.iter().any(|e|e.id==id)||!s.mesh_retry.allows(k,s.sample){continue;}
+                let Some(mesh)=meshes.get(id)else{continue;};
                 if s.entries.len()>=SLOTS&&!s.entries.iter().any(|e|assets.key(identity(e.id)).is_none_or(|k|!desired.contains(&Some(k)))){continue;}
                 scanned+=1;s.rolling_mesh_attempts=s.rolling_mesh_attempts.saturating_add(1);s.mesh_retry.record(k,s.sample,RETRY_SAMPLES);
                 let start=Instant::now();let snapshot=snapshot_mesh(&s.budget,mesh,k);
@@ -306,7 +312,7 @@ pub(crate) fn match_scene(runtime:&Runtime,assets:&AssetChanges,rows:&[Record],m
         // Bounded dependency census over the committed scene, never per frame.
         let mut material_keys=[None;MATERIAL_LIMIT];let mut count=0;
         for row in rows{
-            if !row.presence.logical_visible||!s.entries.iter().any(|e|e.bound.is_some_and(|(k,_)|row.mesh==Some(k))){continue;}
+            if !row.presence.logical_visible||!view.intersects(row.bounds)||!s.entries.iter().any(|e|e.bound.is_some_and(|(k,_)|row.mesh==Some(k))){continue;}
             let Some(k)=row.material else{continue;};
             if count<MATERIAL_LIMIT&&!material_keys[..count].contains(&Some(k)){material_keys[count]=Some(k);count+=1;}
         }
@@ -315,11 +321,12 @@ pub(crate) fn match_scene(runtime:&Runtime,assets:&AssetChanges,rows:&[Record],m
         // parity and special effects are not represented by this packet.
         let mut surface:[Option<(AssetKey,Option<AssetId<Image>>,[f32;4],f32)>;MATERIAL_LIMIT]=[None;MATERIAL_LIMIT];let mut surface_count=0usize;
         if count!=0{
-            for (id,mat) in materials.iter().take(MATERIAL_SCAN_LIMIT){
+            for k in material_keys[..count].iter().flatten().copied(){
+                let Some(id)=sources.iter().find(|v|v.material_key==k).map(|v|v.material)else{continue;};
+                let Some(mat)=materials.get(id)else{continue;};
                 if !matches!(mat.base.alpha_mode,AlphaMode::Opaque|AlphaMode::Mask(_)){continue;}
                 let mid=match id{AssetId::Index{index,..}=>AssetIdentity{namespace:3,bits:u128::from(index.to_bits())},AssetId::Uuid{uuid}=>AssetIdentity{namespace:4,bits:uuid.as_u128()}};
-                let Some(k)=assets.key(mid)else{continue;};
-                if !material_keys[..count].contains(&Some(k)){continue;}
+                if assets.key(mid)!=Some(k){continue;}
                 let cutoff=match mat.base.alpha_mode{AlphaMode::Opaque=>0.,AlphaMode::Mask(v) if (0.0..=1.0).contains(&v)=>v,_=>continue};
                 let x=&mat.extension;
                 if x.refract||x.decal||x.first_person||x.pipboy_screen||x.holes_texture.is_some()||x.facegen_offset.is_some()||x.terrain_repeat!=0.||x.anti_tiling||x.env_cube.is_some()||x.skin||x.foliage||x.eye||x.hair||x.emissive_rule.z!=0.{continue;}
@@ -360,32 +367,37 @@ pub(crate) fn match_scene(runtime:&Runtime,assets:&AssetChanges,rows:&[Record],m
         // to bounds; favor a currently ready asset by a modest 20% bias.
         // Exact identities, no LOD substitutions or per-frame sorting.
         let mut scores=[f64::INFINITY;SLOTS];
-        let mut best_material=[None;SLOTS];
+        let mut best_texture=[None;SLOTS];
         {let f=view;
             for row in rows{
                 if !row.presence.logical_visible||row.kind!=platinum_runtime::scene::VisualKind::Static||!f.intersects(row.bounds){continue;}
                 let Some((i,_))=s.entries.iter().enumerate().find(|(_,e)|e.bound.is_some_and(|(k,_)|row.mesh==Some(k)))else{continue;};
+                let Some((_,diffuse,_,_))=surface[..surface_count].iter().flatten().find(|(m,_,_,_)|row.material==Some(*m))else{continue;};
+                let texture=if let Some(id)=diffuse{
+                    let Some(x)=s.textures.iter().find(|e|e.matched&&e.id==*id&&e.payload.layout().desc.role==Role::Color)else{continue;};Some(x.key)
+                }else{None};
                 let mut dist=0f64;
                 for a in 0..3{
                     let x=f64::from(camera.position[a]);let lo=f64::from(row.bounds.min[a]);let hi=f64::from(row.bounds.max[a]);
                     let delta=(lo-x).max(x-hi).max(0.);dist+=delta*delta;
                 }
-                if dist.is_finite()&&dist<scores[i]{scores[i]=dist;best_material[i]=row.material;}
+                if dist.is_finite()&&dist<scores[i]{scores[i]=dist;best_texture[i]=texture;}
             }
         }
         for (i,e) in s.entries.iter().enumerate(){if e.bound.is_some_and(|(k,t)|s.uploads.ready(runtime,t,k)){scores[i]*=0.8;}}
         let mut order:[usize;SLOTS]=std::array::from_fn(|i|i);
         order.sort_by(|&a,&b|scores[a].total_cmp(&scores[b]).then(a.cmp(&b)));
         let mut preferred=[AssetKey{key:0,revision:0};3];let mut preferred_count=0usize;
-        let mut texture_choice=None;
+        // Admit a complete drawable mesh/material pair before a second mesh.
+        // Three GPU slots allow two meshes only when their color dependencies fit.
+        let mut texture_key=None;
         for i in order{
             if !scores[i].is_finite()||preferred_count>=2{break;}
             let Some(e)=s.entries.get(i)else{continue;};let Some((key,_))=e.bound else{continue;};
+            if let Some(k)=best_texture[i]{if texture_key.is_some_and(|old|old!=k){continue;}texture_key=Some(k);}
             preferred[preferred_count]=key;preferred_count+=1;
-            if texture_choice.is_none(){
-                texture_choice=surface[..surface_count].iter().flatten().find(|(m,_,_,_)|best_material[i]==Some(*m)).and_then(|(_,id,_,_)|s.textures.iter().find(|e|e.matched&&Some(e.id)==*id&&e.payload.layout().desc.role==Role::Color));
-            }
         }
+        let texture_choice=texture_key.and_then(|k|s.textures.iter().find(|e|e.key==k&&e.matched));
         if let Some(e)=texture_choice{preferred[preferred_count]=e.key;preferred_count+=1;}
         // No arbitrary normal-map upload ahead of geometry: diffuse is the
         // only sampled texture in this diagnostic shader.

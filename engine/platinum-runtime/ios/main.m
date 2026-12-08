@@ -4,6 +4,7 @@
 #import <time.h>
 #import "platinum_runtime.h"
 #import "scheduler_probe.h"
+#import "metal_probe.h"
 
 typedef struct {
     uint64_t samples, callbacks, worldSamples, menuSamples, rebases, blocked, first;
@@ -32,6 +33,7 @@ static const NSInteger Rates[] = {30,60,120};
 @property(nonatomic,strong) UILabel *timingStatus;
 @property(nonatomic,strong) UILabel *schedulerStatus;
 @property(nonatomic,strong) PlatinumSchedulerProbe *schedulerProbe;
+@property(nonatomic,strong) PlatinumMetalProbe *metalProbe;
 @property(nonatomic,strong) NSMutableArray<NSString *> *history;
 @property(nonatomic,strong) CADisplayLink *displayLink;
 @property(nonatomic,strong) NSTimer *holdTimer;
@@ -178,7 +180,7 @@ static const NSInteger Rates[] = {30,60,120};
     _hasLastCallback=NO;
 }
 - (void)startDisplay {
-    if (self.failed || !self.ownsRuntime) return;
+    if (self.failed || !self.ownsRuntime || self.metalProbe.visible) return;
     if (!self.displayLink) {
         self.displayLink=[CADisplayLink displayLinkWithTarget:self selector:@selector(displayTick:)];
         [self applyRate];
@@ -264,7 +266,20 @@ static const NSInteger Rates[] = {30,60,120};
         weakSelf.schedulerStatus.text=message;
     }]) self.schedulerStatus.text=@"Probe already running";
 }
-- (void)memoryWarning:(NSNotification *)notification { (void)notification; [self.schedulerProbe noteMemoryWarning]; }
+- (void)runMetal {
+    if(!self.foregroundActive||self.failed||self.schedulerProbe.running||self.holdTimer||self.metalProbe.visible)return;
+    NSURL *output=[self document:@"Platinum-Metal.txt"];if(!output)return;
+    [self pauseDisplay];
+    if(!self.metalProbe){
+        self.metalProbe=[[PlatinumMetalProbe alloc]initWithCommit:[self sourceCommit] build:[self buildNumber] output:output];
+        self.metalProbe.modalPresentationStyle=UIModalPresentationFullScreen;
+        __weak PlatinumProbeScene *weakSelf=self;
+        self.metalProbe.onClose=^{PlatinumProbeScene *owner=weakSelf;if(owner.foregroundActive){[owner sampleNow];[owner startDisplay];}};
+    }
+    [self.metalProbe setForegroundActive:self.foregroundActive];
+    [self.window.rootViewController presentViewController:self.metalProbe animated:YES completion:nil];
+}
+- (void)memoryWarning:(NSNotification *)notification { (void)notification; [self.schedulerProbe noteMemoryWarning];[self.metalProbe noteMemoryWarning]; }
 - (void)cancelScheduler { [self.schedulerProbe cancel]; }
 - (void)exportTiming { [self refreshTimingStatus]; [self writeTiming]; }
 - (UIButton *)button:(NSString *)title action:(SEL)action {
@@ -290,6 +305,7 @@ static const NSInteger Rates[] = {30,60,120};
     UIScrollView *scroll=[UIScrollView new]; scroll.translatesAutoresizingMaskIntoConstraints=NO;
     [vc.view addSubview:scroll];
     UIStackView *stack=[[UIStackView alloc] initWithArrangedSubviews:@[
+        [self button:@"Native Metal renderer" action:@selector(runMetal)],
         self.schedulerStatus,[self button:@"Run CPU scheduler benchmark" action:@selector(runScheduler)],
         [self button:@"Run scene benchmark" action:@selector(runScene)],
         [self button:@"Run memory benchmark" action:@selector(runMemory)],
@@ -338,21 +354,22 @@ static const NSInteger Rates[] = {30,60,120};
             if (![self sampleNow]) return;
             [self startDisplay];
         }
+        [self.metalProbe setForegroundActive:YES];
         [self writeTiming];
     }
 }
 - (void)sceneWillResignActive:(UIScene *)scene {
     (void)scene;
     if (self.foregroundActive && !self.failed) [self sampleNow];
-    self.foregroundActive=NO; [self pauseDisplay]; [self handle:@"inactive" state:1];
+    self.foregroundActive=NO; [self.metalProbe setForegroundActive:NO]; [self pauseDisplay]; [self handle:@"inactive" state:1];
 }
 - (void)sceneDidEnterBackground:(UIScene *)scene {
-    (void)scene; self.foregroundActive=NO; [self pauseDisplay]; [self handle:@"background" state:2];
+    (void)scene; self.foregroundActive=NO; [self.metalProbe setForegroundActive:NO]; [self pauseDisplay]; [self handle:@"background" state:2];
 }
 - (void)sceneWillEnterForeground:(UIScene *)scene { (void)scene; [self handle:@"foreground" state:1]; }
 - (void)sceneDidDisconnect:(UIScene *)scene {
     [[NSNotificationCenter defaultCenter] removeObserver:self name:UIApplicationDidReceiveMemoryWarningNotification object:nil];
-    (void)scene; self.foregroundActive=NO; [self pauseDisplay];
+    (void)scene; self.foregroundActive=NO; [self.metalProbe setForegroundActive:NO]; [self pauseDisplay];
     [self.displayLink invalidate]; self.displayLink=nil;
     if (self.ownsRuntime) {
         [self report:@"disconnect/stop" phase:platinum_runtime_stop()];

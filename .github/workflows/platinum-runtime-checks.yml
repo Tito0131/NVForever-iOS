@@ -45,8 +45,8 @@ jobs:
           trap 'rm -rf "$out"' EXIT
           rustc +1.100.1 --edition=2021 --target aarch64-apple-ios -C target-cpu=apple-a11 -C opt-level=3 -C panic=unwind --crate-type staticlib engine/platinum-runtime/src/ios_ffi.rs -o "$out/libplatinum_runtime.a"
           xcrun --sdk iphoneos clang -target arm64-apple-ios16.0 -fobjc-arc -O2 -Wall -Wextra \
-            engine/platinum-runtime/ios/main.m engine/platinum-runtime/ios/scheduler_probe.m "$out/libplatinum_runtime.a" \
-            -framework UIKit -framework Foundation -framework CoreGraphics -framework QuartzCore -framework Security -framework SystemConfiguration -lresolv -liconv -o "$out/PlatinumProbe"
+            engine/platinum-runtime/ios/main.m engine/platinum-runtime/ios/scheduler_probe.m engine/platinum-runtime/ios/metal_probe.m "$out/libplatinum_runtime.a" \
+            -framework UIKit -framework Foundation -framework CoreGraphics -framework QuartzCore -framework Metal -framework MetalKit -framework Security -framework SystemConfiguration -lresolv -liconv -o "$out/PlatinumProbe"
           lipo "$out/PlatinumProbe" -verify_arch arm64
           xcrun vtool -show-build "$out/PlatinumProbe"
           # Package a separate ad-hoc signed probe for the user's existing signing workflow.
@@ -55,6 +55,16 @@ jobs:
           cp "$out/PlatinumProbe" "$app/PlatinumProbe"
           chmod 755 "$app/PlatinumProbe"
           cp engine/platinum-runtime/ios/Info.plist "$app/Info.plist"
+          # Prefer offline native MSL when the optional Xcode Metal toolchain
+          # exists. Otherwise the bundled source is compiled once on device.
+          # If a compiler exists but the source fails, fail the build.
+          if xcrun --sdk iphoneos -f metal >/dev/null 2>&1 && xcrun --sdk iphoneos metal --version >/dev/null 2>&1; then
+            xcrun --sdk iphoneos metal -c -mios-version-min=16.0 engine/platinum-runtime/ios/platinum.metal -o "$out/platinum.air"
+            xcrun --sdk iphoneos metallib "$out/platinum.air" -o "$app/platinum.metallib"
+          else
+            echo "Optional offline Metal compiler unavailable; device compiles MSL once"
+            cp engine/platinum-runtime/ios/platinum.metal "$app/platinum.metal"
+          fi
           /usr/libexec/PlistBuddy -c "Set :CFBundleVersion ${GITHUB_RUN_NUMBER}.${GITHUB_RUN_ATTEMPT}" "$app/Info.plist"
           /usr/libexec/PlistBuddy -c "Set :PlatinumSourceCommit ${GITHUB_SHA}" "$app/Info.plist"
           plutil -lint "$app/Info.plist"
@@ -73,12 +83,13 @@ jobs:
               assert p['PlatinumSourceCommit'] == os.environ['GITHUB_SHA']
               assert not p['UIApplicationSceneManifest']['UIApplicationSupportsMultipleScenes']
               assert prefix + 'PlatinumProbe' in z.namelist()
+              assert (prefix + 'platinum.metallib' in z.namelist()) != (prefix + 'platinum.metal' in z.namelist())
               assert prefix + '_CodeSignature/CodeResources' in z.namelist()
           PY
       - name: Upload cumulative Platinum probe
         uses: actions/upload-artifact@v4
         with:
-          name: Platinum-Probe-Stage1.5-${{ github.run_number }}-${{ github.run_attempt }}
+          name: Platinum-Probe-NativeMetal-${{ github.run_number }}-${{ github.run_attempt }}
           path: |
             probe-build/Platinum-Probe.ipa
             probe-build/ipa-sha256.txt

@@ -139,3 +139,22 @@ fragment float4 pg4_particle_fragment(PG4ParticleVarying in [[stage_in]],
     if(mode==2)return float4(src.rgb*src.a,src.a);
     return src;
 }
+
+// Indexed opaque skinning path. Immutable geometry and influence buffers;
+// only the joint palette changes with pose. Source validates all lengths.
+struct PG4SkinVarying{float4 position [[position]];float3 normal;};
+vertex PG4SkinVarying pg4_skin_vertex(const device float4* positions [[buffer(0)]],
+    const device float4* normals [[buffer(1)]],const device PG4Influence* influences [[buffer(2)]],
+    const device PG4Matrix* palette [[buffer(3)]],constant PG4View& view [[buffer(4)]],
+    constant uint& paletteCount [[buffer(5)]],uint id [[vertex_id]]){
+    PG4Influence inf=influences[id];
+    if(paletteCount==0||paletteCount>256||any(uint4(inf.joints)>=paletteCount))
+        return {float4(0,0,-1,1),float3(0,0,1)};
+    PG4Matrix m=pg4_blend(palette,inf);
+    float4 p=pg4_apply(m,positions[id]);
+    return {pg4_clip(view,p.xyz),pg4_normal(m,normals[id].xyz)};
+}
+fragment float4 pg4_skin_normal_fragment(PG4SkinVarying in [[stage_in]]){
+    // Debug visualization of interpolated world normal, not a lit surface.
+    return float4(in.normal*0.5+0.5,1.0);
+}

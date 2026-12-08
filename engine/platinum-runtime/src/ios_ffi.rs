@@ -146,3 +146,6 @@ pub extern "C" fn platinum_graphics_fixture()->runtime::graphics_fixture::Graphi
 
 #[no_mangle]
 pub extern "C" fn platinum_particle_raster_fixture()->runtime::particle_raster_reference::RasterFixture{runtime::particle_raster_reference::fixture()}
+
+#[no_mangle]
+pub extern "C" fn platinum_skin_raster_fixture()->runtime::skin_raster_reference::SkinRasterFixture{runtime::skin_raster_reference::fixture()}

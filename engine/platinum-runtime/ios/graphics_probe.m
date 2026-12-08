@@ -113,6 +113,77 @@ static NSDictionary *particleRaster(id<MTLDevice> device,id<MTLCommandQueue> que
     return @{@"passed":@(passed),@"pixels":@3072,@"channel_tolerance":@2,@"gpu_seconds":@(isfinite(gpu)&&gpu>0?gpu:0),@"modes":reports,@"instance_payload_bytes":@168,@"legacy_expanded_payload_bytes":@648,@"depth":@"reverse_z_greater_equal_no_write",@"scope":@"linear RGBA8 nearest synthetic atlas; no game material or HDR parity"};
 }
 
+
+typedef struct {
+    int32_t status;PGMatrix palettes[2][2];PGInfluence influences[6];
+    float positions[6][4],normals[6][4];PGView view;
+    uint8_t expected[2][32*32*4],compare_mask[2][32*32];
+} PGSkinRasterFixture;
+_Static_assert(sizeof(PGSkinRasterFixture)==10980 && offsetof(PGSkinRasterFixture,expected)==740 && offsetof(PGSkinRasterFixture,compare_mask)==8932,"skin raster fixture ABI");
+extern PGSkinRasterFixture platinum_skin_raster_fixture(void);
+static NSDictionary *skinRaster(id<MTLDevice> device,id<MTLCommandQueue> queue,id<MTLLibrary> library){
+    PGSkinRasterFixture f=platinum_skin_raster_fixture();
+    if(f.status!=0)return failure(@"skin_raster_cpu",@"CPU posed raster failed");
+    id<MTLFunction> vs=[library newFunctionWithName:@"pg4_skin_vertex"],fs=[library newFunctionWithName:@"pg4_skin_normal_fragment"];
+    if(!vs||!fs)return failure(@"skin_raster_functions",@"Skin render functions missing");
+    MTLRenderPipelineDescriptor *pd=[MTLRenderPipelineDescriptor new];
+    pd.vertexFunction=vs;pd.fragmentFunction=fs;pd.depthAttachmentPixelFormat=MTLPixelFormatDepth32Float;
+    pd.colorAttachments[0].pixelFormat=MTLPixelFormatRGBA8Unorm;
+    NSError *error=nil;id<MTLRenderPipelineState> pipeline=[device newRenderPipelineStateWithDescriptor:pd error:&error];
+    if(!pipeline)return failure(@"skin_raster_pipeline",error.localizedDescription);
+    MTLTextureDescriptor *td=[MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:32 height:32 mipmapped:NO];
+    td.storageMode=MTLStorageModePrivate;td.usage=MTLTextureUsageRenderTarget;
+    id<MTLTexture> target=[device newTextureWithDescriptor:td];
+    MTLTextureDescriptor *dd=[MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatDepth32Float width:32 height:32 mipmapped:NO];
+    dd.storageMode=MTLStorageModeMemoryless;dd.usage=MTLTextureUsageRenderTarget;
+    id<MTLTexture> depth=[device newTextureWithDescriptor:dd];
+    MTLDepthStencilDescriptor *ds=[MTLDepthStencilDescriptor new];ds.depthCompareFunction=MTLCompareFunctionGreaterEqual;ds.depthWriteEnabled=YES;
+    id<MTLDepthStencilState> depthState=[device newDepthStencilStateWithDescriptor:ds];
+    const NSUInteger row=256,imageBytes=32*row;
+    id<MTLBuffer> readback=[device newBufferWithLength:2*imageBytes options:MTLResourceStorageModeShared];
+    id<MTLBuffer> positions=[device newBufferWithBytes:f.positions length:sizeof(f.positions) options:MTLResourceStorageModeShared];
+    id<MTLBuffer> normals=[device newBufferWithBytes:f.normals length:sizeof(f.normals) options:MTLResourceStorageModeShared];
+    id<MTLBuffer> influences=[device newBufferWithBytes:f.influences length:sizeof(f.influences) options:MTLResourceStorageModeShared];
+    const uint16_t indices[6]={0,1,2,3,4,5};
+    id<MTLBuffer> index=[device newBufferWithBytes:indices length:sizeof(indices) options:MTLResourceStorageModeShared];
+    id<MTLCommandBuffer> command=[queue commandBuffer];
+    if(!target||!depth||!depthState||!readback||!positions||!normals||!influences||!index||!command)return failure(@"skin_raster_resources",@"Bounded attachment or geometry allocation failed");
+    memset(readback.contents,0xCD,readback.length);
+    const uint32_t paletteCount=2;
+    for(NSUInteger frame=0;frame<2;frame++){
+        MTLRenderPassDescriptor *pass=[MTLRenderPassDescriptor renderPassDescriptor];
+        pass.colorAttachments[0].texture=target;pass.colorAttachments[0].loadAction=MTLLoadActionClear;pass.colorAttachments[0].storeAction=MTLStoreActionStore;
+        pass.colorAttachments[0].clearColor=MTLClearColorMake(0,0,0,1);
+        pass.depthAttachment.texture=depth;pass.depthAttachment.loadAction=MTLLoadActionClear;pass.depthAttachment.clearDepth=0;pass.depthAttachment.storeAction=MTLStoreActionDontCare;
+        id<MTLRenderCommandEncoder> enc=[command renderCommandEncoderWithDescriptor:pass];
+        if(!enc)return failure(@"skin_raster_encoder",@"Skin render encoder unavailable");
+        [enc setRenderPipelineState:pipeline];[enc setDepthStencilState:depthState];[enc setCullMode:MTLCullModeNone];
+        [enc setVertexBuffer:positions offset:0 atIndex:0];[enc setVertexBuffer:normals offset:0 atIndex:1];[enc setVertexBuffer:influences offset:0 atIndex:2];
+        [enc setVertexBytes:f.palettes[frame] length:sizeof(f.palettes[frame]) atIndex:3];[enc setVertexBytes:&f.view length:sizeof(f.view) atIndex:4];[enc setVertexBytes:&paletteCount length:sizeof(paletteCount) atIndex:5];
+        [enc drawIndexedPrimitives:MTLPrimitiveTypeTriangle indexCount:6 indexType:MTLIndexTypeUInt16 indexBuffer:index indexBufferOffset:0];[enc endEncoding];
+        id<MTLBlitCommandEncoder> blit=[command blitCommandEncoder];if(!blit)return failure(@"skin_raster_blit",@"Skin readback unavailable");
+        [blit copyFromTexture:target sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0,0,0) sourceSize:MTLSizeMake(32,32,1) toBuffer:readback destinationOffset:frame*imageBytes destinationBytesPerRow:row destinationBytesPerImage:imageBytes];[blit endEncoding];
+    }
+    [command commit];[command waitUntilCompleted];if(command.status!=MTLCommandBufferStatusCompleted)return failure(@"skin_raster_gpu",command.error.localizedDescription);
+    NSMutableArray *reports=[NSMutableArray array];BOOL passed=YES;NSUInteger total=0;
+    for(NSUInteger frame=0;frame<2;frame++){
+        const uint8_t *actual=(const uint8_t *)readback.contents+frame*imageBytes;
+        NSUInteger tested=0,failed=0,worst=0,covered=0,expectedCovered=0;NSMutableArray *errors=[NSMutableArray array];
+        for(NSUInteger y=0;y<32;y++)for(NSUInteger x=0;x<32;x++){
+            NSUInteger at=y*32+x;if(!f.compare_mask[frame][at])continue;
+            tested++;BOOL bad=NO;const uint8_t *px=actual+y*row+x*4;const uint8_t *expected=f.expected[frame]+at*4;
+            const uint8_t black[]={0,0,0,255};
+            covered+=memcmp(px,black,4)!=0;expectedCovered+=memcmp(expected,black,4)!=0;
+            for(NSUInteger c=0;c<4;c++){NSUInteger delta=(NSUInteger)abs((int)px[c]-(int)expected[c]);worst=MAX(worst,delta);bad|=delta>2;}
+            if(bad){failed++;if(errors.count<8)[errors addObject:@{@"x":@(x),@"y":@(y),@"actual":@[@(px[0]),@(px[1]),@(px[2]),@(px[3])],@"expected":@[@(expected[0]),@(expected[1]),@(expected[2]),@(expected[3])]}];}
+        }
+        total+=tested;passed&=failed==0&&tested>980&&expectedCovered>200&&covered==expectedCovered;
+        [reports addObject:@{@"pose":@(frame),@"compared_pixels":@(tested),@"edge_exclusions":@(1024-tested),@"failed_pixels":@(failed),@"max_channel_error":@(worst),@"covered":@(covered),@"expected_covered":@(expectedCovered),@"first_mismatches":errors}];
+    }
+    double gpu=command.GPUEndTime-command.GPUStartTime;
+    return @{@"passed":@(passed),@"compared_pixels":@(total),@"channel_tolerance":@2,@"gpu_seconds":@(isfinite(gpu)&&gpu>0?gpu:0),@"poses":reports,@"palette_bytes_per_pose":@(sizeof(f.palettes[0])),@"geometry_reused":@YES,@"scope":@"indexed opaque skinning and interpolated normal visualization, not complete character rendering"};
+}
+
 NSDictionary *PlatinumGraphicsFixtureRun(void){
     @autoreleasepool{
         PGFixture f=platinum_graphics_fixture();
@@ -184,7 +255,8 @@ NSDictionary *PlatinumGraphicsFixtureRun(void){
         NSDictionary *math=compare(outputs[2],&f.math_expected[0][0],3*4);
         double gpu=command.GPUEndTime-command.GPUStartTime;
         NSDictionary *raster=particleRaster(device,queue,library);
-        BOOL passed=[particles[@"passed"] boolValue]&&[skin[@"passed"] boolValue]&&[math[@"passed"] boolValue]&&[raster[@"passed"] boolValue];
-        return @{@"passed":@(passed),@"shader_library":mode,@"device":device.name?:@"unknown",@"gpu_seconds":@(isfinite(gpu)&&gpu>0?gpu:0),@"particle":particles,@"skinning":skin,@"lighting_environment_view":math,@"particle_raster":raster,@"scope":@"isolated compute and particle raster fixtures, not gameplay graphics parity"};
+        NSDictionary *skinImage=skinRaster(device,queue,library);
+        BOOL passed=[particles[@"passed"] boolValue]&&[skin[@"passed"] boolValue]&&[math[@"passed"] boolValue]&&[raster[@"passed"] boolValue]&&[skinImage[@"passed"] boolValue];
+        return @{@"passed":@(passed),@"shader_library":mode,@"device":device.name?:@"unknown",@"gpu_seconds":@(isfinite(gpu)&&gpu>0?gpu:0),@"particle":particles,@"skinning":skin,@"lighting_environment_view":math,@"particle_raster":raster,@"skin_raster":skinImage,@"scope":@"isolated compute and raster fixtures, not gameplay graphics parity"};
     }
 }

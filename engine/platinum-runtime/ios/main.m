@@ -1,5 +1,6 @@
 // Standalone Stage 1.2 UIKit probe. No game data, GPU rendering or game ticks.
 #import <UIKit/UIKit.h>
+#import <MetalKit/MetalKit.h>
 #import <QuartzCore/QuartzCore.h>
 #import <time.h>
 #import "platinum_runtime.h"
@@ -319,12 +320,12 @@ static const NSInteger Rates[] = {30,60,120};
             // Fixed-size visible synthetic preview. Scene remains 32x32; the
             // drawable tests direct GPU presentation, not full game resolution.
             CGFloat side=MIN(192,MIN(CGRectGetWidth(host.bounds),CGRectGetHeight(host.bounds))-32);
-            UIView *preview=[[UIView alloc]initWithFrame:CGRectMake((CGRectGetWidth(host.bounds)-side)/2,(CGRectGetHeight(host.bounds)-side)/2,side,side)];
+            MTKView *preview=[[MTKView alloc]initWithFrame:CGRectMake((CGRectGetWidth(host.bounds)-side)/2,(CGRectGetHeight(host.bounds)-side)/2,side,side) device:nil];
+            preview.paused=YES;preview.enableSetNeedsDisplay=NO;preview.autoResizeDrawable=NO;
             preview.backgroundColor=UIColor.blackColor;preview.userInteractionEnabled=NO;
             preview.autoresizingMask=UIViewAutoresizingFlexibleLeftMargin|UIViewAutoresizingFlexibleRightMargin|UIViewAutoresizingFlexibleTopMargin|UIViewAutoresizingFlexibleBottomMargin;
-            CAMetalLayer *layer=[CAMetalLayer layer];layer.frame=preview.bounds;layer.opaque=YES;
-            [preview.layer addSublayer:layer];[host addSubview:preview];owner.graphicsPreview=preview;
-            PlatinumGraphicsOwnershipRun(layer,^BOOL{
+            [host addSubview:preview];owner.graphicsPreview=preview;
+            PlatinumGraphicsOwnershipRun(preview,^BOOL{
                 PlatinumProbeScene *s=weakSelf;
                 return s&&s.graphicsRunning&&!s.graphicsCancelled&&s.foregroundActive&&!s.failed&&s.graphicsPreview.window!=nil;
             },^(NSDictionary *ownership){

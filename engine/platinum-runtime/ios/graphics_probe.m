@@ -1,5 +1,6 @@
 #import "graphics_probe.h"
 #import <Metal/Metal.h>
+#import <MetalKit/MetalKit.h>
 #import <QuartzCore/CAMetalLayer.h>
 #import <QuartzCore/QuartzCore.h>
 #import <math.h>
@@ -650,12 +651,16 @@ extern int32_t platinum_graphics_owner_release(void);
 @end
 @implementation PGOwnedBundle
 @end
-@interface PGOwnershipProbe:NSObject
+@interface PGOwnershipProbe:NSObject <MTKViewDelegate>
 @property(nonatomic,strong) id<MTLDevice> device;
 @property(nonatomic,strong) id<MTLCommandQueue> queue;
 @property(nonatomic,strong) NSArray<id<MTLRenderPipelineState>> *pipelines;
 @property(nonatomic,strong) NSArray<PGUnifiedPrepared *> *unified;
+@property(nonatomic,strong) MTKView *view;
 @property(nonatomic,strong) CAMetalLayer *layer;
+@property(nonatomic,assign) BOOL waitingDraw;
+@property(nonatomic,assign) NSUInteger drawCallbacks,presentationCallbacks,zeroPresentationCallbacks;
+@property(nonatomic,assign) NSUInteger drawableID;
 @property(nonatomic,strong) id<MTLRenderPipelineState> presentPipeline;
 @property(nonatomic,strong) NSMutableArray *presentations;
 @property(nonatomic,assign) BOOL waitingPresentation,gpuRetired;
@@ -703,10 +708,11 @@ static void *allocateBundle(void *ctx,uint32_t mode,size_t cap,size_t *actual){
 @implementation PGOwnershipProbe
 - (void)end:(NSString *)error{
     if(self.done)return;self.done=YES;
+    self.view.paused=YES;self.view.delegate=nil;self.waitingDraw=NO;
     int32_t released=self.owns?platinum_graphics_owner_release():-1;
     self.owns=NO;
     BOOL passed=!error&&released==0&&self.frame==5&&self.allocations==3&&(!self.layer||self.presentations.count==4);
-    NSDictionary *r=@{@"passed":@(passed),@"error":error?:@"",@"release_status":@(released),@"commands":@(self.frame),@"allocations":@(self.allocations),@"pipeline_entries":@(self.unified?(17+(self.presentPipeline?1:0)):self.pipelines.count),@"unified_encoder":@(self.unified!=nil),@"presentation_enabled":@(self.layer!=nil),@"presented_drawables":@(self.presentations.count),@"presentations":self.presentations?:@[],@"drawable_pixel_format":self.layer?@"BGRA8Unorm_sRGB":@"none",@"drawable_width":@(self.layer?self.layer.drawableSize.width:0),@"drawable_height":@(self.layer?self.layer.drawableSize.height:0),@"peak_reserved_bytes":@(self.peakCharge),@"peak_allocated_attachment_bytes":@(self.peakActual),@"frames":self.reports?:@[],@"scope":self.layer?@"actual unified LDR/HDR encoder and native Metal drawable presentation; synthetic 32x32 scene, not gameplay or full-resolution performance":self.unified?@"actual unified LDR/HDR encoder under asynchronous ledger ownership; synthetic offscreen, not gameplay or presentation":@"asynchronous main-owner Metal resource lease exercise, not unified gameplay renderer or presentation"};
+    NSDictionary *r=@{@"passed":@(passed),@"error":error?:@"",@"release_status":@(released),@"commands":@(self.reports.count),@"finished_sequence_frames":@(self.frame),@"draw_callbacks":@(self.drawCallbacks),@"presentation_callbacks":@(self.presentationCallbacks),@"zero_presentation_callbacks":@(self.zeroPresentationCallbacks),@"presentation_scheduler":self.view?@"MTKView":@"none",@"allocations":@(self.allocations),@"pipeline_entries":@(self.unified?(17+(self.presentPipeline?1:0)):self.pipelines.count),@"unified_encoder":@(self.unified!=nil),@"presentation_enabled":@(self.layer!=nil),@"presented_drawables":@(self.presentations.count),@"presentations":self.presentations?:@[],@"drawable_pixel_format":self.layer?@"BGRA8Unorm_sRGB":@"none",@"drawable_width":@(self.layer?self.layer.drawableSize.width:0),@"drawable_height":@(self.layer?self.layer.drawableSize.height:0),@"peak_reserved_bytes":@(self.peakCharge),@"peak_allocated_attachment_bytes":@(self.peakActual),@"frames":self.reports?:@[],@"scope":self.layer?@"actual unified LDR/HDR encoder and native Metal drawable presentation; synthetic 32x32 scene, not gameplay or full-resolution performance":self.unified?@"actual unified LDR/HDR encoder under asynchronous ledger ownership; synthetic offscreen, not gameplay or presentation":@"asynchronous main-owner Metal resource lease exercise, not unified gameplay renderer or presentation"};
     void (^callback)(NSDictionary *)=self.completion;self.completion=nil;self.allowed=nil;
     if(callback)callback(r);
 }
@@ -714,30 +720,34 @@ static void *allocateBundle(void *ctx,uint32_t mode,size_t cap,size_t *actual){
     if(self.done)return;
     if(!self.allowed()||NSProcessInfo.processInfo.thermalState>=NSProcessInfoThermalStateSerious){[self end:@"Lifecycle or thermal admission revoked"];return;}
     if(self.frame==5){[self end:nil];return;}
-    // Acquire at most one drawable, off main. The revoked pressure-test
-    // frame is intentionally never submitted to the display.
-    if(self.layer&&self.frame!=1){
-        CAMetalLayer *layer=self.layer;NSUInteger expected=self.frame;
-        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0),^{
-            @autoreleasepool{
-                id<CAMetalDrawable> drawable=[layer nextDrawable];
-                dispatch_async(dispatch_get_main_queue(),^{
-                    if(self.done)return;
-                    if(self.frame!=expected||!self.allowed()||NSProcessInfo.processInfo.thermalState>=NSProcessInfoThermalStateSerious||!drawable){
-                        [self end:@"Drawable acquisition failed or admission revoked"];return;
-                    }
-                    [self submit:drawable];
-                });
-            }
+    // Use the display-driven MTKView path of the earlier Metal probe.
+    // A single callback acquires the drawable and submits; no GPU wait.
+    if(self.view&&self.frame!=1){
+        self.waitingDraw=YES;NSUInteger expected=self.frame;
+        self.view.paused=NO;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW,3*NSEC_PER_SEC),dispatch_get_main_queue(),^{
+            if(!self.done&&self.frame==expected&&self.waitingDraw)
+                [self end:@"No MTKView draw callback"];
         });
     }else [self submit:nil];
+}
+- (void)mtkView:(MTKView *)view drawableSizeWillChange:(CGSize)size{(void)view;(void)size;}
+- (void)drawInMTKView:(MTKView *)view{
+    if(self.done||view!=self.view||!self.waitingDraw)return;
+    self.waitingDraw=NO;view.paused=YES;++self.drawCallbacks;
+    if(!self.allowed()||NSProcessInfo.processInfo.thermalState>=NSProcessInfoThermalStateSerious){
+        [self end:@"Drawable acquisition admission revoked"];return;
+    }
+    id<CAMetalDrawable> drawable=view.currentDrawable;
+    if(!drawable){[self end:@"MTKView drawable unavailable"];return;}
+    [self submit:drawable];
 }
 - (void)advancePresented{
     if(self.done||!self.waitingPresentation||!self.gpuRetired||self.presentedTime<=0)return;
     if(!self.allowed()||NSProcessInfo.processInfo.thermalState>=NSProcessInfoThermalStateSerious){[self end:@"Presentation admission revoked"];return;}
     double elapsed=self.presentedTime-self.submitTime;
     if(!isfinite(elapsed)||elapsed<0){[self end:@"Invalid presented timestamp"];return;}
-    [self.presentations addObject:@{@"frame":@(self.frame),@"mode":(self.frame==2||self.frame==3)?@"HDR":@"LDR",@"presented_time":@(self.presentedTime),@"submit_to_present_seconds":@(elapsed)}];
+    [self.presentations addObject:@{@"frame":@(self.frame),@"mode":(self.frame==2||self.frame==3)?@"HDR":@"LDR",@"drawable_id":@(self.drawableID),@"presented_time":@(self.presentedTime),@"submit_to_present_seconds":@(elapsed)}];
     self.waitingPresentation=NO;self.gpuRetired=NO;self.presentedTime=0;
     ++self.frame;[self next];
 }
@@ -797,13 +807,16 @@ static void *allocateBundle(void *ctx,uint32_t mode,size_t cap,size_t *actual){
             platinum_graphics_owner_finish(lease.serial,0);[self end:@"Presentation encode failed"];return;
         }
         self.waitingPresentation=YES;self.gpuRetired=NO;self.presentedTime=0;
+        self.drawableID=drawable.drawableID;
         __weak PGOwnershipProbe *weakSelf=self;
         [drawable addPresentedHandler:^(id<MTLDrawable> displayed){
             double at=displayed.presentedTime;
             dispatch_async(dispatch_get_main_queue(),^{
                 PGOwnershipProbe *owner=weakSelf;
                 if(!owner||owner.done||owner.frame!=frame||!owner.waitingPresentation)return;
+                ++owner.presentationCallbacks;
                 if(isfinite(at)&&at>0)owner.presentedTime=at;
+                else ++owner.zeroPresentationCallbacks;
                 [owner advancePresented];
             });
         }];
@@ -854,7 +867,7 @@ static void *allocateBundle(void *ctx,uint32_t mode,size_t cap,size_t *actual){
                 if(!self.done&&self.frame==frame&&self.waitingPresentation){
                     dispatch_after(dispatch_time(DISPATCH_TIME_NOW,3*NSEC_PER_SEC),dispatch_get_main_queue(),^{
                         if(!self.done&&self.frame==frame&&self.waitingPresentation&&self.gpuRetired)
-                            [self end:@"No confirmed drawable presentation"];
+                            [self end:self.zeroPresentationCallbacks?@"Drawable callback without confirmed display timestamp":@"No confirmed drawable presentation"];
                     });
                 }
             }else{++self.frame;[self next];}
@@ -875,7 +888,7 @@ static void *allocateBundle(void *ctx,uint32_t mode,size_t cap,size_t *actual){
 }
 @end
 
-static void ownershipRun(BOOL full,CAMetalLayer *layer,BOOL (^allowed)(void),void (^completion)(NSDictionary *)){
+static void ownershipRun(BOOL full,MTKView *view,BOOL (^allowed)(void),void (^completion)(NSDictionary *)){
     // Pipeline/library setup stays off the UI thread. The cache has four
     // fixed entries keyed by shader and color format, reused across commands.
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0),^{
@@ -895,7 +908,7 @@ static void ownershipRun(BOOL full,CAMetalLayer *layer,BOOL (^allowed)(void),voi
                 PGUnifiedPrepared *a=prepareUnified(device,library,NO,&problem);
                 PGUnifiedPrepared *b=a?prepareUnified(device,library,YES,&problem):nil;
                 if(a&&b)prepared=@[a,b];
-                if(layer)presentPipeline=unifiedPipeline(device,library,@"pg4_screen_vertex",@"pg4_present_fragment",MTLPixelFormatBGRA8Unorm_sRGB,NO,NO,NO,NO,&error);
+                if(view)presentPipeline=unifiedPipeline(device,library,@"pg4_screen_vertex",@"pg4_present_fragment",MTLPixelFormatBGRA8Unorm_sRGB,NO,NO,NO,NO,&error);
             }else if(library){
                 NSArray *names=@[@"pg4_water_source",@"pg4_water_source",@"pg4_ldr_sharpen",@"pg4_hdr_resolve"];
                 for(NSUInteger i=0;i<4;i++){
@@ -906,14 +919,18 @@ static void ownershipRun(BOOL full,CAMetalLayer *layer,BOOL (^allowed)(void),voi
             }
             NSString *message=problem[@"error"]?:error.localizedDescription?:@"Ownership pipeline preparation failed";
             dispatch_async(dispatch_get_main_queue(),^{
-                if((full?prepared.count!=2:pipelines.count!=4)||(layer&&!presentPipeline)||!allowed()){completion(failure(@"ownership_prepare",message));return;}
+                if((full?prepared.count!=2:pipelines.count!=4)||(view&&!presentPipeline)||!allowed()){completion(failure(@"ownership_prepare",message));return;}
                 PGOwnershipProbe *owner=[PGOwnershipProbe new];owner.device=device;owner.queue=[device newCommandQueue];owner.pipelines=pipelines;owner.unified=prepared;
                 owner.reports=[NSMutableArray array];owner.allowed=allowed;owner.completion=completion;
-                owner.presentations=[NSMutableArray array];owner.layer=layer;owner.presentPipeline=presentPipeline;
-                if(layer){
-                    layer.device=device;layer.pixelFormat=MTLPixelFormatBGRA8Unorm_sRGB;
-                    layer.framebufferOnly=YES;layer.maximumDrawableCount=2;layer.allowsNextDrawableTimeout=YES;
-                    layer.drawableSize=CGSizeMake(192,192);
+                owner.presentations=[NSMutableArray array];owner.view=view;owner.presentPipeline=presentPipeline;
+                if(view){
+                    view.paused=YES;view.enableSetNeedsDisplay=NO;view.autoResizeDrawable=NO;
+                    view.device=device;view.colorPixelFormat=MTLPixelFormatBGRA8Unorm_sRGB;
+                    view.depthStencilPixelFormat=MTLPixelFormatInvalid;view.sampleCount=1;
+                    view.framebufferOnly=YES;view.preferredFramesPerSecond=60;
+                    view.drawableSize=CGSizeMake(192,192);view.delegate=owner;
+                    CAMetalLayer *layer=(CAMetalLayer *)view.layer;owner.layer=layer;
+                    layer.maximumDrawableCount=2;layer.allowsNextDrawableTimeout=YES;
                 }
                 if(!owner.queue||platinum_graphics_owner_init()!=0){completion(failure(@"ownership_init",@"Resource owner unavailable"));return;}
                 owner.owns=YES;[owner next];
@@ -922,11 +939,11 @@ static void ownershipRun(BOOL full,CAMetalLayer *layer,BOOL (^allowed)(void),voi
     });
 }
 
-void PlatinumGraphicsOwnershipRun(CAMetalLayer *layer,BOOL (^allowed)(void),void (^completion)(NSDictionary *)){
-    if(!layer){completion(failure(@"presentation_setup",@"No visible presentation layer"));return;}
+void PlatinumGraphicsOwnershipRun(MTKView *view,BOOL (^allowed)(void),void (^completion)(NSDictionary *)){
+    if(!view){completion(failure(@"presentation_setup",@"No visible MTKView"));return;}
     ownershipRun(NO,nil,allowed,^(NSDictionary *simple){
         if(![simple[@"passed"] boolValue]||!allowed()){completion(simple);return;}
-        ownershipRun(YES,layer,allowed,^(NSDictionary *full){
+        ownershipRun(YES,view,allowed,^(NSDictionary *full){
             NSMutableDictionary *result=[simple mutableCopy];
             result[@"unified_owned"]=full;result[@"passed"]=@([simple[@"passed"] boolValue]&&[full[@"passed"] boolValue]);
             completion(result);

@@ -198,3 +198,50 @@ fragment float4 pg4_light_fragment(PG4LightVarying in [[stage_in]],constant floa
     // Diagnostic alpha exposes exact shadow visibility, not material opacity.
     return float4(pg4_diffuse(p[0].rgb,p[1].rgb,direct,float2(1)),visibility);
 }
+
+// Synthetic opaque and mirror images written by actual raster passes.
+// This tests attachment ordering and composition, not mirror camera projection.
+struct PG4Screen{float4 position [[position]];};
+vertex PG4Screen pg4_screen_vertex(uint id [[vertex_id]]){
+    const float2 xy[3]={float2(-1,-1),float2(3,-1),float2(-1,3)};
+    return {float4(xy[id],0,1)};
+}
+fragment float4 pg4_water_source(PG4Screen in [[stage_in]],constant uint& mirror [[buffer(0)]]){
+    uint x=uint(in.position.x),y=uint(in.position.y);
+    float3 c=mirror!=0?float3(180-3*y,32+5*x,64+4*y):float3(32+5*x,64+3*y,200-4*x);
+    return float4(c/255.0,1);
+}
+fragment float4 pg4_water_composite(PG4Screen in [[stage_in]],constant float4* p [[buffer(0)]],
+    constant uint& mode [[buffer(1)]],texture2d<float> opaque [[texture(0)]],
+    texture2d<float> reflection [[texture(1)]]){
+    constexpr sampler nearestSampler(coord::normalized,address::clamp_to_edge,filter::nearest);
+    float2 size=float2(opaque.get_width(),opaque.get_height());
+    float2 uv=in.position.xy/size;bool above=mode==0;
+    float depth=above?5.0+80.0*uv.x:10.0+70.0*uv.y;
+    float ray=above?depth+20.0:depth;
+    float distance=20.0+p[6].z*uv.y;
+    float d=saturate((depth-p[2].x)/max(p[2].y-p[2].x,1.0));
+    float r=saturate((ray-p[2].x)/max(p[2].y-p[2].x,1.0));
+    float opacity=r;float3 tint=float3(1);
+    if(above&&p[2].y>max(p[2].x,0.0)){
+        float column=smoothstep(max(p[2].x,0.0),p[2].y,depth);
+        opacity+=(1.0-r)*r*column;opacity=1.0-(1.0-opacity)*(1.0-r);
+        float3 hue=p[0].rgb/max(max(p[0].r,max(p[0].g,p[0].b)),0.001);
+        tint=mix(hue*0.62,float3(1),exp(-ray/90.0));
+    }
+    if(above)opacity*=saturate(p[2].z);
+    float3 body=mix(p[0].rgb,p[1].rgb,d);
+    float scale=saturate(min(ray,distance)/200.0)*0.08;
+    float2 halfPixel=0.5/size;
+    float2 refrUV=clamp(uv+float2(p[6].x,-p[6].y)*scale,halfPixel,1.0-halfPixel);
+    float3 transmitted=opaque.sample(nearestSampler,refrUV).rgb*tint;
+    float fr=above?pg4_reflection(uv.y,p[3].x,p[3].y):1.0-smoothstep(0.62,0.70,saturate(uv.y));
+    float3 reflected=above?reflection.sample(nearestSampler,uv).rgb:body;
+    float edge=above?saturate(ray/80.0):1.0;
+    float a=(1.0-fr)*opacity;
+    float alpha=(fr+a)*edge;
+    float3 straight=((fr*reflected+a*body)*edge)/max(alpha,0.0001);
+    float share=pg4_fog_share(distance,p[5].x,p[5].y,p[5].z,p[5].w);
+    float3 fogged=above?pow(mix(pow(max(straight,0.0),float3(1.0/2.2)),pow(p[4].rgb,float3(1.0/2.2)),share),float3(2.2)):mix(straight,p[4].rgb,share);
+    return float4(fogged*alpha+transmitted*(1.0-alpha),1.0);
+}

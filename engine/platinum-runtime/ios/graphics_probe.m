@@ -256,6 +256,71 @@ static NSDictionary *lightRaster(id<MTLDevice> device,id<MTLCommandQueue> queue,
     return @{@"passed":@(passed),@"pixels":@2048,@"channel_tolerance":@2,@"shadow_mask_tolerance":@0,@"changed_mask_pixels":@(changedMask),@"expected_changed_mask_pixels":@256,@"gpu_seconds":@(isfinite(gpu)&&gpu>0?gpu:0),@"frames":reports,@"depth_map_reused":@YES,@"scope":@"orthographic hard directional shadow and display diffuse with one point and spot light; diagnostic alpha is visibility"};
 }
 
+
+typedef struct {int32_t status;float params[7][4];uint8_t expected[2][32*32*4];} PGWaterRasterFixture;
+_Static_assert(sizeof(PGWaterRasterFixture)==8308 && offsetof(PGWaterRasterFixture,expected)==116,"water raster ABI");
+extern PGWaterRasterFixture platinum_water_raster_fixture(void);
+static NSDictionary *waterRaster(id<MTLDevice> device,id<MTLCommandQueue> queue,id<MTLLibrary> library){
+    PGWaterRasterFixture f=platinum_water_raster_fixture();
+    if(f.status!=0)return failure(@"water_cpu",@"Water reference failed");
+    id<MTLFunction> vs=[library newFunctionWithName:@"pg4_screen_vertex"],src=[library newFunctionWithName:@"pg4_water_source"],fs=[library newFunctionWithName:@"pg4_water_composite"];
+    if(!vs||!src||!fs)return failure(@"water_functions",@"Water render functions missing");
+    MTLRenderPipelineDescriptor *pd=[MTLRenderPipelineDescriptor new];pd.vertexFunction=vs;pd.fragmentFunction=src;pd.colorAttachments[0].pixelFormat=MTLPixelFormatRGBA8Unorm;
+    NSError *error=nil;id<MTLRenderPipelineState> sourcePipeline=[device newRenderPipelineStateWithDescriptor:pd error:&error];
+    if(!sourcePipeline)return failure(@"water_source_pipeline",error.localizedDescription);
+    pd.fragmentFunction=fs;id<MTLRenderPipelineState> composite=[device newRenderPipelineStateWithDescriptor:pd error:&error];
+    if(!composite)return failure(@"water_composite_pipeline",error.localizedDescription);
+    MTLTextureDescriptor *td=[MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:32 height:32 mipmapped:NO];
+    td.storageMode=MTLStorageModePrivate;td.usage=MTLTextureUsageRenderTarget;
+    id<MTLTexture> scene=[device newTextureWithDescriptor:td];
+    td.usage=MTLTextureUsageShaderRead;id<MTLTexture> snapshot=[device newTextureWithDescriptor:td];
+    td.usage=MTLTextureUsageRenderTarget|MTLTextureUsageShaderRead;id<MTLTexture> mirror=[device newTextureWithDescriptor:td];
+    const NSUInteger row=256,imageBytes=32*row;
+    id<MTLBuffer> readback=[device newBufferWithLength:2*imageBytes options:MTLResourceStorageModeShared];
+    id<MTLCommandBuffer> command=[queue commandBuffer];
+    if(!scene||!snapshot||!mirror||!readback||!command)return failure(@"water_resources",@"Bounded attachments unavailable");
+    memset(readback.contents,0xCD,readback.length);
+    // Produce a distinct reflection image and opaque scene once, then
+    // snapshot the opaque scene before overwriting the scene attachment.
+    for(uint32_t kind=0;kind<2;kind++){
+        MTLRenderPassDescriptor *pass=[MTLRenderPassDescriptor renderPassDescriptor];
+        pass.colorAttachments[0].texture=kind==0?scene:mirror;pass.colorAttachments[0].loadAction=MTLLoadActionDontCare;pass.colorAttachments[0].storeAction=MTLStoreActionStore;
+        id<MTLRenderCommandEncoder> enc=[command renderCommandEncoderWithDescriptor:pass];
+        if(!enc)return failure(@"water_source_encode",@"Source encoder unavailable");
+        [enc setRenderPipelineState:sourcePipeline];[enc setFragmentBytes:&kind length:sizeof(kind) atIndex:0];
+        [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];[enc endEncoding];
+    }
+    id<MTLBlitCommandEncoder> copy=[command blitCommandEncoder];if(!copy)return failure(@"water_snapshot",@"Snapshot encoder unavailable");
+    [copy copyFromTexture:scene sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0,0,0) sourceSize:MTLSizeMake(32,32,1) toTexture:snapshot destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(0,0,0)];[copy endEncoding];
+    for(uint32_t mode=0;mode<2;mode++){
+        MTLRenderPassDescriptor *pass=[MTLRenderPassDescriptor renderPassDescriptor];
+        pass.colorAttachments[0].texture=scene;pass.colorAttachments[0].loadAction=MTLLoadActionDontCare;pass.colorAttachments[0].storeAction=MTLStoreActionStore;
+        id<MTLRenderCommandEncoder> enc=[command renderCommandEncoderWithDescriptor:pass];
+        if(!enc)return failure(@"water_composite_encode",@"Composite encoder unavailable");
+        [enc setRenderPipelineState:composite];[enc setFragmentBytes:f.params length:sizeof(f.params) atIndex:0];[enc setFragmentBytes:&mode length:sizeof(mode) atIndex:1];
+        [enc setFragmentTexture:snapshot atIndex:0];[enc setFragmentTexture:mirror atIndex:1];
+        [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];[enc endEncoding];
+        id<MTLBlitCommandEncoder> blit=[command blitCommandEncoder];if(!blit)return failure(@"water_blit",@"Composite readback unavailable");
+        [blit copyFromTexture:scene sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0,0,0) sourceSize:MTLSizeMake(32,32,1) toBuffer:readback destinationOffset:mode*imageBytes destinationBytesPerRow:row destinationBytesPerImage:imageBytes];[blit endEncoding];
+    }
+    [command commit];[command waitUntilCompleted];if(command.status!=MTLCommandBufferStatusCompleted)return failure(@"water_gpu",command.error.localizedDescription);
+    BOOL passed=YES;NSMutableArray *reports=[NSMutableArray array];NSArray *names=@[@"above_water",@"underwater"];
+    for(NSUInteger mode=0;mode<2;mode++){
+        const uint8_t *actual=(const uint8_t *)readback.contents+mode*imageBytes;
+        NSUInteger failed=0,worst=0;NSMutableArray *errors=[NSMutableArray array];
+        for(NSUInteger y=0;y<32;y++)for(NSUInteger x=0;x<32;x++){
+            const uint8_t *px=actual+y*row+x*4,*expected=f.expected[mode]+(y*32+x)*4;
+            BOOL bad=px[3]!=255;
+            for(NSUInteger c=0;c<3;c++){NSUInteger delta=(NSUInteger)abs((int)px[c]-(int)expected[c]);worst=MAX(worst,delta);bad|=delta>2;}
+            if(bad){failed++;if(errors.count<8)[errors addObject:@{@"x":@(x),@"y":@(y),@"actual":@[@(px[0]),@(px[1]),@(px[2]),@(px[3])],@"expected":@[@(expected[0]),@(expected[1]),@(expected[2]),@(expected[3])]}];}
+        }
+        passed&=failed==0;
+        [reports addObject:@{@"mode":names[mode],@"pixels":@1024,@"failed_pixels":@(failed),@"max_rgb_error":@(worst),@"first_mismatches":errors}];
+    }
+    double gpu=command.GPUEndTime-command.GPUStartTime;
+    return @{@"passed":@(passed),@"pixels":@2048,@"channel_tolerance":@2,@"gpu_seconds":@(isfinite(gpu)&&gpu>0?gpu:0),@"opaque_snapshot_copies":@1,@"private_color_attachments":@3,@"modes":reports,@"scope":@"synthetic linear RGBA8 opaque and mirror raster, refraction, water body, Fresnel, fog and composition; not full water rendering"};
+}
+
 NSDictionary *PlatinumGraphicsFixtureRun(void){
     @autoreleasepool{
         PGFixture f=platinum_graphics_fixture();
@@ -329,7 +394,8 @@ NSDictionary *PlatinumGraphicsFixtureRun(void){
         NSDictionary *raster=particleRaster(device,queue,library);
         NSDictionary *skinImage=skinRaster(device,queue,library);
         NSDictionary *lightImage=lightRaster(device,queue,library);
-        BOOL passed=[particles[@"passed"] boolValue]&&[skin[@"passed"] boolValue]&&[math[@"passed"] boolValue]&&[raster[@"passed"] boolValue]&&[skinImage[@"passed"] boolValue]&&[lightImage[@"passed"] boolValue];
-        return @{@"passed":@(passed),@"shader_library":mode,@"device":device.name?:@"unknown",@"gpu_seconds":@(isfinite(gpu)&&gpu>0?gpu:0),@"particle":particles,@"skinning":skin,@"lighting_environment_view":math,@"particle_raster":raster,@"skin_raster":skinImage,@"light_raster":lightImage,@"scope":@"isolated compute and raster fixtures, not gameplay graphics parity"};
+        NSDictionary *waterImage=waterRaster(device,queue,library);
+        BOOL passed=[particles[@"passed"] boolValue]&&[skin[@"passed"] boolValue]&&[math[@"passed"] boolValue]&&[raster[@"passed"] boolValue]&&[skinImage[@"passed"] boolValue]&&[lightImage[@"passed"] boolValue]&&[waterImage[@"passed"] boolValue];
+        return @{@"passed":@(passed),@"shader_library":mode,@"device":device.name?:@"unknown",@"gpu_seconds":@(isfinite(gpu)&&gpu>0?gpu:0),@"particle":particles,@"skinning":skin,@"lighting_environment_view":math,@"particle_raster":raster,@"skin_raster":skinImage,@"light_raster":lightImage,@"water_raster":waterImage,@"scope":@"isolated compute and raster fixtures, not gameplay graphics parity"};
     }
 }

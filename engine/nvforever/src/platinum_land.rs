@@ -9,7 +9,10 @@ use nvf_assets::texture::TextureUsage;
 use std::cell::RefCell;
 const SLOTS:usize=6;
 const PER_SOURCE:usize=2;
-const ATTEMPTS:usize=48;
+use platinum_runtime::streaming::{Credits,RetryWindow};
+const INITIAL_CREDITS:u8=12;
+const SOURCE_CREDITS:u8=2;
+const RETRY_SAMPLES:u64=8;
 const PAYLOAD:usize=1024*1024;
 const BUDGET:usize=8*1024*1024;
 const VISITS:usize=32768;
@@ -17,16 +20,17 @@ const VISITS:usize=32768;
 pub(crate) enum Source{Near,DistantTerrain,DistantObject}
 impl Source{fn index(self)->usize{match self{Self::Near=>0,Self::DistantTerrain=>1,Self::DistantObject=>2}}}
 pub(crate) type LandQuery<'w,'s>=Query<'w,'s,(&'static Source,&'static Mesh3d,&'static GlobalTransform,&'static InheritedVisibility,Option<&'static MeshMaterial3d<TerrainMaterial>>)>;
-struct Entry{id:AssetId<Mesh>,source:Source,key:AssetKey,payload:GeometryOnly,added:bool,selected:bool}
+struct Entry{id:AssetId<Mesh>,source:Source,key:AssetKey,payload:GeometryOnly,added:bool,selected:bool,replaceable:bool}
 struct Store{
     entries:Vec<Entry>,budget:Budget,uploads:Uploads,cursor:MessageCursor<AssetEvent<Mesh>>,
+    credits:[Credits;3],sample:u64,publication_evictions:u64,retry:RetryWindow<(AssetId<Mesh>,Source),32>,
     attempts:[usize;3],packed:[usize;3],excluded:[usize;3],serial:u64,gaps:u64,stopped:bool,paint_attempts:u64,paint_valid:u64,paint_vertices:u64,cpu_unavailable:[usize;3],folded:Option<FoldedStore>,
 }
 thread_local!{static LAND:RefCell<Option<Store>>=const{RefCell::new(None)};}
 pub(crate) fn install(){
     let Ok(budget)=Budget::new(Limits{total:BUDGET,classes:[BUDGET;CLASS_COUNT]})else{return;};
     let Some(uploads)=Uploads::new("terrain_lod")else{return;};let mut entries=Vec::new();if entries.try_reserve_exact(SLOTS).is_err(){return;}
-    LAND.with(|s|*s.borrow_mut()=Some(Store{entries,budget,uploads,cursor:MessageCursor::default(),attempts:[0;3],packed:[0;3],excluded:[0;3],serial:0,gaps:0,stopped:false,paint_attempts:0,paint_valid:0,paint_vertices:0,cpu_unavailable:[0;3],folded:FoldedStore::new()}));
+    LAND.with(|s|*s.borrow_mut()=Some(Store{entries,budget,uploads,cursor:MessageCursor::default(),credits:[Credits::new(INITIAL_CREDITS);3],sample:0,publication_evictions:0,retry:RetryWindow::new(),attempts:[0;3],packed:[0;3],excluded:[0;3],serial:0,gaps:0,stopped:false,paint_attempts:0,paint_valid:0,paint_vertices:0,cpu_unavailable:[0;3],folded:FoldedStore::new()}));
     crate::ios_platform::append_diagnostics("Platinum land geometry-only diagnostic enabled near+distant, CPU=8MiB GPU ledger=13MiB legacy_renderer=true\n".to_string());
 }
 pub(crate) fn folded_paint(mesh:&Mesh,mat:&crate::terrain::TerrainMaterial){
@@ -58,8 +62,11 @@ fn observe(meshes:&Assets<Mesh>,id:AssetId<Mesh>,source:Source,existing:bool){
     LAND.with(|slot|{
         let Ok(mut state)=slot.try_borrow_mut()else{return;};let Some(s)=state.as_mut()else{return;};
         let i=source.index();
-        if s.stopped||s.entries.iter().any(|e|e.id==id)||s.attempts[i]>=ATTEMPTS||s.entries.iter().filter(|e|e.source==source).count()>=PER_SOURCE{return;}
-        s.attempts[i]+=1;s.serial+=1;
+        if s.stopped||s.entries.iter().any(|e|e.id==id)||!s.retry.allows((id,source),s.sample){return;}
+        let victim=if s.entries.iter().filter(|e|e.source==source).count()>=PER_SOURCE{s.entries.iter().position(|e|e.source==source&&e.replaceable&&e.added)}else{None};
+        if s.entries.iter().filter(|e|e.source==source).count()>=PER_SOURCE&&victim.is_none(){return;}
+        if !s.credits[i].take()||s.serial>=TEXTURE_DOMAIN-1{return;}
+        s.attempts[i]=s.attempts[i].saturating_add(1);s.serial+=1;s.retry.record((id,source),s.sample,RETRY_SAMPLES);
         let key=AssetKey{key:s.serial,revision:1};
         let Some(mesh)=meshes.get(id)else{s.excluded[i]+=1;return;};
         if mesh.try_attributes().is_err(){s.cpu_unavailable[i]+=1;s.excluded[i]+=1;return;}
@@ -67,7 +74,8 @@ fn observe(meshes:&Assets<Mesh>,id:AssetId<Mesh>,source:Source,existing:bool){
         s.packed[i]+=1;
         // For an existing mesh we sampled the actual current asset; any
         // subsequent event (including an undrained Added) invalidates it.
-        s.entries.push(Entry{id,source,key,payload,added:existing,selected:false});
+        if let Some(i)=victim{let old=s.entries.swap_remove(i);s.uploads.invalidate(old.key);s.publication_evictions+=1;}
+        s.entries.push(Entry{id,source,key,payload,added:existing,selected:false,replaceable:false});
     });
 }
 fn pack(b:&Budget,key:AssetKey,mesh:&Mesh)->Option<GeometryOnly>{
@@ -84,7 +92,7 @@ fn pack(b:&Budget,key:AssetKey,mesh:&Mesh)->Option<GeometryOnly>{
     };
     world_asset::prepare_geometry_only(b,key,pos,indices,PAYLOAD).ok()
 }
-pub(crate) fn reset(){LAND.with(|slot|{if let Some(s)=slot.borrow_mut().as_mut(){for e in &mut s.entries{e.selected=false;}s.uploads.reset();if let Some(f)=&mut s.folded{f.clear();}}});}
+pub(crate) fn reset(){LAND.with(|slot|{if let Some(s)=slot.borrow_mut().as_mut(){s.retry.clear();for e in &mut s.entries{e.selected=false;e.replaceable=false;}s.uploads.reset();if let Some(f)=&mut s.folded{f.clear();}}});}
 pub(crate) fn events(runtime:&Runtime,messages:&Messages<AssetEvent<Mesh>>,images:&Messages<AssetEvent<Image>>,materials:Option<&Messages<AssetEvent<TerrainMaterial>>>){
     LAND.with(|slot|{
         let mut state=slot.borrow_mut();let Some(s)=state.as_mut()else{return;};
@@ -111,7 +119,8 @@ pub(crate) fn sample(runtime:&Runtime,camera:Camera,land:&LandQuery,meshes:&Asse
         if let (Some(f),Some(materials))=(&mut s.folded,materials){f.sample(runtime,camera,land,meshes,images,materials);}
         if s.stopped{return;}
         let Some(ticket)=runtime.admit_work()else{return;};
-        if !s.uploads.allow_sample(){return;}
+        if !s.uploads.allow_sample(){for c in &mut s.credits{c.refill(0);}return;}
+        s.sample=s.sample.saturating_add(1);for c in &mut s.credits{c.refill(SOURCE_CREDITS);}
         let Some(frustum)=Frustum::new(camera)else{return;};
         let uploads=&mut s.uploads;
         s.entries.retain(|e|{if meshes.get(e.id).is_some(){true}else{uploads.invalidate(e.key);false}});
@@ -137,7 +146,7 @@ pub(crate) fn sample(runtime:&Runtime,camera:Camera,land:&LandQuery,meshes:&Asse
         for (j,e) in s.entries.iter_mut().enumerate(){
             let live=groups[j].is_some();
             if e.selected&&!live{s.uploads.invalidate(e.key);}
-            e.selected=live;
+            e.selected=live;e.replaceable=e.added&&!live;
         }
         // Fair initial admission: one candidate per source before any second.
         for pass in 0..PER_SOURCE{for source in 0..3{
@@ -148,7 +157,7 @@ pub(crate) fn sample(runtime:&Runtime,camera:Camera,land:&LandQuery,meshes:&Asse
             for g in groups.into_iter().flatten(){if s.uploads.ready(runtime,ticket,g.key){ready.push(g);}}
             s.uploads.draw(runtime,ticket,&ready);
         }
-        crate::ios_platform::append_diagnostics(format!("Platinum land geometry_only=true observed_near={} observed_far_terrain={} observed_far_objects={} selected_near={} selected_far_terrain={} selected_far_objects={} attempts={:?} packed={:?} excluded={:?} cpu_unavailable={:?} retained={} invalid_transforms={excluded} event_gaps={} cpu_bytes={} cpu_peak={} paint_attempts={} paint_valid={} paint_vertices={} {} legacy_renderer=true\n",observed[0],observed[1],observed[2],selected[0],selected[1],selected[2],s.attempts,s.packed,s.excluded,s.cpu_unavailable,s.entries.len(),s.gaps,s.budget.snapshot().current,s.budget.snapshot().peak,s.paint_attempts,s.paint_valid,s.paint_vertices,s.uploads.report()));
+        crate::ios_platform::append_diagnostics(format!("Platinum land geometry_only=true observed_near={} observed_far_terrain={} observed_far_objects={} selected_near={} selected_far_terrain={} selected_far_objects={} attempts={:?} packed={:?} excluded={:?} cpu_unavailable={:?} retained={} invalid_transforms={excluded} event_gaps={} cpu_bytes={} cpu_peak={} paint_attempts={} paint_valid={} paint_vertices={} streaming_samples={} publication_evictions={} {} legacy_renderer=true\n",observed[0],observed[1],observed[2],selected[0],selected[1],selected[2],s.attempts,s.packed,s.excluded,s.cpu_unavailable,s.entries.len(),s.gaps,s.budget.snapshot().current,s.budget.snapshot().peak,s.paint_attempts,s.paint_valid,s.paint_vertices,s.sample,s.publication_evictions,s.uploads.report()));
     });
 }
 
@@ -206,14 +215,14 @@ impl FoldedStore{
             let Some(matrix)=clip_rows(camera,affine)else{continue;};
             if let Some(e)=self.entry.as_ref().filter(|e|e.id==id&&e.material==mid){
                 if spatial::transform_bounds(affine,e.mesh.layout().bounds).is_ok_and(|b|frustum.intersects(b)){selected=Some(matrix);}
-            }else if n<candidates.len()&&meshes.get(id).is_some()&&materials.get(mid).is_some(){
+            }else if n<candidates.len()&&meshes.get(id).is_some_and(|m|m.try_attributes().is_ok())&&materials.get(mid).is_some(){
                 candidates[n]=Some((id,mid,affine,matrix));n+=1;
             }
         }
         if overflow{self.clear();return;}
         if selected.is_none(){
             self.clear();
-            if n>0&&self.attempts<96{
+            if n>0&&self.attempts<(1u64<<59)-1{
                 let (id,mid,affine,matrix)=candidates[self.attempts as usize%n].unwrap();
                 self.attempts+=1;
                 if let Some(entry)=meshes.get(id).zip(materials.get(mid)).and_then(|(mesh,mat)|capture_folded(&self.budget,self.attempts,id,mid,mesh,mat,images)){

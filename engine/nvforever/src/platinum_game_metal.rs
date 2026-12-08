@@ -8,6 +8,7 @@ const MAX_PENDING:usize=2;
 const STAGING_MIN:usize=64*1024;
 const STAGING_MAX:usize=1024*1024;
 const POOLED_PRIVATE_CEILING:usize=2*1024*1024;
+use platinum_runtime::streaming::Credits;
 pub(crate) const TEXTURE_DOMAIN:u64=1<<63;
 #[repr(C)]
 #[derive(Clone,Copy,Default)]
@@ -101,7 +102,7 @@ struct Draw{
 }
 impl Drop for Draw{fn drop(&mut self){unsafe{platinum_game_draw_release(self.raw.as_ptr())}}}
 pub(crate) struct Uploads{
-    scope:&'static str,paused:bool,pause_count:u64,compressed_verified:u64,upload_gpu_us:u64,upload_timed:u64,draw_gpu_us:u64,draw_timed:u64,
+    scope:&'static str,paused:bool,pause_count:u64,upload_credits:Credits,draw_credit:Credits,compressed_verified:u64,upload_gpu_us:u64,upload_timed:u64,draw_gpu_us:u64,draw_timed:u64,
     staging:[Option<Staging>;MAX_PENDING],stage_allocations:u64,stage_reuses:u64,stage_trims:u64,stage_fallback:u64,
     target:Option<Target>,target_allocations:u64,target_reuses:u64,target_trims:u64,target_peak:usize,
     draw:Option<Draw>,draw_submitted:u64,draw_completed:u64,draw_pixels:u64,draw_nonempty:u64,draw_failed:u64,draw_revoked:u64,draw_textured:u64,draw_instances:u64,draw_multi:u64,draw_groups:u64,draw_multigroup:u64,
@@ -116,7 +117,7 @@ impl Uploads{
         if !(1..=8).contains(&slots){return None;}
         let n=slots*CEILING+1024*1024;let budget=Budget::new(Limits{total:n,classes:[n;CLASS_COUNT]}).ok()?;
         let table=Residency::new(&budget,slots).ok()?;let mut pending=Vec::new();pending.try_reserve_exact(MAX_PENDING).ok()?;
-        Some(Self{scope,paused:false,pause_count:0,compressed_verified:0,upload_gpu_us:0,upload_timed:0,draw_gpu_us:0,draw_timed:0,staging:std::array::from_fn(|_|None),stage_allocations:0,stage_reuses:0,stage_trims:0,stage_fallback:0,target:None,target_allocations:0,target_reuses:0,target_trims:0,target_peak:0,draw:None,draw_submitted:0,draw_completed:0,draw_pixels:0,draw_nonempty:0,draw_failed:0,draw_revoked:0,draw_textured:0,draw_instances:0,draw_multi:0,draw_groups:0,draw_multigroup:0,table,pending,budget,slots,submitted:0,verified:0,failed:0,revoked:0,denied:0,texture_submitted:0,texture_verified:0,allocation_attempts:0,evicted:0})
+        Some(Self{scope,paused:false,pause_count:0,upload_credits:Credits::new(0),draw_credit:Credits::new(0),compressed_verified:0,upload_gpu_us:0,upload_timed:0,draw_gpu_us:0,draw_timed:0,staging:std::array::from_fn(|_|None),stage_allocations:0,stage_reuses:0,stage_trims:0,stage_fallback:0,target:None,target_allocations:0,target_reuses:0,target_trims:0,target_peak:0,draw:None,draw_submitted:0,draw_completed:0,draw_pixels:0,draw_nonempty:0,draw_failed:0,draw_revoked:0,draw_textured:0,draw_instances:0,draw_multi:0,draw_groups:0,draw_multigroup:0,table,pending,budget,slots,submitted:0,verified:0,failed:0,revoked:0,denied:0,texture_submitted:0,texture_verified:0,allocation_attempts:0,evicted:0})
     }
     /// Sample-boundary guard; no per-frame system memory queries. Preserve
     /// completion polling while suspended, with conservative recovery hysteresis.
@@ -126,7 +127,8 @@ impl Uploads{
         let allow=thermal.is_some_and(|v|v<2)&&headroom>=if self.paused{384}else{256};
         if !allow&&!self.paused{self.pause_count+=1;self.reset();}
         if self.paused==allow{crate::ios_platform::append_diagnostics(format!("Platinum native guard scope={} paused={} thermal={thermal:?} headroom_mib={headroom} {}\n",self.scope,!allow,self.report()));}
-        self.paused=!allow;allow
+        self.paused=!allow;
+        self.upload_credits.refill(if allow{2}else{0});self.draw_credit.refill(if allow{1}else{0});allow
     }
     pub(crate) fn revoke_draw(&mut self){if let Some(d)=&mut self.draw{d.revoked=true;}}
     pub(crate) fn reset(&mut self){
@@ -201,8 +203,9 @@ impl Uploads{
         self.stage_allocations+=1;Some((s,false))
     }
     fn admit(&mut self,r:&Runtime,t:WorkTicket,key:AssetKey,compressed:bool,staging_bytes:Option<usize>,mut make:impl FnMut(*mut c_void)->Result<(Resource,usize),gpu_residency::Error>){
-        if self.paused||!r.accepts(t)||self.allocation_attempts>=96||self.pending.len()>=MAX_PENDING||self.table.stats().occupied>=self.slots||self.table.contains(t,key){return;}
-        self.allocation_attempts+=1;
+        if self.paused||!r.accepts(t)||self.failed>=3||self.pending.len()>=MAX_PENDING||self.table.stats().occupied>=self.slots||self.table.contains(t,key){return;}
+        if !self.upload_credits.take(){return;}
+        self.allocation_attempts=self.allocation_attempts.saturating_add(1);
         let (mut stage,reused)=match self.take_staging(staging_bytes){Some((s,reused))=>(Some(s),reused),None=>(None,false)};
         let mut result=if let Some(s)=&stage{self.table.begin(r,t,key,POOLED_PRIVATE_CEILING,||make(s.raw.as_ptr()))}else{Err(gpu_residency::Error::Allocation)};
         if result.is_err(){
@@ -230,7 +233,7 @@ impl Uploads{
     }
     pub(crate) fn ready(&self,r:&Runtime,t:WorkTicket,k:AssetKey)->bool{self.table.pin(r,t,k).is_some()}
     pub(crate) fn draw(&mut self,r:&Runtime,t:WorkTicket,groups:&[DrawGroup])->bool{
-        if self.paused||groups.is_empty()||groups.len()>DRAW_GROUPS||self.draw.is_some()||self.draw_submitted>=48||self.draw_failed>=3{return false;}
+        if self.paused||groups.is_empty()||groups.len()>DRAW_GROUPS||self.draw.is_some()||self.draw_failed>=3||!self.draw_credit.take(){return false;}
         let mut pins:[Option<Pins>;DRAW_GROUPS]=std::array::from_fn(|_|None);
         let mut native:[NativeGroup;DRAW_GROUPS]=std::array::from_fn(|_|NativeGroup{mesh:std::ptr::null_mut(),texture:std::ptr::null_mut(),rows:std::ptr::null(),instances:0,index_offset:0,index_count:0,wide:0,cutoff:0.,base:[1.;4],material:0,layer_count:0,layers:[std::ptr::null_mut();6]});
         let mut instances=0u64;let mut textured=0u64;let mut multi=false;

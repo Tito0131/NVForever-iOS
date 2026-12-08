@@ -60,9 +60,9 @@ pub(crate) fn ref_visual_inserted(mut world: DeferredWorld, ctx: HookContext) {
     crate::hitvol::ref_visual_inserted(world, ctx);
 }
 
-/// The replacement hook runs for replacement, removal and despawn, before
+/// The discard hook runs for replacement, removal and despawn, before
 /// the old attachment is lost. Keep existing cache and hitvol hooks intact.
-pub(crate) fn platinum_ref_visual_replaced(mut world:DeferredWorld,ctx:HookContext){
+pub(crate) fn platinum_ref_visual_discarded(mut world:DeferredWorld,ctx:HookContext){
     if let Some(mut events)=world.get_resource_mut::<crate::PlatinumAttachmentEvents>(){
         events.note(ctx.entity.to_bits());
     }

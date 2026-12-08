@@ -364,7 +364,7 @@ pub struct PlayerCamera;
 /// Immutable: giving an entity another reference means inserting a new `RefVisual`, so
 /// its hooks see every change and keep [`hitvol::ActorBoundsCandidate`] right.
 #[derive(Component, Clone, Copy, Debug, PartialEq, Eq)]
-#[component(immutable, on_insert = visual_root_cache::ref_visual_inserted, on_replace = visual_root_cache::platinum_ref_visual_replaced, on_remove = hitvol::ref_visual_removed)]
+#[component(immutable, on_insert = visual_root_cache::ref_visual_inserted, on_discard = visual_root_cache::platinum_ref_visual_discarded, on_remove = hitvol::ref_visual_removed)]
 pub struct RefVisual(pub u32);
 
 /// Beside [`RefVisual`] on every entity nvforever's full-detail scenery ring draws (its

@@ -7,7 +7,7 @@ use bevy::{app::MainScheduleOrder,ecs::schedule::ScheduleLabel,prelude::*,
     asset::{AssetId,AssetEvent},ecs::message::{MessageCursor,Messages},camera::primitives::Aabb,mesh::skinning::SkinnedMesh};
 use nvf_assets::{NifMaterial,morph::MorphUser};
 use nvf_play::{DrawOnly,Location,PlayerCamera,PlayState,PlatinumWorldEpoch,PlatinumAttachmentEvents,RefVisual,RefChanged,RefRepose,loading::Loading,
-    main_menu::MainMenu,phys::{PhysState,cells::PhysCell},sim::SimState,visual_root_cache::VisualRootCache};
+    main_menu::MainMenu,phys::{PhysState,PlatinumResidencyHistory,cells::PhysCell},sim::SimState,visual_root_cache::VisualRootCache};
 use platinum_runtime::{Runtime,Event,memory::{Budget,Limits,Class,Reservation},
     scene::{Record,IdentityKind,VisualKind,Presence,index::Change,candidates::Candidates,sparse::{Sparse,Counts as SparseCounts},asset_changes::{AssetChanges,Event as AssetChange},dependencies::{Dependencies,Role},
         integration::{Bridge,Capture,Mode},discovery::{IdentityRegistry,Owner},reconcile::{Reconciler,Counts as DiffCounts,Error as DiffError},legacy::{self,AssetIdentity,SourceCell,Perspective,Geometry,Visual}}};
@@ -25,6 +25,7 @@ const SPARSE_PARTS:usize=256;
 const SPARSE_WORK:usize=8192;
 const SPARSE_LOOKUPS:usize=8192;
 const ATTACHMENT_NOTICES:usize=8192;
+const RESIDENCY_NOTICES:usize=8192;
 #[derive(ScheduleLabel,Clone,Debug,PartialEq,Eq,Hash)]
 struct ShadowCapture;
 #[derive(Clone,Copy)]
@@ -35,15 +36,15 @@ struct Shadow{
     anchor:Option<(Location,u64,u64)>,assets:AssetChanges,dependencies:Dependencies,
     asset_events:u64,asset_missed:u64,asset_faults:u64,
     candidates:Candidates,sparse:Sparse,object_notices:u64,object_gaps:u64,object_collect_us:u64,
-    residency_revision:Option<u64>,residency_changed:bool,attachment_retired:u64,attachment_overflows:u64,
+    residency_revision:Option<u64>,residency_changed:bool,residency_notices:u64,residency_gaps:u64,attachment_retired:u64,attachment_overflows:u64,
     pending:Option<Pending>,frame:u64,attempt:u64,budget:Budget,
     // All scene, asset registry and dependency buffers charged at actual reserved capacity.
     _rows_charge:Reservation,_previous_charge:Reservation,_handles_charge:Reservation,_attachment_charge:Reservation,
 }
 impl Shadow{
-    fn new(attachment_bytes:usize)->Result<Self,String>{
+    fn new(source_notice_bytes:usize)->Result<Self,String>{
         let mib=1024*1024;let budget=Budget::new(Limits{total:32*mib,classes:[24*mib,16*mib,0,0,0]}).map_err(|e|format!("{e:?}"))?;
-        let attachment_charge=budget.reserve(Class::Frame,attachment_bytes).map_err(|e|format!("{e:?}"))?;
+        let attachment_charge=budget.reserve(Class::Frame,source_notice_bytes).map_err(|e|format!("{e:?}"))?;
         let mut runtime=Runtime::new().map_err(|e|format!("{e:?}"))?;
         runtime.transition(Event::Ready).map_err(|e|format!("{e:?}"))?;
         runtime.transition(Event::BecomeActive).map_err(|e|format!("{e:?}"))?;
@@ -61,16 +62,21 @@ impl Shadow{
         let dependencies=Dependencies::new(&budget,CAP).map_err(|e|format!("{e:?}"))?;
         let candidates=Candidates::new(&budget,CAP).map_err(|e|format!("{e:?}"))?;
         let sparse=Sparse::new(&budget,SPARSE_REFS,SPARSE_PARTS,MAX_DELTA,SPARSE_WORK).map_err(|e|format!("{e:?}"))?;
-        Ok(Self{runtime,bridge,ids,rows,previous,handles,previous_handles,reconcile,anchor:None,assets,dependencies,asset_events:0,asset_missed:0,asset_faults:0,candidates,sparse,object_notices:0,object_gaps:0,object_collect_us:0,residency_revision:None,residency_changed:false,attachment_retired:0,attachment_overflows:0,pending:None,frame:0,attempt:0,budget,_rows_charge:rows_charge,_previous_charge:previous_charge,_handles_charge:handles_charge,_attachment_charge:attachment_charge})
+        Ok(Self{runtime,bridge,ids,rows,previous,handles,previous_handles,reconcile,anchor:None,assets,dependencies,asset_events:0,asset_missed:0,asset_faults:0,candidates,sparse,object_notices:0,object_gaps:0,object_collect_us:0,residency_revision:None,residency_changed:false,residency_notices:0,residency_gaps:0,attachment_retired:0,attachment_overflows:0,pending:None,frame:0,attempt:0,budget,_rows_charge:rows_charge,_previous_charge:previous_charge,_handles_charge:handles_charge,_attachment_charge:attachment_charge})
     }
     fn reset(&mut self){self.pending=None;self.bridge.invalidate();self.anchor=None;self.ids.clear();self.rows.clear();self.previous.clear();self.handles.clear();self.previous_handles.clear();self.assets.reset_for_baseline();self.dependencies.invalidate();self.candidates.clear();self.object_collect_us=0;self.residency_revision=None;self.residency_changed=false;}
 }
 pub(crate) fn install(app:&mut App){
     let start=Instant::now();
-    let attachments=match PlatinumAttachmentEvents::new(ATTACHMENT_NOTICES){Ok(q)=>q,Err(e)=>{crate::ios_platform::append_diagnostics(format!("Platinum shadow C2c3 attachment allocation failed: {e}\n"));return;}};
-    let shadow=match Shadow::new(attachments.reserved_bytes()){Ok(s)=>s,Err(e)=>{crate::ios_platform::append_diagnostics(format!("Platinum shadow C2c3 disabled: {e}\n"));return;}};
-    crate::ios_platform::append_diagnostics(format!("Platinum shadow C2c3 enabled scope=rigid_placed_physics_cell capacity={CAP} stride={STRIDE} setup_us={} managed_bytes={} asset_capacity={ASSET_CAP} asset_notices={ASSET_NOTICES}\n",
+    let attachments=match PlatinumAttachmentEvents::new(ATTACHMENT_NOTICES){Ok(q)=>q,Err(e)=>{crate::ios_platform::append_diagnostics(format!("Platinum shadow C2c3-residency attachment allocation failed: {e}\n"));return;}};
+    let residency=match PlatinumResidencyHistory::new(RESIDENCY_NOTICES){Ok(q)=>q,Err(e)=>{crate::ios_platform::append_diagnostics(format!("Platinum shadow residency allocation failed: {e}\n"));return;}};
+    if !app.world().contains_resource::<PhysState>(){
+        crate::ios_platform::append_diagnostics("Platinum shadow physics resource unavailable\n".to_string());return;
+    }
+    let shadow=match Shadow::new(attachments.reserved_bytes()+residency.reserved_bytes()){Ok(s)=>s,Err(e)=>{crate::ios_platform::append_diagnostics(format!("Platinum shadow C2c3-residency disabled: {e}\n"));return;}};
+    crate::ios_platform::append_diagnostics(format!("Platinum shadow C2c3-residency enabled scope=rigid_placed_physics_cell capacity={CAP} stride={STRIDE} setup_us={} managed_bytes={} asset_capacity={ASSET_CAP} asset_notices={ASSET_NOTICES}\n",
         start.elapsed().as_micros(),shadow.budget.snapshot().current));
+    app.world_mut().resource_mut::<PhysState>().install_platinum_residency(residency);
     app.insert_non_send(shadow);
     app.insert_resource(attachments);
     app.init_resource::<PlatinumWorldEpoch>();
@@ -147,13 +153,12 @@ fn collect_asset_events(mut shadow:NonSendMut<Shadow>,
     if let Some(reason)=failure{
         mesh_cursor.clear(&mesh_events);mat_cursor.clear(&mat_events);
         s.asset_faults=s.asset_faults.saturating_add(1);s.reset();
-        crate::ios_platform::append_diagnostics(format!("Platinum shadow C2c3 event_reset frame={} reason={reason} events={count} missed={missed}\n",s.frame));
+        crate::ios_platform::append_diagnostics(format!("Platinum shadow C2c3-residency event_reset frame={} reason={reason} events={count} missed={missed}\n",s.frame));
     }
 }
-// Existing physics revision detects equal-count cell swaps as well as
-// created membership changes. Until exact per-reference physics notices
-// exist, any changed revision disqualifies sparse discovery for this interval.
-// The full scan still publishes; no world reset for ordinary streaming.
+// Each existing membership revision bump now has an exact FormID notice.
+// A missed or overwritten range disqualifies the sparse audit; the full
+// scan still publishes. No world reset for ordinary streaming.
 // RefVisual replacement hook supplies actual lifetime events, including ABA.
 fn collect_attachment_and_residency(mut shadow:NonSendMut<Shadow>,phys:Res<PhysState>,
     mut attachments:ResMut<PlatinumAttachmentEvents>){
@@ -164,8 +169,17 @@ fn collect_attachment_and_residency(mut shadow:NonSendMut<Shadow>,phys:Res<PhysS
     }
     if s.anchor.is_none(){attachments.drain().for_each(drop);return;}
     let revision=phys.ref_cell_or_created_rev();
-    if s.residency_revision.is_some_and(|old|old!=revision){
-        s.residency_changed=true;s.candidates.invalidate();
+    if let Some(old)=s.residency_revision.filter(|&old|old!=revision){
+        s.residency_changed=true;
+        // Created references are out of the current rigid placed scope.
+        // Nonetheless consume their revision notices to detect gaps.
+        let candidates=&mut s.candidates;
+        match phys.platinum_residency_since(old,|id|{
+            fnv_sim::FormId(id).is_dynamic()||candidates.note(id).is_ok()
+        }){
+            Some(n)=>s.residency_notices=s.residency_notices.saturating_add(n as u64),
+            None=>{s.residency_gaps=s.residency_gaps.saturating_add(1);s.candidates.invalidate();}
+        }
     }
     s.residency_revision=Some(revision);
     for handle in attachments.drain(){
@@ -436,6 +450,6 @@ fn capture(mut shadow:NonSendMut<Shadow>,
         std::mem::swap(&mut s.rows,&mut s.previous);std::mem::swap(&mut s.handles,&mut s.previous_handles);
         s.candidates.clear();s.object_collect_us=0;s.residency_changed=false;
     }else{s.reset();}
-    crate::ios_platform::append_diagnostics(format!("Platinum shadow C2c3 frame={} attempt={} result={} mode={mode} source_epoch={:?} world={} interior={:?} visited={} non_ref={} draw_only={} actor_created_or_unknown={} unresident={} unsupported={} unready={} converted={} previous={} inserted={} updated={} removed={} unchanged={} asset_keys={} dependency_edges={} events_total={} missed_total={} event_faults={} object_notices={} object_gaps={} candidate_count={candidate_count} candidate_incomplete={candidate_incomplete} candidate_audited={candidate_audited} candidate_covered={candidate_covered} candidate_missed={candidate_missed} object_collect_us={object_collect_us} residency_changed={residency_changed} residency_revision={} attachment_retired={} attachment_overflows={} sparse_status={sparse_status} sparse_refs={} sparse_prior={} sparse_observed={} sparse_changes={sparse_changes} sparse_lookups={sparse_lookups} sparse_us={sparse_us} routed_keys={routed_keys} routed_edges={routed_edges} route_us={route_us} dependency_us={dependency_us} capture_sort_us={} diff_us={} publish_us={} parity_us={} total_us={} managed_bytes={}\n",
-        s.frame,s.attempt,result.err().unwrap_or("ok"),epoch.serial(),location.world,location.interior,counts.visited,counts.non_ref,counts.draw_only,counts.actor_or_created,counts.unresident,counts.unsupported,counts.unready,counts.converted,previous_count,delta_counts.inserted,delta_counts.updated,delta_counts.removed,delta_counts.unchanged,asset_keys,dependency_edges,s.asset_events,s.asset_missed,s.asset_faults,s.object_notices,s.object_gaps,phys.ref_cell_or_created_rev(),s.attachment_retired,s.attachment_overflows,sparse_counts.references,sparse_counts.prior,sparse_counts.observed,convert_us,diff_us,publish_us,parity_us,start.elapsed().as_micros(),s.budget.snapshot().current));
+    crate::ios_platform::append_diagnostics(format!("Platinum shadow C2c3-residency frame={} attempt={} result={} mode={mode} source_epoch={:?} world={} interior={:?} visited={} non_ref={} draw_only={} actor_created_or_unknown={} unresident={} unsupported={} unready={} converted={} previous={} inserted={} updated={} removed={} unchanged={} asset_keys={} dependency_edges={} events_total={} missed_total={} event_faults={} object_notices={} object_gaps={} candidate_count={candidate_count} candidate_incomplete={candidate_incomplete} candidate_audited={candidate_audited} candidate_covered={candidate_covered} candidate_missed={candidate_missed} object_collect_us={object_collect_us} residency_changed={residency_changed} residency_revision={} residency_notices={} residency_gaps={} attachment_retired={} attachment_overflows={} sparse_status={sparse_status} sparse_refs={} sparse_prior={} sparse_observed={} sparse_changes={sparse_changes} sparse_lookups={sparse_lookups} sparse_us={sparse_us} routed_keys={routed_keys} routed_edges={routed_edges} route_us={route_us} dependency_us={dependency_us} capture_sort_us={} diff_us={} publish_us={} parity_us={} total_us={} managed_bytes={}\n",
+        s.frame,s.attempt,result.err().unwrap_or("ok"),epoch.serial(),location.world,location.interior,counts.visited,counts.non_ref,counts.draw_only,counts.actor_or_created,counts.unresident,counts.unsupported,counts.unready,counts.converted,previous_count,delta_counts.inserted,delta_counts.updated,delta_counts.removed,delta_counts.unchanged,asset_keys,dependency_edges,s.asset_events,s.asset_missed,s.asset_faults,s.object_notices,s.object_gaps,phys.ref_cell_or_created_rev(),s.residency_notices,s.residency_gaps,s.attachment_retired,s.attachment_overflows,sparse_counts.references,sparse_counts.prior,sparse_counts.observed,convert_us,diff_us,publish_us,parity_us,start.elapsed().as_micros(),s.budget.snapshot().current));
 }

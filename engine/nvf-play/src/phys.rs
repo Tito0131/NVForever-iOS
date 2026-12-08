@@ -73,6 +73,69 @@ pub const CELLS_PER_FRAME: usize = 1;
 /// The same behind a loading screen (`crate::loading`), where frame time does not show.
 pub const CELLS_BEHIND_LOADING_SCREEN: usize = 8;
 
+/// Optional fixed-capacity history of exact membership revision notices.
+/// One slot per existing membership revision bump, including created refs.
+/// Producer does not allocate or wait; reader verifies the complete range
+/// before visiting it. A wrapped revision or overwritten history is a gap.
+pub struct PlatinumResidencyHistory {
+    slots: Vec<u32>,
+    start: u64,
+    wrapped: bool,
+}
+impl PlatinumResidencyHistory {
+    pub fn new(capacity:usize)->Result<Self,std::collections::TryReserveError>{
+        let mut slots=Vec::new();slots.try_reserve_exact(capacity.max(1))?;
+        slots.resize(capacity.max(1),0);
+        Ok(Self{slots,start:0,wrapped:false})
+    }
+    pub fn reserved_bytes(&self)->usize{self.slots.capacity()*std::mem::size_of::<u32>()}
+    fn record(&mut self,revision:u64,id:u32){
+        if revision==0{self.wrapped=true;}
+        let slot=(revision%self.slots.len()as u64)as usize;
+        self.slots[slot]=id;
+    }
+    fn visit(&self,since:u64,current:u64,mut visit:impl FnMut(u32)->bool)->Option<usize>{
+        if self.wrapped||since<self.start{return None;}
+        let count=current.checked_sub(since)?;
+        if count>self.slots.len()as u64{return None;}
+        // No partial prefix on invalid slots. Callback failure may have
+        // produced partial candidates; caller must invalidate that set.
+        let n=self.slots.len()as u64;
+        for offset in 1..=count{
+            let id=self.slots[((since+offset)%n)as usize];
+            if id==0{return None;}
+        }
+        for offset in 1..=count{
+            if !visit(self.slots[((since+offset)%n)as usize]){return None;}
+        }
+        Some(count as usize)
+    }
+}
+#[cfg(test)]
+mod platinum_residency_history_tests{
+    use super::PlatinumResidencyHistory;
+    #[test]
+    fn exact_revision_range_overwrite_and_empty(){
+        let mut h=PlatinumResidencyHistory::new(3).unwrap();h.start=10;
+        assert_eq!(h.visit(10,10,|_|panic!()),Some(0));
+        for (r,id) in [(11,7),(12,8),(13,7)]{h.record(r,id);}
+        let mut seen=Vec::new();
+        assert_eq!(h.visit(10,13,|id|{seen.push(id);true}),Some(3));assert_eq!(seen,[7,8,7]);
+        h.record(14,9);
+        assert_eq!(h.visit(10,14,|_|panic!()),None);
+        assert_eq!(h.visit(11,14,|_|true),Some(3));
+        assert_eq!(h.visit(14,13,|_|panic!()),None);
+        assert_eq!(h.visit(9,10,|_|panic!()),None);
+    }
+    #[test]
+    fn incomplete_slots_callback_failure_and_wrap_fail_closed(){
+        let mut h=PlatinumResidencyHistory::new(2).unwrap();h.record(1,7);
+        assert_eq!(h.visit(0,2,|_|panic!()),None);
+        h.record(2,8);assert_eq!(h.visit(0,2,|_|false),None);
+        h.record(0,9);assert_eq!(h.visit(1,2,|_|panic!()),None);
+    }
+}
+
 /// The physics world. Ray queries for activation go through [`PhysState::ray`], which
 /// keeps the player's capsule out (or `world.queries()` after `world.update_queries()`).
 #[derive(Resource)]
@@ -100,6 +163,7 @@ pub struct PhysState {
     /// caches keyed on loaded physics refs (e.g. `crate::mines`) never alias equal-length
     /// cell swaps [design].
     ref_cell_or_created_rev: u64,
+    platinum_residency: Option<PlatinumResidencyHistory>,
     /// Placed references with one dynamic collision object, in the world now.
     pub placed_dynamic: BTreeMap<u32, PlacedDynamic>,
     /// Placed references whose pose [`PhysState::settle_placed`] wrote to the simulation
@@ -242,6 +306,7 @@ impl Default for PhysState {
             ref_cell: HashMap::new(),
             created: BTreeMap::new(),
             ref_cell_or_created_rev: 0,
+            platinum_residency: None,
             placed_dynamic: BTreeMap::new(),
             moved_now: Vec::new(),
             follow_only: BTreeSet::new(),
@@ -1152,7 +1217,7 @@ impl PhysState {
                 continue;
             }
             self.ref_cell.insert(e.form_id, cell);
-            self.bump_ref_cell_or_created();
+            self.bump_ref_cell_or_created(e.form_id);
             let shapes = e.shapes;
             with_collision += self.apply(ctx, e.placement, |_| shapes.expect("prepared with its placement")) as usize;
         }
@@ -1168,7 +1233,7 @@ impl PhysState {
             .collect();
         for r in created {
             self.ref_cell.insert(r, cell);
-            self.bump_ref_cell_or_created();
+            self.bump_ref_cell_or_created(r);
             with_collision += self.add_created(ctx, r) as usize;
             ids.push(r);
         }
@@ -1316,7 +1381,7 @@ impl PhysState {
                     if self.ref_cell.get(&r) == Some(&cell) {
                         if let Some(other) = self.cells.iter().find(|(_, o)| o.refs.contains(&r)).map(|(k, _)| *k) {
                             self.ref_cell.insert(r, other);
-                            self.bump_ref_cell_or_created();
+                            self.bump_ref_cell_or_created(r);
                         }
                     }
                     continue;
@@ -1325,7 +1390,7 @@ impl PhysState {
             }
             self.world.remove_ref(r);
             if self.created.remove(&r).is_some() {
-                self.bump_ref_cell_or_created();
+                self.bump_ref_cell_or_created(r);
             }
             self.placed_dynamic.remove(&r);
             self.doors.remove(&r);
@@ -1336,7 +1401,7 @@ impl PhysState {
             self.repose_pending.remove(&r);
             if self.ref_cell.get(&r) == Some(&cell) {
                 self.ref_cell.remove(&r);
-                self.bump_ref_cell_or_created();
+                self.bump_ref_cell_or_created(r);
             }
         }
         debug!("physics cell {cell:?} unloaded");
@@ -1482,7 +1547,7 @@ impl PhysState {
         self.world.remove_ref(id);
         let built = if FormId(id).is_dynamic() {
             if self.created.remove(&id).is_some() {
-                self.bump_ref_cell_or_created();
+                self.bump_ref_cell_or_created(id);
             }
             self.add_created(ctx, id)
         } else {
@@ -1559,7 +1624,7 @@ impl PhysState {
                     debug!("collision of {id:08X} removed");
                 }
                 if self.created.remove(&id).is_some() {
-                    self.bump_ref_cell_or_created();
+                    self.bump_ref_cell_or_created(id);
                 }
                 self.move_created(id, None);
             }
@@ -1577,15 +1642,26 @@ impl PhysState {
         self.ref_cell_or_created_rev
     }
 
+    /// Install only before diagnostic capture begins. Existing gameplay
+    /// revision semantics remain unchanged.
+    pub fn install_platinum_residency(&mut self,mut history:PlatinumResidencyHistory){
+        history.start=self.ref_cell_or_created_rev;
+        self.platinum_residency=Some(history);
+    }
+    /// Read exact notices with no mutable physics borrow or allocation.
+    pub fn platinum_residency_since(&self,since:u64,visit:impl FnMut(u32)->bool)->Option<usize>{
+        self.platinum_residency.as_ref()?.visit(since,self.ref_cell_or_created_rev,visit)
+    }
     #[inline]
-    fn bump_ref_cell_or_created(&mut self) {
+    fn bump_ref_cell_or_created(&mut self,id:u32) {
         self.ref_cell_or_created_rev = self.ref_cell_or_created_rev.wrapping_add(1);
+        if let Some(history)=&mut self.platinum_residency{history.record(self.ref_cell_or_created_rev,id);}
     }
 
     #[cfg(test)]
     pub(crate) fn insert_ref_cell_for_test(&mut self, id: u32, cell: PhysCell) {
         self.ref_cell.insert(id, cell);
-        self.bump_ref_cell_or_created();
+        self.bump_ref_cell_or_created(id);
     }
 
     /// Track a created reference in loaded physics cell `to` (or in none).
@@ -1602,7 +1678,7 @@ impl PhysState {
             c.1.refs.push(id);
             self.ref_cell.insert(id, c.0);
         }
-        self.bump_ref_cell_or_created();
+        self.bump_ref_cell_or_created(id);
     }
 
     /// Add a created reference's collision: its base form's model at the simulation's
@@ -1668,7 +1744,7 @@ impl PhysState {
         }
         let added_at = self.world.stepped_secs();
         self.created.insert(id, CreatedBody { local, dynamic, start: s.pos, added_at, settled: false, marks: 0, rested_at: None, sank: false });
-        self.bump_ref_cell_or_created();
+        self.bump_ref_cell_or_created(id);
         true
     }
 
@@ -1766,7 +1842,7 @@ impl PhysState {
         for id in lost {
             let start = self.created.remove(&id).map(|c| c.start);
             if start.is_some() {
-                self.bump_ref_cell_or_created();
+                self.bump_ref_cell_or_created(id);
             }
             self.world.remove_ref(id);
             if let (Ok(s), Some(start)) = (sim.get(FormId(id)), start) {

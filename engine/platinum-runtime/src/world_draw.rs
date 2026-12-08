@@ -25,6 +25,26 @@ impl FrameView{
         Some(Self{camera:c,position,right,up,forward,tan,aspect,depth_scale,near,frustum:Frustum{position,planes}})
     }
     pub fn camera(&self)->Camera{self.camera}
+    /// Phase 4 camera bridge: game-world positions, camera-relative rows,
+    /// finite reverse-Z [0,1]. Existing Phase 3 forward-Z path unchanged.
+    /// The caller supplies the actual viewport; this never scales it.
+    pub fn reverse_z_uniform(&self,size:super::graphics_frame_reference::Size)->Option<super::graphics_target_reference::ViewUniform>{
+        if size.width==0||size.height==0{return None;}
+        let far=f64::from(self.camera.far);
+        let z_scale=-self.near/(far-self.near);
+        let row=|axis:[f64;3],scale:f64,offset:f64|[axis[0]*scale,axis[1]*scale,axis[2]*scale,offset].map(|v|v as f32);
+        let result=super::graphics_target_reference::ViewUniform{
+            clip_rows:[
+                row(self.right,1./(self.tan*self.aspect),0.),
+                row(self.up,1./self.tan,0.),
+                row(self.forward,z_scale,self.near*self.depth_scale),
+                row(self.forward,1.,0.),
+            ],
+            camera_origin:[self.camera.position[0],self.camera.position[1],self.camera.position[2],0.],
+            viewport:[0.,0.,size.width as f32,size.height as f32],
+        };
+        result.valid().then_some(result)
+    }
     pub fn intersects(&self,b:Bounds)->bool{self.frustum.intersects(b)}
     pub fn clip_rows(&self,a:Affine)->Option<[[f32;4];4]>{
         let relative:[f64;3]=std::array::from_fn(|i|f64::from(a.rows[i][3])-self.position[i]);
@@ -78,6 +98,36 @@ mod tests{
         assert!(f.intersects(b([13.,22.,29.],[30.,23.,31.])));
         assert!(f.intersects(b([9.,20.,29.],[11.,22.,31.])));
         assert!(f.intersects(b([f32::NAN,0.,0.],[1.,1.,1.])));
+    }
+    #[test]fn reverse_z_uniform_matches_scene_view_and_depth(){
+        use super::super::graphics_frame_reference::Size;
+        let size=Size{width:1920,height:960};
+        let mut c=camera();c.position=[100000.,-200000.,300000.];
+        for forward in [[0.,1.,0.],[1.,0.,0.]]{
+            c.forward=forward;
+            let frame=FrameView::new(c).unwrap();
+            let u=frame.reverse_z_uniform(size).unwrap();
+            assert_eq!(u.camera_origin,[c.position[0],c.position[1],c.position[2],0.]);
+            assert_eq!(u.viewport,[0.,0.,1920.,960.]);
+            let project=|delta:[f32;3]|{
+                let p:[f32;3]=std::array::from_fn(|i|c.position[i]+delta[i]);
+                let relative=std::array::from_fn(|i|p[i]-u.camera_origin[i]);
+                (p,apply(u.clip_rows,relative))
+            };
+            let (_,n)=project(forward);
+            let (_,f)=project(forward.map(|v|v*10.));
+            assert!((n[2]/n[3]-1.).abs()<1e-6);
+            assert!((f[2]/f[3]).abs()<1e-6);
+            let (_,mid)=project(forward.map(|v|v*2.));
+            assert!(mid[2]/mid[3]>f[2]/f[3]&&mid[2]/mid[3]<n[2]/n[3]);
+            let (_,behind)=project(forward.map(|v|-v));assert!(behind[3]<0.);
+            let (p,q)=project([forward[0]*4.+forward[1],forward[1]*4.-forward[0],1.]);
+            let expected=View::new(c).unwrap().project(p).unwrap();
+            assert!((q[0]/q[3]-expected.ndc[0]).abs()<1e-6);
+            assert!((q[1]/q[3]-expected.ndc[1]).abs()<1e-6);
+            assert!(frame.reverse_z_uniform(Size{width:0,height:960}).is_none());
+        }
+        c.up=c.forward;assert!(FrameView::new(c).is_none());
     }
     #[test]fn camera_projection_and_depth(){
         let c=camera();let m=clip_rows(c,at(c.position)).unwrap();

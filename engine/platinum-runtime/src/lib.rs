@@ -8,6 +8,8 @@ pub mod scheduler;
 pub mod memory;
 pub mod scene;
 pub mod world_asset;
+pub mod world_texture;
+pub mod gpu_residency;
 pub mod lifecycle_stamp;
 
 static NEXT_SESSION: AtomicU64 = AtomicU64::new(1);

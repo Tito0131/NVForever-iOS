@@ -1,6 +1,5 @@
-Platinum Phase 3 crash-repaired consolidated native world diagnostic IPA
-Verified executable source: 1fbc0dd5e5da5ca8425c7c639e3dcd3058e52eac
-Fast iOS integration #41: success (48118364667).
-Runtime foundation checks #56: success (48118364891).
-Crash repair integration #40: success (48115863789).
-Purpose: retest Build81 extracted-to-RenderWorld crash with full capture enabled, verify actual game asset residency, grouped native draw, object albedo, folded terrain and bounded worker preparation. Legacy renderer remains authoritative. Bevy-specific extraction regression test not executed by cargo check; physical validation required.
+Platinum Phase 3 consolidated GPU world presentation diagnostic IPA
+Verified executable source: a428302896ade72be774fd155e13dd12741d6120
+Integration #53 success (48138749447); #54 success (48139068593); #55 success (48144146109); #56 success (48145216444).
+Foundation #61 success (48133698622), runtime unchanged since.
+Purpose: Build87 follow-up; unified world pass, persistent staging and targets, exact asset bindings, folded terrain early capture, distant billboards, sampled GPU-only preview and intermediate resident rendering. Validate A (coverage), B (GPU preview), C (resident draw) separately. Legacy renderer remains authoritative. Build87 fallback. No production presentation, visual parity or FPS claim. Keep app identity, compiler/profile and signing unchanged.

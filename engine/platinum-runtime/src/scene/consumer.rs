@@ -3,6 +3,7 @@
 //! No asset loading, GPU handles or mutation of gameplay presence.
 use super::{Record,VisualId,AssetKey,Header,Space,MAX_RECORDS,index::{Baseline,Delta,Change,MAX_CHANGES},spatial::{View,SpatialError}};
 use super::super::{Runtime,WorkTicket,memory::{Budget,Class,Error as MemError,typed::Scratch}};
+use super::edits::{self,Edit};
 #[derive(Clone,Copy,Debug,Eq,PartialEq)]
 pub enum Error{Memory(MemError),Spatial(SpatialError),Stale,Gap,Foreign,Capacity,InvalidDelta,Unseeded,MissingAsset}
 impl From<MemError> for Error{fn from(v:MemError)->Self{Self::Memory(v)}}
@@ -20,21 +21,21 @@ impl ResourceRequest{pub fn key(self)->AssetKey{self.key}pub fn role(self)->Asse
 #[derive(Clone,Copy,Debug,Eq,PartialEq)]
 pub struct Binding{pub owner:VisualId,pub role:AssetRole,pub key:AssetKey}
 pub struct Consumer{
-    current:Scratch<Record>,staging:Scratch<Record>,positions:Scratch<usize>,len:usize,state:Option<State>,gap:bool,
+    current:Scratch<Record>,positions:Scratch<Edit>,len:usize,state:Option<State>,gap:Option<u64>,
     _owner:std::marker::PhantomData<std::rc::Rc<()>>,
 }
 impl Consumer{
     pub fn new(b:&Budget,capacity:usize,max_changes:usize)->Result<Self,Error>{
         if !(1..=MAX_RECORDS).contains(&capacity)||!(1..=MAX_CHANGES).contains(&max_changes){return Err(MemError::InvalidConfig.into());}
-        Ok(Self{current:Scratch::new(b,Class::Persistent,capacity,Record::EMPTY)?,staging:Scratch::new(b,Class::Frame,capacity,Record::EMPTY)?,
-            positions:Scratch::new(b,Class::Frame,max_changes,0usize)?,len:0,state:None,gap:false,_owner:std::marker::PhantomData})
+        Ok(Self{current:Scratch::new(b,Class::Persistent,capacity,Record::EMPTY)?,
+            positions:Scratch::new(b,Class::Frame,max_changes,Edit::EMPTY)?,len:0,state:None,gap:None,_owner:std::marker::PhantomData})
     }
     /// Explicit stream detach. No allocation or clearing; stale data hidden.
-    pub fn reset(&mut self){self.state=None;self.len=0;self.gap=false;}
+    pub fn reset(&mut self){self.state=None;self.len=0;self.gap=None;}
     fn live(&self,rt:&Runtime)->Result<State,Error>{
         let s=self.state.ok_or(Error::Unseeded)?;
         if !rt.accepts(s.ticket){return Err(Error::Stale);}
-        if self.gap{return Err(Error::Gap);}Ok(s)
+        if self.gap.is_some(){return Err(Error::Gap);}Ok(s)
     }
     pub fn records(&self,rt:&Runtime)->Result<&[Record],Error>{self.live(rt)?;Ok(&self.current.read()[..self.len])}
     pub fn header(&self,rt:&Runtime)->Result<Header,Error>{Ok(self.live(rt)?.header)}
@@ -50,12 +51,12 @@ impl Consumer{
         let ticket=rt.admit_work().ok_or(Error::Stale)?;
         if let Some(s)=self.state.filter(|s|rt.accepts(s.ticket)){
             if s.stream!=b.stream(){return Err(Error::Foreign);}
-            if b.revision()<s.revision{return Err(Error::Stale);}
+            if b.revision()<s.revision||self.gap.is_some_and(|minimum|b.revision()<minimum){return Err(Error::Stale);}
         }
         let rows=snapshot.records();if rows.len()>self.current.read().len(){return Err(Error::Capacity);}
         let header=snapshot.header();let view=View::new(header.camera)?;
         self.current.write()[..rows.len()].copy_from_slice(rows);self.len=rows.len();
-        self.state=Some(State{ticket,stream:b.stream(),revision:b.revision(),header,view});self.gap=false;Ok(())
+        self.state=Some(State{ticket,stream:b.stream(),revision:b.revision(),header,view});self.gap=None;Ok(())
     }
     /// Trusted source has already validated records. Validate consumer-specific
     /// capacity, membership and revisions before writes. No heap growth.
@@ -64,15 +65,17 @@ impl Consumer{
         if !d.is_current(rt){return Err(Error::Stale);}
         if d.stream()!=old.stream{return Err(Error::Foreign);}
         if d.base_revision()<old.revision{return Err(Error::Stale);}
-        if !d.follows(rt,old.stream,old.revision){self.gap=true;return Err(Error::Gap);}
+        if !d.follows(rt,old.stream,old.revision){self.gap=Some(d.revision());return Err(Error::Gap);}
         let h=d.header();
         if old.header.space!=h.space||h.simulation_revision<old.header.simulation_revision{return Err(Error::InvalidDelta);}
         let view=if h.camera==old.header.camera{old.view}else{View::new(h.camera)?};
         let changes=d.changes();if changes.len()>self.positions.read().len(){return Err(Error::Capacity);}
         let current=&self.current.read()[..self.len];let(mut added,mut removed)=(0usize,0usize);
         for(i,c)in changes.iter().enumerate(){
-            match (c,current.binary_search_by_key(&c.id(),|r|r.id)){
-                (Change::Upsert(_),Ok(p))=>self.positions.write()[i]=p,
+            let found=current.binary_search_by_key(&c.id(),|r|r.id);
+            self.positions.write()[i]=Edit::from_lookup(found,removed);
+            match (c,found){
+                (Change::Upsert(_),Ok(_))=>{},
                 (Change::Upsert(_),Err(_))=>added+=1,
                 (Change::Remove(_),Ok(_))=>removed+=1,
                 (Change::Remove(_),Err(_))=>return Err(Error::InvalidDelta),
@@ -80,21 +83,7 @@ impl Consumer{
         }
         let len=self.len.checked_sub(removed).and_then(|n|n.checked_add(added)).ok_or(Error::Capacity)?;
         if len>self.current.read().len(){return Err(Error::Capacity);}
-        if added!=0||removed!=0{
-            let dest=&mut self.staging.write()[..len];let(mut a,mut c,mut o)=(0,0,0);
-            while a<current.len()||c<changes.len(){
-                match(current.get(a),changes.get(c)){
-                    (Some(r),Some(ch)) if r.id<ch.id()=>{dest[o]=*r;o+=1;a+=1;}
-                    (Some(r),Some(ch)) if r.id==ch.id()=>{if let Change::Upsert(v)=ch{dest[o]=*v;o+=1;}a+=1;c+=1;}
-                    (_,Some(ch))=>{if let Change::Upsert(v)=ch{dest[o]=*v;o+=1;}c+=1;}
-                    (Some(r),None)=>{dest[o]=*r;o+=1;a+=1;}
-                    (None,None)=>break,
-                }
-            }
-            debug_assert_eq!(o,len);std::mem::swap(&mut self.current,&mut self.staging);
-        }else{
-            for(i,c)in changes.iter().enumerate(){if let Change::Upsert(r)=c{self.current.write()[self.positions.read()[i]]=*r;}}
-        }
+        edits::apply(self.current.write(),self.len,len,removed,changes,&self.positions.read()[..changes.len()]);
         self.len=len;self.state=Some(State{header:h,view,revision:d.revision(),..old});Ok(())
     }
     pub fn space(&self,rt:&Runtime)->Result<Space,Error>{Ok(self.live(rt)?.header.space)}
@@ -132,7 +121,8 @@ mod tests{
     #[test] fn missed_delta_requires_fresh_baseline(){
         let b=budget();let rt=active();let mut src=SceneIndex::new(&b,4,4,2).unwrap();let mut x=Extractor::new(&b,2,4).unwrap();let mut dst=Consumer::new(&b,4,4).unwrap();
         src.seed(&rt,header(1),&[]).unwrap();let old=src.baseline(&rt,&mut x).unwrap();dst.accept_baseline(&rt,&old).unwrap();
-        let a=src.apply(&rt,header(2),&[Change::Upsert(record(1,0))]).unwrap();dst.accept_delta(&rt,&a).unwrap();drop(a);
+        let a=src.apply(&rt,header(2),&[Change::Upsert(record(1,0))]).unwrap();dst.accept_delta(&rt,&a).unwrap();drop(a);drop(old);
+        let old=src.baseline(&rt,&mut x).unwrap();
         drop(src.apply(&rt,header(3),&[]).unwrap());
         let d=src.apply(&rt,header(4),&[]).unwrap();assert_eq!(dst.accept_delta(&rt,&d),Err(Error::Gap));
         assert_eq!(dst.records(&rt),Err(Error::Gap));assert_eq!(dst.accept_baseline(&rt,&old),Err(Error::Stale));

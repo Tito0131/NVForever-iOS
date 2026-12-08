@@ -6,6 +6,7 @@ pub mod index;
 pub mod jobs;
 pub mod spatial;
 pub mod consumer;
+mod edits;
 pub const SCHEMA_VERSION:u32=1;
 /// Fixture safety ceiling, not a production scene capacity or memory target.
 pub const MAX_RECORDS:usize=65536;
@@ -143,6 +144,17 @@ impl Extractor{
             if iter.next().is_some(){return Err(Error::InvalidRecord{index:count});}
             Ok(())
         })?;
+        self.last=Some((ticket,header.simulation_revision));
+        Ok(Snapshot{data,header,ticket})
+    }
+    /// Only the private, validated SceneIndex may use this path. Its records
+    /// were validated on seed/upsert and cannot be mutated outside its owner.
+    /// Preserve admission, revision and capacity checks; bulk copy once.
+    fn extract_validated(&mut self,runtime:&Runtime,header:Header,records:&[Record])->Result<Snapshot,Error>{
+        let ticket=runtime.admit_work().ok_or(Error::Blocked)?;
+        if !header.space.valid()||!header.camera.valid(){return Err(Error::InvalidHeader);}
+        if self.last.is_some_and(|(old,rev)|old==ticket&&header.simulation_revision<rev){return Err(Error::RevisionRegression);}
+        let data=self.ring.try_publish_prefix::<Error>(runtime,records.len(),|dest|{dest.copy_from_slice(records);Ok(())})?;
         self.last=Some((ticket,header.simulation_revision));
         Ok(Snapshot{data,header,ticket})
     }

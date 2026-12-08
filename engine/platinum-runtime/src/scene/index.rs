@@ -2,6 +2,7 @@
 //! not gameplay events. Never coalesce or replay authoritative script events.
 use super::{Record,VisualId,Header,Space,Snapshot,Extractor,Error,MAX_RECORDS};
 use super::super::{Runtime,WorkTicket,memory::{Budget,Class,Error as MemError,typed::Scratch,frame::{FrameRing,PrefixLease}}};
+use super::edits::{self,Edit};
 pub const MAX_CHANGES:usize=4096;
 #[derive(Clone,Copy,Debug,PartialEq)]
 pub enum Change{Upsert(Record),Remove(VisualId)}
@@ -34,11 +35,11 @@ impl Delta{
     pub fn follows(&self,rt:&Runtime,stream:u64,revision:u64)->bool{self.is_current(rt)&&self.stream==stream&&self.base==revision}
 }
 static NEXT_STREAM:std::sync::atomic::AtomicU64=std::sync::atomic::AtomicU64::new(1);
-/// Two preallocated record arrays: update-only path touches changed rows;
-/// membership path linear merges into staging. Delta ring owns only changes.
+/// One preallocated record array; shared bulk edit plan compacts/inserts in place.
+/// Delta ring owns only changes; publish before infallible owner mutation.
 /// Allocation, construction and destruction are control-plane operations.
 pub struct SceneIndex{
-    current:Scratch<Record>,staging:Scratch<Record>,positions:Scratch<usize>,
+    current:Scratch<Record>,positions:Scratch<Edit>,
     len:usize,capacity:usize,max_changes:usize,delta_ring:FrameRing<Change>,
     state:Option<State>,serial:u64,stream:u64,
     _owner:std::marker::PhantomData<std::rc::Rc<()>>,
@@ -51,8 +52,7 @@ impl SceneIndex{
         if !(1..=MAX_RECORDS).contains(&capacity)||!(1..=MAX_CHANGES).contains(&max_changes){return Err(MemError::InvalidConfig.into());}
         let stream=NEXT_STREAM.try_update(std::sync::atomic::Ordering::Relaxed,std::sync::atomic::Ordering::Relaxed,|n|n.checked_add(1)).map_err(|_|IndexError::Overflow)?;
         Ok(Self{current:Scratch::new(b,Class::Persistent,capacity,Record::EMPTY)?,
-            staging:Scratch::new(b,Class::Frame,capacity,Record::EMPTY)?,
-            positions:Scratch::new(b,Class::Frame,max_changes,0usize)?,
+            positions:Scratch::new(b,Class::Frame,max_changes,Edit::EMPTY)?,
             len:0,capacity,max_changes,delta_ring:FrameRing::new(b,slots,max_changes,Change::Remove(Record::EMPTY.id))?,
             state:None,serial:0,stream,_owner:std::marker::PhantomData})
     }
@@ -84,11 +84,11 @@ impl SceneIndex{
     }
     pub fn baseline(&self,rt:&Runtime,extractor:&mut Extractor)->Result<Baseline,IndexError>{
         let s=self.live(rt)?;
-        let snapshot=extractor.extract(rt,s.header,self.len,self.records().iter().copied())?;
+        let snapshot=extractor.extract_validated(rt,s.header,self.records())?;
         Ok(Baseline{snapshot,revision:s.revision,stream:self.stream})
     }
     /// Commit sorted unique changes atomically with immutable delta publication.
-    /// Updates O(k log n), structural edits O(n+k) after validation; camera-only
+    /// Updates O(k log n), structural edits O(n+k) bulk moves after validation; camera-only
     /// changes need no record scan. No allocation/sort or whole-scene copy on
     /// update-only path. Caller supplies ordered net visual changes, not events.
     pub fn apply(&mut self,rt:&Runtime,h:Header,changes:&[Change])->Result<Delta,IndexError>{
@@ -105,39 +105,20 @@ impl SceneIndex{
             if i>0&&changes[i-1].id()>=id{return Err(IndexError::Unordered{index:i});}
             if !id.valid(){return Err(IndexError::InvalidChange{index:i});}
             let found=current.binary_search_by_key(&id,|r|r.id);
+            self.positions.write()[i]=Edit::from_lookup(found,removed);
             match c{
                 Change::Upsert(r)=>{
                     if !r.valid(h.space){return Err(IndexError::InvalidChange{index:i});}
-                    match found{Ok(pos)=>self.positions.write()[i]=pos,Err(_)=>added+=1}
+                    if found.is_err(){added+=1;}
                 }
                 Change::Remove(_)=>{if found.is_err(){return Err(IndexError::Missing{index:i});}removed+=1;}
             }
         }
         let new_len=self.len.checked_sub(removed).and_then(|n|n.checked_add(added)).ok_or(IndexError::Overflow)?;
         if new_len>self.capacity{return Err(IndexError::Capacity);}
-        let structural=added!=0||removed!=0;
-        if structural{
-            let dest=&mut self.staging.write()[..new_len];
-            let(mut a,mut c,mut out)=(0,0,0);
-            while a<current.len()||c<changes.len(){
-                match(current.get(a),changes.get(c)){
-                    (Some(r),Some(ch)) if r.id<ch.id()=>{dest[out]=*r;out+=1;a+=1;}
-                    (Some(r),Some(ch)) if r.id==ch.id()=>{if let Change::Upsert(v)=ch{dest[out]=*v;out+=1;}a+=1;c+=1;}
-                    (_,Some(ch))=>{if let Change::Upsert(v)=ch{dest[out]=*v;out+=1;}c+=1;}
-                    (Some(r),None)=>{dest[out]=*r;out+=1;a+=1;}
-                    (None,None)=>break,
-                }
-            }
-            debug_assert_eq!(out,new_len);
-        }
-        // All fallible work precedes mutation of current. If ring is pinned,
-        // staged edits stay private; caller can retry the exact same changes.
+        // Complete all fallible validation/publication before modifying owner rows.
         let data=self.delta_ring.try_publish_prefix::<IndexError>(rt,changes.len(),|dst|{dst.copy_from_slice(changes);Ok(())})?;
-        if structural{
-            std::mem::swap(&mut self.current,&mut self.staging);
-        }else{
-            for(i,c)in changes.iter().enumerate(){if let Change::Upsert(r)=c{self.current.write()[self.positions.read()[i]]=*r;}}
-        }
+        edits::apply(self.current.write(),self.len,new_len,removed,changes,&self.positions.read()[..changes.len()]);
         self.len=new_len;self.serial=next;self.state=Some(State{ticket:old.ticket,header:h,revision:next});
         Ok(Delta{data,ticket:old.ticket,header:h,base:old.revision,next,stream:self.stream})
     }

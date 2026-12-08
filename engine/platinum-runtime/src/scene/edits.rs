@@ -18,10 +18,16 @@ impl Edit{
 /// move at most twice; unchanged ranges need no move. Bulk memmove permits
 /// overlap. Tail is private and intentionally not cleared.
 pub(super) fn apply(rows:&mut[Record],old_len:usize,new_len:usize,removed:usize,changes:&[Change],plan:&[Edit]){
+    apply_fields(rows,old_len,new_len,removed,changes,plan,|r,_,_|r);
+}
+/// Reuse exactly the same validated positions for parallel plain-data columns.
+/// Callback is internal, infallible, and called only for upserts. Old value is
+/// copied before any overlapping write; original index addresses source rows.
+pub(super) fn apply_fields<T:Copy>(rows:&mut[T],old_len:usize,new_len:usize,removed:usize,changes:&[Change],plan:&[Edit],mut value:impl FnMut(Record,Option<usize>,Option<T>)->T){
     debug_assert_eq!(changes.len(),plan.len());
     let survivors=old_len-removed;
     if removed==0&&new_len==old_len{
-        for(c,e)in changes.iter().zip(plan){if let Change::Upsert(r)=c{rows[e.pos]=*r;}}
+        for(c,e)in changes.iter().zip(plan){if let Change::Upsert(r)=c{let v=value(*r,Some(e.pos),Some(rows[e.pos]));rows[e.pos]=v;}}
         return;
     }
     let(mut read,mut write)=(0usize,0usize);
@@ -30,7 +36,7 @@ pub(super) fn apply(rows:&mut[Record],old_len:usize,new_len:usize,removed:usize,
         let count=e.pos-read;
         if count!=0&&read!=write{rows.copy_within(read..e.pos,write);}
         write+=count;
-        if let Change::Upsert(r)=c{rows[write]=*r;write+=1;}
+        if let Change::Upsert(r)=c{let v=value(*r,Some(e.pos),Some(rows[e.pos]));rows[write]=v;write+=1;}
         read=e.pos+1;
     }
     let tail=old_len-read;
@@ -43,7 +49,7 @@ pub(super) fn apply(rows:&mut[Record],old_len:usize,new_len:usize,removed:usize,
         write_end-=count;
         if count!=0&&e.insert_at!=write_end{rows.copy_within(e.insert_at..read_end,write_end);}
         write_end-=1;
-        if let Change::Upsert(r)=c{rows[write_end]=*r;}else{unreachable!("validated insertion");}
+        if let Change::Upsert(r)=c{rows[write_end]=value(*r,None,None);}else{unreachable!("validated insertion");}
         read_end=e.insert_at;
     }
     debug_assert_eq!(read_end,write_end);

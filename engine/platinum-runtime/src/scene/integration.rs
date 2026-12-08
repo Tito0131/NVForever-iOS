@@ -9,7 +9,7 @@ static NEXT_BRIDGE:AtomicU64=AtomicU64::new(1);
 #[derive(Clone,Copy,Debug,Eq,PartialEq)]
 pub enum Mode{Playing,Menu,Dialogue,Loading}
 #[derive(Clone,Copy,Debug,Eq,PartialEq)]
-pub enum Error{Blocked,InvalidCapture,NeedsBaseline,Overflow,Source(IndexError),Consumer(ConsumerError)}
+pub enum Error{Blocked,InvalidCapture,NeedsBaseline,Overflow,Source(IndexError),Consumer(ConsumerError),Discovery(super::discovery::Error)}
 impl From<IndexError> for Error{fn from(e:IndexError)->Self{Self::Source(e)}}
 impl From<ConsumerError> for Error{fn from(e:ConsumerError)->Self{Self::Consumer(e)}}
 /// An owner-issued observation token, not a simulation tick or worker ticket.
@@ -99,6 +99,18 @@ impl Bridge{
             Ok(())
         })();
         self.complete(cap,result)
+    }
+    /// Resolve a bounded journal against the last committed source state and
+    /// authoritative final observations. A missed/overflowed producer or
+    /// uncertain lifetime must request baseline, never fabricate absence.
+    pub fn commit_observed(&mut self,rt:&Runtime,cap:Capture,h:Header,journal:&mut super::discovery::DirtyJournal,after:impl FnMut(super::VisualId)->Result<Option<Record>,super::discovery::Error>)->Result<(),Error>{
+        if self.pending!=Some(cap){return Err(Error::InvalidCapture);}
+        if !rt.accepts(cap.ticket){self.invalidate();return Err(Error::Blocked);}
+        if self.needs_baseline(rt){self.invalidate();return Err(Error::NeedsBaseline);}
+        match journal.resolve(cap,|id|self.source.find(id).copied(),after){
+            Ok(changes)=>self.commit_delta(rt,cap,h,changes),
+            Err(e)=>{self.invalidate();Err(Error::Discovery(e))}
+        }
     }
     /// Only a successfully committed observation in the current ticket.
     /// Actual adapter must begin/invalidate every frame and before world

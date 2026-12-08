@@ -12,6 +12,13 @@ pub struct FrameRing<T:Copy+Send+Sync+'static>{
 pub struct FrameLease<T:Copy+Send+Sync+'static>{
     data:ReadLease<T>,ticket:WorkTicket,sequence:u64,
 }
+/// Prefix-only publication; unused capacity is deliberately not exposed.
+#[derive(Clone)]
+pub struct PrefixLease<T:Copy+Send+Sync+'static>{frame:FrameLease<T>,len:usize}
+impl<T:Copy+Send+Sync+'static> PrefixLease<T>{
+    pub fn read(&self)->&[T]{&self.frame.read()[..self.len]}
+    pub fn sequence(&self)->u64{self.frame.sequence()}
+}
 impl<T:Copy+Send+Sync+'static> FrameRing<T>{
     pub fn new(budget:&Budget,slots:usize,len:usize,initial:T)->Result<Self,Error>{
         if !(2..=MAX_FRAMES).contains(&slots){return Err(Error::InvalidConfig);}
@@ -31,6 +38,19 @@ impl<T:Copy+Send+Sync+'static> FrameRing<T>{
         let data=self.slots[index].lease();
         self.sequence=sequence;self.next=(index+1)%self.slots.len();
         Ok(FrameLease{data,ticket,sequence})
+    }
+    /// Publish only a declared initialized prefix. Tail retains old storage
+    /// privately, so variable scene size never requires clearing unused slots.
+    /// No raw full-capacity scheduler context is exposed by PrefixLease.
+    pub fn try_publish_prefix<E:From<Error>>(&mut self,runtime:&Runtime,len:usize,fill:impl FnOnce(&mut[T])->Result<(),E>)->Result<PrefixLease<T>,E>{
+        let ticket=runtime.admit_work().ok_or(Error::InvalidHandle)?;
+        if len>self.slots[0].read().len(){return Err(Error::Full.into());}
+        let sequence=self.sequence.checked_add(1).ok_or(Error::Overflow)?;
+        let index=(0..self.slots.len()).map(|i|(self.next+i)%self.slots.len()).find(|&i|self.slots[i].is_unique()).ok_or(Error::Full)?;
+        fill(&mut self.slots[index].try_write()?[..len])?;
+        let data=self.slots[index].lease();
+        self.sequence=sequence;self.next=(index+1)%self.slots.len();
+        Ok(PrefixLease{frame:FrameLease{data,ticket,sequence},len})
     }
     pub fn available(&self)->usize{self.slots.iter().filter(|b|b.is_unique()).count()}
 }

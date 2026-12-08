@@ -164,7 +164,7 @@ fn identity(id:AssetId<Mesh>)->AssetIdentity{
         AssetId::Uuid{uuid}=>AssetIdentity{namespace:2,bits:uuid.as_u128()},
     }
 }
-pub(crate) fn match_scene(runtime:&Runtime,assets:&AssetChanges,rows:&[Record],meshes:&Assets<Mesh>,materials:&Assets<NifMaterial>,images:&Assets<Image>){
+pub(crate) fn match_scene(runtime:&Runtime,assets:&AssetChanges,rows:&[Record],meshes:&Assets<Mesh>,materials:&Assets<NifMaterial>,images:&Assets<Image>,camera:platinum_runtime::scene::Camera){
     STORE.with(|slot|{
         let mut state=slot.borrow_mut();let Some(s)=state.as_mut()else{return;};
         let Some(ticket)=runtime.admit_work()else{return;};
@@ -192,6 +192,7 @@ pub(crate) fn match_scene(runtime:&Runtime,assets:&AssetChanges,rows:&[Record],m
             if count<MATERIAL_LIMIT&&!material_keys[..count].contains(&Some(k)){material_keys[count]=Some(k);count+=1;}
         }
         let mut wanted=[None;TEXTURE_SLOTS];let mut n=0usize;
+        let mut diffuse=[None;MATERIAL_LIMIT];let mut diffuse_count=0usize;
         if count!=0{
             for (id,mat) in materials.iter().take(MATERIAL_SCAN_LIMIT){
                 if n==TEXTURE_SLOTS{break;}
@@ -199,6 +200,8 @@ pub(crate) fn match_scene(runtime:&Runtime,assets:&AssetChanges,rows:&[Record],m
                 let mid=match id{AssetId::Index{index,..}=>AssetIdentity{namespace:3,bits:u128::from(index.to_bits())},AssetId::Uuid{uuid}=>AssetIdentity{namespace:4,bits:uuid.as_u128()}};
                 let Some(k)=assets.key(mid)else{continue;};
                 if !material_keys[..count].contains(&Some(k)){continue;}
+                let cutoff=match mat.base.alpha_mode{AlphaMode::Opaque=>Some(0.),AlphaMode::Mask(v) if (0.0..=1.0).contains(&v)=>Some(v),_=>None};
+                if let (Some(h),Some(cut))=(&mat.base.base_color_texture,cutoff){if diffuse_count<MATERIAL_LIMIT{diffuse[diffuse_count]=Some((k,h.id(),cut));diffuse_count+=1;}}
                 for h in [&mat.base.base_color_texture,&mat.base.normal_map_texture].into_iter().flatten(){
                     let id=h.id();
                     if n<TEXTURE_SLOTS&&s.textures.iter().any(|e|e.id==id)&&!wanted[..n].contains(&Some(id)){wanted[n]=Some(id);n+=1;}
@@ -214,8 +217,23 @@ pub(crate) fn match_scene(runtime:&Runtime,assets:&AssetChanges,rows:&[Record],m
         });
         let texture_matches=s.textures.iter().filter(|e|e.matched).count();
         // Prioritize one texture and then matched meshes; never claim drawable.
-        if let Some(e)=s.textures.iter().find(|e|e.matched){s.uploads.texture(runtime,ticket,e.key,&e.payload);}
+        if let Some(e)=s.textures.iter().find(|e|e.matched&&e.payload.layout().desc.role==Role::Color).or_else(||s.textures.iter().find(|e|e.matched)){s.uploads.texture(runtime,ticket,e.key,&e.payload);}
         for e in &s.entries{if let Some((k,t))=e.bound{s.uploads.mesh(runtime,t,k,e.payload.bytes());}}
+        // Select a currently visible rigid candidate with a projected center.
+        // Use exact committed transforms; one offscreen diagnostic draw per sample.
+        if let Ok(view)=platinum_runtime::scene::spatial::View::new(camera){
+            let mut candidates=0usize;
+            for row in rows{
+                if !row.presence.logical_visible||row.kind!=platinum_runtime::scene::VisualKind::Static{continue;}
+                let Some(e)=s.entries.iter().find(|e|e.bound.is_some_and(|(k,_)|row.mesh==Some(k)))else{continue;};
+                let center=std::array::from_fn(|i|(f64::from(row.bounds.min[i])*0.5+f64::from(row.bounds.max[i])*0.5)as f32);
+                if !view.project(center).is_ok_and(|p|p.inside_depth&&p.ndc.iter().all(|v|v.abs()<1.0)){continue;}
+                let Some((k,t))=e.bound else{continue;};let Some(matrix)=platinum_runtime::world_draw::clip_rows(camera,row.transform)else{continue;};
+                let texture=diffuse[..diffuse_count].iter().flatten().find(|(m,_,_)|row.material==Some(*m)).and_then(|(_,id,cut)|s.textures.iter().find(|x|x.matched&&x.id==*id&&x.payload.layout().desc.role==Role::Color).map(|x|(x.key,*cut)));
+                candidates+=1;
+                if s.uploads.draw(runtime,t,k,texture,e.payload.layout(),matrix)||candidates>=8{break;}
+            }
+        }
         crate::ios_platform::append_diagnostics(format!("Platinum published assets attempts={} packed={} excluded={} retained={} pending_added={pending} matched_meshes={matched} visible_instances={instances} matched_bytes={bytes} managed_bytes={} peak_bytes={} invalidated={} resets={} event_gaps={} stopped={} pack_total_us={} textures_attempted={} textures_packed={} textures_excluded={} texture_matches={texture_matches} {} native_gpu_upload_diagnostic=true legacy_renderer=true\n",
             s.attempts,s.packed,s.excluded,s.entries.len(),s.budget.snapshot().current,s.budget.snapshot().peak,s.invalidated,s.resets,s.gaps,s.stopped,s.pack_us,s.texture_attempts,s.texture_packed,s.texture_excluded,s.uploads.report()));
     });

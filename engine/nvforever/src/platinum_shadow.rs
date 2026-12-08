@@ -350,6 +350,7 @@ fn capture(mut shadow:NonSendMut<Shadow>,
     let Some(pending)=s.pending.take()else{return;};s.attempt=s.attempt.saturating_add(1);
     let start=Instant::now();let mut counts=Counts::default();let mut convert_us=0u128;let mut diff_us=0u128;let mut parity_us=0u128;let mut mode="none";let mut delta_counts=DiffCounts::default();let mut routed_keys=0;let mut routed_edges=0;let mut route_us=0u128;let mut candidate_covered=0usize;let mut candidate_missed=0usize;let mut candidate_audited=0usize;
     let mut sparse_status="not_attempted";let mut sparse_counts=SparseCounts::default();let mut sparse_lookups=0usize;let mut sparse_changes=0usize;let mut sparse_us=0u128;let mut sparse_new_ids=0usize;let mut sparse_new_assets=0usize;let mut full_scan_us=0u128;let mut coordinated_us=0u128;let mut sparse_first_missing=None;let mut sparse_first_extra=None;let mut sparse_first_different=None;let mut pruned_ids=0usize;let mut pruned_assets=0usize;
+    let mut committed_camera=None;
     let result=(||->Result<(),&'static str>{
         if !eligible(&state,&loading,menu.as_deref(),&sim,&phys,*location)||pending.location!=*location||pending.created_epoch!=sim.world.created_epoch()||epoch.serial()!=Some(pending.source_epoch){return Err("readiness_or_source_epoch_changed");}
         let mut active=cameras.iter().filter(|(c,_,_)|c.is_active);
@@ -517,12 +518,13 @@ fn capture(mut shadow:NonSendMut<Shadow>,
         if s.dependencies.len()!=s.rows.iter().map(|r|usize::from(r.mesh.is_some())+usize::from(r.material.is_some())).sum::<usize>(){return Err("dependency_count");}
         parity_us=t.elapsed().as_micros();
         if counts.visited!=counts.non_ref+counts.draw_only+counts.actor_or_created+counts.unresident+counts.unsupported+counts.unready+counts.converted{return Err("coverage_accounting");}
+        committed_camera=Some(h.camera);
         Ok(())
     })();
     let previous_count=s.previous.len();let asset_keys=s.assets.len();let dependency_edges=s.dependencies.len();
     let candidate_count=s.candidates.len();let candidate_incomplete=s.candidates.incomplete();let object_collect_us=s.object_collect_us;let residency_changed=s.residency_changed;
     if result.is_ok(){
-        crate::platinum_published_assets::match_scene(&s.runtime,&s.assets,&s.rows,&meshes,&materials,&images);
+        if let Some(camera)=committed_camera{crate::platinum_published_assets::match_scene(&s.runtime,&s.assets,&s.rows,&meshes,&materials,&images,camera);}
         s.bridge.withdraw_presentation();
         std::mem::swap(&mut s.rows,&mut s.previous);std::mem::swap(&mut s.handles,&mut s.previous_handles);
         s.candidates.clear();s.object_collect_us=0;s.residency_changed=false;s.prior_unready=counts.unready;

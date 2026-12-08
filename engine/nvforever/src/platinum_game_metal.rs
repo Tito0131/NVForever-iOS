@@ -1,6 +1,6 @@
 //! Owner-thread direct Metal mesh uploads. The C shim copies the borrowed
 //! input before returning, retains itself through real command completion.
-use platinum_runtime::{Runtime,WorkTicket,gpu_residency::{self,Residency,UploadToken},memory::{Budget,Limits,CLASS_COUNT},scene::AssetKey};
+use platinum_runtime::{Runtime,WorkTicket,gpu_residency::{self,Residency,UploadToken,FrameLease},memory::{Budget,Limits,CLASS_COUNT,Class,Reservation},scene::AssetKey};
 use std::{ffi::c_void,ptr::NonNull,marker::PhantomData,rc::Rc};
 const CEILING:usize=4*1024*1024;
 const SLOTS:usize=3;
@@ -16,6 +16,9 @@ unsafe extern "C"{
     fn platinum_game_upload_start(handle:*mut c_void)->i32;
     fn platinum_game_upload_status(handle:*mut c_void)->i32;
     fn platinum_game_upload_release(handle:*mut c_void);
+    fn platinum_game_draw(mesh:*mut c_void,texture:*mut c_void,rows:*const f32,index_offset:usize,index_count:usize,wide:i32,cutoff:f32)->*mut c_void;
+    fn platinum_game_draw_status(handle:*mut c_void,covered:*mut u32)->i32;
+    fn platinum_game_draw_release(handle:*mut c_void);
 }
 struct Resource{raw:NonNull<c_void>,_owner:PhantomData<Rc<()>>}
 impl Resource{
@@ -38,7 +41,14 @@ impl Resource{
 impl Drop for Resource{fn drop(&mut self){unsafe{platinum_game_upload_release(self.raw.as_ptr())}}}
 #[derive(Clone,Copy)]
 struct Pending{token:UploadToken,key:AssetKey}
+struct Draw{
+    raw:NonNull<c_void>,ticket:WorkTicket,mesh:AssetKey,texture:Option<AssetKey>,
+    _mesh:FrameLease<Resource>,_texture:Option<FrameLease<Resource>>,_charge:Reservation,
+    revoked:bool,
+}
+impl Drop for Draw{fn drop(&mut self){unsafe{platinum_game_draw_release(self.raw.as_ptr())}}}
 pub(crate) struct Uploads{
+    draw:Option<Draw>,draw_submitted:u64,draw_completed:u64,draw_pixels:u64,draw_nonempty:u64,draw_failed:u64,draw_revoked:u64,draw_textured:u64,
     table:Residency<Resource>,pending:Vec<Pending>,budget:Budget,
     submitted:u64,verified:u64,failed:u64,revoked:u64,denied:u64,texture_submitted:u64,texture_verified:u64,
 }
@@ -46,12 +56,22 @@ impl Uploads{
     pub(crate) fn new()->Option<Self>{
         let n=13*1024*1024;let budget=Budget::new(Limits{total:n,classes:[n;CLASS_COUNT]}).ok()?;
         let table=Residency::new(&budget,SLOTS).ok()?;let mut pending=Vec::new();pending.try_reserve_exact(MAX_PENDING).ok()?;
-        Some(Self{table,pending,budget,submitted:0,verified:0,failed:0,revoked:0,denied:0,texture_submitted:0,texture_verified:0})
+        Some(Self{draw:None,draw_submitted:0,draw_completed:0,draw_pixels:0,draw_nonempty:0,draw_failed:0,draw_revoked:0,draw_textured:0,table,pending,budget,submitted:0,verified:0,failed:0,revoked:0,denied:0,texture_submitted:0,texture_verified:0})
     }
-    pub(crate) fn reset(&mut self){self.table.trim_all();while self.table.collect_one(){}}
-    pub(crate) fn invalidate(&mut self,key:AssetKey){self.table.invalidate_asset(key.key);while self.table.collect_one(){}}
+    pub(crate) fn reset(&mut self){if let Some(d)=&mut self.draw{d.revoked=true;}self.table.trim_all();while self.table.collect_one(){}}
+    pub(crate) fn invalidate(&mut self,key:AssetKey){if let Some(d)=&mut self.draw{if d.mesh.key==key.key||d.texture.is_some_and(|t|t.key==key.key){d.revoked=true;}}self.table.invalidate_asset(key.key);while self.table.collect_one(){}}
     pub(crate) fn poll(&mut self,r:&Runtime,mut current:impl FnMut(AssetKey)->bool){
-        self.table.invalidate_stale(r);let mut i=0;
+        self.table.invalidate_stale(r);
+        if let Some(d)=&mut self.draw{
+            if !r.accepts(d.ticket)||!current(d.mesh)||d.texture.is_some_and(|k|!current(k)){d.revoked=true;}
+            let mut covered=0;let status=unsafe{platinum_game_draw_status(d.raw.as_ptr(),&mut covered)};
+            if status!=1{
+                self.draw_completed+=1;
+                if status!=2{self.draw_failed+=1;}else if d.revoked{self.draw_revoked+=1;}else{self.draw_pixels+=u64::from(covered);if covered!=0{self.draw_nonempty+=1;}}
+                self.draw=None;
+            }
+        }
+        let mut i=0;
         while i<self.pending.len(){
             let p=self.pending[i];let status=self.table.completion_resource(p.token).map_or(-1,Resource::status);
             if status==1{i+=1;continue;}
@@ -78,7 +98,20 @@ impl Uploads{
             Err(_)=>self.denied+=1,
         }
     }
+    pub(crate) fn draw(&mut self,r:&Runtime,t:WorkTicket,key:AssetKey,tex:Option<(AssetKey,f32)>,layout:platinum_runtime::world_asset::Layout,rows:[[f32;4];4])->bool{
+        // One command at a time, at most 16 submitted draws per process.
+        if self.draw.is_some()||self.draw_submitted>=16||self.draw_failed>=3{return false;}
+        let Some(mesh)=self.table.pin(r,t,key)else{return false;};
+        let texture=tex.and_then(|(k,_)|self.table.pin(r,t,k).map(|p|(k,p)));
+        let cutoff=texture.as_ref().and(tex.map(|(_,c)|c)).unwrap_or(0.);
+        let Ok(charge)=self.budget.reserve(Class::Frame,512*1024)else{return false;};
+        let raw=unsafe{platinum_game_draw(mesh.resource().raw.as_ptr(),texture.as_ref().map_or(std::ptr::null_mut(),|(_,p)|p.resource().raw.as_ptr()),rows.as_ptr().cast(),layout.index_offset,layout.index_count as usize,i32::from(layout.index_format==platinum_runtime::world_asset::IndexFormat::U32),cutoff)};
+        let Some(raw)=NonNull::new(raw)else{self.draw_failed+=1;return false;};
+        self.draw_submitted+=1;if texture.is_some(){self.draw_textured+=1;}
+        let (texture_key,texture)=match texture{Some((k,p))=>(Some(k),Some(p)),None=>(None,None)};
+        self.draw=Some(Draw{raw,ticket:t,mesh:key,texture:texture_key,_mesh:mesh,_texture:texture,_charge:charge,revoked:false});true
+    }
     pub(crate) fn report(&self)->String{
-        let s=self.table.stats();format!("gpu_submitted={} gpu_verified={} gpu_failed={} gpu_revoked={} gpu_denied={} gpu_ready={} gpu_pending={} gpu_retiring={} gpu_charged={} gpu_peak={} gpu_texture_submitted={} gpu_texture_verified={}",self.submitted,self.verified,self.failed,self.revoked,self.denied,s.ready,s.pending,s.retiring,s.charged_bytes,self.budget.snapshot().peak,self.texture_submitted,self.texture_verified)
+        let s=self.table.stats();format!("gpu_submitted={} gpu_verified={} gpu_failed={} gpu_revoked={} gpu_denied={} gpu_ready={} gpu_pending={} gpu_retiring={} gpu_charged={} gpu_peak={} gpu_texture_submitted={} gpu_texture_verified={} draw_submitted={} draw_completed={} draw_nonempty={} draw_pixels={} draw_textured={} draw_failed={} draw_revoked={} draw_pending={}",self.submitted,self.verified,self.failed,self.revoked,self.denied,s.ready,s.pending,s.retiring,s.charged_bytes,self.budget.snapshot().peak,self.texture_submitted,self.texture_verified,self.draw_submitted,self.draw_completed,self.draw_nonempty,self.draw_pixels,self.draw_textured,self.draw_failed,self.draw_revoked,usize::from(self.draw.is_some()))
     }
 }

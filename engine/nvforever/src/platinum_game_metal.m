@@ -112,3 +112,82 @@ int platinum_game_upload_status(void *handle){
 void platinum_game_upload_release(void *handle){
     @autoreleasepool{if(handle){PGUpload *u=(__bridge_transfer PGUpload *)handle;(void)u;}}
 }
+
+// One bounded offscreen scene sample. No visible surface or gameplay mutation.
+enum { DrawSide=128, DrawRow=512, DrawLimit=512*1024 };
+@interface PGDraw : NSObject {
+@public
+    atomic_int status;
+    atomic_uint covered;
+}
+@end
+@implementation PGDraw
+static id<MTLRenderPipelineState> DrawPipeline(BOOL textured){
+    static id<MTLRenderPipelineState> flat,tex;static dispatch_once_t once;
+    dispatch_once(&once,^{
+        NSString *source=@"#include <metal_stdlib>\nusing namespace metal;\n"
+        "struct V{packed_float3 p;packed_float3 n;packed_float4 t;packed_float2 uv;packed_float4 c;};"
+        "struct O{float4 p [[position]];float2 uv;};"
+        "vertex O vmain(const device V* v [[buffer(0)]],constant float4* m [[buffer(1)]],uint i [[vertex_id]]){O o;float4 p=float4(float3(v[i].p),1);o.p=float4(dot(m[0],p),dot(m[1],p),dot(m[2],p),dot(m[3],p));o.uv=float2(v[i].uv);return o;}"
+        "fragment float4 flatmain(O o [[stage_in]]){return float4(1,0.5,0,1);}"
+        "fragment float4 texmain(O o [[stage_in]],texture2d<float> t [[texture(0)]],constant float& cut [[buffer(0)]]){constexpr sampler s(coord::normalized,address::repeat,filter::linear,mip_filter::linear);float4 c=t.sample(s,o.uv);if(c.a<cut)discard_fragment();return float4(c.rgb,1);}";
+        NSError *error=nil;id<MTLLibrary> library=[Device() newLibraryWithSource:source options:nil error:&error];
+        if(!library)return;
+        for(NSUInteger i=0;i<2;i++){
+            MTLRenderPipelineDescriptor *p=[MTLRenderPipelineDescriptor new];p.vertexFunction=[library newFunctionWithName:@"vmain"];
+            p.fragmentFunction=[library newFunctionWithName:i?@"texmain":@"flatmain"];
+            p.colorAttachments[0].pixelFormat=MTLPixelFormatRGBA8Unorm;
+            p.depthAttachmentPixelFormat=MTLPixelFormatDepth32Float;
+            id<MTLRenderPipelineState> pipeline=[Device() newRenderPipelineStateWithDescriptor:p error:&error];
+            if(i)tex=pipeline;else flat=pipeline;
+        }
+    });return textured?tex:flat;
+}
+void *platinum_game_draw(void *mesh,void *texture,const float *rows,size_t indexOffset,size_t indexCount,int wide,float cutoff){
+    @autoreleasepool{
+        PGUpload *g=(__bridge PGUpload *)mesh,*t=(__bridge PGUpload *)texture;
+        if(!g||!rows||atomic_load_explicit(&g->status,memory_order_acquire)!=2||!g->destination||!indexCount||indexCount%3||indexOffset%64)return NULL;
+        NSUInteger stride=wide?4:2;
+        if(indexOffset>=g->destination.length||indexCount>(g->destination.length-indexOffset)/stride)return NULL;
+        if(t&&(!t->texture||atomic_load_explicit(&t->status,memory_order_acquire)!=2))return NULL;
+        id<MTLRenderPipelineState> p=DrawPipeline(t!=nil);if(!p)return NULL;
+        id<MTLDevice> dev=Device();
+        MTLTextureDescriptor *cd=[MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:DrawSide height:DrawSide mipmapped:NO];
+        cd.storageMode=MTLStorageModePrivate;cd.usage=MTLTextureUsageRenderTarget;
+        id<MTLTexture> color=[dev newTextureWithDescriptor:cd];
+        MTLTextureDescriptor *dd=[MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatDepth32Float width:DrawSide height:DrawSide mipmapped:NO];
+        dd.storageMode=MTLStorageModeMemoryless;dd.usage=MTLTextureUsageRenderTarget;
+        id<MTLTexture> depth=[dev newTextureWithDescriptor:dd];
+        if(!depth){dd.storageMode=MTLStorageModePrivate;depth=[dev newTextureWithDescriptor:dd];}
+        id<MTLBuffer> readback=[dev newBufferWithLength:DrawRow*DrawSide options:MTLResourceStorageModeShared];
+        if(!color||!depth||!readback||color.allocatedSize+depth.allocatedSize+readback.allocatedSize>DrawLimit)return NULL;
+        MTLDepthStencilDescriptor *ds=[MTLDepthStencilDescriptor new];ds.depthCompareFunction=MTLCompareFunctionLessEqual;ds.depthWriteEnabled=YES;
+        id<MTLDepthStencilState> state=[dev newDepthStencilStateWithDescriptor:ds];if(!state)return NULL;
+        id<MTLCommandBuffer> cmd=[g->queue commandBuffer];if(!cmd)return NULL;
+        MTLRenderPassDescriptor *pass=[MTLRenderPassDescriptor renderPassDescriptor];
+        pass.colorAttachments[0].texture=color;pass.colorAttachments[0].loadAction=MTLLoadActionClear;
+        pass.colorAttachments[0].storeAction=MTLStoreActionStore;pass.colorAttachments[0].clearColor=MTLClearColorMake(0,0,0,0);
+        pass.depthAttachment.texture=depth;pass.depthAttachment.loadAction=MTLLoadActionClear;pass.depthAttachment.storeAction=MTLStoreActionDontCare;pass.depthAttachment.clearDepth=1;
+        id<MTLRenderCommandEncoder> e=[cmd renderCommandEncoderWithDescriptor:pass];if(!e)return NULL;
+        [e setRenderPipelineState:p];[e setDepthStencilState:state];[e setCullMode:MTLCullModeNone];
+        [e setVertexBuffer:g->destination offset:0 atIndex:0];[e setVertexBytes:rows length:64 atIndex:1];
+        if(t){[e setFragmentTexture:t->texture atIndex:0];[e setFragmentBytes:&cutoff length:sizeof(cutoff) atIndex:0];}
+        [e drawIndexedPrimitives:MTLPrimitiveTypeTriangle indexCount:indexCount indexType:wide?MTLIndexTypeUInt32:MTLIndexTypeUInt16 indexBuffer:g->destination indexBufferOffset:indexOffset];
+        [e endEncoding];
+        id<MTLBlitCommandEncoder> blit=[cmd blitCommandEncoder];if(!blit)return NULL;
+        [blit copyFromTexture:color sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0,0,0) sourceSize:MTLSizeMake(DrawSide,DrawSide,1) toBuffer:readback destinationOffset:0 destinationBytesPerRow:DrawRow destinationBytesPerImage:DrawRow*DrawSide];
+        [blit endEncoding];
+        PGDraw *d=[PGDraw new];atomic_init(&d->status,1);atomic_init(&d->covered,0);
+        [cmd addCompletedHandler:^(id<MTLCommandBuffer> done){
+            BOOL ok=done.status==MTLCommandBufferStatusCompleted;unsigned covered=0;
+            if(ok){const uint8_t *b=readback.contents;for(NSUInteger i=0;i<DrawSide*DrawSide;i++)covered+=b[i*4+3]!=0;}
+            atomic_store(&d->covered,covered);atomic_store_explicit(&d->status,ok?2:-1,memory_order_release);
+        }];
+        [cmd commit];return (__bridge_retained void *)d;
+    }
+}
+int platinum_game_draw_status(void *handle,uint32_t *covered){
+    PGDraw *d=(__bridge PGDraw *)handle;if(!d||!covered)return -1;
+    int status=atomic_load_explicit(&d->status,memory_order_acquire);*covered=atomic_load(&d->covered);return status;
+}
+void platinum_game_draw_release(void *handle){@autoreleasepool{if(handle){PGDraw *d=(__bridge_transfer PGDraw *)handle;(void)d;}}}

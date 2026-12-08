@@ -37,6 +37,17 @@ impl AssetChanges{
         if self.fault{return Err(Error::NeedsBaseline);}
         match self.registry.observe(id){Ok(k)=>Ok(k),Err(e)=>{self.fault=true;Err(e.into())}}
     }
+    // Exclusive staging borrow: a speculative new observation may fail
+    // without poisoning the actual event stream. Never rollback real events.
+    pub(super) fn observe_tentative(&mut self,id:AssetIdentity)->Result<AssetKey,Error>{
+        if self.fault{return Err(Error::NeedsBaseline);}
+        Ok(self.registry.observe(id)?)
+    }
+    pub(super) fn rollback_tentative(&mut self,id:AssetIdentity){
+        // Staging records only previously absent IDs; exclusive borrow
+        // prevents concurrent event intake. Preserve monotonic key serial.
+        self.registry.remove(id);
+    }
     /// Process every actual event, not the final handle alone. An unexpected
     /// Added for an already tracked handle is treated as replacement, never
     /// as proof that old content is safe. Removed+Added yields a new key.

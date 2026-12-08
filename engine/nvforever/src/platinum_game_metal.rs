@@ -15,10 +15,11 @@ unsafe extern "C"{
     fn platinum_game_texture_allocate(data:*const u8,len:usize,mips:*const Mip,count:usize,format:i32,actual:*mut usize)->*mut c_void;
     fn platinum_game_texture_supported(format:i32)->i32;
     fn platinum_game_upload_start(handle:*mut c_void)->i32;
-    fn platinum_game_upload_status(handle:*mut c_void)->i32;
+    fn platinum_game_upload_status(handle:*mut c_void,gpu_us:*mut u64)->i32;
+    fn os_proc_available_memory()->usize;
     fn platinum_game_upload_release(handle:*mut c_void);
     fn platinum_game_draw(groups:*const NativeGroup,count:usize)->*mut c_void;
-    fn platinum_game_draw_status(handle:*mut c_void,covered:*mut u32)->i32;
+    fn platinum_game_draw_status(handle:*mut c_void,covered:*mut u32,gpu_us:*mut u64)->i32;
     fn platinum_game_draw_release(handle:*mut c_void);
 }
 fn format_code(f:Format)->i32{match f{
@@ -43,11 +44,11 @@ impl Resource{
         Ok((Self{raw:NonNull::new(raw).ok_or(gpu_residency::Error::Allocation)?,_owner:PhantomData},actual))
     }
     fn start(&self)->bool{unsafe{platinum_game_upload_start(self.raw.as_ptr())!=0}}
-    fn status(&self)->i32{unsafe{platinum_game_upload_status(self.raw.as_ptr())}}
+    fn status(&self)->(i32,u64){let mut us=0;let status=unsafe{platinum_game_upload_status(self.raw.as_ptr(),&mut us)};(status,us)}
 }
 impl Drop for Resource{fn drop(&mut self){unsafe{platinum_game_upload_release(self.raw.as_ptr())}}}
 #[derive(Clone,Copy)]
-struct Pending{token:UploadToken,key:AssetKey}
+struct Pending{token:UploadToken,key:AssetKey,compressed:bool}
 const DRAW_GROUPS:usize=8;
 #[repr(C)]
 struct NativeGroup{mesh:*mut c_void,texture:*mut c_void,rows:*const f32,instances:usize,index_offset:usize,index_count:usize,wide:i32,cutoff:f32}
@@ -60,55 +61,71 @@ struct Draw{
 }
 impl Drop for Draw{fn drop(&mut self){unsafe{platinum_game_draw_release(self.raw.as_ptr())}}}
 pub(crate) struct Uploads{
+    scope:&'static str,paused:bool,pause_count:u64,compressed_verified:u64,upload_gpu_us:u64,upload_timed:u64,draw_gpu_us:u64,draw_timed:u64,
     draw:Option<Draw>,draw_submitted:u64,draw_completed:u64,draw_pixels:u64,draw_nonempty:u64,draw_failed:u64,draw_revoked:u64,draw_textured:u64,draw_instances:u64,draw_multi:u64,draw_groups:u64,draw_multigroup:u64,
     table:Residency<Resource>,pending:Vec<Pending>,budget:Budget,
     submitted:u64,verified:u64,failed:u64,revoked:u64,denied:u64,texture_submitted:u64,texture_verified:u64,allocation_attempts:u64,evicted:u64,
 }
 impl Uploads{
-    pub(crate) fn new()->Option<Self>{
+    pub(crate) fn new(scope:&'static str)->Option<Self>{
         let n=13*1024*1024;let budget=Budget::new(Limits{total:n,classes:[n;CLASS_COUNT]}).ok()?;
         let table=Residency::new(&budget,SLOTS).ok()?;let mut pending=Vec::new();pending.try_reserve_exact(MAX_PENDING).ok()?;
-        Some(Self{draw:None,draw_submitted:0,draw_completed:0,draw_pixels:0,draw_nonempty:0,draw_failed:0,draw_revoked:0,draw_textured:0,draw_instances:0,draw_multi:0,draw_groups:0,draw_multigroup:0,table,pending,budget,submitted:0,verified:0,failed:0,revoked:0,denied:0,texture_submitted:0,texture_verified:0,allocation_attempts:0,evicted:0})
+        Some(Self{scope,paused:false,pause_count:0,compressed_verified:0,upload_gpu_us:0,upload_timed:0,draw_gpu_us:0,draw_timed:0,draw:None,draw_submitted:0,draw_completed:0,draw_pixels:0,draw_nonempty:0,draw_failed:0,draw_revoked:0,draw_textured:0,draw_instances:0,draw_multi:0,draw_groups:0,draw_multigroup:0,table,pending,budget,submitted:0,verified:0,failed:0,revoked:0,denied:0,texture_submitted:0,texture_verified:0,allocation_attempts:0,evicted:0})
+    }
+    /// Sample-boundary guard; no per-frame system memory queries. Preserve
+    /// completion polling while suspended, with conservative recovery hysteresis.
+    pub(crate) fn allow_sample(&mut self)->bool{
+        let thermal=crate::ios_platform::thermal_state();
+        let headroom=unsafe{os_proc_available_memory()}/(1024*1024);
+        let allow=thermal.is_some_and(|v|v<2)&&headroom>=if self.paused{384}else{256};
+        if !allow&&!self.paused{self.pause_count+=1;self.reset();}
+        if self.paused==allow{crate::ios_platform::append_diagnostics(format!("Platinum native guard scope={} paused={} thermal={thermal:?} headroom_mib={headroom} {}\n",self.scope,!allow,self.report()));}
+        self.paused=!allow;allow
     }
     pub(crate) fn revoke_draw(&mut self){if let Some(d)=&mut self.draw{d.revoked=true;}}
     pub(crate) fn reset(&mut self){if let Some(d)=&mut self.draw{d.revoked=true;}self.table.trim_all();while self.table.collect_one(){}}
     pub(crate) fn invalidate(&mut self,key:AssetKey){if let Some(d)=&mut self.draw{if d.pins.iter().flatten().any(|p|p.mesh.key==key.key||p.texture.is_some_and(|t|t.key==key.key)){d.revoked=true;}}self.table.invalidate_asset(key.key);while self.table.collect_one(){}}
     pub(crate) fn poll(&mut self,r:&Runtime,mut current:impl FnMut(AssetKey)->bool){
+        let mut changed=false;
         self.table.invalidate_stale(r);
         if let Some(d)=&mut self.draw{
             if !r.accepts(d.ticket)||d.pins.iter().flatten().any(|p|!current(p.mesh)||p.texture.is_some_and(|k|!current(k))){d.revoked=true;}
-            let mut covered=0;let status=unsafe{platinum_game_draw_status(d.raw.as_ptr(),&mut covered)};
+            let mut covered=0;let mut us=0;let status=unsafe{platinum_game_draw_status(d.raw.as_ptr(),&mut covered,&mut us)};
             if status!=1{
-                self.draw_completed+=1;
+                changed=true;self.draw_completed+=1;
+                if status==2&&us>0{self.draw_gpu_us=self.draw_gpu_us.saturating_add(us);self.draw_timed+=1;}
                 if status!=2{self.draw_failed+=1;}else if d.revoked{self.draw_revoked+=1;}else{self.draw_pixels+=u64::from(covered);if covered!=0{self.draw_nonempty+=1;}}
                 self.draw=None;
             }
         }
         let mut i=0;
         while i<self.pending.len(){
-            let p=self.pending[i];let status=self.table.completion_resource(p.token).map_or(-1,Resource::status);
+            let p=self.pending[i];let (status,us)=self.table.completion_resource(p.token).map_or((-1,0),Resource::status);
             if status==1{i+=1;continue;}
-            self.pending.swap_remove(i);let ok=status==2;
+            self.pending.swap_remove(i);changed=true;let ok=status==2;
+            if ok&&us>0{self.upload_gpu_us=self.upload_gpu_us.saturating_add(us);self.upload_timed+=1;}
+            if ok&&p.compressed{self.compressed_verified+=1;}
             if ok{self.verified+=1;if p.key.key>=TEXTURE_DOMAIN{self.texture_verified+=1;}}else{self.failed+=1;}
             if self.table.complete(r,p.token,current(p.key).then_some(p.key),ok)!=Ok(true){self.revoked+=1;}
         }
         while self.table.collect_one(){}
+        if changed{crate::ios_platform::append_diagnostics(format!("Platinum native completion scope={} {}\n",self.scope,self.report()));}
     }
     pub(crate) fn mesh(&mut self,r:&Runtime,t:WorkTicket,key:AssetKey,bytes:&[u8]){
-        if key.key<TEXTURE_DOMAIN{self.admit(r,t,key,||Resource::new(bytes));}
+        if key.key<TEXTURE_DOMAIN{self.admit(r,t,key,false,||Resource::new(bytes));}
     }
     pub(crate) fn texture(&mut self,r:&Runtime,t:WorkTicket,key:AssetKey,texture:&PreparedTexture){
-        if key.key>=TEXTURE_DOMAIN{self.admit(r,t,key,||Resource::texture(texture));}
+        if key.key>=TEXTURE_DOMAIN{self.admit(r,t,key,texture.layout().desc.format.compressed(),||Resource::texture(texture));}
     }
     pub(crate) fn prefer(&mut self,t:WorkTicket,wanted:&[AssetKey]){
         self.evicted+=self.table.retain_wanted(t,wanted) as u64;while self.table.collect_one(){}
     }
-    fn admit(&mut self,r:&Runtime,t:WorkTicket,key:AssetKey,make:impl FnOnce()->Result<(Resource,usize),gpu_residency::Error>){
-        if self.allocation_attempts>=96||self.pending.len()>=MAX_PENDING||self.table.stats().occupied>=SLOTS||self.table.contains(t,key){return;}
+    fn admit(&mut self,r:&Runtime,t:WorkTicket,key:AssetKey,compressed:bool,make:impl FnOnce()->Result<(Resource,usize),gpu_residency::Error>){
+        if self.paused||self.allocation_attempts>=96||self.pending.len()>=MAX_PENDING||self.table.stats().occupied>=SLOTS||self.table.contains(t,key){return;}
         self.allocation_attempts+=1;
         match self.table.begin(r,t,key,CEILING,make){
             Ok(token)=>{
-                if self.table.uploading(token).is_some_and(Resource::start){self.pending.push(Pending{token,key});self.submitted+=1;if key.key>=TEXTURE_DOMAIN{self.texture_submitted+=1;}}
+                if self.table.uploading(token).is_some_and(Resource::start){self.pending.push(Pending{token,key,compressed});self.submitted+=1;if key.key>=TEXTURE_DOMAIN{self.texture_submitted+=1;}}
                 else{self.failed+=1;let _=self.table.complete(r,token,None,false);while self.table.collect_one(){}}
             }
             Err(gpu_residency::Error::Duplicate)=>{},
@@ -117,7 +134,7 @@ impl Uploads{
     }
     pub(crate) fn ready(&self,r:&Runtime,t:WorkTicket,k:AssetKey)->bool{self.table.pin(r,t,k).is_some()}
     pub(crate) fn draw(&mut self,r:&Runtime,t:WorkTicket,groups:&[DrawGroup])->bool{
-        if groups.is_empty()||groups.len()>DRAW_GROUPS||self.draw.is_some()||self.draw_submitted>=16||self.draw_failed>=3{return false;}
+        if self.paused||groups.is_empty()||groups.len()>DRAW_GROUPS||self.draw.is_some()||self.draw_submitted>=48||self.draw_failed>=3{return false;}
         let mut pins:[Option<Pins>;DRAW_GROUPS]=std::array::from_fn(|_|None);
         let mut native:[NativeGroup;DRAW_GROUPS]=std::array::from_fn(|_|NativeGroup{mesh:std::ptr::null_mut(),texture:std::ptr::null_mut(),rows:std::ptr::null(),instances:0,index_offset:0,index_count:0,wide:0,cutoff:0.});
         let mut instances=0u64;let mut textured=0u64;let mut multi=false;
@@ -143,6 +160,6 @@ impl Uploads{
         self.draw=Some(Draw{raw,ticket:t,pins,_charge:charge,revoked:false});true
     }
     pub(crate) fn report(&self)->String{
-        let s=self.table.stats();format!("gpu_submitted={} gpu_verified={} gpu_failed={} gpu_revoked={} gpu_denied={} gpu_ready={} gpu_pending={} gpu_retiring={} gpu_charged={} gpu_peak={} gpu_texture_submitted={} gpu_texture_verified={} draw_submitted={} draw_completed={} draw_nonempty={} draw_pixels={} draw_textured={} draw_failed={} draw_revoked={} draw_pending={} draw_instances={} draw_multi={} draw_groups={} draw_multigroup={} allocation_attempts={} gpu_evicted={}",self.submitted,self.verified,self.failed,self.revoked,self.denied,s.ready,s.pending,s.retiring,s.charged_bytes,self.budget.snapshot().peak,self.texture_submitted,self.texture_verified,self.draw_submitted,self.draw_completed,self.draw_nonempty,self.draw_pixels,self.draw_textured,self.draw_failed,self.draw_revoked,usize::from(self.draw.is_some()),self.draw_instances,self.draw_multi,self.draw_groups,self.draw_multigroup,self.allocation_attempts,self.evicted)
+        let s=self.table.stats();format!("gpu_submitted={} gpu_verified={} gpu_failed={} gpu_revoked={} gpu_denied={} gpu_ready={} gpu_pending={} gpu_retiring={} gpu_charged={} gpu_peak={} gpu_texture_submitted={} gpu_texture_verified={} draw_submitted={} draw_completed={} draw_nonempty={} draw_pixels={} draw_textured={} draw_failed={} draw_revoked={} draw_pending={} draw_instances={} draw_multi={} draw_groups={} draw_multigroup={} allocation_attempts={} gpu_evicted={} gpu_compressed_verified={} upload_gpu_us={} upload_timed={} draw_gpu_us={} draw_timed={} guard_pauses={}",self.submitted,self.verified,self.failed,self.revoked,self.denied,s.ready,s.pending,s.retiring,s.charged_bytes,self.budget.snapshot().peak,self.texture_submitted,self.texture_verified,self.draw_submitted,self.draw_completed,self.draw_nonempty,self.draw_pixels,self.draw_textured,self.draw_failed,self.draw_revoked,usize::from(self.draw.is_some()),self.draw_instances,self.draw_multi,self.draw_groups,self.draw_multigroup,self.allocation_attempts,self.evicted,self.compressed_verified,self.upload_gpu_us,self.upload_timed,self.draw_gpu_us,self.draw_timed,self.pause_count)
     }
 }

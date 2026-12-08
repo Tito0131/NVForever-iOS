@@ -4,12 +4,18 @@
 #import <stdint.h>
 #import <string.h>
 #import <dispatch/dispatch.h>
+#import <math.h>
+static uint64_t GPUTimeUS(id<MTLCommandBuffer> cmd){
+    double start=cmd.GPUStartTime,end=cmd.GPUEndTime;
+    return isfinite(start)&&isfinite(end)&&start>0&&end>start&&end-start<60.0?(uint64_t)((end-start)*1000000.0+0.5):0;
+}
 // Actual user-owned game mesh/texture upload diagnostic. No renderer takeover.
 enum { MaxMips=15, MaxBatch=4*1024*1024 };
 typedef struct {uint32_t width,height;size_t offset,row,bytes;} PGMip;
 @interface PGUpload : NSObject {
 @public
     atomic_int status;
+    uint64_t gpuUS;
     id<MTLCommandQueue> queue;
     id<MTLBuffer> source,destination,readback;
     id<MTLTexture> texture;
@@ -137,13 +143,15 @@ int platinum_game_upload_start(void *handle){
                 else for(NSUInteger i=0;i<u->levels;i++)for(NSUInteger y=0;y<u->blockRows[i];y++)
                     if(memcmp(a+u->offsets[i]+y*u->rows[i],b+u->offsets[i]+y*u->rows[i],u->tightRows[i]))ok=NO;
             }
-            u->source=nil;u->readback=nil;atomic_store_explicit(&u->status,ok?2:-1,memory_order_release);
+            u->gpuUS=GPUTimeUS(done);u->source=nil;u->readback=nil;atomic_store_explicit(&u->status,ok?2:-1,memory_order_release);
         }];
         [cmd commit];return 1;
     }
 }
-int platinum_game_upload_status(void *handle){
-    PGUpload *u=(__bridge PGUpload *)handle;return u?atomic_load_explicit(&u->status,memory_order_acquire):-1;
+int platinum_game_upload_status(void *handle,uint64_t *gpuUS){
+    PGUpload *u=(__bridge PGUpload *)handle;if(!u||!gpuUS)return -1;
+    int status=atomic_load_explicit(&u->status,memory_order_acquire);
+    *gpuUS=(status==2||status==-1)?u->gpuUS:0;return status;
 }
 void platinum_game_upload_release(void *handle){
     @autoreleasepool{if(handle){PGUpload *u=(__bridge_transfer PGUpload *)handle;(void)u;}}
@@ -157,6 +165,7 @@ _Static_assert(sizeof(PGGroup)==56,"PGGroup ABI");
 @public
     atomic_int status;
     atomic_uint covered;
+    uint64_t gpuUS;
 }
 @end
 @implementation PGDraw
@@ -233,13 +242,13 @@ void *platinum_game_draw(const PGGroup *groups,size_t count){
         [cmd addCompletedHandler:^(id<MTLCommandBuffer> done){
             BOOL ok=done.status==MTLCommandBufferStatusCompleted;unsigned covered=0;
             if(ok){const uint8_t *b=readback.contents;for(NSUInteger i=0;i<DrawSide*DrawSide;i++)covered+=b[i*4+3]!=0;}
-            atomic_store(&d->covered,covered);atomic_store_explicit(&d->status,ok?2:-1,memory_order_release);
+            d->gpuUS=GPUTimeUS(done);atomic_store(&d->covered,covered);atomic_store_explicit(&d->status,ok?2:-1,memory_order_release);
         }];
         [cmd commit];return (__bridge_retained void *)d;
     }
 }
-int platinum_game_draw_status(void *handle,uint32_t *covered){
-    PGDraw *d=(__bridge PGDraw *)handle;if(!d||!covered)return -1;
-    int status=atomic_load_explicit(&d->status,memory_order_acquire);*covered=atomic_load(&d->covered);return status;
+int platinum_game_draw_status(void *handle,uint32_t *covered,uint64_t *gpuUS){
+    PGDraw *d=(__bridge PGDraw *)handle;if(!d||!covered||!gpuUS)return -1;
+    int status=atomic_load_explicit(&d->status,memory_order_acquire);*covered=atomic_load(&d->covered);*gpuUS=(status==2||status==-1)?d->gpuUS:0;return status;
 }
 void platinum_game_draw_release(void *handle){@autoreleasepool{if(handle){PGDraw *d=(__bridge_transfer PGDraw *)handle;(void)d;}}}

@@ -34,7 +34,7 @@ thread_local!{static STORE:RefCell<Option<Store>>=const{RefCell::new(None)};}
 pub(crate) fn install(){
     let Ok(budget)=Budget::new(Limits{total:BUDGET_BYTES,classes:[BUDGET_BYTES;CLASS_COUNT]})else{return;};
     let mut entries=Vec::new();if entries.try_reserve_exact(SLOTS).is_err(){return;}
-    let Some(uploads)=Uploads::new()else{return;};
+    let Some(uploads)=Uploads::new("objects")else{return;};
     let mut textures=Vec::new();if textures.try_reserve_exact(TEXTURE_SLOTS).is_err(){return;}
     STORE.with(|s|*s.borrow_mut()=Some(Store{textures,image_cursor:MessageCursor::default(),texture_attempts:0,texture_packed:0,texture_excluded:0,uploads,budget,entries,cursor:MessageCursor::default(),attempts:0,packed:0,excluded:0,invalidated:0,resets:0,gaps:0,pack_us:0,stopped:false}));
     if !nvf_assets::model::geometry::install_platinum_published_observer(observe){
@@ -177,6 +177,7 @@ pub(crate) fn match_scene(runtime:&Runtime,assets:&AssetChanges,rows:&[Record],m
     STORE.with(|slot|{
         let mut state=slot.borrow_mut();let Some(s)=state.as_mut()else{return;};
         let Some(ticket)=runtime.admit_work()else{return;};
+        if s.stopped||!s.uploads.allow_sample(){return;}
         let mut matched=0usize;let mut instances=0usize;let mut bytes=0usize;let mut pending=0usize;
         let mut revoked=0u64;
         let uploads=&mut s.uploads;

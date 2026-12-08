@@ -156,7 +156,7 @@ fn collect_asset_events(mut shadow:NonSendMut<Shadow>,
     mesh_events:Res<Messages<AssetEvent<Mesh>>>,mat_events:Res<Messages<AssetEvent<NifMaterial>>>,
     mut mesh_cursor:Local<MessageCursor<AssetEvent<Mesh>>>,mut mat_cursor:Local<MessageCursor<AssetEvent<NifMaterial>>>){
     let s=&mut *shadow;
-    crate::platinum_published_assets::events(&mesh_events);
+    crate::platinum_published_assets::events(&s.runtime,&mesh_events);
     // Drain/advance every frame, including non-sample frames. No event
     // history needed without an admitted segment or pending capture.
     let missed=mesh_cursor.missed_messages(&mesh_events).saturating_add(mat_cursor.missed_messages(&mat_events));

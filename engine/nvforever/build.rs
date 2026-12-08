@@ -19,6 +19,27 @@ const MANIFEST: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?
 
 fn main() {
     println!("cargo:rerun-if-changed=assets/nvforever.ico");
+    println!("cargo:rerun-if-changed=src/platinum_game_metal.m");
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref()==Ok("ios"){
+        let target=std::env::var("TARGET").unwrap();
+        let (sdk,triple)=match target.as_str(){
+            "aarch64-apple-ios"=>("iphoneos","arm64-apple-ios16.0"),
+            "aarch64-apple-ios-sim"=>("iphonesimulator","arm64-apple-ios16.0-simulator"),
+            "x86_64-apple-ios"=>("iphonesimulator","x86_64-apple-ios16.0-simulator"),
+            _=>panic!("unsupported Platinum iOS target {target}"),
+        };
+        let out=std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
+        let obj=out.join("platinum_game_metal.o");
+        let archive=out.join("libplatinum_game_metal.a");
+        let path=std::process::Command::new("xcrun").args(["--sdk",sdk,"--show-sdk-path"]).output().unwrap();
+        assert!(path.status.success());let sdk_path=String::from_utf8(path.stdout).unwrap();
+        assert!(std::process::Command::new("xcrun").args(["--sdk",sdk,"clang","-target",triple,"-isysroot",sdk_path.trim(),"-fobjc-arc","-fblocks","-O2","-Wall","-Wextra","-c","src/platinum_game_metal.m","-o"]).arg(&obj).status().unwrap().success());
+        assert!(std::process::Command::new("xcrun").args(["--sdk",sdk,"ar","rcs"]).arg(&archive).arg(&obj).status().unwrap().success());
+        println!("cargo:rustc-link-search=native={}",out.display());
+        println!("cargo:rustc-link-lib=static=platinum_game_metal");
+        println!("cargo:rustc-link-lib=framework=Metal");
+        println!("cargo:rustc-link-lib=framework=Foundation");
+    }
     // Official release builds may send player reports to the project's server (reports/mod.rs).
     println!("cargo:rerun-if-env-changed=NVF_OFFICIAL_BUILD");
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {

@@ -48,6 +48,11 @@ impl<R> Residency<R>{
         let e=self.slots.get(token.slot)?.as_ref()?;
         (e.serial==token.serial&&e.pending&&!e.retiring).then_some(&e.held.resource)
     }
+    /// Poll outstanding commands even after revocation. Never use to draw.
+    pub fn completion_resource(&self,token:UploadToken)->Option<&R>{
+        let e=self.slots.get(token.slot)?.as_ref()?;
+        (e.serial==token.serial&&e.pending).then_some(&e.held.resource)
+    }
     /// Call exactly once after real completion (or a known pre-submit failure).
     /// Revalidate runtime ticket and currently authoritative exact asset revision.
     pub fn complete(&mut self,runtime:&Runtime,token:UploadToken,current:Option<AssetKey>,ok:bool)->Result<bool,Error>{
@@ -109,6 +114,6 @@ mod tests{
         b.set_pressure(Pressure::Normal);assert_eq!(m.begin(&r,t,K,64,||Ok((1,65))),Err(Error::Invalid));assert_eq!(b.snapshot().current,base);
         assert_eq!(m.begin(&r,t,K,64,||Err(Error::Allocation)),Err(Error::Allocation));assert_eq!(b.snapshot().current,base);
         let u=m.begin(&r,t,K,64,||Ok((1,64))).unwrap();assert_eq!(m.begin(&r,t,K,64,||panic!("duplicate")),Err(Error::Duplicate));
-        m.trim_all();assert!(!m.collect_one());assert_eq!(m.complete(&r,u,Some(K),true),Ok(false));assert!(m.collect_one());
+        m.trim_all();assert!(!m.collect_one());assert!(m.uploading(u).is_none());assert_eq!(m.completion_resource(u),Some(&1));assert_eq!(m.complete(&r,u,Some(K),true),Ok(false));assert!(m.collect_one());assert!(m.completion_resource(u).is_none());
     }
 }

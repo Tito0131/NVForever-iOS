@@ -36,6 +36,8 @@ mod platinum_shadow;
 mod platinum_asset_capture;
 #[cfg(target_os = "ios")]
 mod platinum_published_assets;
+#[cfg(target_os = "ios")]
+mod platinum_game_metal;
 #[cfg(any(target_os = "android", test))]
 mod android_controller;
 #[cfg(any(target_os = "android", test))]

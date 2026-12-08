@@ -1,4 +1,6 @@
 #import <Foundation/Foundation.h>
+#import <UIKit/UIKit.h>
+#import <CoreGraphics/CoreGraphics.h>
 #import <Metal/Metal.h>
 #import <stdatomic.h>
 #import <stdint.h>
@@ -350,3 +352,59 @@ int platinum_game_draw_status(void *handle,uint32_t *covered,uint64_t *gpuUS){
     int status=atomic_load_explicit(&d->status,memory_order_acquire);*covered=atomic_load(&d->covered);*gpuUS=(status==2||status==-1)?d->gpuUS:0;return status;
 }
 void platinum_game_draw_release(void *handle){@autoreleasepool{if(handle){PGDraw *d=(__bridge_transfer PGDraw *)handle;(void)d;}}}
+
+// Optional CPU snapshot of the already completed 128x128 Metal diagnostic.
+// No new drawable acquisition, no second GPU pass, no input interception.
+static UIView *PGPreview=nil;
+void platinum_game_preview_hide(void){
+    @autoreleasepool{
+        if(![NSThread isMainThread])return;
+        [PGPreview removeFromSuperview];PGPreview=nil;
+    }
+}
+static UIWindow *PreviewWindow(void){
+    if(![NSThread isMainThread]||UIApplication.sharedApplication.applicationState!=UIApplicationStateActive)return nil;
+    UIWindow *chosen=nil;
+    for(UIScene *scene in UIApplication.sharedApplication.connectedScenes){
+        if(scene.activationState!=UISceneActivationStateForegroundActive||![scene isKindOfClass:UIWindowScene.class])continue;
+        for(UIWindow *window in ((UIWindowScene *)scene).windows){
+            if(!window.isKeyWindow||window.hidden||window.alpha<=0||window.windowLevel!=UIWindowLevelNormal)continue;
+            if(chosen&&chosen!=window)return nil;
+            chosen=window;
+        }
+    }
+    return chosen;
+}
+int platinum_game_preview_show(void *targetHandle,void *drawHandle,float aspect){
+    @autoreleasepool{
+        if(![NSThread isMainThread]||!isfinite(aspect)||aspect<0.25f||aspect>4.0f)return 0;
+        PGTarget *target=(__bridge PGTarget *)targetHandle;PGDraw *draw=(__bridge PGDraw *)drawHandle;
+        if(!target||!draw||atomic_load_explicit(&target->busy,memory_order_acquire)||atomic_load_explicit(&draw->status,memory_order_acquire)!=2||!atomic_load(&draw->covered))return 0;
+        UIWindow *window=PreviewWindow();if(!window)return 0;
+        if(target->readback.length<DrawRow*DrawSide||!target->readback.contents)return 0;
+        // Independent 64 KiB snapshot: UIKit never borrows the reusable Metal buffer.
+        NSData *data=[NSData dataWithBytes:target->readback.contents length:DrawRow*DrawSide];
+        if(!data)return 0;
+        CGDataProviderRef provider=CGDataProviderCreateWithCFData((__bridge CFDataRef)data);
+        CGColorSpaceRef space=CGColorSpaceCreateWithName(kCGColorSpaceLinearSRGB);
+        if(!provider||!space){if(provider)CGDataProviderRelease(provider);if(space)CGColorSpaceRelease(space);return 0;}
+        CGImageRef cg=CGImageCreate(DrawSide,DrawSide,8,32,DrawRow,space,(CGBitmapInfo)(kCGBitmapByteOrder32Big|kCGImageAlphaPremultipliedLast),provider,NULL,false,kCGRenderingIntentDefault);
+        CGDataProviderRelease(provider);CGColorSpaceRelease(space);
+        if(!cg)return 0;
+        UIImage *image=[UIImage imageWithCGImage:cg];CGImageRelease(cg);if(!image)return 0;
+        CGRect safe=UIEdgeInsetsInsetRect(window.bounds,window.safeAreaInsets);
+        CGFloat width=MIN(192.0,CGRectGetWidth(safe)*0.27);
+        CGFloat height=width/(CGFloat)aspect;
+        if(height>CGRectGetHeight(safe)*0.35){height=CGRectGetHeight(safe)*0.35;width=height*(CGFloat)aspect;}
+        if(width<48||height<24)return 0;
+        UIView *panel=[[UIView alloc] initWithFrame:CGRectMake(CGRectGetMinX(safe)+8,CGRectGetMinY(safe)+8,width,height+22)];
+        if(!panel)return 0;
+        panel.backgroundColor=UIColor.blackColor;panel.clipsToBounds=YES;panel.userInteractionEnabled=NO;panel.accessibilityElementsHidden=YES;
+        UILabel *label=[[UILabel alloc] initWithFrame:CGRectMake(0,0,width,22)];
+        label.font=[UIFont systemFontOfSize:10 weight:UIFontWeightSemibold];label.text=@"PLATINUM • SAMPLE";label.textColor=UIColor.whiteColor;label.textAlignment=NSTextAlignmentCenter;label.adjustsFontSizeToFitWidth=YES;label.userInteractionEnabled=NO;
+        UIImageView *view=[[UIImageView alloc] initWithImage:image];view.frame=CGRectMake(0,22,width,height);view.contentMode=UIViewContentModeScaleToFill;view.userInteractionEnabled=NO;
+        [panel addSubview:label];[panel addSubview:view];
+        [PGPreview removeFromSuperview];PGPreview=panel;[window addSubview:panel];
+        return 1;
+    }
+}

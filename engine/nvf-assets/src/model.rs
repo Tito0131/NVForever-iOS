@@ -1919,6 +1919,17 @@ fn prepare_unguarded(sink: &mut impl ModelSink, path: &str, keep_cpu: bool, firs
         if !rejected.accept_mesh(o.block, &mesh) {
             continue;
         }
+        // Observe the real admitted static arrays, before the render-only asset
+        // can lose CPU data. Exclude known animated/skinned/morphing and special
+        // model variants; this is not a live placed-reference classification.
+        #[cfg(target_os = "ios")]
+        if !hidden && skin.is_none() && morph.is_none() && managed_morph.is_none()
+            && rig.is_none() && !first_person && !attachments && external.is_none()
+        {
+            geometry::observe_platinum_shape(geometry::AdmittedShapeSample {
+                mesh: &mesh, material: &material, path, block: o.block, swaps,
+            });
+        }
         if material.extension.env.x > 0.0 && material.extension.env_how.z > 0.5 {
             let over = if matches!(material.base.alpha_mode, AlphaMode::Premultiplied) { "over the blend" } else { "added" };
             // Scaled by light only under a debug switch (env_map.rs `LIGHT_WINDOW`); the

@@ -17,6 +17,29 @@ use fnv_nif::scene::{scene_objects, Decoded, SceneObject};
 use fnv_nif::{NifFile, Schema};
 use std::collections::{HashMap, HashSet};
 
+/// Optional iOS diagnostic observer at the actual loader's admitted shape boundary.
+    /// Called synchronously on the preparing thread (including read-pool workers).
+    /// Borrowed values cannot outlive the call. Never changes asset admission.
+#[cfg(target_os = "ios")]
+pub struct AdmittedShapeSample<'a> {
+    pub mesh: &'a Mesh,
+    pub material: &'a crate::NifMaterial,
+    pub path: &'a str,
+    pub block: usize,
+    pub swaps: &'a [super::AltTexture],
+}
+#[cfg(target_os = "ios")]
+type Observer = for<'a> fn(AdmittedShapeSample<'a>);
+#[cfg(target_os = "ios")]
+static OBSERVER: std::sync::OnceLock<Observer> = std::sync::OnceLock::new();
+#[cfg(target_os = "ios")]
+pub fn install_platinum_observer(observer: Observer) -> bool {
+    OBSERVER.set(observer).is_ok()
+}
+#[cfg(target_os = "ios")]
+pub(crate) fn observe_platinum_shape(sample: AdmittedShapeSample<'_>) {
+    if let Some(observer) = OBSERVER.get() { observer(sample); }
+}
 /// The file and the shape a mesh of the model cache was made from.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct MeshSource {

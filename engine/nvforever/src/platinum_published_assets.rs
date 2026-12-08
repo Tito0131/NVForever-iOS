@@ -107,7 +107,10 @@ fn observe_image(id:AssetId<Image>,image:&Image,usage:TextureUsage){
                 TextureFormat::Bc4RUnorm=>Format::Bc4,TextureFormat::Bc4RSnorm=>Format::Bc4Snorm,
                 TextureFormat::Bc5RgUnorm=>Format::Bc5,TextureFormat::Bc5RgSnorm=>Format::Bc5Snorm,
                 TextureFormat::Bc7RgbaUnorm=>Format::Bc7,TextureFormat::Bc7RgbaUnormSrgb=>Format::Bc7Srgb,_=>return None};
-            let role=match usage{TextureUsage::Color=>Role::Color,TextureUsage::Linear=>Role::Linear,TextureUsage::Normal=>Role::Normal,TextureUsage::NormalTwoChannel=>Role::NormalTwoChannel};
+            let role=match usage{TextureUsage::Color=>Role::Color,TextureUsage::Linear=>Role::Linear,TextureUsage::Normal=>Role::Normal,TextureUsage::NormalTwoChannel=>Role::NormalTwoChannel,
+                // Derived DXT5 alpha-height maps have specialized terrain semantics;
+                // this diffuse diagnostic does not consume them.
+                TextureUsage::AlphaHeight=>return None};
             let desc=Descriptor{key,width:td.size.width,height:td.size.height,mip_count:u8::try_from(td.mip_level_count).ok()?,format,role};
             world_texture::prepare(&s.budget,desc,image.data.as_deref()?,MAX_PAYLOAD,crate::platinum_game_metal::texture_supported).ok()
         })();

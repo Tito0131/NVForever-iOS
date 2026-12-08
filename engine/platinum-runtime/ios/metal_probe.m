@@ -41,6 +41,161 @@ typedef struct {
     double presentLast,presentSum,presentMax,latencySum,latencyMax;
 } MetalStats;
 
+// The resource exercise uses the same device and queue as the renderer,
+// but is run only while presentation is paused. No GPU readback in normal frames.
+enum { UploadSlots=2, UploadBufferBytes=65536, UploadWidth=64, UploadHeight=64,
+       UploadRowBytes=UploadWidth*4, UploadTextureBytes=UploadRowBytes*UploadHeight,
+       UploadBytes=UploadBufferBytes+UploadTextureBytes, UploadBudget=2*1024*1024,
+       PipelineLimit=4 };
+_Static_assert(UploadRowBytes%256==0 && UploadBufferBytes%256==0,"blit alignment");
+
+@interface PlatinumUploadSlot : NSObject
+@property(nonatomic,strong) id<MTLBuffer> staging;
+@property(nonatomic,strong) id<MTLBuffer> readback;
+@property(nonatomic,strong) id<MTLBuffer> geometry;
+@property(nonatomic,strong) id<MTLTexture> texture;
+@property(nonatomic) BOOL busy;
+@property(nonatomic) NSUInteger bytes;
+@end
+@implementation PlatinumUploadSlot
+@end
+
+@interface PlatinumGPUResources : NSObject
+@property(nonatomic,readonly) NSUInteger active;
+- (instancetype)initWithDevice:(id<MTLDevice>)device queue:(id<MTLCommandQueue>)queue;
+- (id<MTLRenderPipelineState>)pipelineForLibrary:(id<MTLLibrary>)library color:(MTLPixelFormat)color error:(NSError **)error;
+- (BOOL)exercise:(void (^)(void))retired;
+- (void)trim;
+- (NSDictionary *)report;
+@end
+
+@implementation PlatinumGPUResources {
+    id<MTLDevice> _device;
+    id<MTLCommandQueue> _queue;
+    id<MTLLibrary> _library;
+    NSMutableDictionary<NSNumber *,id<MTLRenderPipelineState>> *_pipelines;
+    NSArray<PlatinumUploadSlot *> *_slots;
+    NSUInteger _active,_peakActive,_residentBytes,_peakBytes;
+    uint64_t _allocations,_reuse,_trimCount,_pipelineHits,_pipelineMisses,_pipelineFailures;
+    uint64_t _batches,_submitted,_completed,_verified,_errors,_rejected,_verifiedBytes,_sequence;
+    double _pipelineBuildSeconds,_encodeSeconds,_gpuSeconds,_verifySeconds;
+    BOOL _trimPending;
+    NSString *_lastError;
+}
+- (instancetype)initWithDevice:(id<MTLDevice>)device queue:(id<MTLCommandQueue>)queue {
+    if((self=[super init])){_device=device;_queue=queue;_pipelines=[NSMutableDictionary dictionaryWithCapacity:PipelineLimit];}
+    return self;
+}
+- (NSUInteger)active{return _active;}
+// Cache is scoped to a single shader library and the fixed opaque/depth32/sample1 ABI.
+// A new shader ABI requires a new cache, not a guessed key match.
+- (id<MTLRenderPipelineState>)pipelineForLibrary:(id<MTLLibrary>)library color:(MTLPixelFormat)color error:(NSError **)error {
+    if(!library||(_library&&_library!=library)){++_pipelineFailures;return nil;}
+    _library=library;
+    NSNumber *key=@(color);
+    id<MTLRenderPipelineState> existing=_pipelines[key];
+    if(existing){++_pipelineHits;return existing;}
+    if(_pipelines.count>=PipelineLimit){++_pipelineFailures;return nil;}
+    ++_pipelineMisses;
+    double begin=CACurrentMediaTime();
+    MTLRenderPipelineDescriptor *desc=[MTLRenderPipelineDescriptor new];desc.label=@"Platinum opaque instanced";
+    desc.vertexFunction=[library newFunctionWithName:@"platinum_vertex"];
+    desc.fragmentFunction=[library newFunctionWithName:@"platinum_fragment"];
+    desc.colorAttachments[0].pixelFormat=color;
+    desc.depthAttachmentPixelFormat=MTLPixelFormatDepth32Float;desc.rasterSampleCount=1;
+    id<MTLRenderPipelineState> pipeline=nil;
+    if(desc.vertexFunction&&desc.fragmentFunction)pipeline=[_device newRenderPipelineStateWithDescriptor:desc error:error];
+    _pipelineBuildSeconds+=CACurrentMediaTime()-begin;
+    if(pipeline)_pipelines[key]=pipeline;else ++_pipelineFailures;
+    return pipeline;
+}
+- (BOOL)prepare {
+    if(_slots.count==UploadSlots){++_reuse;return YES;}
+    if(_active)return NO;
+    NSMutableArray<PlatinumUploadSlot *> *fresh=[NSMutableArray arrayWithCapacity:UploadSlots];
+    NSUInteger bytes=0;
+    for(NSUInteger i=0;i<UploadSlots;i++){
+        PlatinumUploadSlot *slot=[PlatinumUploadSlot new];
+        slot.staging=[_device newBufferWithLength:UploadBytes options:MTLResourceStorageModeShared];
+        slot.readback=[_device newBufferWithLength:UploadBytes options:MTLResourceStorageModeShared];
+        slot.geometry=[_device newBufferWithLength:UploadBufferBytes options:MTLResourceStorageModePrivate];
+        MTLTextureDescriptor *desc=[MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:UploadWidth height:UploadHeight mipmapped:NO];
+        desc.storageMode=MTLStorageModePrivate;desc.usage=MTLTextureUsageShaderRead;
+        slot.texture=[_device newTextureWithDescriptor:desc];
+        if(!slot.staging||!slot.readback||!slot.geometry||!slot.texture){_lastError=@"Upload resource allocation failed";return NO;}
+        slot.bytes=slot.staging.allocatedSize+slot.readback.allocatedSize+slot.geometry.allocatedSize+slot.texture.allocatedSize;
+        if(slot.bytes>UploadBudget-bytes){_lastError=@"Upload arena allocation exceeds budget";return NO;}
+        bytes+=slot.bytes;[fresh addObject:slot];
+    }
+    _slots=[fresh copy];_residentBytes=bytes;_peakBytes=MAX(_peakBytes,bytes);_allocations+=UploadSlots*4;
+    return YES;
+}
+- (void)trim {
+    // Command buffers retain resources; do not recycle or discard an active slot.
+    if(_active){_trimPending=YES;return;}
+    if(_slots){_slots=nil;_residentBytes=0;++_trimCount;}
+    _trimPending=NO;
+}
+- (BOOL)exercise:(void (^)(void))retired {
+    if(_active||_trimPending){++_rejected;return NO;}
+    if(![self prepare]){++_errors;return NO;}
+    ++_batches;
+    BOOL all=YES;
+    for(PlatinumUploadSlot *slot in _slots){
+        double start=CACurrentMediaTime();
+        uint64_t sequence=++_sequence;
+        uint8_t *src=slot.staging.contents;
+        for(NSUInteger i=0;i<UploadBytes;i++)src[i]=(uint8_t)((i*131u+(i>>8)+sequence*17u)&255u);
+        memset(slot.readback.contents,0,UploadBytes);
+        id<MTLCommandBuffer> cmd=[_queue commandBuffer];
+        id<MTLBlitCommandEncoder> blit=[cmd blitCommandEncoder];
+        if(!cmd||!blit){++_errors;_lastError=@"Upload encoder creation failed";all=NO;continue;}
+        cmd.label=@"Platinum bounded upload / verify";
+        [blit copyFromBuffer:slot.staging sourceOffset:0 toBuffer:slot.geometry destinationOffset:0 size:UploadBufferBytes];
+        [blit copyFromBuffer:slot.staging sourceOffset:UploadBufferBytes sourceBytesPerRow:UploadRowBytes sourceBytesPerImage:UploadTextureBytes sourceSize:MTLSizeMake(UploadWidth,UploadHeight,1) toTexture:slot.texture destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(0,0,0)];
+        // Explicit diagnostic-only round trip on the same queue, tracked hazards.
+        [blit copyFromBuffer:slot.geometry sourceOffset:0 toBuffer:slot.readback destinationOffset:0 size:UploadBufferBytes];
+        [blit copyFromTexture:slot.texture sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0,0,0) sourceSize:MTLSizeMake(UploadWidth,UploadHeight,1) toBuffer:slot.readback destinationOffset:UploadBufferBytes destinationBytesPerRow:UploadRowBytes destinationBytesPerImage:UploadTextureBytes];
+        [blit endEncoding];
+        slot.busy=YES;++_active;++_submitted;_peakActive=MAX(_peakActive,_active);
+        [cmd addCompletedHandler:^(id<MTLCommandBuffer> completed){
+            BOOL ok=completed.status==MTLCommandBufferStatusCompleted;
+            double gpu=completed.GPUEndTime-completed.GPUStartTime;
+            NSString *message=ok?nil:completed.error.localizedDescription;
+            dispatch_async(dispatch_get_main_queue(),^{
+                ++self->_completed;
+                if(ok){
+                    if(isfinite(gpu)&&gpu>0)self->_gpuSeconds+=gpu;
+                    double verify=CACurrentMediaTime();
+                    BOOL equal=memcmp(slot.staging.contents,slot.readback.contents,UploadBytes)==0;
+                    self->_verifySeconds+=CACurrentMediaTime()-verify;
+                    if(equal){++self->_verified;self->_verifiedBytes+=UploadBytes;}
+                    else{++self->_errors;self->_lastError=@"GPU buffer/texture readback mismatch";}
+                }else{++self->_errors;self->_lastError=message?:@"Upload command failed";}
+                slot.busy=NO;--self->_active;
+                if(!self->_active&&self->_trimPending)[self trim];
+                if(retired)retired();
+            });
+        }];
+        [cmd commit];_encodeSeconds+=CACurrentMediaTime()-start;
+    }
+    return all;
+}
+- (NSDictionary *)report {
+    return @{@"upload_slot_limit":@(UploadSlots),@"upload_slots_active":@(_active),@"upload_slots_peak":@(_peakActive),
+       @"upload_budget_bytes":@(UploadBudget),@"upload_resident_allocated_bytes":@(_residentBytes),@"upload_peak_allocated_bytes":@(_peakBytes),
+       @"upload_payload_bytes_per_slot":@(UploadBytes),@"upload_resource_allocations":@(_allocations),@"upload_arena_reuses":@(_reuse),
+       @"upload_trims":@(_trimCount),@"upload_trim_pending":@(_trimPending),@"upload_batches":@(_batches),
+       @"upload_submitted":@(_submitted),@"upload_completed":@(_completed),@"upload_verified":@(_verified),@"upload_errors":@(_errors),
+       @"upload_rejected":@(_rejected),@"upload_verified_bytes":@(_verifiedBytes),
+       @"upload_encode_total_ms":@(_encodeSeconds*1000),@"upload_gpu_total_ms":@(_gpuSeconds*1000),@"upload_verify_total_ms":@(_verifySeconds*1000),
+       @"pipeline_entries":@(_pipelines.count),@"pipeline_limit":@(PipelineLimit),@"pipeline_hits":@(_pipelineHits),@"pipeline_misses":@(_pipelineMisses),
+       @"pipeline_failures":@(_pipelineFailures),@"pipeline_build_total_ms":@(_pipelineBuildSeconds*1000),@"last_error":_lastError?:@"",
+       @"device_current_allocated_bytes":@(_device.currentAllocatedSize),
+       @"scope":@"Fixed two-slot synthetic buffer/texture upload arena; readback diagnostic only; not game asset residency."};
+}
+@end
+
 @interface PlatinumMetalProbe () <MTKViewDelegate> {
     MetalStats _stats[ModeCount];
     TimingHist _hist[ModeCount][HistCount];
@@ -54,6 +209,8 @@ typedef struct {
 @property(nonatomic,strong) UILabel *status;
 @property(nonatomic,strong) id<MTLDevice> device;
 @property(nonatomic,strong) id<MTLCommandQueue> queue;
+@property(nonatomic,strong) PlatinumGPUResources *resources;
+@property(nonatomic,strong) id<MTLLibrary> shaderLibrary;
 @property(nonatomic,strong) id<MTLRenderPipelineState> pipeline;
 @property(nonatomic,strong) id<MTLDepthStencilState> depthState;
 @property(nonatomic,strong) id<MTLBuffer> vertices;
@@ -98,6 +255,7 @@ typedef struct {
     UIStackView *bar=[[UIStackView alloc]initWithArrangedSubviews:@[
       [self button:@"Run / pause" action:@selector(toggle)],
       [self button:@"Workload" action:@selector(cycle)],
+      [self button:@"Resources" action:@selector(testResources)],
       [self button:@"Export" action:@selector(exportLog)],
       [self button:@"Close" action:@selector(closeProbe)]]];
     bar.distribution=UIStackViewDistributionFillEqually;bar.axis=UILayoutConstraintAxisHorizontal;
@@ -125,13 +283,9 @@ typedef struct {
         self.shaderMode=@"runtime_msl_once";
     }
     if(!library||!self.queue){[self fail:error.localizedDescription?:@"Library or queue creation failed"];return;}
-    MTLRenderPipelineDescriptor *desc=[MTLRenderPipelineDescriptor new];desc.label=@"Platinum opaque instanced";
-    desc.vertexFunction=[library newFunctionWithName:@"platinum_vertex"];
-    desc.fragmentFunction=[library newFunctionWithName:@"platinum_fragment"];
-    desc.colorAttachments[0].pixelFormat=self.metalView.colorPixelFormat;
-    desc.depthAttachmentPixelFormat=MTLPixelFormatDepth32Float;
-    if(!desc.vertexFunction||!desc.fragmentFunction){[self fail:@"Missing native shader entry point"];return;}
-    self.pipeline=[self.device newRenderPipelineStateWithDescriptor:desc error:&error];
+    self.shaderLibrary=library;
+    self.resources=[[PlatinumGPUResources alloc]initWithDevice:self.device queue:self.queue];
+    self.pipeline=[self.resources pipelineForLibrary:library color:self.metalView.colorPixelFormat error:&error];
     MTLDepthStencilDescriptor *ds=[MTLDepthStencilDescriptor new];ds.depthCompareFunction=MTLCompareFunctionLess;ds.depthWriteEnabled=YES;
     self.depthState=[self.device newDepthStencilStateWithDescriptor:ds];
     static const float vertices[8][4]={{-1,-1,-1,1},{1,-1,-1,1},{1,1,-1,1},{-1,1,-1,1},{-1,-1,1,1},{1,-1,1,1},{1,1,1,1},{-1,1,1,1}};
@@ -159,6 +313,7 @@ typedef struct {
 - (void)noteMemoryWarning {
     ++_memoryWarnings;_requested=NO;[self updateRun];
     self.depth=nil; // Submitted command buffers retain their own resources.
+    [self.resources trim];
     if(self.isViewLoaded){[self refresh];[self exportLog];}
 }
 - (void)fail:(NSString *)message {
@@ -169,21 +324,38 @@ typedef struct {
     self.metalView.paused=!(_visible&&_foreground&&_requested&&!_failed&&!_closing);
 }
 - (void)toggle {
-    if(_failed||!_foreground||_closing)return;
+    if(_failed||!_foreground||_closing||self.resources.active)return;
     if(NSProcessInfo.processInfo.thermalState>=NSProcessInfoThermalStateSerious){[self refresh];return;}
     _requested=!_requested;[self updateRun];[self refresh];if(!_requested)[self exportLog];
 }
+- (void)testResources {
+    if(_requested||[self inFlight]||_pendingPresent||_failed||_closing||!_foreground||self.resources.active){
+        self.status.text=@"Pause and drain rendering before the resource test.";return;
+    }
+    if(NSProcessInfo.processInfo.thermalState>=NSProcessInfoThermalStateSerious){[self refresh];return;}
+    NSError *error=nil;
+    id<MTLRenderPipelineState> cached=[self.resources pipelineForLibrary:self.shaderLibrary color:self.metalView.colorPixelFormat error:&error];
+    if(cached!=self.pipeline){[self fail:error.localizedDescription?:@"Pipeline cache identity mismatch"];return;}
+    __weak PlatinumMetalProbe *weakSelf=self;
+    BOOL accepted=[self.resources exercise:^{
+        PlatinumMetalProbe *owner=weakSelf;if(!owner)return;
+        if(!owner.resources.active){[owner refresh];[owner exportLog];}
+    }];
+    [self refresh];[self exportLog];
+    if(!accepted&&!self.resources.active)self.status.text=@"Resource test rejected or failed; export diagnostics.";
+}
 - (void)cycle {
     // Keep modes separate; require no outstanding command buffers.
-    if(_requested||[self inFlight]!=0||_failed)return;
+    if(_requested||[self inFlight]!=0||_failed||self.resources.active)return;
     _mode=(_mode+1)%ModeCount;self.metalView.preferredFramesPerSecond=Rates[_mode/3];_lastAttempt=0;[self refresh];
 }
 - (void)closeProbe {
+    if(self.resources.active){self.status.text=@"Resource commands draining; close after completion.";return;}
     _closing=YES;_requested=NO;[self updateRun];[self exportLog];
     if([self inFlight]==0)[self finishClose];else [self refresh];
 }
 - (void)finishClose {
-    self.depth=nil;
+    self.depth=nil;[self.resources trim];
     [self dismissViewControllerAnimated:YES completion:^{if(self.onClose)self.onClose();}];
 }
 - (void)refresh {
@@ -197,7 +369,7 @@ typedef struct {
       (long)NSProcessInfo.processInfo.thermalState,(unsigned long)[self inFlight],Slots,hz,
       presentedHz,(unsigned long long)a.submitted,(unsigned long long)a.completed,a.gpuSamples?1000*a.gpuSum/a.gpuSamples:0,
       a.submitted?1000*a.acquireSum/a.submitted:0,a.submitted?1000*a.cpuSum/a.submitted:0,
-      self.failure?:@"Pause before changing workload; export after drain."];
+      self.failure?:self.resources.active?@"Resource test running":@"Pause before workload/resources; export after drain."];
 }
 - (void)mtkView:(MTKView *)view drawableSizeWillChange:(CGSize)size {(void)view;(void)size;_lastAttempt=0;}
 - (BOOL)depthForWidth:(NSUInteger)width height:(NSUInteger)height {
@@ -335,6 +507,8 @@ typedef struct {
       @"memory_warnings":@(_memoryWarnings),@"thermal_stops":@(_thermalStops),@"thermal_state":@(NSProcessInfo.processInfo.thermalState),
       @"resize_count":@(_resizeCount),@"drawable_width":@(self.metalView.drawableSize.width),@"drawable_height":@(self.metalView.drawableSize.height),
       @"persistent_buffer_bytes":@(self.vertices.length+self.indices.length+Slots*256),@"modes":modes,
+      @"depth_allocated_bytes":@(self.depth.allocatedSize),
+      @"resources":[self.resources report]?:@{},
       @"measurement_note":@"Synthetic workload; callback and GPU completion rates are not displayed FPS. Presented timestamps measure reported drawable presentation, excluding pauses and out-of-order callbacks; gaps from untracked/invalid presentations can bias rates. CPU submit includes acquisition; latency is callback entry to presentation, not input latency. Histograms are 0.5 ms upper bounds, null if empty or percentile exceeds 128 ms."};
     NSError *error=nil;NSData *data=[NSJSONSerialization dataWithJSONObject:log options:NSJSONWritingPrettyPrinted|NSJSONWritingSortedKeys error:&error];
     if(!data||![data writeToURL:self.output options:NSDataWritingAtomic error:&error]){NSLog(@"Platinum Metal export failed: %@",error);self.status.text=@"Metal export failed";}

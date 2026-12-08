@@ -185,7 +185,12 @@ fn collect_attachment_and_residency(mut shadow:NonSendMut<Shadow>,phys:Res<PhysS
         s.reset();attachments.drain().for_each(drop);return;
     }
     if s.anchor.is_none(){attachments.drain().for_each(drop);return;}
-    let revision=phys.ref_cell_or_created_rev();
+    let Some(revision)=phys.platinum_residency_revision()else{
+        s.residency_gaps=s.residency_gaps.saturating_add(1);s.candidates.invalidate();
+        // Continue actual attachment retirement even with unknown residency.
+        for handle in attachments.drain(){if s.ids.detach(handle).is_some(){s.attachment_retired=s.attachment_retired.saturating_add(1);}}
+        return;
+    };
     if let Some(old)=s.residency_revision.filter(|&old|old!=revision){
         s.residency_changed=true;
         // Created references are out of the current rigid placed scope.
@@ -213,7 +218,7 @@ fn collect_attachment_and_residency(mut shadow:NonSendMut<Shadow>,phys:Res<PhysS
 // write. Bevy may still visit matched archetypes; cost is measured separately.
 // RemovedComponents readers are independent. No proof of all hidden ABA or
 // physical residency changes; audit uncovered full-snapshot changes below.
-type ChangedVisuals<'w,'s>=Query<'w,'s,&'static RefVisual,(With<Mesh3d>,Or<(
+type ChangedVisuals<'w,'s>=Query<'w,'s,(Entity,&'static RefVisual,Has<DrawOnly>,Has<SkinnedMesh>,Has<MorphUser>),(With<Mesh3d>,Or<(
     Changed<RefVisual>,Changed<Mesh3d>,Changed<MeshMaterial3d<NifMaterial>>,
     Changed<GlobalTransform>,Changed<Aabb>,Changed<InheritedVisibility>,
     Changed<DrawOnly>,Changed<SkinnedMesh>,Changed<MorphUser>)>)>;
@@ -233,7 +238,7 @@ fn note_removed<T:Component>(s:&mut Shadow,removed:&mut RemovedComponents<T>,liv
         if let Ok(now)=live.get(entity){let _=s.candidates.note(now.0);}
     }
 }
-fn collect_object_changes(mut shadow:NonSendMut<Shadow>,changed:ChangedVisuals,live:Query<&RefVisual>,
+fn collect_object_changes(mut shadow:NonSendMut<Shadow>,changed:ChangedVisuals,live:Query<&RefVisual>,sim:Res<SimState>,
     changed_refs:Res<Messages<RefChanged>>,reposed_refs:Option<Res<Messages<RefRepose>>>,
     mut changes:Local<MessageCursor<RefChanged>>,mut reposes:Local<MessageCursor<RefRepose>>,
     (mut removed_ref,mut removed_mesh,mut removed_mat,mut removed_gt,mut removed_aabb,mut removed_vis,mut removed_draw,mut removed_skin,mut removed_morph):
@@ -254,8 +259,13 @@ fn collect_object_changes(mut shadow:NonSendMut<Shadow>,changed:ChangedVisuals,l
         }
     }
     if s.anchor.is_some()&&!s.candidates.incomplete(){
-        for reference in &changed{
+        for (entity,reference,draw_only,skinned,morph) in &changed{
             count+=1;if count>MAX_OBJECT_NOTICES_PER_FRAME{s.candidates.invalidate();break;}
+            // Avoid filling the candidate set with already-excluded objects.
+            // Previously admitted entities must still report a transition
+            // into an excluded class (e.g. new DrawOnly or morph).
+            if s.ids.get(entity.to_bits()).is_none()&&
+                (draw_only||skinned||morph||fnv_sim::FormId(reference.0).is_dynamic()||sim.is_actor(reference.0)||sim.refs.get(fnv_sim::FormId(reference.0)).is_none()){continue;}
             if s.candidates.note(reference.0).is_err(){break;}
         }
     }
@@ -318,7 +328,7 @@ fn capture(mut shadow:NonSendMut<Shadow>,
     if !s.sync_lifecycle(){return;}
     let Some(pending)=s.pending.take()else{return;};s.attempt=s.attempt.saturating_add(1);
     let start=Instant::now();let mut counts=Counts::default();let mut convert_us=0u128;let mut diff_us=0u128;let mut parity_us=0u128;let mut mode="none";let mut delta_counts=DiffCounts::default();let mut routed_keys=0;let mut routed_edges=0;let mut route_us=0u128;let mut candidate_covered=0usize;let mut candidate_missed=0usize;let mut candidate_audited=0usize;
-    let mut sparse_status="not_attempted";let mut sparse_counts=SparseCounts::default();let mut sparse_lookups=0usize;let mut sparse_changes=0usize;let mut sparse_us=0u128;let mut sparse_new_ids=0usize;let mut sparse_new_assets=0usize;let mut full_scan_us=0u128;let mut coordinated_us=0u128;
+    let mut sparse_status="not_attempted";let mut sparse_counts=SparseCounts::default();let mut sparse_lookups=0usize;let mut sparse_changes=0usize;let mut sparse_us=0u128;let mut sparse_new_ids=0usize;let mut sparse_new_assets=0usize;let mut full_scan_us=0u128;let mut coordinated_us=0u128;let mut sparse_first_missing=None;let mut sparse_first_extra=None;let mut sparse_first_different=None;
     let result=(||->Result<(),&'static str>{
         if !eligible(&state,&loading,menu.as_deref(),&sim,&phys,*location)||pending.location!=*location||pending.created_epoch!=sim.world.created_epoch()||epoch.serial()!=Some(pending.source_epoch){return Err("readiness_or_source_epoch_changed");}
         let mut active=cameras.iter().filter(|(c,_,_)|c.is_active);
@@ -335,6 +345,7 @@ fn capture(mut shadow:NonSendMut<Shadow>,
         if !s.bridge.needs_baseline(&s.runtime){
             let prior=&s.previous;let deps=&mut s.dependencies;let candidates=&mut s.candidates;
             routed_keys=s.assets.route(|keys|{
+                if keys.is_empty(){return !deps.needs_baseline();}
                 let expected=prior.iter().map(|r|[r.mesh,r.material].into_iter().flatten().filter(|k|keys.binary_search(&k.key).is_ok()).count()).sum::<usize>();
                 match deps.route(keys,|id,role|{
                     let _=candidates.note(id.reference);
@@ -429,6 +440,18 @@ fn capture(mut shadow:NonSendMut<Shadow>,
                     }
                     if let Some(plan)=planned{
                         sparse_status=if plan.changes==delta.changes{"match"}else{"mismatch"};
+                        if sparse_status=="mismatch"{
+                            for change in delta.changes{
+                                match plan.changes.binary_search_by_key(&change.id(),|c|c.id()){
+                                    Err(_)=>{if sparse_first_missing.is_none(){sparse_first_missing=Some(change.id());}},
+                                    Ok(j) if plan.changes[j]!=*change=>{if sparse_first_different.is_none(){sparse_first_different=Some(change.id());}},
+                                    _=>{},
+                                }
+                            }
+                            for change in plan.changes{
+                                if delta.changes.binary_search_by_key(&change.id(),|c|c.id()).is_err(){sparse_first_extra=Some(change.id());break;}
+                            }
+                        }
                     }
                     let t=Instant::now();
                     s.bridge.commit_coordinated_delta(&s.runtime,pending.cap,h,delta.changes,&mut s.dependencies,tx).map_err(|_|"coordinated_delta")?;
@@ -470,6 +493,6 @@ fn capture(mut shadow:NonSendMut<Shadow>,
         std::mem::swap(&mut s.rows,&mut s.previous);std::mem::swap(&mut s.handles,&mut s.previous_handles);
         s.candidates.clear();s.object_collect_us=0;s.residency_changed=false;
     }else{s.reset();}
-    crate::ios_platform::append_diagnostics(format!("Platinum shadow C2c4c frame={} attempt={} result={} mode={mode} source_epoch={:?} world={} interior={:?} visited={} non_ref={} draw_only={} actor_created_or_unknown={} unresident={} unsupported={} unready={} converted={} previous={} inserted={} updated={} removed={} unchanged={} asset_keys={} dependency_edges={} events_total={} missed_total={} event_faults={} object_notices={} object_gaps={} candidate_count={candidate_count} candidate_incomplete={candidate_incomplete} candidate_audited={candidate_audited} candidate_covered={candidate_covered} candidate_missed={candidate_missed} object_collect_us={object_collect_us} residency_changed={residency_changed} residency_revision={} residency_notices={} residency_gaps={} attachment_retired={} attachment_overflows={} sparse_status={sparse_status} sparse_refs={} sparse_prior={} sparse_observed={} sparse_changes={sparse_changes} sparse_lookups={sparse_lookups} sparse_us={sparse_us} sparse_new_ids={sparse_new_ids} sparse_new_assets={sparse_new_assets} full_scan_us={full_scan_us} coordinated_us={coordinated_us} routed_keys={routed_keys} routed_edges={routed_edges} route_us={route_us} capture_sort_us={} diff_us={} parity_us={} total_us={} managed_bytes={}\n",
-        s.frame,s.attempt,result.err().unwrap_or("ok"),epoch.serial(),location.world,location.interior,counts.visited,counts.non_ref,counts.draw_only,counts.actor_or_created,counts.unresident,counts.unsupported,counts.unready,counts.converted,previous_count,delta_counts.inserted,delta_counts.updated,delta_counts.removed,delta_counts.unchanged,asset_keys,dependency_edges,s.asset_events,s.asset_missed,s.asset_faults,s.object_notices,s.object_gaps,phys.ref_cell_or_created_rev(),s.residency_notices,s.residency_gaps,s.attachment_retired,s.attachment_overflows,sparse_counts.references,sparse_counts.prior,sparse_counts.observed,convert_us,diff_us,parity_us,start.elapsed().as_micros(),s.budget.snapshot().current));
+    crate::ios_platform::append_diagnostics(format!("Platinum shadow C2c4c frame={} attempt={} result={} mode={mode} source_epoch={:?} world={} interior={:?} visited={} non_ref={} draw_only={} actor_created_or_unknown={} unresident={} unsupported={} unready={} converted={} previous={} inserted={} updated={} removed={} unchanged={} asset_keys={} dependency_edges={} events_total={} missed_total={} event_faults={} object_notices={} object_gaps={} candidate_count={candidate_count} candidate_incomplete={candidate_incomplete} candidate_audited={candidate_audited} candidate_covered={candidate_covered} candidate_missed={candidate_missed} object_collect_us={object_collect_us} residency_changed={residency_changed} residency_revision={} observer_residency_revision={:?} residency_notices={} residency_gaps={} attachment_retired={} attachment_overflows={} sparse_status={sparse_status} sparse_first_missing={sparse_first_missing:?} sparse_first_extra={sparse_first_extra:?} sparse_first_different={sparse_first_different:?} sparse_refs={} sparse_prior={} sparse_observed={} sparse_changes={sparse_changes} sparse_lookups={sparse_lookups} sparse_us={sparse_us} sparse_new_ids={sparse_new_ids} sparse_new_assets={sparse_new_assets} full_scan_us={full_scan_us} coordinated_us={coordinated_us} routed_keys={routed_keys} routed_edges={routed_edges} route_us={route_us} capture_sort_us={} diff_us={} parity_us={} total_us={} managed_bytes={}\n",
+        s.frame,s.attempt,result.err().unwrap_or("ok"),epoch.serial(),location.world,location.interior,counts.visited,counts.non_ref,counts.draw_only,counts.actor_or_created,counts.unresident,counts.unsupported,counts.unready,counts.converted,previous_count,delta_counts.inserted,delta_counts.updated,delta_counts.removed,delta_counts.unchanged,asset_keys,dependency_edges,s.asset_events,s.asset_missed,s.asset_faults,s.object_notices,s.object_gaps,phys.ref_cell_or_created_rev(),phys.platinum_residency_revision(),s.residency_notices,s.residency_gaps,s.attachment_retired,s.attachment_overflows,sparse_counts.references,sparse_counts.prior,sparse_counts.observed,convert_us,diff_us,parity_us,start.elapsed().as_micros(),s.budget.snapshot().current));
 }

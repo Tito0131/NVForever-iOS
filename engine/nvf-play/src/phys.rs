@@ -74,28 +74,31 @@ pub const CELLS_PER_FRAME: usize = 1;
 pub const CELLS_BEHIND_LOADING_SCREEN: usize = 8;
 
 /// Optional fixed-capacity history of exact membership revision notices.
-/// One slot per existing membership revision bump, including created refs.
+/// One slot per membership or placed collision classification change.
 /// Producer does not allocate or wait; reader verifies the complete range
 /// before visiting it. A wrapped revision or overwritten history is a gap.
 pub struct PlatinumResidencyHistory {
     slots: Vec<u32>,
     start: u64,
+    current: u64,
     wrapped: bool,
 }
 impl PlatinumResidencyHistory {
     pub fn new(capacity:usize)->Result<Self,std::collections::TryReserveError>{
         let mut slots=Vec::new();slots.try_reserve_exact(capacity.max(1))?;
         slots.resize(capacity.max(1),0);
-        Ok(Self{slots,start:0,wrapped:false})
+        Ok(Self{slots,start:0,current:0,wrapped:false})
     }
     pub fn reserved_bytes(&self)->usize{self.slots.capacity()*std::mem::size_of::<u32>()}
     fn record(&mut self,revision:u64,id:u32){
         if revision==0{self.wrapped=true;}
+        self.current=revision;
         let slot=(revision%self.slots.len()as u64)as usize;
         self.slots[slot]=id;
     }
+    fn note(&mut self,id:u32){self.record(self.current.wrapping_add(1),id);}
     fn visit(&self,since:u64,current:u64,mut visit:impl FnMut(u32)->bool)->Option<usize>{
-        if self.wrapped||since<self.start{return None;}
+        if self.wrapped||since<self.start||current!=self.current{return None;}
         let count=current.checked_sub(since)?;
         if count>self.slots.len()as u64{return None;}
         // No partial prefix on invalid slots. Callback failure may have
@@ -116,7 +119,7 @@ mod platinum_residency_history_tests{
     use super::PlatinumResidencyHistory;
     #[test]
     fn exact_revision_range_overwrite_and_empty(){
-        let mut h=PlatinumResidencyHistory::new(3).unwrap();h.start=10;
+        let mut h=PlatinumResidencyHistory::new(3).unwrap();h.start=10;h.current=10;
         assert_eq!(h.visit(10,10,|_|panic!()),Some(0));
         for (r,id) in [(11,7),(12,8),(13,7)]{h.record(r,id);}
         let mut seen=Vec::new();
@@ -126,6 +129,16 @@ mod platinum_residency_history_tests{
         assert_eq!(h.visit(11,14,|_|true),Some(3));
         assert_eq!(h.visit(14,13,|_|panic!()),None);
         assert_eq!(h.visit(9,10,|_|panic!()),None);
+    }
+    #[test]
+    fn independent_notice_serial_includes_classification(){
+        let mut h=PlatinumResidencyHistory::new(4).unwrap();
+        h.note(7);h.note(9);h.note(7);
+        let mut seen=Vec::new();
+        assert_eq!(h.visit(0,h.current,|id|{seen.push(id);true}),Some(3));
+        assert_eq!(seen,[7,9,7]);
+        h.current=u64::MAX;h.note(4);
+        assert!(h.wrapped);assert_eq!(h.visit(0,h.current,|_|panic!()),None);
     }
     #[test]
     fn incomplete_slots_callback_failure_and_wrap_fail_closed(){
@@ -1312,7 +1325,7 @@ impl PhysState {
         }
         if let (Some(local), 1) = (dynamic_local, rep.bodies) {
             let added = (pl.position, ref_rotation(pl.rotation));
-            self.placed_dynamic.insert(pl.form_id, PlacedDynamic { local, scale: pl.scale, added, moved: false, rested: false });
+            if self.placed_dynamic.insert(pl.form_id, PlacedDynamic { local, scale: pl.scale, added, moved: false, rested: false }).is_none(){self.note_platinum_residency(pl.form_id);}
         }
         if let Some(bodies) = door.filter(|d| !d.objects.is_empty()) {
             *counts.entry("animated_doors").or_default() += 1;
@@ -1392,7 +1405,7 @@ impl PhysState {
             if self.created.remove(&r).is_some() {
                 self.bump_ref_cell_or_created(r);
             }
-            self.placed_dynamic.remove(&r);
+            if self.placed_dynamic.remove(&r).is_some(){self.note_platinum_residency(r);}
             self.doors.remove(&r);
             self.animated.remove(&r);
             self.drawn.remove(&r);
@@ -1415,7 +1428,7 @@ impl PhysState {
             return;
         }
         if !ctx.sim.present(form_id) {
-            self.placed_dynamic.remove(&form_id);
+            if self.placed_dynamic.remove(&form_id).is_some(){self.note_platinum_residency(form_id);}
             self.doors.remove(&form_id);
             self.animated.remove(&form_id);
             self.drawn.remove(&form_id);
@@ -1424,7 +1437,7 @@ impl PhysState {
             }
         } else if self.ref_cell.contains_key(&form_id) && ctx.sim.script_scale(form_id).is_some() {
             // A script set its scale (SetScale): built again at that scale.
-            self.placed_dynamic.remove(&form_id);
+            if self.placed_dynamic.remove(&form_id).is_some(){self.note_platinum_residency(form_id);}
             self.doors.remove(&form_id);
             self.animated.remove(&form_id);
             self.drawn.remove(&form_id);
@@ -1551,7 +1564,7 @@ impl PhysState {
             }
             self.add_created(ctx, id)
         } else {
-            self.placed_dynamic.remove(&id);
+            if self.placed_dynamic.remove(&id).is_some(){self.note_platinum_residency(id);}
             self.doors.remove(&id);
             self.animated.remove(&id);
             self.drawn.remove(&id);
@@ -1599,7 +1612,7 @@ impl PhysState {
             if !self.ref_cell.contains_key(&r) || !self.has_collision(r) {
                 continue;
             }
-            self.placed_dynamic.remove(&r);
+            if self.placed_dynamic.remove(&r).is_some(){self.note_platinum_residency(r);}
             self.doors.remove(&r);
             self.animated.remove(&r);
             self.drawn.remove(&r);
@@ -1644,18 +1657,26 @@ impl PhysState {
 
     /// Install only before diagnostic capture begins. Existing gameplay
     /// revision semantics remain unchanged.
-    pub fn install_platinum_residency(&mut self,mut history:PlatinumResidencyHistory){
-        history.start=self.ref_cell_or_created_rev;
+    pub fn install_platinum_residency(&mut self,history:PlatinumResidencyHistory){
         self.platinum_residency=Some(history);
+    }
+    /// Independent observer serial includes classification changes without
+    /// changing the legacy physics membership revision used by gameplay.
+    pub fn platinum_residency_revision(&self)->Option<u64>{
+        self.platinum_residency.as_ref().filter(|h|!h.wrapped).map(|h|h.current)
     }
     /// Read exact notices with no mutable physics borrow or allocation.
     pub fn platinum_residency_since(&self,since:u64,visit:impl FnMut(u32)->bool)->Option<usize>{
-        self.platinum_residency.as_ref()?.visit(since,self.ref_cell_or_created_rev,visit)
+        let h=self.platinum_residency.as_ref()?;h.visit(since,h.current,visit)
+    }
+    #[inline]
+    fn note_platinum_residency(&mut self,id:u32){
+        if let Some(history)=&mut self.platinum_residency{history.note(id);}
     }
     #[inline]
     fn bump_ref_cell_or_created(&mut self,id:u32) {
         self.ref_cell_or_created_rev = self.ref_cell_or_created_rev.wrapping_add(1);
-        if let Some(history)=&mut self.platinum_residency{history.record(self.ref_cell_or_created_rev,id);}
+        self.note_platinum_residency(id);
     }
 
     #[cfg(test)]

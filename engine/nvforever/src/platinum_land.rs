@@ -20,13 +20,13 @@ pub(crate) type LandQuery<'w,'s>=Query<'w,'s,(&'static Source,&'static Mesh3d,&'
 struct Entry{id:AssetId<Mesh>,source:Source,key:AssetKey,payload:GeometryOnly,added:bool,selected:bool}
 struct Store{
     entries:Vec<Entry>,budget:Budget,uploads:Uploads,cursor:MessageCursor<AssetEvent<Mesh>>,
-    attempts:[usize;3],packed:[usize;3],excluded:[usize;3],serial:u64,gaps:u64,stopped:bool,paint_attempts:u64,paint_valid:u64,paint_vertices:u64,folded:Option<FoldedStore>,
+    attempts:[usize;3],packed:[usize;3],excluded:[usize;3],serial:u64,gaps:u64,stopped:bool,paint_attempts:u64,paint_valid:u64,paint_vertices:u64,cpu_unavailable:[usize;3],folded:Option<FoldedStore>,
 }
 thread_local!{static LAND:RefCell<Option<Store>>=const{RefCell::new(None)};}
 pub(crate) fn install(){
     let Ok(budget)=Budget::new(Limits{total:BUDGET,classes:[BUDGET;CLASS_COUNT]})else{return;};
     let Some(uploads)=Uploads::new("terrain_lod")else{return;};let mut entries=Vec::new();if entries.try_reserve_exact(SLOTS).is_err(){return;}
-    LAND.with(|s|*s.borrow_mut()=Some(Store{entries,budget,uploads,cursor:MessageCursor::default(),attempts:[0;3],packed:[0;3],excluded:[0;3],serial:0,gaps:0,stopped:false,paint_attempts:0,paint_valid:0,paint_vertices:0,folded:FoldedStore::new()}));
+    LAND.with(|s|*s.borrow_mut()=Some(Store{entries,budget,uploads,cursor:MessageCursor::default(),attempts:[0;3],packed:[0;3],excluded:[0;3],serial:0,gaps:0,stopped:false,paint_attempts:0,paint_valid:0,paint_vertices:0,cpu_unavailable:[0;3],folded:FoldedStore::new()}));
     crate::ios_platform::append_diagnostics("Platinum land geometry-only diagnostic enabled near+distant, CPU=8MiB GPU ledger=13MiB legacy_renderer=true\n".to_string());
 }
 pub(crate) fn folded_paint(mesh:&Mesh,mat:&crate::terrain::TerrainMaterial){
@@ -36,8 +36,8 @@ pub(crate) fn folded_paint(mesh:&Mesh,mat:&crate::terrain::TerrainMaterial){
         s.paint_attempts+=1;
         let (Some(VertexAttributeValues::Float32x3(pos)),Some(VertexAttributeValues::Float32x4(color)),
              Some(VertexAttributeValues::Float32x2(uv)),Some(VertexAttributeValues::Float32x2(uv1)),
-             Some(VertexAttributeValues::Float32x4(tan)))=(mesh.attribute(Mesh::ATTRIBUTE_POSITION),mesh.attribute(Mesh::ATTRIBUTE_COLOR),
-             mesh.attribute(Mesh::ATTRIBUTE_UV_0),mesh.attribute(Mesh::ATTRIBUTE_UV_1),mesh.attribute(Mesh::ATTRIBUTE_TANGENT))else{return;};
+             Some(VertexAttributeValues::Float32x4(tan)))=(mesh.try_attribute_option(Mesh::ATTRIBUTE_POSITION).ok().flatten(),mesh.try_attribute_option(Mesh::ATTRIBUTE_COLOR).ok().flatten(),
+             mesh.try_attribute_option(Mesh::ATTRIBUTE_UV_0).ok().flatten(),mesh.try_attribute_option(Mesh::ATTRIBUTE_UV_1).ok().flatten(),mesh.try_attribute_option(Mesh::ATTRIBUTE_TANGENT).ok().flatten())else{return;};
         let n=pos.len();if n==0||n>32768||[color.len(),uv.len(),uv1.len(),tan.len()].iter().any(|&v|v!=n){return;}
         for i in 0..n{
             let Some(p)=platinum_runtime::terrain_paint::decode(mat.extension.count,mat.extension.tile,pos[i],color[i],uv[i],uv1[i],tan[i][3])else{return;};
@@ -61,7 +61,9 @@ fn observe(meshes:&Assets<Mesh>,id:AssetId<Mesh>,source:Source,existing:bool){
         if s.stopped||s.entries.iter().any(|e|e.id==id)||s.attempts[i]>=ATTEMPTS||s.entries.iter().filter(|e|e.source==source).count()>=PER_SOURCE{return;}
         s.attempts[i]+=1;s.serial+=1;
         let key=AssetKey{key:s.serial,revision:1};
-        let Some(payload)=meshes.get(id).and_then(|mesh|pack(&s.budget,key,mesh))else{s.excluded[i]+=1;return;};
+        let Some(mesh)=meshes.get(id)else{s.excluded[i]+=1;return;};
+        if mesh.try_attributes().is_err(){s.cpu_unavailable[i]+=1;s.excluded[i]+=1;return;}
+        let Some(payload)=pack(&s.budget,key,mesh)else{s.excluded[i]+=1;return;};
         s.packed[i]+=1;
         // For an existing mesh we sampled the actual current asset; any
         // subsequent event (including an undrained Added) invalidates it.
@@ -69,9 +71,11 @@ fn observe(meshes:&Assets<Mesh>,id:AssetId<Mesh>,source:Source,existing:bool){
     });
 }
 fn pack(b:&Budget,key:AssetKey,mesh:&Mesh)->Option<GeometryOnly>{
-    if mesh.primitive_topology()!=PrimitiveTopology::TriangleList||mesh.attribute(Mesh::ATTRIBUTE_JOINT_INDEX).is_some()||mesh.attribute(Mesh::ATTRIBUTE_JOINT_WEIGHT).is_some(){return None;}
-    let VertexAttributeValues::Float32x3(pos)=mesh.attribute(Mesh::ATTRIBUTE_POSITION)?else{return None;};
-    let raw=mesh.indices()?;
+    // Asset presence does not imply retained CPU vertex/index data (Bevy extraction).
+    if mesh.try_attributes().is_err(){return None;}
+    if mesh.primitive_topology()!=PrimitiveTopology::TriangleList||mesh.try_attribute_option(Mesh::ATTRIBUTE_JOINT_INDEX).ok().flatten().is_some()||mesh.try_attribute_option(Mesh::ATTRIBUTE_JOINT_WEIGHT).ok().flatten().is_some(){return None;}
+    let VertexAttributeValues::Float32x3(pos)=mesh.try_attribute_option(Mesh::ATTRIBUTE_POSITION).ok().flatten()?else{return None;};
+    let raw=mesh.try_indices_option().ok().flatten()?;
     if pos.len().checked_mul(world_asset::VERTEX_STRIDE)?.checked_add(raw.len().checked_mul(2)?)?>PAYLOAD{return None;}
     let widened;
     let indices:&[u32]=match raw{
@@ -144,7 +148,7 @@ pub(crate) fn sample(runtime:&Runtime,camera:Camera,land:&LandQuery,meshes:&Asse
             for g in groups.into_iter().flatten(){if s.uploads.ready(runtime,ticket,g.key){ready.push(g);}}
             s.uploads.draw(runtime,ticket,&ready);
         }
-        crate::ios_platform::append_diagnostics(format!("Platinum land geometry_only=true observed_near={} observed_far_terrain={} observed_far_objects={} selected_near={} selected_far_terrain={} selected_far_objects={} attempts={:?} packed={:?} excluded={:?} retained={} invalid_transforms={excluded} event_gaps={} cpu_bytes={} cpu_peak={} paint_attempts={} paint_valid={} paint_vertices={} {} legacy_renderer=true\n",observed[0],observed[1],observed[2],selected[0],selected[1],selected[2],s.attempts,s.packed,s.excluded,s.entries.len(),s.gaps,s.budget.snapshot().current,s.budget.snapshot().peak,s.paint_attempts,s.paint_valid,s.paint_vertices,s.uploads.report()));
+        crate::ios_platform::append_diagnostics(format!("Platinum land geometry_only=true observed_near={} observed_far_terrain={} observed_far_objects={} selected_near={} selected_far_terrain={} selected_far_objects={} attempts={:?} packed={:?} excluded={:?} cpu_unavailable={:?} retained={} invalid_transforms={excluded} event_gaps={} cpu_bytes={} cpu_peak={} paint_attempts={} paint_valid={} paint_vertices={} {} legacy_renderer=true\n",observed[0],observed[1],observed[2],selected[0],selected[1],selected[2],s.attempts,s.packed,s.excluded,s.cpu_unavailable,s.entries.len(),s.gaps,s.budget.snapshot().current,s.budget.snapshot().peak,s.paint_attempts,s.paint_valid,s.paint_vertices,s.uploads.report()));
     });
 }
 
@@ -233,11 +237,12 @@ impl FoldedStore{
     }
 }
 fn capture_folded(b:&Budget,serial:u64,id:AssetId<Mesh>,material:AssetId<TerrainMaterial>,mesh:&Mesh,mat:&TerrainMaterial,images:&Assets<Image>)->Option<FoldedEntry>{
+    if mesh.try_attributes().is_err(){return None;}
     let x=&mat.extension;let n=x.count as usize;
     if !(1..=6).contains(&n)||mesh.primitive_topology()!=PrimitiveTopology::TriangleList{return None;}
     let (Some(VertexAttributeValues::Float32x3(pos)),Some(VertexAttributeValues::Float32x4(color)),Some(VertexAttributeValues::Float32x2(uv)),Some(VertexAttributeValues::Float32x2(uv1)),Some(VertexAttributeValues::Float32x4(tan)))=
-        (mesh.attribute(Mesh::ATTRIBUTE_POSITION),mesh.attribute(Mesh::ATTRIBUTE_COLOR),mesh.attribute(Mesh::ATTRIBUTE_UV_0),mesh.attribute(Mesh::ATTRIBUTE_UV_1),mesh.attribute(Mesh::ATTRIBUTE_TANGENT))else{return None;};
-    let raw=mesh.indices()?;
+        (mesh.try_attribute_option(Mesh::ATTRIBUTE_POSITION).ok().flatten(),mesh.try_attribute_option(Mesh::ATTRIBUTE_COLOR).ok().flatten(),mesh.try_attribute_option(Mesh::ATTRIBUTE_UV_0).ok().flatten(),mesh.try_attribute_option(Mesh::ATTRIBUTE_UV_1).ok().flatten(),mesh.try_attribute_option(Mesh::ATTRIBUTE_TANGENT).ok().flatten())else{return None;};
+    let raw=mesh.try_indices_option().ok().flatten()?;
     if pos.len().checked_mul(world_asset::VERTEX_STRIDE)?.checked_add(raw.len().checked_mul(2)?)?>PAYLOAD{return None;}
     let widened;
     let indices:&[u32]=match raw{
@@ -259,4 +264,24 @@ fn capture_folded(b:&Budget,serial:u64,id:AssetId<Mesh>,material:AssetId<Terrain
         retained[i]=Some((id,t));keys[i]=Some(tk);
     }
     Some(FoldedEntry{id,material,mesh,key,images:retained,keys,count:x.count,base,simplified:x.height_blend||x.anti_tiling||x.parallax||x.burn.is_some()})
+}
+
+#[cfg(test)]
+mod extraction_regression {
+    use super::*;
+    use bevy::asset::RenderAssetUsages;
+    #[test]
+    fn extracted_mesh_is_not_packed() {
+        let b=Budget::new(Limits{total:4096,classes:[4096;CLASS_COUNT]}).unwrap();
+        let mut mesh=Mesh::new(PrimitiveTopology::TriangleList,RenderAssetUsages::RENDER_WORLD)
+            .with_inserted_attribute(Mesh::ATTRIBUTE_POSITION,vec![[0.,0.,0.],[1.,0.,0.],[0.,1.,0.]])
+            .with_inserted_indices(Indices::U16(vec![0,1,2]));
+        let key=AssetKey{key:1,revision:1};
+        assert!(pack(&b,key,&mesh).is_some());
+        let extracted=mesh.take_gpu_data().unwrap();
+        assert!(mesh.try_attributes().is_err());
+        assert!(pack(&b,key,&mesh).is_none());
+        assert!(pack(&b,key,&extracted).is_some());
+        assert_eq!(b.snapshot().current,0);
+    }
 }

@@ -64,19 +64,19 @@ fn observe(id:AssetId<Mesh>,mesh:&Mesh){
     });
 }
 fn pack(b:&Budget,mesh:&Mesh,serial:u64)->Option<PreparedMesh>{
-    if mesh.primitive_topology()!=PrimitiveTopology::TriangleList{return None;}
+    if mesh.try_attributes().is_err()||mesh.primitive_topology()!=PrimitiveTopology::TriangleList{return None;}
     // The scene admission independently excludes skinned/morphing objects;
     // reject explicit joint attributes here too. No synthesized attributes.
-    if mesh.attribute(Mesh::ATTRIBUTE_JOINT_INDEX).is_some()||mesh.attribute(Mesh::ATTRIBUTE_JOINT_WEIGHT).is_some(){return None;}
+    if mesh.try_attribute_option(Mesh::ATTRIBUTE_JOINT_INDEX).ok().flatten().is_some()||mesh.try_attribute_option(Mesh::ATTRIBUTE_JOINT_WEIGHT).ok().flatten().is_some(){return None;}
     let (Some(VertexAttributeValues::Float32x3(p)),
          Some(VertexAttributeValues::Float32x3(n)),
          Some(VertexAttributeValues::Float32x4(t)),
          Some(VertexAttributeValues::Float32x2(uv)),
          Some(VertexAttributeValues::Float32x4(c)))=(
-        mesh.attribute(Mesh::ATTRIBUTE_POSITION),mesh.attribute(Mesh::ATTRIBUTE_NORMAL),
-        mesh.attribute(Mesh::ATTRIBUTE_TANGENT),mesh.attribute(Mesh::ATTRIBUTE_UV_0),mesh.attribute(Mesh::ATTRIBUTE_COLOR))
+        mesh.try_attribute_option(Mesh::ATTRIBUTE_POSITION).ok().flatten(),mesh.try_attribute_option(Mesh::ATTRIBUTE_NORMAL).ok().flatten(),
+        mesh.try_attribute_option(Mesh::ATTRIBUTE_TANGENT).ok().flatten(),mesh.try_attribute_option(Mesh::ATTRIBUTE_UV_0).ok().flatten(),mesh.try_attribute_option(Mesh::ATTRIBUTE_COLOR).ok().flatten())
     else{return None;};
-    let raw=mesh.indices()?;
+    let raw=mesh.try_indices_option().ok().flatten()?;
     if p.len().checked_mul(world_asset::VERTEX_STRIDE)?.checked_add(raw.len().checked_mul(2)?)?>MAX_PAYLOAD{return None;}
     let widened;
     let indices:&[u32]=match raw{

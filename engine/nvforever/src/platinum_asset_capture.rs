@@ -67,11 +67,11 @@ fn capture(sample:AdmittedShapeSample<'_>){
          Some(VertexAttributeValues::Float32x4(t)),
          Some(VertexAttributeValues::Float32x2(uv)),
          Some(VertexAttributeValues::Float32x4(c)))=(
-        mesh.attribute(Mesh::ATTRIBUTE_POSITION),mesh.attribute(Mesh::ATTRIBUTE_NORMAL),
-        mesh.attribute(Mesh::ATTRIBUTE_TANGENT),mesh.attribute(Mesh::ATTRIBUTE_UV_0),
-        mesh.attribute(Mesh::ATTRIBUTE_COLOR))
+        mesh.try_attribute_option(Mesh::ATTRIBUTE_POSITION).ok().flatten(),mesh.try_attribute_option(Mesh::ATTRIBUTE_NORMAL).ok().flatten(),
+        mesh.try_attribute_option(Mesh::ATTRIBUTE_TANGENT).ok().flatten(),mesh.try_attribute_option(Mesh::ATTRIBUTE_UV_0).ok().flatten(),
+        mesh.try_attribute_option(Mesh::ATTRIBUTE_COLOR).ok().flatten())
     else{bump(&ATTRIBUTES);return;};
-    let Some(raw)=mesh.indices()else{bump(&TOPOLOGY);return;};
+    let Some(raw)=mesh.try_indices_option().ok().flatten()else{bump(&TOPOLOGY);return;};
     // A cheap lower bound before any scratch allocation or array traversal.
     let min=p.len().checked_mul(world_asset::VERTEX_STRIDE).and_then(|v|raw.len().checked_mul(2).and_then(|i|v.checked_add(i)));
     if min.is_none_or(|v|v>PAYLOAD_LIMIT){bump(&REJECTED);return;}

@@ -2,7 +2,7 @@
 //! No asset IO, Bevy dependency, gameplay mutation, Metal handle or render takeover.
 //! The caller supplies the admitted loader arrays and authoritative revision.
 //! Deliberately rejects unsupported/missing attributes rather than fabricating them.
-use super::{memory::{self,Budget,Class,typed::{Buffer,ReadLease}},scene::{AssetKey,Bounds}};
+use super::{memory::{self,Budget,Class,typed::{Buffer,ReadLease,Scratch}},scene::{AssetKey,Bounds}};
 
 pub const SCHEMA_VERSION:u32=1;
 /// Explicit little-endian ABI: position3, normal3, tangent4, uv2, color4 f32.
@@ -120,7 +120,11 @@ pub fn prepare(budget:&Budget,key:AssetKey,input:&StaticTriangles<'_>,limit:usiz
     let layout=inspect(key,input,limit)?;
     let mut out=Buffer::new(budget,Class::Streaming,layout.total_bytes,0u8)?;
     if out.reserved_bytes()>limit{return Err(Error::Capacity);}
-    let (vertices,indices)=out.try_write()?.split_at_mut(layout.index_offset);
+    encode_static(layout,input,out.try_write()?);
+    Ok(PreparedMesh{layout,bytes:out.into_lease()})
+}
+fn encode_static(layout:Layout,input:&StaticTriangles<'_>,out:&mut [u8]){
+    let (vertices,indices)=out.split_at_mut(layout.index_offset);
     for (i,dst) in vertices.chunks_exact_mut(VERTEX_STRIDE).enumerate(){
         let values=input.positions[i].iter().chain(&input.normals[i]).chain(&input.tangents[i]).chain(&input.uv0[i]).chain(&input.colors[i]);
         for (bytes,&v) in dst.chunks_exact_mut(4).zip(values){bytes.copy_from_slice(&v.to_le_bytes());}
@@ -129,7 +133,40 @@ pub fn prepare(budget:&Budget,key:AssetKey,input:&StaticTriangles<'_>,limit:usiz
         IndexFormat::U16=>for (dst,&i) in indices.chunks_exact_mut(2).zip(input.indices){dst.copy_from_slice(&(i as u16).to_le_bytes());},
         IndexFormat::U32=>for (dst,&i) in indices.chunks_exact_mut(4).zip(input.indices){dst.copy_from_slice(&i.to_le_bytes());},
     }
-    Ok(PreparedMesh{layout,bytes:out.into_lease()})
+}
+/// Owned typed snapshot and destination capacity reserved before worker dispatch.
+/// A worker receives only charged arrays, never an ECS asset or Budget.
+pub struct StaticPreparation {
+    key:AssetKey,limit:usize,positions:Scratch<[f32;3]>,normals:Scratch<[f32;3]>,
+    tangents:Scratch<[f32;4]>,uv0:Scratch<[f32;2]>,colors:Scratch<[f32;4]>,
+    indices:Scratch<u32>,output:Scratch<u8>,
+}
+pub enum SourceIndices<'a>{U16(&'a [u16]),U32(&'a [u32])}
+impl StaticPreparation {
+    pub fn snapshot(b:&Budget,key:AssetKey,positions:&[[f32;3]],normals:&[[f32;3]],tangents:&[[f32;4]],uv0:&[[f32;2]],colors:&[[f32;4]],indices:SourceIndices<'_>,limit:usize)->Result<Self,Error>{
+        let n=positions.len();let count=match &indices{SourceIndices::U16(v)=>v.len(),SourceIndices::U32(v)=>v.len()};
+        if key.key==0||key.revision==0{return Err(Error::InvalidKey);}
+        if n==0||count==0{return Err(Error::Empty);}
+        if count%3!=0{return Err(Error::InvalidTriangles);}
+        if [normals.len(),tangents.len(),uv0.len(),colors.len()].iter().any(|&x|x!=n){return Err(Error::AttributeCount);}
+        let capacity=n.checked_mul(VERTEX_STRIDE).and_then(|v|v.checked_add(count.checked_mul(4)?)).ok_or(Error::Overflow)?;
+        if capacity>limit.min(memory::MAX_ARENA_BYTES){return Err(Error::Capacity);}
+        fn copy<T:Copy+Send+'static>(b:&Budget,src:&[T])->Result<Scratch<T>,Error>{
+            let mut d=Scratch::new(b,Class::Streaming,src.len(),src[0])?;
+            d.write().copy_from_slice(src);Ok(d)
+        }
+        let mut index=Scratch::new(b,Class::Streaming,count,0u32)?;
+        match indices{SourceIndices::U16(v)=>for (d,&x) in index.write().iter_mut().zip(v){*d=u32::from(x);},SourceIndices::U32(v)=>index.write().copy_from_slice(v)}
+        let output=Scratch::new(b,Class::Streaming,capacity,0u8)?;
+        if output.reserved_bytes()>limit{return Err(Error::Capacity);}
+        Ok(Self{key,limit,positions:copy(b,positions)?,normals:copy(b,normals)?,tangents:copy(b,tangents)?,uv0:copy(b,uv0)?,colors:copy(b,colors)?,indices:index,output})
+    }
+    pub fn finish(mut self)->Result<PreparedMesh,Error>{
+        let input=StaticTriangles{positions:self.positions.read(),normals:self.normals.read(),tangents:self.tangents.read(),uv0:self.uv0.read(),colors:self.colors.read(),indices:self.indices.read()};
+        let layout=inspect(self.key,&input,self.limit)?;
+        encode_static(layout,&input,&mut self.output.write()[..layout.total_bytes]);
+        Ok(PreparedMesh{layout,bytes:self.output.freeze_prefix(layout.total_bytes)?})
+    }
 }
 
 #[cfg(test)]
@@ -174,6 +211,24 @@ mod tests{
         assert_eq!(first,[0.0,1.0,0.0,0.0,0.0,1.0,1.0,0.0,0.0,-1.0,0.0,1.0,1.0,0.5,0.25,0.125]);
         assert_eq!(mesh.indices(),[2,0,0,0,1,0]);let held=mesh.clone();let n=mesh.reserved_bytes();drop(mesh);
         assert_eq!(b.snapshot().current,n);drop(held);assert_eq!(b.snapshot().current,0);
+    }
+    #[test] fn worker_preparation_matches_sync_and_retains_charge(){
+        let b=budget(4096);
+        let expected=prepare(&b,KEY,&input(),4096).unwrap();
+        let job=StaticPreparation::snapshot(&b,KEY,&POS,&NORMAL,&TANGENT,&UV,&COLOR,SourceIndices::U16(&[2,0,1]),4096).unwrap();
+        let actual=std::thread::spawn(move||job.finish().unwrap()).join().unwrap();
+        assert_eq!(actual.layout(),expected.layout());assert_eq!(actual.bytes(),expected.bytes());
+        assert!(actual.reserved_bytes()>=204);
+        assert_eq!(b.snapshot().current,expected.reserved_bytes()+actual.reserved_bytes());
+        drop(expected);drop(actual);assert_eq!(b.snapshot().current,0);
+        let bad=StaticPreparation::snapshot(&b,KEY,&POS,&NORMAL,&TANGENT,&UV,&COLOR,SourceIndices::U32(&[0,1,3]),4096).unwrap();
+        assert!(matches!(std::thread::spawn(move||bad.finish()).join().unwrap(),Err(Error::InvalidIndex)));
+        assert_eq!(b.snapshot().current,0);
+        let nan=[[f32::NAN,0.,0.];3];
+        let bad=StaticPreparation::snapshot(&b,KEY,&nan,&NORMAL,&TANGENT,&UV,&COLOR,SourceIndices::U32(&INDEX),4096).unwrap();
+        assert!(matches!(bad.finish(),Err(Error::NonFinite)));assert_eq!(b.snapshot().current,0);
+        let abandoned=StaticPreparation::snapshot(&b,KEY,&POS,&NORMAL,&TANGENT,&UV,&COLOR,SourceIndices::U32(&INDEX),4096).unwrap();
+        drop(abandoned);assert_eq!(b.snapshot().current,0);
     }
     #[test] fn malformed_rejected_without_allocation(){
         let b=budget(4096);let mut a=input();a.indices=&[0,1,3];assert_eq!(inspect(KEY,&a,4096),Err(Error::InvalidIndex));

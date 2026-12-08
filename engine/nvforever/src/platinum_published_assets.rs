@@ -5,6 +5,7 @@
 use bevy::{prelude::*,asset::{AssetId,AssetEvent},ecs::message::{MessageCursor,Messages},mesh::{Indices,PrimitiveTopology,VertexAttributeValues}};
 use platinum_runtime::{Runtime,WorkTicket,memory::{Budget,Limits,CLASS_COUNT,Class,typed::Scratch},scene::{AssetKey,Record,asset_changes::AssetChanges,legacy::AssetIdentity},world_asset::{self,PreparedMesh,StaticTriangles}};
 use std::{cell::RefCell,time::Instant};
+use bevy::tasks::{Task,futures::check_ready};
 use crate::platinum_game_metal::{Uploads,TEXTURE_DOMAIN};
 use bevy::render::render_resource::{TextureDimension,TextureFormat};
 use nvf_assets::{NifMaterial,texture::TextureUsage};
@@ -24,12 +25,14 @@ struct Held{
     id:AssetId<Mesh>,payload:PreparedMesh,added:bool,bound:Option<(AssetKey,WorkTicket)>,
 }
 struct HeldTexture{id:AssetId<Image>,payload:PreparedTexture,key:AssetKey,added:bool,matched:bool}
+struct MeshJob{id:AssetId<Mesh>,key:AssetKey,ticket:WorkTicket,valid:bool,task:Task<(Option<PreparedMesh>,u64)>}
 struct Store{
     textures:Vec<HeldTexture>,image_cursor:MessageCursor<AssetEvent<Image>>,
     texture_attempts:u64,texture_packed:u64,texture_excluded:u64,
     uploads:Uploads,
     budget:Budget,entries:Vec<Held>,cursor:MessageCursor<AssetEvent<Mesh>>,
     attempts:u64,packed:u64,excluded:u64,invalidated:u64,resets:u64,gaps:u64,pack_us:u64,
+    mesh_job:Option<MeshJob>,mesh_ready:Option<(AssetId<Mesh>,AssetKey,WorkTicket,PreparedMesh)>,worker_submitted:u64,worker_finished:u64,worker_stale:u64,worker_failed:u64,worker_us:u64,snapshot_us:u64,
     stopped:bool,rolling_mesh_attempts:u64,rolling_mesh_packed:u64,rolling_texture_attempts:u64,rolling_texture_packed:u64,
 }
 thread_local!{static STORE:RefCell<Option<Store>>=const{RefCell::new(None)};}
@@ -38,7 +41,7 @@ pub(crate) fn install(){
     let mut entries=Vec::new();if entries.try_reserve_exact(SLOTS).is_err(){return;}
     let Some(uploads)=Uploads::new("objects")else{return;};
     let mut textures=Vec::new();if textures.try_reserve_exact(TEXTURE_SLOTS).is_err(){return;}
-    STORE.with(|s|*s.borrow_mut()=Some(Store{textures,image_cursor:MessageCursor::default(),texture_attempts:0,texture_packed:0,texture_excluded:0,uploads,budget,entries,cursor:MessageCursor::default(),attempts:0,packed:0,excluded:0,invalidated:0,resets:0,gaps:0,pack_us:0,stopped:false,rolling_mesh_attempts:0,rolling_mesh_packed:0,rolling_texture_attempts:0,rolling_texture_packed:0}));
+    STORE.with(|s|*s.borrow_mut()=Some(Store{textures,image_cursor:MessageCursor::default(),texture_attempts:0,texture_packed:0,texture_excluded:0,uploads,budget,entries,cursor:MessageCursor::default(),attempts:0,packed:0,excluded:0,invalidated:0,resets:0,gaps:0,pack_us:0,mesh_job:None,mesh_ready:None,worker_submitted:0,worker_finished:0,worker_stale:0,worker_failed:0,worker_us:0,snapshot_us:0,stopped:false,rolling_mesh_attempts:0,rolling_mesh_packed:0,rolling_texture_attempts:0,rolling_texture_packed:0}));
     if !nvf_assets::model::geometry::install_platinum_published_observer(observe){
         STORE.with(|s|*s.borrow_mut()=None);return;
     }
@@ -50,6 +53,7 @@ fn observe(id:AssetId<Mesh>,mesh:&Mesh){
         let Ok(mut state)=slot.try_borrow_mut()else{return;};
         let Some(s)=state.as_mut()else{return;};
         if s.stopped{return;}
+        s.revoke_mesh_job(id);
         // A publication replacing an already captured exact ID invalidates it
         // immediately, even before Bevy's queued event is visible.
         if let Some(i)=s.entries.iter().position(|e|e.id==id){
@@ -89,6 +93,35 @@ fn pack(b:&Budget,mesh:&Mesh,serial:u64)->Option<PreparedMesh>{
     };
     world_asset::prepare(b,AssetKey{key:serial,revision:1},&StaticTriangles{positions:p,normals:n,tangents:t,uv0:uv,colors:c,indices},MAX_PAYLOAD).ok()
 }
+fn snapshot_mesh(b:&Budget,mesh:&Mesh,key:AssetKey)->Option<world_asset::StaticPreparation>{
+    if mesh.try_attributes().is_err()||mesh.primitive_topology()!=PrimitiveTopology::TriangleList{return None;}
+    if mesh.try_attribute_option(Mesh::ATTRIBUTE_JOINT_INDEX).ok().flatten().is_some()||mesh.try_attribute_option(Mesh::ATTRIBUTE_JOINT_WEIGHT).ok().flatten().is_some(){return None;}
+    let (Some(VertexAttributeValues::Float32x3(p)),Some(VertexAttributeValues::Float32x3(n)),Some(VertexAttributeValues::Float32x4(t)),Some(VertexAttributeValues::Float32x2(uv)),Some(VertexAttributeValues::Float32x4(c)))=(
+        mesh.try_attribute_option(Mesh::ATTRIBUTE_POSITION).ok().flatten(),mesh.try_attribute_option(Mesh::ATTRIBUTE_NORMAL).ok().flatten(),mesh.try_attribute_option(Mesh::ATTRIBUTE_TANGENT).ok().flatten(),mesh.try_attribute_option(Mesh::ATTRIBUTE_UV_0).ok().flatten(),mesh.try_attribute_option(Mesh::ATTRIBUTE_COLOR).ok().flatten())else{return None;};
+    let indices=match mesh.try_indices_option().ok().flatten()?{Indices::U16(v)=>world_asset::SourceIndices::U16(v),Indices::U32(v)=>world_asset::SourceIndices::U32(v)};
+    world_asset::StaticPreparation::snapshot(b,key,p,n,t,uv,c,indices,MAX_PAYLOAD).ok()
+}
+impl Store{
+    fn revoke_mesh_job(&mut self,id:AssetId<Mesh>){
+        if let Some(j)=&mut self.mesh_job{if j.id==id{j.valid=false;}}
+        if self.mesh_ready.as_ref().is_some_and(|j|j.0==id){self.mesh_ready=None;self.worker_stale+=1;}
+    }
+    fn revoke_all_jobs(&mut self){
+        if let Some(j)=&mut self.mesh_job{j.valid=false;}
+        if self.mesh_ready.take().is_some(){self.worker_stale+=1;}
+    }
+    // Poll each event frame, even when sampling paused. Never admit a
+    // replacement while invalidated work still holds its reservation.
+    fn poll_worker(&mut self,r:&Runtime){
+        if let Some(j)=&mut self.mesh_job{if !r.accepts(j.ticket){j.valid=false;}}
+        if self.mesh_ready.as_ref().is_some_and(|j|!r.accepts(j.2)){self.mesh_ready=None;self.worker_stale+=1;}
+        let Some(j)=&mut self.mesh_job else{return;};
+        let Some((result,us))=check_ready(&mut j.task)else{return;};
+        let Some(j)=self.mesh_job.take()else{return;};self.worker_finished+=1;self.worker_us=self.worker_us.saturating_add(us);
+        if !j.valid||self.stopped||!r.accepts(j.ticket){self.worker_stale+=1;return;}
+        if let Some(payload)=result{self.mesh_ready=Some((j.id,j.key,j.ticket,payload));}else{self.worker_failed+=1;}
+    }
+}
 fn observe_image(id:AssetId<Image>,image:&Image,usage:TextureUsage){
     STORE.with(|slot|{
         let Ok(mut state)=slot.try_borrow_mut()else{return;};let Some(s)=state.as_mut()else{return;};
@@ -125,18 +158,20 @@ pub(crate) fn prepare_image(b:&Budget,key:AssetKey,image:&Image,usage:TextureUsa
 pub(crate) fn events(runtime:&Runtime,messages:&Messages<AssetEvent<Mesh>>,images:&Messages<AssetEvent<Image>>,materials:&Messages<AssetEvent<NifMaterial>>,material_cursor:&mut MessageCursor<AssetEvent<NifMaterial>>){
     STORE.with(|slot|{
         let mut state=slot.borrow_mut();let Some(s)=state.as_mut()else{return;};
-        if s.stopped{s.uploads.poll(runtime,|_|false);return;}
+        if s.stopped{s.poll_worker(runtime);s.uploads.poll(runtime,|_|false);return;}
         if s.cursor.missed_messages(messages)!=0||s.cursor.len(messages)>EVENT_LIMIT
             ||s.image_cursor.missed_messages(images)!=0||s.image_cursor.len(images)>EVENT_LIMIT
             ||material_cursor.missed_messages(materials)!=0||material_cursor.len(materials)>EVENT_LIMIT{
             s.cursor.clear(messages);s.image_cursor.clear(images);material_cursor.clear(materials);
-            s.entries.clear();s.textures.clear();s.uploads.reset();s.uploads.poll(runtime,|_|false);s.gaps+=1;s.stopped=true;return;
+            s.revoke_all_jobs();s.poll_worker(runtime);s.entries.clear();s.textures.clear();s.uploads.reset();s.uploads.poll(runtime,|_|false);s.gaps+=1;s.stopped=true;return;
         }
         for event in s.cursor.read(messages){
             let (id,added)=match *event{
                 AssetEvent::Added{id}=>(id,true),
                 AssetEvent::Modified{id}|AssetEvent::LoadedWithDependencies{id}|AssetEvent::Removed{id}|AssetEvent::Unused{id}=>(id,false),
             };
+            if let Some(j)=&mut s.mesh_job{if j.id==id{j.valid=false;}}
+            if s.mesh_ready.as_ref().is_some_and(|j|j.0==id){s.mesh_ready=None;s.worker_stale+=1;}
             if let Some(i)=s.entries.iter().position(|e|e.id==id){
                 if added&&!s.entries[i].added{s.entries[i].added=true;}
                 else{let e=s.entries.swap_remove(i);if let Some((k,_))=e.bound{s.uploads.invalidate(k);}s.invalidated+=1;}
@@ -159,6 +194,7 @@ pub(crate) fn events(runtime:&Runtime,messages:&Messages<AssetEvent<Mesh>>,image
             for e in &mut s.textures{if e.matched{s.uploads.invalidate(e.key);e.matched=false;}}
         }
         material_cursor.clear(materials);
+        s.poll_worker(runtime);
         let entries=&s.entries;let textures=&s.textures;
         s.uploads.poll(runtime,|k|entries.iter().any(|e|e.bound.is_some_and(|(v,t)|v==k&&runtime.accepts(t)))||textures.iter().any(|e|e.matched&&e.key==k));
     });
@@ -169,6 +205,7 @@ pub(crate) fn reset(){
         // Revoke every scene binding and GPU allocation at reset. Immutable
         // publication bytes may remain unbound; the uninterrupted event cursors
         // still revoke stale CPU content, and the next scene must re-admit IDs.
+        s.revoke_all_jobs();
         for e in &mut s.entries{e.bound=None;}
         for e in &mut s.textures{e.matched=false;}
         s.uploads.reset();s.resets+=1;
@@ -198,18 +235,33 @@ pub(crate) fn match_scene(runtime:&Runtime,assets:&AssetChanges,rows:&[Record],m
                 if let Some(j)=j{if d<distances[j]{desired[j]=Some(k);distances[j]=d;}}
             }
         }
-        let mut added=0;
-        if s.rolling_mesh_attempts<ROLLING_ATTEMPTS&&desired.iter().flatten().any(|k|!s.entries.iter().any(|e|assets.key(identity(e.id))==Some(*k))){
+        // Admit only on the current committed scene; worker results are not authoritative.
+        if let Some((id,k,t,payload))=s.mesh_ready.take(){
+            let victim=if s.entries.len()>=SLOTS{s.entries.iter().position(|e|assets.key(identity(e.id)).is_none_or(|k|!desired.contains(&Some(k))))}else{None};
+            if runtime.accepts(t)&&assets.key(identity(id))==Some(k)&&desired.contains(&Some(k))&&meshes.get(id).is_some()&&!s.entries.iter().any(|e|e.id==id)&&(s.entries.len()<SLOTS||victim.is_some()){
+                if let Some(i)=victim{let e=s.entries.swap_remove(i);if let Some((key,_))=e.bound{s.uploads.invalidate(key);}}
+                s.entries.push(Held{id,payload,added:true,bound:Some((k,t))});s.rolling_mesh_packed+=1;
+            }else{s.worker_stale+=1;}
+        }
+        // One rolling preparation at a time on the existing read pool. Source
+        // arrays copied while CPU-resident, never borrowed across extraction.
+        if s.mesh_job.is_none()&&s.rolling_mesh_attempts<ROLLING_ATTEMPTS&&desired.iter().flatten().any(|k|!s.entries.iter().any(|e|assets.key(identity(e.id))==Some(*k))){
+            let mut scanned=0;
             for (id,mesh) in meshes.iter().take(ROLLING_MESH_SCAN){
-                if added>=2||s.rolling_mesh_attempts>=ROLLING_ATTEMPTS{break;}
+                if scanned>=2||s.rolling_mesh_attempts>=ROLLING_ATTEMPTS{break;}
                 let Some(k)=assets.key(identity(id))else{continue;};
                 if !desired.contains(&Some(k))||s.entries.iter().any(|e|e.id==id){continue;}
-                let victim=if s.entries.len()>=SLOTS{s.entries.iter().position(|e|assets.key(identity(e.id)).is_none_or(|k|!desired.contains(&Some(k))))}else{None};
-                if s.entries.len()>=SLOTS&&victim.is_none(){continue;}
-                added+=1;s.rolling_mesh_attempts+=1;
-                let Some(payload)=pack(&s.budget,mesh,s.rolling_mesh_attempts)else{continue;};
-                if let Some(i)=victim{let e=s.entries.swap_remove(i);if let Some((key,_))=e.bound{s.uploads.invalidate(key);}}
-                s.entries.push(Held{id,payload,added:true,bound:Some((k,ticket))});s.rolling_mesh_packed+=1;
+                if s.entries.len()>=SLOTS&&!s.entries.iter().any(|e|assets.key(identity(e.id)).is_none_or(|k|!desired.contains(&Some(k)))){continue;}
+                scanned+=1;s.rolling_mesh_attempts+=1;
+                let start=Instant::now();let snapshot=snapshot_mesh(&s.budget,mesh,k);
+                s.snapshot_us=s.snapshot_us.saturating_add(start.elapsed().as_micros().min(u64::MAX as u128)as u64);
+                let Some(snapshot)=snapshot else{continue;};
+                let task=nvf_assets::read_pool::read_pool().spawn(async move{
+                    let start=Instant::now();
+                    let output=snapshot.finish().ok();
+                    (output,start.elapsed().as_micros().min(u64::MAX as u128)as u64)
+                });
+                s.mesh_job=Some(MeshJob{id,key:k,ticket,valid:true,task});s.worker_submitted+=1;break;
             }
         }
         let mut matched=0usize;let mut instances=0usize;let mut bytes=0usize;let mut pending=0usize;
@@ -353,7 +405,7 @@ pub(crate) fn match_scene(runtime:&Runtime,assets:&AssetChanges,rows:&[Record],m
                 s.uploads.draw(runtime,ticket,&groups);
             }
         }
-        crate::ios_platform::append_diagnostics(format!("Platinum published assets attempts={} packed={} excluded={} retained={} pending_added={pending} matched_meshes={matched} visible_instances={instances} matched_bytes={bytes} managed_bytes={} peak_bytes={} invalidated={} resets={} event_gaps={} stopped={} pack_total_us={} textures_attempted={} textures_packed={} textures_excluded={} texture_matches={texture_matches} compressed_retained={compressed_retained} preferred_assets={preferred_count} frustum_candidates={visible_candidates} frustum_rejected={frustum_rejected} group_overflow={group_overflow} instance_overflow={instance_overflow} material_missing={material_missing} dependency_missing={dependency_missing} rolling_mesh_attempts={} rolling_mesh_packed={} rolling_texture_attempts={} rolling_texture_packed={} {} native_gpu_upload_diagnostic=true legacy_renderer=true\n",
-            s.attempts,s.packed,s.excluded,s.entries.len(),s.budget.snapshot().current,s.budget.snapshot().peak,s.invalidated,s.resets,s.gaps,s.stopped,s.pack_us,s.texture_attempts,s.texture_packed,s.texture_excluded,s.rolling_mesh_attempts,s.rolling_mesh_packed,s.rolling_texture_attempts,s.rolling_texture_packed,s.uploads.report()));
+        crate::ios_platform::append_diagnostics(format!("Platinum published assets attempts={} packed={} excluded={} retained={} pending_added={pending} matched_meshes={matched} visible_instances={instances} matched_bytes={bytes} managed_bytes={} peak_bytes={} invalidated={} resets={} event_gaps={} stopped={} pack_total_us={} textures_attempted={} textures_packed={} textures_excluded={} texture_matches={texture_matches} compressed_retained={compressed_retained} preferred_assets={preferred_count} frustum_candidates={visible_candidates} frustum_rejected={frustum_rejected} group_overflow={group_overflow} instance_overflow={instance_overflow} material_missing={material_missing} dependency_missing={dependency_missing} rolling_mesh_attempts={} rolling_mesh_packed={} rolling_texture_attempts={} rolling_texture_packed={} worker_submitted={} worker_finished={} worker_stale={} worker_failed={} worker_us={} snapshot_us={} worker_pending={} worker_ready={} {} native_gpu_upload_diagnostic=true legacy_renderer=true\n",
+            s.attempts,s.packed,s.excluded,s.entries.len(),s.budget.snapshot().current,s.budget.snapshot().peak,s.invalidated,s.resets,s.gaps,s.stopped,s.pack_us,s.texture_attempts,s.texture_packed,s.texture_excluded,s.rolling_mesh_attempts,s.rolling_mesh_packed,s.rolling_texture_attempts,s.rolling_texture_packed,s.worker_submitted,s.worker_finished,s.worker_stale,s.worker_failed,s.worker_us,s.snapshot_us,usize::from(s.mesh_job.is_some()),usize::from(s.mesh_ready.is_some()),s.uploads.report()));
     });
 }

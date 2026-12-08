@@ -58,6 +58,12 @@ impl<T:Copy+Send+'static> Scratch<T>{
     pub fn write(&mut self)->&mut [T]{&mut self.storage.values}
     pub fn clear(&mut self,value:T){self.storage.values.fill(value);}
     pub fn reserved_bytes(&self)->usize{self.storage.reservation.bytes()}
+    /// Freeze a worker-owned allocation, retaining the full capacity charge.
+    pub fn freeze_prefix(mut self,len:usize)->Result<ReadLease<T>,Error> where T:Sync{
+        if len==0||len>self.storage.values.len(){return Err(Error::InvalidConfig);}
+        self.storage.values.truncate(len);
+        Ok(ReadLease{storage:Arc::new(self.storage)})
+    }
 }
 /// One allocation with three equal-length contiguous float columns. CPU
 /// alignment follows f32; no cache-line, SIMD-width or Metal alignment claim.

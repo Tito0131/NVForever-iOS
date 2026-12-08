@@ -69,7 +69,7 @@ pub(crate) fn published_folded(meshes:&Assets<Mesh>,id:AssetId<Mesh>,mid:AssetId
         let result=meshes.get(id).zip(materials.get(mid)).ok_or("source_missing")
             .and_then(|(mesh,mat)|capture_folded(&f.budget,f.attempts,id,mid,mesh,mat,images,false));
         match result{
-            Ok(mut entry)=>{entry.mesh_added=false;f.entry=Some(entry);f.packed+=1;f.publication_packed+=1;}
+            Ok(mut entry)=>{entry.mesh_added=false;entry.material_added=false;entry.image_added.fill(false);f.last_rejection=if entry.complete(){"none"}else{"texture_dependencies_pending"};f.entry=Some(entry);f.packed+=1;f.publication_packed+=1;}
             Err(reason)=>{f.excluded+=1;f.last_rejection=reason;}
         }
     });
@@ -181,7 +181,7 @@ pub(crate) fn sample(runtime:&Runtime,view:&FrameView,land:&LandQuery,meshes:&As
 // set, immutable payloads until invalidation. Never changes source draw order.
 struct FoldedEntry{
     id:AssetId<Mesh>,material:AssetId<TerrainMaterial>,mesh:world_asset::FoldedMesh,key:AssetKey,
-    images:[Option<(AssetId<Image>,PreparedTexture)>;7],keys:[Option<AssetKey>;7],count:u32,base:[f32;4],simplified:bool,mesh_added:bool,
+    images:[Option<(AssetId<Image>,PreparedTexture)>;7],keys:[Option<AssetKey>;7],required:[Option<AssetId<Image>>;7],image_added:[bool;7],material_added:bool,count:u32,base:[f32;4],simplified:bool,mesh_added:bool,
 }
 struct FoldedStore{
     entry:Option<FoldedEntry>,budget:Budget,uploads:Uploads,mesh_cursor:MessageCursor<AssetEvent<Mesh>>,
@@ -212,9 +212,15 @@ impl FoldedStore{
                         if matches!(event,AssetEvent::Added{..})&&!p.mesh_added{p.mesh_added=true;}else{mesh_changed=true;}
                     }
                 }
-                let entry=&self.entry;
-                let image_changed=self.image_cursor.read(images).any(|e|entry.as_ref().is_some_and(|p|p.images.iter().flatten().any(|(id,_)|*id==event_id(e))));
-                let material_changed=self.material_cursor.read(materials).any(|e|entry.as_ref().is_some_and(|p|event_id(e)==p.material));
+                let mut image_changed=false;let mut material_changed=false;
+                for event in self.image_cursor.read(images){if let Some(p)=self.entry.as_mut(){
+                    for i in 0..p.required.len(){if p.required[i]!=Some(event_id(event)){continue;}
+                        if matches!(event,AssetEvent::Added{..})&&!p.image_added[i]{p.image_added[i]=true;}else{image_changed=true;}
+                    }
+                }}
+                for event in self.material_cursor.read(materials){if let Some(p)=self.entry.as_mut().filter(|p|p.material==event_id(event)){
+                    if matches!(event,AssetEvent::Added{..})&&!p.material_added{p.material_added=true;}else{material_changed=true;}
+                }}
                 if mesh_changed||image_changed||material_changed{self.invalidated+=1;self.clear();}
             }
             self.mesh_cursor.clear(meshes);self.image_cursor.clear(images);self.material_cursor.clear(materials);
@@ -255,7 +261,15 @@ impl FoldedStore{
                 }
             }
         }
+        if !resident&&selected.is_some(){if let Some(e)=self.entry.as_mut(){
+            // Post-event-drain only: retry exact missing color dependencies without
+            // asking Bevy to retain extracted mesh data or repacking geometry.
+            e.resolve_textures(&self.budget,images,true);
+            self.last_rejection=if e.complete(){"none"}else{"texture_dependencies_pending"};
+        }}
         if let (Some(e),Some(matrix))=(&self.entry,selected){
+            if !e.complete(){if !resident{crate::ios_platform::append_diagnostics(format!("Platinum folded dependencies pending={} geometry_retained=true\n",e.required.iter().zip(e.keys.iter()).filter(|(id,k)|id.is_some()&&k.is_none()).count()));}}
+            else{
             if !resident{self.uploads.mesh(r,ticket,e.key,e.mesh.bytes());
             for (_,texture) in e.images.iter().flatten(){self.uploads.texture(r,ticket,texture.layout().desc.key,texture);}}
             if self.uploads.ready(r,ticket,e.key)&&e.keys.iter().flatten().all(|&k|self.uploads.ready(r,ticket,k)){
@@ -263,6 +277,7 @@ impl FoldedStore{
                 let layers=std::array::from_fn(|i|e.keys[i+1]);
                 let groups=[DrawGroup{key:e.key,texture:e.keys[0],material:Some((e.base,0.)),layers,layer_count:e.count,billboard_camera:None,source_mesh:Some(e.id),layout:e.mesh.layout(),matrices,count:1}];
                 if resident{self.uploads.draw_resident(r,ticket,&groups);}else{self.uploads.draw(r,ticket,&groups);}
+            }
             }
         }
         if resident{return;}
@@ -288,17 +303,24 @@ fn capture_folded(b:&Budget,serial:u64,id:AssetId<Mesh>,material:AssetId<Terrain
     let c=mat.base.base_color.to_linear();let base=[c.red,c.green,c.blue,c.alpha];
     if !base.iter().all(|v|v.is_finite()&&*v>=0.)||base[3]>1.{return Err("base_color");}
     let handles=[&mat.base.base_color_texture,&x.diffuse0,&x.diffuse1,&x.diffuse2,&x.diffuse3,&x.diffuse4,&x.diffuse5];
-    let mut retained:[Option<(AssetId<Image>,PreparedTexture)>;7]=std::array::from_fn(|_|None);
-    let mut keys=[None;7];
-    for (i,h) in handles.iter().take(n+1).enumerate(){
-        let id=h.as_ref().ok_or("missing_diffuse_handle")?.id();
-        if let Some((_,t))=retained.iter().flatten().find(|(other,_)|*other==id){keys[i]=Some(t.layout().desc.key);continue;}
-        let tk=AssetKey{key:TEXTURE_DOMAIN|(serial*8+i as u64),revision:1};
-        let image=images.get(id).ok_or("image_missing")?;
-        let t=if allow_observed{crate::platinum_published_assets::prepare_color_dependency(b,tk,id,image)}else{crate::platinum_published_assets::prepare_image(b,tk,image,TextureUsage::Color)}.ok_or(if image.data.is_none(){"image_cpu_unavailable"}else{"texture_prepare"})?;
-        retained[i]=Some((id,t));keys[i]=Some(tk);
+    let mut required=[None;7];
+    for (i,h) in handles.iter().take(n+1).enumerate(){required[i]=Some(h.as_ref().ok_or("missing_diffuse_handle")?.id());}
+    let mut entry=FoldedEntry{id,material,mesh,key,images:std::array::from_fn(|_|None),keys:[None;7],required,image_added:[true;7],material_added:true,count:x.count,base,simplified:x.height_blend||x.anti_tiling||x.parallax||x.burn.is_some(),mesh_added:true};
+    entry.resolve_textures(b,images,allow_observed);
+    Ok(entry)
+}
+impl FoldedEntry{
+    fn complete(&self)->bool{self.required.iter().zip(self.keys.iter()).all(|(id,key)|id.is_none()||key.is_some())}
+    fn resolve_textures(&mut self,b:&Budget,images:&Assets<Image>,allow_observed:bool){
+        for i in 0..self.required.len(){
+            let Some(id)=self.required[i]else{continue;};if self.keys[i].is_some(){continue;}
+            if let Some((_,t))=self.images.iter().flatten().find(|(other,_)|*other==id){self.keys[i]=Some(t.layout().desc.key);continue;}
+            let tk=AssetKey{key:TEXTURE_DOMAIN|(self.key.key*8+i as u64),revision:1};
+            let Some(image)=images.get(id)else{continue;};
+            let prepared=if allow_observed{crate::platinum_published_assets::prepare_color_dependency(b,tk,id,image)}else{crate::platinum_published_assets::prepare_image(b,tk,image,TextureUsage::Color)};
+            if let Some(t)=prepared{self.images[i]=Some((id,t));self.keys[i]=Some(tk);}
+        }
     }
-    Ok(FoldedEntry{id,material,mesh,key,images:retained,keys,count:x.count,base,simplified:x.height_blend||x.anti_tiling||x.parallax||x.burn.is_some(),mesh_added:true})
 }
 
 #[cfg(test)]

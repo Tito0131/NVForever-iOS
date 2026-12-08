@@ -1219,7 +1219,10 @@ impl TerrainCtx<'_, '_, '_> {
 
     fn image(&mut self, path: &str, srgb: bool) -> Option<Handle<Image>> {
         let a = &mut *self.assets;
-        a.textures.get(path, srgb, &a.data, &mut a.images, a.formats.as_deref())
+        let handle=a.textures.get(path, srgb, &a.data, &mut a.images, a.formats.as_deref());
+        #[cfg(target_os = "ios")]
+        if srgb{if let Some(h)=handle.as_ref(){if let Some(image)=a.images.get(h.id()){crate::platinum_published_assets::observe_terrain_color(h.id(),image);}}}
+        handle
     }
 
     fn normal(&mut self, path: &str) -> Option<Handle<Image>> {

@@ -36,7 +36,7 @@ struct Shadow{
     rows:Vec<Record>,previous:Vec<Record>,sources:Vec<crate::platinum_published_assets::SourceBinding>,handles:Vec<u64>,previous_handles:Vec<u64>,observed_keys:Vec<u64>,reconcile:Reconciler,
     anchor:Option<(Location,u64,u64)>,assets:AssetChanges,dependencies:Dependencies,
     asset_events:u64,asset_missed:u64,asset_faults:u64,
-    candidates:Candidates,sparse:Sparse,staging:Staging,object_notices:u64,object_gaps:u64,object_collect_us:u64,
+    candidates:Candidates,sparse:Sparse,staging:Staging,object_notices:u64,object_gaps:u64,object_collect_us:u64,object_duplicate_notices:u64,object_dynamic_notices:u64,
     residency_revision:Option<u64>,residency_changed:bool,residency_notices:u64,residency_gaps:u64,attachment_retired:u64,attachment_overflows:u64,
     resident_live_only:u64,resident_with_objects:u64,
     prior_unready:usize,resident_ready:bool,pending:Option<Pending>,frame:u64,attempt:u64,budget:Budget,
@@ -69,7 +69,7 @@ impl Shadow{
         let candidates=Candidates::new(&budget,CAP).map_err(|e|format!("{e:?}"))?;
         let sparse=Sparse::new(&budget,SPARSE_REFS,SPARSE_PARTS,MAX_DELTA,SPARSE_WORK).map_err(|e|format!("{e:?}"))?;
         let staging=Staging::new(&budget,CAP,ASSET_CAP).map_err(|e|format!("{e:?}"))?;
-        Ok(Self{runtime,lifecycle:LifecycleStamp::default(),bridge,ids,rows,previous,sources,handles,previous_handles,observed_keys,reconcile,anchor:None,assets,dependencies,asset_events:0,asset_missed:0,asset_faults:0,candidates,sparse,staging,object_notices:0,object_gaps:0,object_collect_us:0,residency_revision:None,residency_changed:false,residency_notices:0,residency_gaps:0,attachment_retired:0,attachment_overflows:0,resident_live_only:0,resident_with_objects:0,prior_unready:0,resident_ready:false,pending:None,frame:0,attempt:0,budget,_rows_charge:rows_charge,_previous_charge:previous_charge,_sources_charge:sources_charge,_handles_charge:handles_charge,_attachment_charge:attachment_charge,_keys_charge:keys_charge})
+        Ok(Self{runtime,lifecycle:LifecycleStamp::default(),bridge,ids,rows,previous,sources,handles,previous_handles,observed_keys,reconcile,anchor:None,assets,dependencies,asset_events:0,asset_missed:0,asset_faults:0,candidates,sparse,staging,object_notices:0,object_gaps:0,object_collect_us:0,object_duplicate_notices:0,object_dynamic_notices:0,residency_revision:None,residency_changed:false,residency_notices:0,residency_gaps:0,attachment_retired:0,attachment_overflows:0,resident_live_only:0,resident_with_objects:0,prior_unready:0,resident_ready:false,pending:None,frame:0,attempt:0,budget,_rows_charge:rows_charge,_previous_charge:previous_charge,_sources_charge:sources_charge,_handles_charge:handles_charge,_attachment_charge:attachment_charge,_keys_charge:keys_charge})
     }
     fn sync_lifecycle(&mut self)->bool{
         let stamp=winit::platform::ios::platinum_lifecycle_stamp();
@@ -232,6 +232,14 @@ type ChangedVisuals<'w,'s>=Query<'w,'s,(Entity,&'static RefVisual,Has<DrawOnly>,
     Changed<RefVisual>,Changed<Mesh3d>,Changed<MeshMaterial3d<NifMaterial>>,
     Changed<GlobalTransform>,Changed<Aabb>,Changed<InheritedVisibility>,
     Changed<DrawOnly>,Changed<SkinnedMesh>,Changed<MorphUser>)>)>;
+// Deduplicate at the collection boundary. Dynamic form IDs cannot enter the
+// current placed-reference registry; previously attached owners are still retired.
+fn note_candidate(s:&mut Shadow,id:u32){
+    if fnv_sim::FormId(id).is_dynamic(){s.object_dynamic_notices=s.object_dynamic_notices.saturating_add(1);return;}
+    if s.candidates.incomplete(){return;}
+    if s.candidates.contains(id){s.object_duplicate_notices=s.object_duplicate_notices.saturating_add(1);return;}
+    let _=s.candidates.note(id);
+}
 fn note_removed<T:Component>(s:&mut Shadow,removed:&mut RemovedComponents<T>,live:&Query<&RefVisual>,count:&mut usize,retire:bool){
     // Bound work before iterating; cursor loss can hide a lifetime change.
     // Reset instead of silently skipping removal of a committed attachment.
@@ -252,7 +260,7 @@ fn note_removed<T:Component>(s:&mut Shadow,removed:&mut RemovedComponents<T>,liv
             let _=s.candidates.note(old.reference);
         }
         if s.candidates.incomplete(){continue;}
-        if let Ok(now)=live.get(entity){let _=s.candidates.note(now.0);}
+        if let Ok(now)=live.get(entity){note_candidate(s,now.0);}
     }
 }
 fn collect_object_changes(mut shadow:NonSendMut<Shadow>,changed:ChangedVisuals,live:Query<&RefVisual>,sim:Res<SimState>,
@@ -271,8 +279,8 @@ fn collect_object_changes(mut shadow:NonSendMut<Shadow>,changed:ChangedVisuals,l
         if unread>MAX_OBJECT_NOTICES_PER_FRAME{
             s.candidates.invalidate();changes.clear(&changed_refs);if let Some(m)=reposed_refs.as_deref(){reposes.clear(m);}
         }else{
-            for m in changes.read(&changed_refs){count+=1;let _=s.candidates.note(m.form_id);}
-            if let Some(m)=reposed_refs.as_deref(){for r in reposes.read(m){count+=1;let _=s.candidates.note(r.form_id);}}
+            for m in changes.read(&changed_refs){count+=1;note_candidate(s,m.form_id);}
+            if let Some(m)=reposed_refs.as_deref(){for r in reposes.read(m){count+=1;note_candidate(s,r.form_id);}}
         }
     }
     if s.anchor.is_some(){
@@ -288,12 +296,15 @@ fn collect_object_changes(mut shadow:NonSendMut<Shadow>,changed:ChangedVisuals,l
                 }
             }
             if s.candidates.incomplete(){continue;}
+            // Already-dirty reference: no repeated actor/registry classification.
+            // Handle retirement above always runs before this fast path.
+            if s.candidates.contains(reference.0){s.object_duplicate_notices=s.object_duplicate_notices.saturating_add(1);continue;}
             // Avoid filling the candidate set with already-excluded objects.
             // Previously admitted entities must still report a transition
             // into an excluded class (e.g. new DrawOnly or morph).
             if s.ids.get(entity.to_bits()).is_none()&&
                 (draw_only||skinned||morph||fnv_sim::FormId(reference.0).is_dynamic()||sim.is_actor(reference.0)||sim.refs.get(fnv_sim::FormId(reference.0)).is_none()){continue;}
-            let _=s.candidates.note(reference.0);
+            note_candidate(s,reference.0);
         }
     }
     note_removed(s,&mut removed_ref,&live,&mut count,true);note_removed(s,&mut removed_mesh,&live,&mut count,true);
@@ -564,7 +575,18 @@ fn capture(mut shadow:NonSendMut<Shadow>,
     let previous_count=s.previous.len();let asset_keys=s.assets.len();let dependency_edges=s.dependencies.len();
     let candidate_count=s.candidates.len();let candidate_incomplete=s.candidates.incomplete();let object_collect_us=s.object_collect_us;let residency_changed=s.residency_changed;
     if result.is_ok(){
-        if let Some(view)=committed_camera.and_then(platinum_runtime::world_draw::FrameView::new){crate::platinum_game_metal::world_begin(&s.runtime,view.camera().aspect);crate::platinum_published_assets::match_scene(&s.runtime,&s.assets,&s.rows,&s.sources,&meshes,&materials,&images,&view);crate::platinum_land::sample(&s.runtime,&view,&land,&meshes,&images,folded.as_deref(),false);crate::platinum_billboards::sample(&s.runtime,&view,&boards,&meshes,false);crate::platinum_game_metal::world_finish(&s.runtime);}
+        if let Some(view)=committed_camera.and_then(platinum_runtime::world_draw::FrameView::new){
+            let t=Instant::now();crate::platinum_game_metal::world_begin(&s.runtime,view.camera().aspect);
+            let begin_us=t.elapsed().as_micros();let t=Instant::now();
+            crate::platinum_published_assets::match_scene(&s.runtime,&s.assets,&s.rows,&s.sources,&meshes,&materials,&images,&view);
+            let objects_us=t.elapsed().as_micros();let t=Instant::now();
+            crate::platinum_land::sample(&s.runtime,&view,&land,&meshes,&images,folded.as_deref(),false);
+            let terrain_us=t.elapsed().as_micros();let t=Instant::now();
+            crate::platinum_billboards::sample(&s.runtime,&view,&boards,&meshes,false);
+            let boards_us=t.elapsed().as_micros();let t=Instant::now();crate::platinum_game_metal::world_finish(&s.runtime);
+            let encode_us=t.elapsed().as_micros();
+            crate::ios_platform::append_diagnostics(format!("Platinum sample breakdown frame={} begin_us={begin_us} objects_us={objects_us} terrain_us={terrain_us} boards_us={boards_us} encode_us={encode_us} duplicate_notices={} dynamic_notices={} meaning=cpu_wall_time_including_diagnostics_not_gpu_time\n",s.frame,s.object_duplicate_notices,s.object_dynamic_notices));
+        }
         s.bridge.withdraw_presentation();
         std::mem::swap(&mut s.rows,&mut s.previous);std::mem::swap(&mut s.handles,&mut s.previous_handles);
         s.candidates.clear();s.object_collect_us=0;s.residency_changed=false;s.prior_unready=counts.unready;s.resident_ready=true;

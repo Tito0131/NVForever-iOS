@@ -15,6 +15,7 @@ use std::time::Instant;
 const CAP:usize=8192;
 const MAX_VISITS:usize=131072;
 const STRIDE:u64=120;
+const RESIDENT_STRIDE:u64=8;
 const MAX_DELTA:usize=512;
 const ASSET_CAP:usize=CAP*2;
 const ASSET_NOTICES:usize=4096;
@@ -37,7 +38,7 @@ struct Shadow{
     asset_events:u64,asset_missed:u64,asset_faults:u64,
     candidates:Candidates,sparse:Sparse,staging:Staging,object_notices:u64,object_gaps:u64,object_collect_us:u64,
     residency_revision:Option<u64>,residency_changed:bool,residency_notices:u64,residency_gaps:u64,attachment_retired:u64,attachment_overflows:u64,
-    prior_unready:usize,pending:Option<Pending>,frame:u64,attempt:u64,budget:Budget,
+    prior_unready:usize,resident_ready:bool,pending:Option<Pending>,frame:u64,attempt:u64,budget:Budget,
     // All scene, asset registry and dependency buffers charged at actual reserved capacity.
     _rows_charge:Reservation,_previous_charge:Reservation,_handles_charge:Reservation,_attachment_charge:Reservation,_keys_charge:Reservation,
 }
@@ -65,7 +66,7 @@ impl Shadow{
         let candidates=Candidates::new(&budget,CAP).map_err(|e|format!("{e:?}"))?;
         let sparse=Sparse::new(&budget,SPARSE_REFS,SPARSE_PARTS,MAX_DELTA,SPARSE_WORK).map_err(|e|format!("{e:?}"))?;
         let staging=Staging::new(&budget,CAP,ASSET_CAP).map_err(|e|format!("{e:?}"))?;
-        Ok(Self{runtime,lifecycle:LifecycleStamp::default(),bridge,ids,rows,previous,handles,previous_handles,observed_keys,reconcile,anchor:None,assets,dependencies,asset_events:0,asset_missed:0,asset_faults:0,candidates,sparse,staging,object_notices:0,object_gaps:0,object_collect_us:0,residency_revision:None,residency_changed:false,residency_notices:0,residency_gaps:0,attachment_retired:0,attachment_overflows:0,prior_unready:0,pending:None,frame:0,attempt:0,budget,_rows_charge:rows_charge,_previous_charge:previous_charge,_handles_charge:handles_charge,_attachment_charge:attachment_charge,_keys_charge:keys_charge})
+        Ok(Self{runtime,lifecycle:LifecycleStamp::default(),bridge,ids,rows,previous,handles,previous_handles,observed_keys,reconcile,anchor:None,assets,dependencies,asset_events:0,asset_missed:0,asset_faults:0,candidates,sparse,staging,object_notices:0,object_gaps:0,object_collect_us:0,residency_revision:None,residency_changed:false,residency_notices:0,residency_gaps:0,attachment_retired:0,attachment_overflows:0,prior_unready:0,resident_ready:false,pending:None,frame:0,attempt:0,budget,_rows_charge:rows_charge,_previous_charge:previous_charge,_handles_charge:handles_charge,_attachment_charge:attachment_charge,_keys_charge:keys_charge})
     }
     fn sync_lifecycle(&mut self)->bool{
         let stamp=winit::platform::ios::platinum_lifecycle_stamp();
@@ -82,7 +83,7 @@ impl Shadow{
         }
         self.runtime.phase()==Phase::Active
     }
-    fn reset(&mut self){crate::platinum_land::reset();crate::platinum_published_assets::reset();crate::platinum_billboards::reset();crate::platinum_game_metal::world_reset();self.pending=None;self.bridge.invalidate();self.anchor=None;self.ids.clear();self.rows.clear();self.previous.clear();self.handles.clear();self.previous_handles.clear();self.assets.reset_for_baseline();self.dependencies.invalidate();self.candidates.clear();self.object_collect_us=0;self.residency_revision=None;self.residency_changed=false;self.prior_unready=0;self.observed_keys.clear();}
+    fn reset(&mut self){crate::platinum_land::reset();crate::platinum_published_assets::reset();crate::platinum_billboards::reset();crate::platinum_game_metal::world_reset();self.pending=None;self.bridge.invalidate();self.anchor=None;self.ids.clear();self.rows.clear();self.previous.clear();self.handles.clear();self.previous_handles.clear();self.assets.reset_for_baseline();self.dependencies.invalidate();self.candidates.clear();self.object_collect_us=0;self.residency_revision=None;self.residency_changed=false;self.prior_unready=0;self.resident_ready=false;self.observed_keys.clear();}
 }
 pub(crate) fn install(app:&mut App){
     let start=Instant::now();
@@ -160,7 +161,6 @@ fn collect_asset_events(mut shadow:NonSendMut<Shadow>,
     crate::platinum_published_assets::events(&s.runtime,&mesh_events,&image_events,&mat_events,&mut upload_mat_cursor);
     crate::platinum_land::events(&s.runtime,&mesh_events,&image_events,folded_events.as_deref());
     crate::platinum_billboards::events(&s.runtime,&mesh_events,&image_events,board_events.as_deref());
-    crate::platinum_game_metal::world_poll(&s.runtime);
     // Drain/advance every frame, including non-sample frames. No event
     // history needed without an admitted segment or pending capture.
     let missed=mesh_cursor.missed_messages(&mesh_events).saturating_add(mat_cursor.missed_messages(&mat_events));
@@ -351,8 +351,37 @@ fn capture(mut shadow:NonSendMut<Shadow>,
     // capture system must remain within Bevy's function-parameter arity limit.
     visuals:MeshQuery,(meshes,materials,images):(Res<Assets<Mesh>>,Res<Assets<NifMaterial>>,Res<Assets<Image>>),cache:Option<Res<VisualRootCache>>,land:crate::platinum_land::LandQuery,folded:Option<Res<Assets<crate::terrain::TerrainMaterial>>>,boards:crate::platinum_billboards::BoardQuery){
     let s=&mut *shadow;
-    if !s.sync_lifecycle(){return;}
-    let Some(pending)=s.pending.take()else{return;};s.attempt=s.attempt.saturating_add(1);
+    let active=s.sync_lifecycle();
+    let resident_enabled=crate::ios_platform::platinum_resident_draw_enabled();
+    let stable=active&&s.resident_ready&&s.anchor.is_some_and(|a|a.0==*location&&a.1==sim.world.created_epoch()&&Some(a.2)==epoch.serial())
+        &&eligible(&state,&loading,menu.as_deref(),&sim,&phys,*location)&&!s.residency_changed
+        &&s.candidates.is_empty()&&!s.candidates.incomplete()&&!s.assets.has_pending_changes();
+    // All owner events, attachment retirement and object notices have now
+    // been consumed. Revoke a resident flight before publishing completion.
+    if resident_enabled&&!stable{crate::platinum_game_metal::world_revoke_resident();}
+    crate::platinum_game_metal::world_poll(&s.runtime);
+    if !active{return;}
+    let Some(pending)=s.pending.take()else{
+        if resident_enabled&&stable&&s.frame%RESIDENT_STRIDE==0{
+            let mut cameras=cameras.iter().filter(|(c,_,_)|c.is_active);
+            if let Some((_,transform,Projection::Perspective(proj)))=cameras.next(){
+                if cameras.next().is_none(){
+                    let loc=location.interior.map_or(legacy::Location::Exterior{worldspace:location.world},|cell|legacy::Location::Interior{cell});
+                    if let Ok(h)=legacy::header(0,loc,Perspective{world_columns:columns(transform),vertical_fov_rad:proj.fov,aspect:proj.aspect_ratio,near:proj.near,far:proj.far}){
+                        if let Some(view)=platinum_runtime::world_draw::FrameView::new(h.camera){
+                            if crate::platinum_game_metal::world_begin_resident(&s.runtime,h.camera.aspect){
+                                crate::platinum_published_assets::draw_resident(&s.runtime,&view);
+                                crate::platinum_land::sample(&s.runtime,&view,&land,&meshes,&images,folded.as_deref(),true);
+                                crate::platinum_billboards::sample(&s.runtime,&view,&boards,&meshes,true);
+                                crate::platinum_game_metal::world_finish(&s.runtime);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        return;
+    };s.attempt=s.attempt.saturating_add(1);
     let start=Instant::now();let mut counts=Counts::default();let mut convert_us=0u128;let mut diff_us=0u128;let mut parity_us=0u128;let mut mode="none";let mut delta_counts=DiffCounts::default();let mut routed_keys=0;let mut routed_edges=0;let mut route_us=0u128;let mut candidate_covered=0usize;let mut candidate_missed=0usize;let mut candidate_audited=0usize;
     let mut sparse_status="not_attempted";let mut sparse_counts=SparseCounts::default();let mut sparse_lookups=0usize;let mut sparse_changes=0usize;let mut sparse_us=0u128;let mut sparse_new_ids=0usize;let mut sparse_new_assets=0usize;let mut full_scan_us=0u128;let mut coordinated_us=0u128;let mut sparse_first_missing=None;let mut sparse_first_extra=None;let mut sparse_first_different=None;let mut pruned_ids=0usize;let mut pruned_assets=0usize;
     let mut committed_camera=None;
@@ -529,10 +558,10 @@ fn capture(mut shadow:NonSendMut<Shadow>,
     let previous_count=s.previous.len();let asset_keys=s.assets.len();let dependency_edges=s.dependencies.len();
     let candidate_count=s.candidates.len();let candidate_incomplete=s.candidates.incomplete();let object_collect_us=s.object_collect_us;let residency_changed=s.residency_changed;
     if result.is_ok(){
-        if let Some(view)=committed_camera.and_then(platinum_runtime::world_draw::FrameView::new){crate::platinum_game_metal::world_begin(&s.runtime,view.camera().aspect);crate::platinum_published_assets::match_scene(&s.runtime,&s.assets,&s.rows,&meshes,&materials,&images,&view);crate::platinum_land::sample(&s.runtime,&view,&land,&meshes,&images,folded.as_deref());crate::platinum_billboards::sample(&s.runtime,&view,&boards,&meshes);crate::platinum_game_metal::world_finish(&s.runtime);}
+        if let Some(view)=committed_camera.and_then(platinum_runtime::world_draw::FrameView::new){crate::platinum_game_metal::world_begin(&s.runtime,view.camera().aspect);crate::platinum_published_assets::match_scene(&s.runtime,&s.assets,&s.rows,&meshes,&materials,&images,&view);crate::platinum_land::sample(&s.runtime,&view,&land,&meshes,&images,folded.as_deref(),false);crate::platinum_billboards::sample(&s.runtime,&view,&boards,&meshes,false);crate::platinum_game_metal::world_finish(&s.runtime);}
         s.bridge.withdraw_presentation();
         std::mem::swap(&mut s.rows,&mut s.previous);std::mem::swap(&mut s.handles,&mut s.previous_handles);
-        s.candidates.clear();s.object_collect_us=0;s.residency_changed=false;s.prior_unready=counts.unready;
+        s.candidates.clear();s.object_collect_us=0;s.residency_changed=false;s.prior_unready=counts.unready;s.resident_ready=true;
     }else{s.reset();}
     crate::ios_platform::append_diagnostics(format!("Platinum shadow CPU-closure frame={} attempt={} result={} mode={mode} source_epoch={:?} world={} interior={:?} visited={} non_ref={} draw_only={} actor_created_or_unknown={} unresident={} unsupported={} unready={} converted={} previous={} inserted={} updated={} removed={} unchanged={} asset_keys={} dependency_edges={} events_total={} missed_total={} event_faults={} object_notices={} object_gaps={} candidate_count={candidate_count} candidate_incomplete={candidate_incomplete} candidate_audited={candidate_audited} candidate_covered={candidate_covered} candidate_missed={candidate_missed} object_collect_us={object_collect_us} residency_changed={residency_changed} residency_revision={} observer_residency_revision={:?} residency_notices={} residency_gaps={} attachment_retired={} attachment_overflows={} sparse_status={sparse_status} sparse_first_missing={sparse_first_missing:?} sparse_first_extra={sparse_first_extra:?} sparse_first_different={sparse_first_different:?} sparse_refs={} sparse_prior={} sparse_observed={} sparse_changes={sparse_changes} sparse_lookups={sparse_lookups} sparse_us={sparse_us} sparse_new_ids={sparse_new_ids} sparse_new_assets={sparse_new_assets} pruned_ids={pruned_ids} pruned_assets={pruned_assets} full_scan_us={full_scan_us} coordinated_us={coordinated_us} routed_keys={routed_keys} routed_edges={routed_edges} route_us={route_us} capture_sort_us={} diff_us={} parity_us={} total_us={} managed_bytes={}\n",
         s.frame,s.attempt,result.err().unwrap_or("ok"),epoch.serial(),location.world,location.interior,counts.visited,counts.non_ref,counts.draw_only,counts.actor_or_created,counts.unresident,counts.unsupported,counts.unready,counts.converted,previous_count,delta_counts.inserted,delta_counts.updated,delta_counts.removed,delta_counts.unchanged,asset_keys,dependency_edges,s.asset_events,s.asset_missed,s.asset_faults,s.object_notices,s.object_gaps,phys.ref_cell_or_created_rev(),phys.platinum_residency_revision(),s.residency_notices,s.residency_gaps,s.attachment_retired,s.attachment_overflows,sparse_counts.references,sparse_counts.prior,sparse_counts.observed,convert_us,diff_us,parity_us,start.elapsed().as_micros(),s.budget.snapshot().current));

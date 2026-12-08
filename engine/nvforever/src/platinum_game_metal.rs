@@ -241,8 +241,10 @@ impl Uploads{
         }
     }
     pub(crate) fn ready(&self,r:&Runtime,t:WorkTicket,k:AssetKey)->bool{self.table.pin(r,t,k).is_some()}
-    pub(crate) fn draw(&mut self,r:&Runtime,t:WorkTicket,groups:&[DrawGroup])->bool{
-        if self.paused||groups.is_empty()||groups.len()>DRAW_GROUPS||self.draw.is_some()||self.draw_failed>=3||!self.draw_credit.take(){return false;}
+    pub(crate) fn draw(&mut self,r:&Runtime,t:WorkTicket,groups:&[DrawGroup])->bool{self.draw_inner(r,t,groups,false)}
+    pub(crate) fn draw_resident(&mut self,r:&Runtime,t:WorkTicket,groups:&[DrawGroup])->bool{self.draw_inner(r,t,groups,true)}
+    fn draw_inner(&mut self,r:&Runtime,t:WorkTicket,groups:&[DrawGroup],resident:bool)->bool{
+        if self.paused||groups.is_empty()||groups.len()>DRAW_GROUPS||self.draw.is_some()||self.draw_failed>=3||(!resident&&!self.draw_credit.take()){return false;}
         let mut pins:[Option<Pins>;DRAW_GROUPS]=std::array::from_fn(|_|None);
         let mut native=[EMPTY_NATIVE_GROUP;DRAW_GROUPS];
         let mut instances=0u64;let mut textured=0u64;let mut multi=false;
@@ -265,6 +267,8 @@ impl Uploads{
         }
         // Move exact residency pins and inline matrices into the shared pass.
         if let Some(accepted)=world_offer(self.scope,t,groups,&native,&mut pins){if accepted{self.unified_offers+=1;}return accepted;}
+        // Resident draws are never allowed to fall back to independent commands.
+        if resident{return false;}
         let reused=self.target.is_some();
         let target=match self.target.take(){Some(t)=>t,None=>{
             let Some(t)=Target::new(&self.budget)else{self.draw_failed+=1;return false;};
@@ -302,7 +306,7 @@ impl WorldGroup{
     }
 }
 struct WorldFlight{
-    raw:NonNull<c_void>,ticket:WorkTicket,aspect:f32,groups:[Option<WorldGroup>;WORLD_GROUPS],target:Option<Target>,revoked:bool,trim:bool,
+    raw:NonNull<c_void>,ticket:WorkTicket,aspect:f32,resident:bool,groups:[Option<WorldGroup>;WORLD_GROUPS],target:Option<Target>,revoked:bool,trim:bool,
 }
 impl Drop for WorldFlight{fn drop(&mut self){unsafe{platinum_game_draw_release(self.raw.as_ptr())}}}
 #[derive(Clone,Copy)]
@@ -322,19 +326,19 @@ struct WorldPass{
     pending:[Option<WorldGroup>;WORLD_GROUPS],collecting:bool,blocked:bool,ticket:Option<WorkTicket>,
     submitted:u64,completed:u64,revoked:u64,failed:u64,nonempty:u64,pixels:u64,gpu_us:u64,timed:u64,
     mixed:u64,groups:u64,overlap:u64,skipped:u64,allocations:u64,reuses:u64,trims:u64,
-    scope_submitted:[u64;5],scope_accepted:[u64;5],
+    scope_submitted:[u64;5],scope_accepted:[u64;5],resident:bool,resident_submitted:u64,resident_accepted:u64,resident_revoked:u64,
 }
 impl WorldPass{
     fn new()->Option<Self>{
         let b=Budget::new(Limits{total:TARGET_CEILING,classes:[TARGET_CEILING;CLASS_COUNT]}).ok()?;
-        Some(Self{aspect:1.,preview:[None;WORLD_GROUPS],preview_ticket:None,preview_shown:0,preview_hidden:0,preview_failed:0,budget:b,target:None,flight:None,pending:std::array::from_fn(|_|None),collecting:false,blocked:false,ticket:None,submitted:0,completed:0,revoked:0,failed:0,nonempty:0,pixels:0,gpu_us:0,timed:0,mixed:0,groups:0,overlap:0,skipped:0,allocations:0,reuses:0,trims:0,scope_submitted:[0;5],scope_accepted:[0;5]})
+        Some(Self{aspect:1.,preview:[None;WORLD_GROUPS],preview_ticket:None,preview_shown:0,preview_hidden:0,preview_failed:0,budget:b,target:None,flight:None,pending:std::array::from_fn(|_|None),collecting:false,blocked:false,ticket:None,submitted:0,completed:0,revoked:0,failed:0,nonempty:0,pixels:0,gpu_us:0,timed:0,mixed:0,groups:0,overlap:0,skipped:0,allocations:0,reuses:0,trims:0,scope_submitted:[0;5],scope_accepted:[0;5],resident:false,resident_submitted:0,resident_accepted:0,resident_revoked:0})
     }
     fn clear_pending(&mut self){for p in &mut self.pending{*p=None;}}
     fn hide_preview(&mut self){if self.preview_ticket.take().is_some(){unsafe{platinum_game_preview_hide()};self.preview.fill(None);self.preview_hidden+=1;}}
     fn trim(&mut self){self.hide_preview();if self.target.take().is_some(){self.trims+=1;}if let Some(f)=&mut self.flight{f.revoked=true;f.trim=true;}}
     fn report(&self){
         let target=self.target.as_ref().or_else(||self.flight.as_ref().and_then(|f|f.target.as_ref()));
-        crate::ios_platform::append_diagnostics(format!("Platinum unified world submitted={} completed={} revoked={} failed={} nonempty={} pixels={} mixed={} groups={} overlap_removed={} skipped={} gpu_us={} timed={} target_allocations={} target_reuses={} target_trims={} target_actual_bytes={} target_charged_bytes={} pending={} preview_shown={} preview_hidden={} preview_failed={} preview_visible={} scope_order=objects,terrain_lod,folded_terrain,distant_billboards,other scope_submitted={:?} scope_accepted={:?} legacy_renderer=true\n",self.submitted,self.completed,self.revoked,self.failed,self.nonempty,self.pixels,self.mixed,self.groups,self.overlap,self.skipped,self.gpu_us,self.timed,self.allocations,self.reuses,self.trims,target.map_or(0,|t|t.actual),self.budget.snapshot().current,usize::from(self.flight.is_some()),self.preview_shown,self.preview_hidden,self.preview_failed,self.preview_ticket.is_some(),self.scope_submitted,self.scope_accepted));
+        crate::ios_platform::append_diagnostics(format!("Platinum unified world submitted={} completed={} revoked={} failed={} nonempty={} pixels={} mixed={} groups={} overlap_removed={} skipped={} gpu_us={} timed={} target_allocations={} target_reuses={} target_trims={} target_actual_bytes={} target_charged_bytes={} pending={} preview_shown={} preview_hidden={} preview_failed={} preview_visible={} scope_order=objects,terrain_lod,folded_terrain,distant_billboards,other scope_submitted={:?} scope_accepted={:?} resident_submitted={} resident_accepted={} resident_revoked={} legacy_renderer=true\n",self.submitted,self.completed,self.revoked,self.failed,self.nonempty,self.pixels,self.mixed,self.groups,self.overlap,self.skipped,self.gpu_us,self.timed,self.allocations,self.reuses,self.trims,target.map_or(0,|t|t.actual),self.budget.snapshot().current,usize::from(self.flight.is_some()),self.preview_shown,self.preview_hidden,self.preview_failed,self.preview_ticket.is_some(),self.scope_submitted,self.scope_accepted,self.resident_submitted,self.resident_accepted,self.resident_revoked));
     }
 }
 thread_local!{static WORLD:RefCell<Option<WorldPass>>=const{RefCell::new(None)};}
@@ -342,9 +346,22 @@ pub(crate) fn world_begin(r:&Runtime,aspect:f32){
     WORLD.with(|slot|{
         let mut slot=slot.borrow_mut();
         if slot.is_none(){*slot=WorldPass::new();}
-        let Some(w)=slot.as_mut()else{return;};w.hide_preview();w.aspect=aspect;w.clear_pending();w.collecting=true;w.ticket=r.admit_work();w.blocked=w.ticket.is_none()||w.flight.is_some()||w.failed>=3;
+        let Some(w)=slot.as_mut()else{return;};w.hide_preview();w.aspect=aspect;w.resident=false;w.clear_pending();w.collecting=true;w.ticket=r.admit_work();w.blocked=w.ticket.is_none()||w.flight.is_some()||w.failed>=3;
     });
 }
+// Only reuse the existing sampled coordinator. Never allocate a second target
+// or start another command while a previous command is in flight.
+pub(crate) fn world_begin_resident(r:&Runtime,aspect:f32)->bool{
+    let safe=crate::ios_platform::thermal_state().is_some_and(|v|v<2)&&unsafe{os_proc_available_memory()}/(1024*1024)>=384;
+    WORLD.with(|slot|{
+        let mut slot=slot.borrow_mut();let Some(w)=slot.as_mut()else{return false;};
+        if !safe{w.trim();return false;}
+        if w.collecting||w.flight.is_some()||w.target.is_none()||w.failed>=3{return false;}
+        let Some(ticket)=r.admit_work()else{return false;};
+        w.clear_pending();w.aspect=aspect;w.resident=true;w.collecting=true;w.ticket=Some(ticket);w.blocked=false;true
+    })
+}
+pub(crate) fn world_revoke_resident(){WORLD.with(|slot|{if let Some(w)=slot.borrow_mut().as_mut(){if let Some(f)=&mut w.flight{if f.resident{f.revoked=true;}}}});}
 fn world_offer(scope:&'static str,t:WorkTicket,groups:&[DrawGroup],native:&[NativeGroup;DRAW_GROUPS],pins:&mut [Option<Pins>;DRAW_GROUPS])->Option<bool>{
     WORLD.with(|slot|{
         let mut slot=slot.borrow_mut();let w=slot.as_mut()?;
@@ -397,6 +414,7 @@ pub(crate) fn world_poll(r:&Runtime){
             let status=unsafe{platinum_game_draw_status(f.raw.as_ptr(),&mut covered,&mut us)};
             if status==1{return;}
             w.completed+=1;
+            if f.resident&&status==2{if f.revoked{w.resident_revoked+=1;}else{w.resident_accepted+=1;}}
             if status==2&&us>0{w.gpu_us=w.gpu_us.saturating_add(us);w.timed+=1;}
             if status!=2{w.failed+=1;}else if f.revoked{w.revoked+=1;}else{
                 w.pixels+=u64::from(covered);if covered>0{w.nonempty+=1;}
@@ -405,7 +423,7 @@ pub(crate) fn world_poll(r:&Runtime){
             }
             if let Some(target)=f.target.take(){
                 if status==2&&!f.trim&&r.accepts(f.ticket){
-                    if !f.revoked&&covered>0&&crate::ios_platform::platinum_preview_enabled(){
+                    if !f.resident&&!f.revoked&&covered>0&&crate::ios_platform::platinum_preview_enabled(){
                         if unsafe{platinum_game_preview_show(target.raw.as_ptr(),f.raw.as_ptr(),f.aspect)}!=0{
                             w.preview=std::array::from_fn(|i|f.groups[i].as_ref().map(PreviewKeys::from_group));w.preview_ticket=Some(f.ticket);w.preview_shown+=1;
                         }else{w.preview_failed+=1;}
@@ -413,7 +431,8 @@ pub(crate) fn world_poll(r:&Runtime){
                     w.target=Some(target);
                 }else{w.trims+=1;}
             }
-            w.flight=None;w.report();
+            let report=!f.resident||status!=2||f.revoked||w.resident_accepted%10==0;
+            w.flight=None;if report{w.report();}
         }
     }});
 }
@@ -440,13 +459,14 @@ pub(crate) fn world_finish(r:&Runtime){
         }}
         if encoded!=count{w.clear_pending();w.failed+=1;return;}
         let reused=w.target.is_some();
+        if w.resident&&!reused{w.clear_pending();return;}
         let target=match w.target.take(){Some(t)=>t,None=>{let Some(t)=Target::new(&w.budget)else{w.clear_pending();w.failed+=1;w.report();return;};w.allocations+=1;t}};
         let raw=unsafe{platinum_game_draw(target.raw.as_ptr(),native.as_ptr(),encoded)};
         let Some(raw)=NonNull::new(raw)else{w.clear_pending();w.failed+=1;w.trims+=1;w.report();return;};
         if reused{w.reuses+=1;}if mixed{w.mixed+=1;}
-        w.submitted+=1;w.groups+=count as u64;
+        w.submitted+=1;w.groups+=count as u64;if w.resident{w.resident_submitted+=1;}
         for g in w.pending.iter().flatten(){let n=&mut w.scope_submitted[world_scope_index(g.scope)];*n=n.saturating_add(1);}
         let groups=std::mem::replace(&mut w.pending,std::array::from_fn(|_|None));
-        w.flight=Some(WorldFlight{raw,ticket:t,aspect:w.aspect,groups,target:Some(target),revoked:false,trim:false});w.report();
+        w.flight=Some(WorldFlight{raw,ticket:t,aspect:w.aspect,resident:w.resident,groups,target:Some(target),revoked:false,trim:false});if !w.resident{w.report();}
     });
 }

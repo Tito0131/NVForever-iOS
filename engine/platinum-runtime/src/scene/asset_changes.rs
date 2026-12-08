@@ -24,6 +24,8 @@ impl AssetChanges{
     pub fn len(&self)->usize{self.registry.len()}
     pub fn is_empty(&self)->bool{self.registry.is_empty()}
     pub fn needs_baseline(&self)->bool{self.fault}
+    /// No consumer may reuse a committed scene while known dependencies await routing.
+    pub fn has_pending_changes(&self)->bool{self.fault||self.len!=0}
     pub fn invalidate(&mut self){self.fault=true;}
     /// Caller must have invalidated the scene bridge and all old resource
     /// bindings before resetting; next publication must be a full baseline.
@@ -87,8 +89,8 @@ mod tests{
         let b=budget();let mut a=AssetChanges::new(&b,4,8).unwrap();let charge=b.snapshot().current;
         let x=id(1,7);let y=id(2,7);let k=a.observe(x).unwrap();let other=a.observe(y).unwrap();
         a.event(x,Event::Modified).unwrap();a.event(x,Event::Modified).unwrap();
-        assert_eq!(a.key(x).unwrap().revision,3);assert_eq!(a.key(y),Some(other));
-        assert_eq!(a.route(|keys|keys==[k.key]).unwrap(),1);
+        assert!(a.has_pending_changes());assert_eq!(a.key(x).unwrap().revision,3);assert_eq!(a.key(y),Some(other));
+        assert_eq!(a.route(|keys|keys==[k.key]).unwrap(),1);assert!(!a.has_pending_changes());
         assert_eq!(a.route(|keys|keys.is_empty()).unwrap(),0);
         assert_eq!(b.snapshot().current,charge);drop(a);assert_eq!(b.snapshot().current,0);
     }

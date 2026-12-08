@@ -85,23 +85,22 @@ pub(crate) fn events(r:&Runtime,meshes:&Messages<AssetEvent<Mesh>>,images:&Messa
         let entries=&s.entries;s.uploads.poll(r,|k|entries.iter().any(|e|e.selected&&(e.key==k||e.texture==k)));
     });
 }
-pub(crate) fn sample(r:&Runtime,view:&FrameView,boards:&BoardQuery,meshes:&Assets<Mesh>){
+pub(crate) fn sample(r:&Runtime,view:&FrameView,boards:&BoardQuery,meshes:&Assets<Mesh>,resident:bool){
     let camera=view.camera();
     STORE.with(|slot|{
         let mut state=slot.borrow_mut();let Some(s)=state.as_mut()else{return;};
         if s.stopped{return;}
         let Some(ticket)=r.admit_work()else{return;};
-        if !s.uploads.allow_sample(){s.credits.refill(0);return;}
-        s.credits.refill(2);
+        if !resident{if !s.uploads.allow_sample(){s.credits.refill(0);return;}s.credits.refill(2);}
         let frustum=view;
-        let uploads=&mut s.uploads;s.entries.retain(|e|{if meshes.get(e.id).is_some(){true}else{uploads.invalidate(e.key);uploads.invalidate(e.texture);false}});
+        let uploads=&mut s.uploads;if !resident{s.entries.retain(|e|{if meshes.get(e.id).is_some(){true}else{uploads.invalidate(e.key);uploads.invalidate(e.texture);false}});}
         let mut selected=None;let mut nearest=f64::INFINITY;let mut observed=0usize;let mut fade_excluded=0usize;let mut transform_excluded=0usize;let mut overflow=false;
         let full=crate::fade::complement(0);
         for (i,(mesh,mat,transform,visible,range)) in boards.iter().enumerate(){
             if i==EVENTS{overflow=true;break;}observed+=1;
             if !visible.get(){continue;}
             if range.start_margin!=full.start_margin||range.end_margin!=full.end_margin||range.use_aabb!=full.use_aabb{fade_excluded+=1;continue;}
-            let Some((j,e))=s.entries.iter().enumerate().find(|(_,e)|e.added&&e.id==mesh.0.id()&&e.material==mat.0.id())else{continue;};
+            let Some((j,e))=s.entries.iter().enumerate().find(|(_,e)|e.added&&(!resident||e.selected)&&e.id==mesh.0.id()&&e.material==mat.0.id()&&meshes.get(e.id).is_some())else{continue;};
             let a=transform.affine();let Ok(affine)=legacy::game_affine([a.matrix3.x_axis.to_array(),a.matrix3.y_axis.to_array(),a.matrix3.z_axis.to_array(),a.translation.to_array()])else{continue;};
             // Cards are local game-space z-up under the world root. Reject other
             // transforms rather than guess the camera's inverse.
@@ -114,22 +113,24 @@ pub(crate) fn sample(r:&Runtime,view:&FrameView,boards:&BoardQuery,meshes:&Asset
             let d=(0..3).map(|i|{let x=f64::from(camera.position[i]);let v=(f64::from(bounds.min[i])-x).max(x-f64::from(bounds.max[i])).max(0.);v*v}).sum::<f64>();
             if d<nearest{nearest=d;selected=Some((j,matrix,local));}
         }
-        if overflow{for e in &mut s.entries{e.selected=false;e.replaceable=false;}s.uploads.reset();return;}
+        if overflow{if !resident{for e in &mut s.entries{e.selected=false;e.replaceable=false;}s.uploads.reset();}return;}
         let mut wanted=[AssetKey{key:0,revision:0};2];let mut n=0;
-        for (j,e) in s.entries.iter_mut().enumerate(){
+        if !resident{for (j,e) in s.entries.iter_mut().enumerate(){
             let live=selected.as_ref().is_some_and(|v|v.0==j);
             if e.selected&&!live{s.uploads.invalidate(e.key);s.uploads.invalidate(e.texture);}
             e.selected=live;e.replaceable=e.added&&!live;
             if live{wanted=[e.key,e.texture];n=2;}
         }
-        s.uploads.prefer(ticket,&wanted[..n]);
+        s.uploads.prefer(ticket,&wanted[..n]);}
         if let Some((j,matrix,local))=selected{
-            let e=&s.entries[j];s.uploads.mesh(r,ticket,e.key,e.mesh.bytes());s.uploads.texture(r,ticket,e.texture,&e.tex);
+            let e=&s.entries[j];if !resident{s.uploads.mesh(r,ticket,e.key,e.mesh.bytes());s.uploads.texture(r,ticket,e.texture,&e.tex);}
             if s.uploads.ready(r,ticket,e.key)&&s.uploads.ready(r,ticket,e.texture){
                 let mut matrices=[[[0.;4];4];8];matrices[0]=matrix;
-                s.uploads.draw(r,ticket,&[DrawGroup{key:e.key,texture:Some(e.texture),material:Some(([1.;4],0.5)),layers:[None;6],layer_count:0,billboard_camera:Some(local),source_mesh:None,layout:e.mesh.layout(),matrices,count:1}]);
+                let groups=[DrawGroup{key:e.key,texture:Some(e.texture),material:Some(([1.;4],0.5)),layers:[None;6],layer_count:0,billboard_camera:Some(local),source_mesh:None,layout:e.mesh.layout(),matrices,count:1}];
+                if resident{s.uploads.draw_resident(r,ticket,&groups);}else{s.uploads.draw(r,ticket,&groups);}
             }
         }
+        if resident{return;}
         crate::ios_platform::append_diagnostics(format!("Platinum distant billboards observed={observed} fade_excluded={fade_excluded} transform_excluded={transform_excluded} selected={} attempts={} packed={} excluded={} evicted={} gaps={} cpu_bytes={} cpu_peak={} {} legacy_renderer=true\n",usize::from(selected.is_some()),s.attempts,s.packed,s.excluded,s.evicted,s.gaps,s.budget.snapshot().current,s.budget.snapshot().peak,s.uploads.report()));
     });
 }

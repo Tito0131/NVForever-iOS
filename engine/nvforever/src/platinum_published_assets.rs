@@ -6,7 +6,7 @@ use bevy::{prelude::*,asset::{AssetId,AssetEvent},ecs::message::{MessageCursor,M
 use platinum_runtime::{Runtime,WorkTicket,memory::{Budget,Limits,CLASS_COUNT,Class,typed::Scratch},scene::{AssetKey,Record,asset_changes::AssetChanges,legacy::AssetIdentity},world_asset::{self,PreparedMesh,StaticTriangles}};
 use std::{cell::RefCell,time::Instant};
 use bevy::tasks::{Task,futures::check_ready};
-use crate::platinum_game_metal::{Uploads,TEXTURE_DOMAIN};
+use crate::platinum_game_metal::{Uploads,DrawGroup,TEXTURE_DOMAIN};
 use bevy::render::render_resource::{TextureDimension,TextureFormat};
 use nvf_assets::{NifMaterial,texture::TextureUsage};
 use platinum_runtime::world_texture::{self,Descriptor,Format,Role,PreparedTexture};
@@ -19,6 +19,8 @@ const MAX_PAYLOAD:usize=1024*1024;
 const BUDGET_BYTES:usize=18*1024*1024;
 const TEXTURE_SLOTS:usize=8;
 const MATERIAL_LIMIT:usize=32;
+const RESIDENT_ROWS:usize=64;
+type Surface=(AssetKey,Option<AssetId<Image>>,[f32;4],f32);
 const MATERIAL_SCAN_LIMIT:usize=4096;
 const ROLLING_MESH_SCAN:usize=4096;
 const EVENT_LIMIT:usize=32768;
@@ -28,6 +30,7 @@ struct Held{
 struct HeldTexture{id:AssetId<Image>,payload:PreparedTexture,key:AssetKey,added:bool,matched:bool,replaceable:bool}
 struct MeshJob{id:AssetId<Mesh>,key:AssetKey,ticket:WorkTicket,valid:bool,task:Task<(Option<PreparedMesh>,u64)>}
 struct Store{
+    resident_rows:[Option<Record>;RESIDENT_ROWS],resident_surface:[Option<Surface>;MATERIAL_LIMIT],resident_groups:Vec<DrawGroup>,
     textures:Vec<HeldTexture>,image_cursor:MessageCursor<AssetEvent<Image>>,
     texture_attempts:u64,texture_packed:u64,texture_excluded:u64,
     uploads:Uploads,
@@ -43,7 +46,8 @@ pub(crate) fn install(){
     let mut entries=Vec::new();if entries.try_reserve_exact(SLOTS).is_err(){return;}
     let Some(uploads)=Uploads::new("objects")else{return;};
     let mut textures=Vec::new();if textures.try_reserve_exact(TEXTURE_SLOTS).is_err(){return;}
-    STORE.with(|s|*s.borrow_mut()=Some(Store{textures,image_cursor:MessageCursor::default(),texture_attempts:0,texture_packed:0,texture_excluded:0,uploads,budget,entries,cursor:MessageCursor::default(),attempts:0,packed:0,excluded:0,invalidated:0,resets:0,gaps:0,pack_us:0,mesh_job:None,mesh_ready:None,worker_submitted:0,worker_finished:0,worker_stale:0,worker_failed:0,worker_us:0,snapshot_us:0,sample:0,publication_mesh:Credits::new(INITIAL_CREDITS),publication_texture:Credits::new(INITIAL_CREDITS),mesh_retry:RetryWindow::new(),texture_retry:RetryWindow::new(),publication_evictions:0,stopped:false,rolling_mesh_attempts:0,rolling_mesh_packed:0,rolling_texture_attempts:0,rolling_texture_packed:0}));
+    let mut resident_groups=Vec::new();if resident_groups.try_reserve_exact(8).is_err(){return;}
+    STORE.with(|s|*s.borrow_mut()=Some(Store{resident_rows:[None;RESIDENT_ROWS],resident_surface:[None;MATERIAL_LIMIT],resident_groups,textures,image_cursor:MessageCursor::default(),texture_attempts:0,texture_packed:0,texture_excluded:0,uploads,budget,entries,cursor:MessageCursor::default(),attempts:0,packed:0,excluded:0,invalidated:0,resets:0,gaps:0,pack_us:0,mesh_job:None,mesh_ready:None,worker_submitted:0,worker_finished:0,worker_stale:0,worker_failed:0,worker_us:0,snapshot_us:0,sample:0,publication_mesh:Credits::new(INITIAL_CREDITS),publication_texture:Credits::new(INITIAL_CREDITS),mesh_retry:RetryWindow::new(),texture_retry:RetryWindow::new(),publication_evictions:0,stopped:false,rolling_mesh_attempts:0,rolling_mesh_packed:0,rolling_texture_attempts:0,rolling_texture_packed:0}));
     if !nvf_assets::model::geometry::install_platinum_published_observer(observe){
         STORE.with(|s|*s.borrow_mut()=None);return;
     }
@@ -218,7 +222,7 @@ pub(crate) fn reset(){
         // Revoke every scene binding and GPU allocation at reset. Immutable
         // publication bytes may remain unbound; the uninterrupted event cursors
         // still revoke stale CPU content, and the next scene must re-admit IDs.
-        s.revoke_all_jobs();s.mesh_retry.clear();s.texture_retry.clear();
+        s.revoke_all_jobs();s.mesh_retry.clear();s.texture_retry.clear();s.resident_rows.fill(None);s.resident_surface.fill(None);s.resident_groups.clear();
         for e in &mut s.entries{e.bound=None;e.replaceable=false;}
         for e in &mut s.textures{e.matched=false;e.replaceable=false;}
         s.uploads.reset();s.resets+=1;
@@ -234,6 +238,7 @@ pub(crate) fn match_scene(runtime:&Runtime,assets:&AssetChanges,rows:&[Record],m
     let camera=view.camera();
     STORE.with(|slot|{
         let mut state=slot.borrow_mut();let Some(s)=state.as_mut()else{return;};
+        s.resident_rows.fill(None);s.resident_surface.fill(None);
         let Some(ticket)=runtime.admit_work()else{return;};
         if s.stopped||!s.uploads.allow_sample(){s.publication_mesh.refill(0);s.publication_texture.refill(0);s.revoke_all_jobs();return;}
         s.sample=s.sample.saturating_add(1);s.publication_mesh.refill(PUBLICATION_CREDITS);s.publication_texture.refill(PUBLICATION_CREDITS);
@@ -390,6 +395,12 @@ pub(crate) fn match_scene(runtime:&Runtime,assets:&AssetChanges,rows:&[Record],m
         }
         if let Some(e)=texture_choice{s.uploads.texture(runtime,ticket,e.key,&e.payload);}
         let compressed_retained=s.textures.iter().filter(|e|e.payload.layout().desc.format.compressed()).count();
+        if crate::ios_platform::platinum_resident_draw_enabled(){
+            s.resident_surface=surface;
+            // Only exact sampled preferred meshes, at most 64 static rows.
+            // Never copy the entire world or borrow Bevy data across frames.
+            for (dst,row) in s.resident_rows.iter_mut().zip(rows.iter().filter(|r|r.presence.logical_visible&&r.kind==platinum_runtime::scene::VisualKind::Static&&r.mesh.is_some_and(|k|preferred[..preferred_count].contains(&k)))){*dst=Some(*row);}
+        }
         // Collect distinct ready mesh/material groups in one traversal of the
         // committed rows, with fixed group and instance capacities.
         let mut visible_candidates=0usize;let mut frustum_rejected=0usize;
@@ -427,5 +438,36 @@ pub(crate) fn match_scene(runtime:&Runtime,assets:&AssetChanges,rows:&[Record],m
         }
         crate::ios_platform::append_diagnostics(format!("Platinum published assets attempts={} packed={} excluded={} retained={} pending_added={pending} matched_meshes={matched} visible_instances={instances} matched_bytes={bytes} managed_bytes={} peak_bytes={} invalidated={} resets={} event_gaps={} stopped={} pack_total_us={} textures_attempted={} textures_packed={} textures_excluded={} texture_matches={texture_matches} compressed_retained={compressed_retained} preferred_assets={preferred_count} frustum_candidates={visible_candidates} frustum_rejected={frustum_rejected} group_overflow={group_overflow} instance_overflow={instance_overflow} material_missing={material_missing} dependency_missing={dependency_missing} rolling_mesh_attempts={} rolling_mesh_packed={} rolling_texture_attempts={} rolling_texture_packed={} worker_submitted={} worker_finished={} worker_stale={} worker_failed={} worker_us={} snapshot_us={} worker_pending={} worker_ready={} streaming_samples={} publication_evictions={} {} native_gpu_upload_diagnostic=true legacy_renderer=true\n",
             s.attempts,s.packed,s.excluded,s.entries.len(),s.budget.snapshot().current,s.budget.snapshot().peak,s.invalidated,s.resets,s.gaps,s.stopped,s.pack_us,s.texture_attempts,s.texture_packed,s.texture_excluded,s.rolling_mesh_attempts,s.rolling_mesh_packed,s.rolling_texture_attempts,s.rolling_texture_packed,s.worker_submitted,s.worker_finished,s.worker_stale,s.worker_failed,s.worker_us,s.snapshot_us,usize::from(s.mesh_job.is_some()),usize::from(s.mesh_ready.is_some()),s.sample,s.publication_evictions,s.uploads.report()));
+    });
+}
+
+// Draw only already verified resident objects using a fresh camera and a
+// bounded immutable copy of the last stable scene. The scheduler supplies
+// the no-dirty-scene gate; owner events independently revoke GPU keys.
+pub(crate) fn draw_resident(runtime:&Runtime,view:&platinum_runtime::world_draw::FrameView){
+    STORE.with(|slot|{
+        let mut state=slot.borrow_mut();let Some(s)=state.as_mut()else{return;};
+        if s.stopped{return;}
+        let Some(ticket)=runtime.admit_work()else{return;};
+        let groups=&mut s.resident_groups;groups.clear();let mut pairs=[None;8];
+        for row in s.resident_rows.iter().flatten(){
+            if !view.intersects(row.bounds){continue;}
+            let Some(k)=row.mesh else{continue;};
+            let Some(e)=s.entries.iter().find(|e|e.bound==Some((k,ticket)))else{continue;};
+            if !s.uploads.ready(runtime,ticket,k){continue;}
+            let Some(matrix)=view.clip_rows(row.transform)else{continue;};
+            let pair=(k,row.material);
+            let j=if let Some(j)=pairs[..groups.len()].iter().position(|p|*p==Some(pair)){j}else{
+                if groups.len()==8{continue;}
+                let Some((_,diffuse,base,cutoff))=s.resident_surface.iter().flatten().find(|(m,_,_,_)|row.material==Some(*m))else{continue;};
+                let texture=if let Some(id)=diffuse{
+                    let Some(x)=s.textures.iter().find(|x|x.matched&&x.id==*id&&x.payload.layout().desc.role==Role::Color&&s.uploads.ready(runtime,ticket,x.key))else{continue;};Some(x.key)
+                }else{None};
+                let j=groups.len();pairs[j]=Some(pair);
+                groups.push(DrawGroup{key:k,texture,material:Some((*base,*cutoff)),layers:[None;6],layer_count:0,billboard_camera:None,source_mesh:None,layout:e.payload.layout(),matrices:[[[0.;4];4];8],count:0});j
+            };
+            let g=&mut groups[j];if g.count<8{g.matrices[g.count]=matrix;g.count+=1;}
+        }
+        s.uploads.draw_resident(runtime,ticket,groups);groups.clear();
     });
 }

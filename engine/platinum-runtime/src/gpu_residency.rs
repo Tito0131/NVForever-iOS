@@ -68,6 +68,19 @@ impl<R> Residency<R>{
         let e=self.slots.iter().flatten().find(|e|e.key==key&&e.ticket==ticket&&!e.pending&&!e.retiring)?;
         Some(FrameLease{held:Rc::clone(&e.held)})
     }
+    /// Detect an admitted exact resource, including pending uploads.
+    pub fn contains(&self,ticket:WorkTicket,key:AssetKey)->bool{
+        self.slots.iter().flatten().any(|e|e.key==key&&e.ticket==ticket&&!e.retiring)
+    }
+    /// Retire entries not in the bounded current working set. Pending
+    /// commands and frame leases still protect allocations until retirement.
+    pub fn retain_wanted(&mut self,ticket:WorkTicket,wanted:&[AssetKey])->usize{
+        let mut count=0;
+        for e in self.slots.iter_mut().flatten(){
+            if !e.retiring&&(e.ticket!=ticket||!wanted.contains(&e.key)){e.retiring=true;count+=1;}
+        }
+        count
+    }
     /// Source revision/removal invalidates all versions of the logical asset.
     pub fn invalidate_asset(&mut self,key:u64){for e in self.slots.iter_mut().flatten(){if e.key.key==key{e.retiring=true;}}}
     pub fn invalidate_stale(&mut self,runtime:&Runtime){for e in self.slots.iter_mut().flatten(){if !runtime.accepts(e.ticket){e.retiring=true;}}}
@@ -92,6 +105,17 @@ mod tests{
     use super::super::{Event,memory::{Limits,CLASS_COUNT,Pressure}};
     const K:AssetKey=AssetKey{key:7,revision:1};
     fn setup()->(Runtime,Budget){let mut r=Runtime::new().unwrap();r.transition(Event::Ready).unwrap();r.transition(Event::BecomeActive).unwrap();(r,Budget::new(Limits{total:4096,classes:[4096;CLASS_COUNT]}).unwrap())}
+    #[test]fn working_set_eviction_keeps_pending_and_pinned(){
+        let (r,b)=setup();let t=r.admit_work().unwrap();let mut m=Residency::new(&b,2).unwrap();
+        let k2=AssetKey{key:8,revision:1};
+        let u=m.begin(&r,t,K,64,||Ok((1,64))).unwrap();
+        let v=m.begin(&r,t,k2,64,||Ok((2,64))).unwrap();
+        assert!(m.contains(t,K));assert_eq!(m.complete(&r,u,Some(K),true),Ok(true));
+        let p=m.pin(&r,t,K).unwrap();
+        assert_eq!(m.retain_wanted(t,&[]),2);assert!(!m.contains(t,K));assert!(!m.collect_one());
+        assert_eq!(m.complete(&r,v,Some(k2),true),Ok(false));assert!(m.collect_one());assert!(!m.collect_one());
+        drop(p);assert!(m.collect_one());assert_eq!(m.stats(),Stats::default());
+    }
     #[test]fn ready_only_after_completion_and_pin_blocks_retirement(){
         let (r,b)=setup();let t=r.admit_work().unwrap();let mut m=Residency::new(&b,2).unwrap();let baseline=b.snapshot().current;
         let u=m.begin(&r,t,K,128,||Ok((17u32,100))).unwrap();assert_eq!(m.uploading(u),Some(&17));assert!(m.pin(&r,t,K).is_none());

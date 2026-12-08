@@ -17,14 +17,32 @@ pub(crate) type LandQuery<'w,'s>=Query<'w,'s,(&'static Source,&'static Mesh3d,&'
 struct Entry{id:AssetId<Mesh>,source:Source,key:AssetKey,payload:GeometryOnly,added:bool,selected:bool}
 struct Store{
     entries:Vec<Entry>,budget:Budget,uploads:Uploads,cursor:MessageCursor<AssetEvent<Mesh>>,
-    attempts:[usize;3],packed:[usize;3],excluded:[usize;3],serial:u64,gaps:u64,stopped:bool,
+    attempts:[usize;3],packed:[usize;3],excluded:[usize;3],serial:u64,gaps:u64,stopped:bool,paint_attempts:u64,paint_valid:u64,paint_vertices:u64,
 }
 thread_local!{static LAND:RefCell<Option<Store>>=const{RefCell::new(None)};}
 pub(crate) fn install(){
     let Ok(budget)=Budget::new(Limits{total:BUDGET,classes:[BUDGET;CLASS_COUNT]})else{return;};
     let Some(uploads)=Uploads::new()else{return;};let mut entries=Vec::new();if entries.try_reserve_exact(SLOTS).is_err(){return;}
-    LAND.with(|s|*s.borrow_mut()=Some(Store{entries,budget,uploads,cursor:MessageCursor::default(),attempts:[0;3],packed:[0;3],excluded:[0;3],serial:0,gaps:0,stopped:false}));
+    LAND.with(|s|*s.borrow_mut()=Some(Store{entries,budget,uploads,cursor:MessageCursor::default(),attempts:[0;3],packed:[0;3],excluded:[0;3],serial:0,gaps:0,stopped:false,paint_attempts:0,paint_valid:0,paint_vertices:0}));
     crate::ios_platform::append_diagnostics("Platinum land geometry-only diagnostic enabled near+distant, CPU=8MiB GPU ledger=13MiB legacy_renderer=true\n".to_string());
+}
+pub(crate) fn folded_paint(mesh:&Mesh,mat:&crate::terrain::TerrainMaterial){
+    LAND.with(|slot|{
+        let Ok(mut state)=slot.try_borrow_mut()else{return;};let Some(s)=state.as_mut()else{return;};
+        if s.stopped||s.paint_attempts>=12||mat.extension.count==0{return;}
+        s.paint_attempts+=1;
+        let (Some(VertexAttributeValues::Float32x3(pos)),Some(VertexAttributeValues::Float32x4(color)),
+             Some(VertexAttributeValues::Float32x2(uv)),Some(VertexAttributeValues::Float32x2(uv1)),
+             Some(VertexAttributeValues::Float32x4(tan)))=(mesh.attribute(Mesh::ATTRIBUTE_POSITION),mesh.attribute(Mesh::ATTRIBUTE_COLOR),
+             mesh.attribute(Mesh::ATTRIBUTE_UV_0),mesh.attribute(Mesh::ATTRIBUTE_UV_1),mesh.attribute(Mesh::ATTRIBUTE_TANGENT))else{return;};
+        let n=pos.len();if n==0||n>32768||[color.len(),uv.len(),uv1.len(),tan.len()].iter().any(|&v|v!=n){return;}
+        for i in 0..n{
+            let Some(p)=platinum_runtime::terrain_paint::decode(mat.extension.count,mat.extension.tile,pos[i],color[i],uv[i],uv1[i],tan[i][3])else{return;};
+            let Some(shares)=platinum_runtime::terrain_paint::ordered_shares(p.opacity)else{return;};
+            if (shares.iter().sum::<f32>()-1.).abs()>1e-5{return;}
+        }
+        s.paint_valid+=1;s.paint_vertices+=n as u64;
+    });
 }
 pub(crate) fn mark(commands:&mut Commands,e:Entity,source:Source){
     if LAND.with(|s|s.borrow().as_ref().is_some_and(|s|!s.stopped)){commands.entity(e).insert(source);}
@@ -118,6 +136,6 @@ pub(crate) fn sample(runtime:&Runtime,camera:Camera,land:&LandQuery,meshes:&Asse
             for g in groups.into_iter().flatten(){if s.uploads.ready(runtime,ticket,g.key){ready.push(g);}}
             s.uploads.draw(runtime,ticket,&ready);
         }
-        crate::ios_platform::append_diagnostics(format!("Platinum land geometry_only=true observed_near={} observed_far_terrain={} observed_far_objects={} selected_near={} selected_far_terrain={} selected_far_objects={} attempts={:?} packed={:?} excluded={:?} retained={} invalid_transforms={excluded} event_gaps={} cpu_bytes={} cpu_peak={} {} legacy_renderer=true\n",observed[0],observed[1],observed[2],selected[0],selected[1],selected[2],s.attempts,s.packed,s.excluded,s.entries.len(),s.gaps,s.budget.snapshot().current,s.budget.snapshot().peak,s.uploads.report()));
+        crate::ios_platform::append_diagnostics(format!("Platinum land geometry_only=true observed_near={} observed_far_terrain={} observed_far_objects={} selected_near={} selected_far_terrain={} selected_far_objects={} attempts={:?} packed={:?} excluded={:?} retained={} invalid_transforms={excluded} event_gaps={} cpu_bytes={} cpu_peak={} paint_attempts={} paint_valid={} paint_vertices={} {} legacy_renderer=true\n",observed[0],observed[1],observed[2],selected[0],selected[1],selected[2],s.attempts,s.packed,s.excluded,s.entries.len(),s.gaps,s.budget.snapshot().current,s.budget.snapshot().peak,s.paint_attempts,s.paint_valid,s.paint_vertices,s.uploads.report()));
     });
 }

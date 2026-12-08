@@ -2159,6 +2159,10 @@ struct NearDraw<'a, 'w, 's> {
 
 impl NearDraw<'_, '_, '_> {
     fn spawn(&mut self, tm: &mut TerrainCtx, out: &mut SpawnedQuadrant, q: u8, mesh: Mesh, mat: MeshMaterialAny) {
+        #[cfg(target_os = "ios")]
+        if let MeshMaterialAny::Folded(h)=&mat {
+            if let Some(material)=tm.tm.folded.get(h){crate::platinum_land::folded_paint(&mesh,material);}
+        }
         let mesh = tm.assets.meshes.add(mesh);
         let id = mesh.id();
         #[cfg(target_os = "ios")]

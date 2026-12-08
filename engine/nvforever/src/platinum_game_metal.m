@@ -14,7 +14,7 @@ typedef struct {uint32_t width,height;size_t offset,row,bytes;} PGMip;
     id<MTLBuffer> source,destination,readback;
     id<MTLTexture> texture;
     NSUInteger bytes,levels;
-    NSUInteger offsets[MaxMips],rows[MaxMips],widths[MaxMips],heights[MaxMips];
+    NSUInteger offsets[MaxMips],rows[MaxMips],widths[MaxMips],heights[MaxMips],blockRows[MaxMips],tightRows[MaxMips];
 }
 @end
 @implementation PGUpload
@@ -43,24 +43,59 @@ void *platinum_game_mesh_allocate(const uint8_t *data,size_t len,size_t *actual)
         return (__bridge_retained void *)u;
     }
 }
-void *platinum_game_texture_allocate(const uint8_t *data,size_t len,const PGMip *mips,size_t count,int srgb,size_t *actual){
+// Stable internal format IDs, not raw platform enum values.
+static MTLPixelFormat PixelFormat(int code,NSUInteger *block,NSUInteger *bpb){
+    *block=1;*bpb=4;
+    switch(code){
+        case 0:return MTLPixelFormatRGBA8Unorm;
+        case 1:return MTLPixelFormatRGBA8Unorm_sRGB;
+        case 2:*bpb=1;return MTLPixelFormatR8Unorm;
+        case 3:*bpb=1;return MTLPixelFormatR8Snorm;
+        case 4:*bpb=2;return MTLPixelFormatRG8Unorm;
+        case 5:*bpb=2;return MTLPixelFormatRG8Snorm;
+        default:break;
+    }
+    if(!Device()||![Device() supportsBCTextureCompression])return MTLPixelFormatInvalid;
+    *block=4;*bpb=16;
+    switch(code){
+        case 6:*bpb=8;return MTLPixelFormatBC1_RGBA;
+        case 7:*bpb=8;return MTLPixelFormatBC1_RGBA_sRGB;
+        case 8:return MTLPixelFormatBC2_RGBA;
+        case 9:return MTLPixelFormatBC2_RGBA_sRGB;
+        case 10:return MTLPixelFormatBC3_RGBA;
+        case 11:return MTLPixelFormatBC3_RGBA_sRGB;
+        case 12:*bpb=8;return MTLPixelFormatBC4_RUnorm;
+        case 13:*bpb=8;return MTLPixelFormatBC4_RSnorm;
+        case 14:return MTLPixelFormatBC5_RGUnorm;
+        case 15:return MTLPixelFormatBC5_RGSnorm;
+        case 16:return MTLPixelFormatBC7_RGBAUnorm;
+        case 17:return MTLPixelFormatBC7_RGBAUnorm_sRGB;
+        default:return MTLPixelFormatInvalid;
+    }
+}
+int platinum_game_texture_supported(int code){
+    @autoreleasepool{NSUInteger block,bpb;return Device()!=nil&&PixelFormat(code,&block,&bpb)!=MTLPixelFormatInvalid;}
+}
+void *platinum_game_texture_allocate(const uint8_t *data,size_t len,const PGMip *mips,size_t count,int format,size_t *actual){
     @autoreleasepool{
         if(!data||!mips||!actual||!len||len>1024*1024||!count||count>MaxMips)return NULL;
-        NSUInteger bytes=0,expected=0;NSUInteger offsets[MaxMips],rows[MaxMips];
+        NSUInteger block,bpb;MTLPixelFormat pixel=PixelFormat(format,&block,&bpb);if(pixel==MTLPixelFormatInvalid)return NULL;
+        NSUInteger bytes=0,expected=0;NSUInteger offsets[MaxMips],rows[MaxMips],blockRows[MaxMips];
         for(NSUInteger i=0;i<count;i++){
             PGMip m=mips[i];
             if(!m.width||!m.height||m.width>16384||m.height>16384||
                m.width!=MAX(1u,mips[0].width>>i)||m.height!=MAX(1u,mips[0].height>>i)||
-               m.row!=(size_t)m.width*4||m.bytes!=m.row*m.height||m.offset!=expected||
+               m.row!=((m.width+block-1)/block)*bpb||m.bytes!=m.row*((m.height+block-1)/block)||m.offset!=expected||
                expected>len||m.bytes>len-expected)return NULL;
             expected+=m.bytes;offsets[i]=bytes;rows[i]=(m.row+255)&~(size_t)255;
-            if(rows[i]>MaxBatch/m.height||bytes>MaxBatch-rows[i]*m.height)return NULL;
-            bytes+=rows[i]*m.height;
+            blockRows[i]=(m.height+block-1)/block;
+            if(rows[i]>MaxBatch/blockRows[i]||bytes>MaxBatch-rows[i]*blockRows[i])return NULL;
+            bytes+=rows[i]*blockRows[i];
         }
         if(expected!=len||bytes>MaxBatch/2)return NULL;
         id<MTLDevice> dev=Device();id<MTLCommandQueue> q=Queue();if(!dev||!q)return NULL;
         PGUpload *u=[PGUpload new];atomic_init(&u->status,0);u->queue=q;u->bytes=bytes;u->levels=count;
-        MTLTextureDescriptor *td=[MTLTextureDescriptor texture2DDescriptorWithPixelFormat:srgb?MTLPixelFormatRGBA8Unorm_sRGB:MTLPixelFormatRGBA8Unorm width:mips[0].width height:mips[0].height mipmapped:count>1];
+        MTLTextureDescriptor *td=[MTLTextureDescriptor texture2DDescriptorWithPixelFormat:pixel width:mips[0].width height:mips[0].height mipmapped:count>1];
         td.mipmapLevelCount=count;td.storageMode=MTLStorageModePrivate;td.usage=MTLTextureUsageShaderRead;
         u->texture=[dev newTextureWithDescriptor:td];
         u->source=[dev newBufferWithLength:bytes options:MTLResourceStorageModeShared];
@@ -71,7 +106,8 @@ void *platinum_game_texture_allocate(const uint8_t *data,size_t len,const PGMip 
         uint8_t *dst=u->source.contents;memset(dst,0,bytes);memset(u->readback.contents,0,bytes);
         for(NSUInteger i=0;i<count;i++){
             u->offsets[i]=offsets[i];u->rows[i]=rows[i];u->widths[i]=mips[i].width;u->heights[i]=mips[i].height;
-            for(NSUInteger y=0;y<mips[i].height;y++)memcpy(dst+offsets[i]+y*rows[i],data+mips[i].offset+y*mips[i].row,mips[i].row);
+            u->blockRows[i]=blockRows[i];u->tightRows[i]=mips[i].row;
+            for(NSUInteger y=0;y<blockRows[i];y++)memcpy(dst+offsets[i]+y*rows[i],data+mips[i].offset+y*mips[i].row,mips[i].row);
         }
         *actual=allocated;return (__bridge_retained void *)u;
     }
@@ -87,7 +123,7 @@ int platinum_game_upload_start(void *handle){
         }else{
             for(NSUInteger i=0;i<u->levels;i++){
                 MTLSize sz=MTLSizeMake(u->widths[i],u->heights[i],1);MTLOrigin origin=MTLOriginMake(0,0,0);
-                NSUInteger imageBytes=u->rows[i]*u->heights[i];
+                NSUInteger imageBytes=u->rows[i]*u->blockRows[i];
                 [e copyFromBuffer:u->source sourceOffset:u->offsets[i] sourceBytesPerRow:u->rows[i] sourceBytesPerImage:imageBytes sourceSize:sz toTexture:u->texture destinationSlice:0 destinationLevel:i destinationOrigin:origin];
                 [e copyFromTexture:u->texture sourceSlice:0 sourceLevel:i sourceOrigin:origin sourceSize:sz toBuffer:u->readback destinationOffset:u->offsets[i] destinationBytesPerRow:u->rows[i] destinationBytesPerImage:imageBytes];
             }
@@ -98,8 +134,8 @@ int platinum_game_upload_start(void *handle){
             if(ok){
                 const uint8_t *a=u->source.contents,*b=u->readback.contents;
                 if(u->destination)ok=memcmp(a,b,u->bytes)==0;
-                else for(NSUInteger i=0;i<u->levels;i++)for(NSUInteger y=0;y<u->heights[i];y++)
-                    if(memcmp(a+u->offsets[i]+y*u->rows[i],b+u->offsets[i]+y*u->rows[i],u->widths[i]*4))ok=NO;
+                else for(NSUInteger i=0;i<u->levels;i++)for(NSUInteger y=0;y<u->blockRows[i];y++)
+                    if(memcmp(a+u->offsets[i]+y*u->rows[i],b+u->offsets[i]+y*u->rows[i],u->tightRows[i]))ok=NO;
             }
             u->source=nil;u->readback=nil;atomic_store_explicit(&u->status,ok?2:-1,memory_order_release);
         }];

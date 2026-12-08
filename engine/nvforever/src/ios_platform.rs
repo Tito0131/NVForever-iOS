@@ -226,12 +226,12 @@ pub(crate) fn sample_performance(
     _main: bevy::ecs::system::NonSendMarker,
     time: Res<Time<Real>>, windows: Query<&Window, With<bevy::window::PrimaryWindow>>,
     mut s: Local<PerformanceSample>,
-    (play, drawn, status, graphics, pace): (Option<Res<State<nvf_play::PlayState>>>, Option<Res<crate::upscaler::UpscaleDrawn>>, Option<Res<crate::upscaler::UpscalerStatus>>, Option<Res<crate::graphics::Graphics>>, Option<Res<crate::frame_pace::FramePace>>),
+    (play, drawn, status, graphics, pace, sky, performance_shadows): (Option<Res<State<nvf_play::PlayState>>>, Option<Res<crate::upscaler::UpscaleDrawn>>, Option<Res<crate::upscaler::UpscalerStatus>>, Option<Res<crate::graphics::Graphics>>, Option<Res<crate::frame_pace::FramePace>>, Option<Res<crate::sky::SkyState>>, Option<Res<crate::shadow_rate::PerformanceShadows>>),
     store: Option<Res<bevy::diagnostic::DiagnosticsStore>>,
     mut physics: Option<ResMut<nvf_play::phys_load::PhysLoad>>,
     refs: Query<&nvf_play::RefVisual>, mut phases:ResMut<PhaseMeter>,
     thermal_runtime:Option<Res<crate::mobile_performance::ThermalRuntime>>,
-    cameras:Query<(&Camera,Option<&GlobalTransform>,Has<crate::fly::FlyCam>,Has<bevy::render::occlusion_culling::OcclusionCulling>,Has<crate::taa::TemporalAa>),With<Camera3d>>,
+    cameras:Query<(&Camera,Option<&GlobalTransform>,Has<crate::fly::FlyCam>,Has<bevy::render::occlusion_culling::OcclusionCulling>,Has<crate::taa::TemporalAa>,Has<bevy::post_process::auto_exposure::AutoExposure>,Has<bevy::render::camera::TemporalJitter>),With<Camera3d>>,
     skins:Query<Option<&bevy::camera::visibility::ViewVisibility>,With<bevy::mesh::skinning::SkinnedMesh>>,
     (streamer,meshes,refresh): (Option<Res<crate::world::Streamer>>, Query<(&Mesh3d,Option<&bevy::camera::visibility::ViewVisibility>,Option<&MeshMaterial3d<nvf_assets::NifMaterial>>,Has<bevy::render::batching::NoAutomaticBatching>,Has<bevy::mesh::skinning::SkinnedMesh>),With<Mesh3d>>, Option<Res<crate::frame_pace::Refresh>>),
 ) {
@@ -253,8 +253,8 @@ pub(crate) fn sample_performance(
     if s.durations.len()<2048 { s.durations.push(dt); }
     // Camera-only sample per frame; count meshes only once per report below.
     // Positive Y means looking upward in Bevy world space. 0.866 ~= sin(60 degrees).
-    let world_camera=cameras.iter().find(|(camera,_,world,_,_)|camera.is_active && *world);
-    if let Some((_,Some(transform),_,_,_))=world_camera {
+    let world_camera=cameras.iter().find(|(camera,_,world,_,_,_,_)|camera.is_active && *world);
+    if let Some((_,Some(transform),_,_,_,_,_))=world_camera {
         let y=transform.forward().as_vec3().y;
         if y.is_finite() {
             let y=y.clamp(-1.0,1.0);
@@ -315,10 +315,16 @@ pub(crate) fn sample_performance(
         }
     }
     let _=writeln!(line,"effective_cap={effective:?} active_3d_cameras={} skinned_meshes={} view_visible_skinned_meshes={} mesh_entities={total} monitor_millihertz={:?} requested_sync={:?}",
-        cameras.iter().filter(|(c,_,_,_,_)|c.is_active).count(),skins.iter().count(),skins.iter().filter(|v|v.is_some_and(|v|v.get())).count(),refresh.as_ref().and_then(|r|r.millihertz),pace.as_ref().map(|p|p.sync));
-    let _=writeln!(line,"visibility_snapshot mesh_entities_visible_any_view={} main_camera_occlusion_component={:?} main_camera_taa_component={:?} meaning=ecs_visibility_not_gpu_draw_count",visible,world_camera.map(|(_,_,_,occlusion,_)|occlusion),world_camera.map(|(_,_,_,_,taa)|taa));
+        cameras.iter().filter(|(c,_,_,_,_,_,_)|c.is_active).count(),skins.iter().count(),skins.iter().filter(|v|v.is_some_and(|v|v.get())).count(),refresh.as_ref().and_then(|r|r.millihertz),pace.as_ref().map(|p|p.sync));
+    let _=writeln!(line,"visibility_snapshot mesh_entities_visible_any_view={} main_camera_occlusion_component={:?} main_camera_taa_component={:?} meaning=ecs_visibility_not_gpu_draw_count",visible,world_camera.map(|(_,_,_,occlusion,_,_,_)|occlusion),world_camera.map(|(_,_,_,_,taa,_,_)|taa));
     let _=writeln!(line,"geometry_census total_meshes={total} visible_no_automatic_batching={blocked} visible_unskinned_nif_batch_candidates={candidates} distinct_mesh_material_pairs={} pair_limit_reached={overflow} meaning=any_view_candidate_groups_not_actual_draws",s.visible_mesh_material_pairs.len());
     let _=writeln!(line,"graphics_requested_snapshot={:?} requested_drawable_latency={:?}",graphics.as_deref(),w.desired_maximum_frame_latency);
+    // Once per existing five-second report. Requested flags do not prove
+    // that an exposure or temporal camera component is actually installed.
+    let _=writeln!(line,"lighting_snapshot sun_shadows={:?} performance_shadows={:?} shadow_layout={:?} shadow_distance={:?} main_camera_auto_exposure={:?} main_camera_temporal_jitter={:?} meaning=main_world_state_not_gpu_execution",
+        sky.as_deref().map(|s|s.shadows),performance_shadows.as_deref().map(|s|s.0),
+        sky.as_deref().map(|s|s.shadow_layout),sky.as_deref().map(|s|s.shadow_distance),
+        world_camera.map(|(_,_,_,_,_,exposure,_)|exposure),world_camera.map(|(_,_,_,_,_,_,jitter)|jitter));
     let (taa_hits,taa_misses,taa_uncached)=crate::taa::ios_binding_totals();
     let _=writeln!(line,"taa_bindings cumulative_hits={taa_hits} cumulative_misses={taa_misses} cumulative_uncached={taa_uncached} reuse_enabled={}",taa_resource_reuse());
     let _=writeln!(line,"frame_budget_misses thresholds_ms=[8.33,11.11,16.67,25,33.33,50,100] counts={misses:?} sampled={n} state_changes={} writer_drops={} writer_errors={}",s.state_changes,REPORT_DROPS.load(std::sync::atomic::Ordering::Relaxed),WRITE_ERRORS.load(std::sync::atomic::Ordering::Relaxed));

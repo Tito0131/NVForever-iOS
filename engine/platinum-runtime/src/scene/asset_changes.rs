@@ -21,6 +21,8 @@ impl AssetChanges{
         if !(1..=MAX_CHANGES).contains(&notices){return Err(MemError::InvalidConfig.into());}
         Ok(Self{registry:AssetRegistry::new(b,assets)?,dirty:Scratch::new(b,Class::Frame,notices,0)?,len:0,fault:false})
     }
+    pub fn len(&self)->usize{self.registry.len()}
+    pub fn is_empty(&self)->bool{self.registry.is_empty()}
     pub fn needs_baseline(&self)->bool{self.fault}
     pub fn invalidate(&mut self){self.fault=true;}
     /// Caller must have invalidated the scene bridge and all old resource

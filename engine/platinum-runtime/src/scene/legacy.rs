@@ -142,6 +142,8 @@ impl AssetRegistry{
             match rows[i]{Some(e) if e.identity==id=>return Ok(i),None=>return Err(i),_=>{}}
         }unreachable!("registry is at most half full")
     }
+    pub fn len(&self)->usize{self.len}
+    pub fn is_empty(&self)->bool{self.len==0}
     pub fn key(&self,id:AssetIdentity)->Option<AssetKey>{
         self.locate(id).ok().and_then(|p|self.entries.read()[p].map(|e|e.key))
     }

@@ -209,26 +209,29 @@ impl Store{
         let Some(j)=&mut self.color_job else{return;};
         let Some(result)=check_ready(&mut j.task)else{return;};
         let Some(j)=self.color_job.take()else{return;};
-        let ColorResult{image,_charge}=result;
+        // Keep the result intact on every return: Image drops before its
+        // reservation, even for stale or invalid worker completions.
         if !j.valid||self.stopped||!r.accepts(j.ticket)||!self.color_proofs.contains(&Some(j.proof))||!images.get(j.proof.id).is_some_and(|im|j.proof.descriptor_matches(im)&&im.data.is_none()){
             self.color_recovery[3]+=1;return;
         }
-        let Some(image)=image else{self.color_recovery[2]+=1;return;};
+        let Some(image)=result.image.as_ref() else{self.color_recovery[2]+=1;return;};
         if self.textures.iter().any(|e|e.id==j.proof.id){self.color_recovery[3]+=1;return;}
-        if !j.proof.matches(&image){self.color_recovery[2]+=1;return;}
+        if !j.proof.matches(image){self.color_recovery[2]+=1;return;}
         let before=self.priority_packed;
-        self.priority_color(j.proof.id,&image);
+        self.priority_color(j.proof.id,image);
         if let Some(e)=self.textures.iter_mut().find(|e|e.id==j.proof.id){e.allow_added=false;}
         if self.priority_packed>before{self.color_recovery[1]+=1;}else{self.color_recovery[2]+=1;}
-        drop(image);drop(_charge);
+        drop(result);
     }
     fn start_color(&mut self,r:&Runtime,ticket:WorkTicket,images:&Assets<Image>,cache:&TextureCache,data:&GameData){
         if self.color_job.is_some()||self.stopped||!r.accepts(ticket){return;}
+        let mut lookups=0;
         for id in std::mem::replace(&mut self.color_requests,[None;COLOR_REQUESTS]).into_iter().flatten(){
             if self.textures.iter().any(|e|e.id==id)||!self.color_retry.allows(id,self.sample){continue;}
             let Some(proof)=self.color_proofs.iter().flatten().find(|p|p.id==id&&p.added).copied()else{continue;};
             if !images.get(id).is_some_and(|im|im.data.is_none()&&proof.descriptor_matches(im)){continue;}
-            self.color_retry.record(id,self.sample,RETRY_SAMPLES);
+            if lookups>=2{self.request_color(id);continue;}
+            lookups+=1;self.color_retry.record(id,self.sample,RETRY_SAMPLES);
             let Some(path)=cache.platinum_color_path(id)else{continue;};
             let Ok(charge)=self.budget.reserve(Class::Streaming,COLOR_RECOVERY_CHARGE)else{continue;};
             let data=data.clone();

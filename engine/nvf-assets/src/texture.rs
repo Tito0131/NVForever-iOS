@@ -142,8 +142,23 @@ pub fn platinum_recover_color(data:&GameData,path:&str,width:u32,height:u32,mips
     // Only the exact supported color layouts, with a conservative output cap
     // before decode (including a possible CPU expansion of odd-sized BC).
     if !bc&&format!=TextureFormat::Rgba8UnormSrgb{return None;}
-    if !bc&&u64::from(width)*u64::from(height)*4>1024*1024{return None;}
-    if bc&&(width%4!=0||height%4!=0){return None;}
+    let levels=dds.levels.first()?;
+    let predicted=if bc{
+        if width%4!=0||height%4!=0{return None;}
+        let exact=matches!((format,dds.format),
+            (TextureFormat::Bc1RgbaUnormSrgb,Format::Dxt1)|
+            (TextureFormat::Bc2RgbaUnormSrgb,Format::Dxt3)|
+            (TextureFormat::Bc3RgbaUnormSrgb,Format::Dxt5)|
+            (TextureFormat::Bc7RgbaUnormSrgb,Format::Bc7));
+        if !exact{return None;}
+        levels.iter().try_fold(0usize,|n,l|n.checked_add(l.len()))?
+    }else{
+        (0..mips).try_fold(0usize,|n,m|{
+            let (w,h)=dds.header.level_dims(m);
+            n.checked_add((w as usize).checked_mul(h as usize)?.checked_mul(4)?)
+        })?
+    };
+    if predicted==0||predicted>1024*1024{return None;}
     drop(dds);
     let image=dds_image(&bytes,true,bc).ok()?;
     let td=&image.texture_descriptor;

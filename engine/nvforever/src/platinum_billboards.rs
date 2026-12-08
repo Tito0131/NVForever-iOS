@@ -126,7 +126,7 @@ pub(crate) fn sample(r:&Runtime,camera:Camera,boards:&BoardQuery,meshes:&Assets<
             let e=&s.entries[j];s.uploads.mesh(r,ticket,e.key,e.mesh.bytes());s.uploads.texture(r,ticket,e.texture,&e.tex);
             if s.uploads.ready(r,ticket,e.key)&&s.uploads.ready(r,ticket,e.texture){
                 let mut matrices=[[[0.;4];4];8];matrices[0]=matrix;
-                s.uploads.draw(r,ticket,&[DrawGroup{key:e.key,texture:Some(e.texture),material:Some(([1.;4],0.5)),layers:[None;6],layer_count:0,billboard_camera:Some(local),layout:e.mesh.layout(),matrices,count:1}]);
+                s.uploads.draw(r,ticket,&[DrawGroup{key:e.key,texture:Some(e.texture),material:Some(([1.;4],0.5)),layers:[None;6],layer_count:0,billboard_camera:Some(local),source_mesh:None,layout:e.mesh.layout(),matrices,count:1}]);
             }
         }
         crate::ios_platform::append_diagnostics(format!("Platinum distant billboards observed={observed} fade_excluded={fade_excluded} transform_excluded={transform_excluded} selected={} attempts={} packed={} excluded={} evicted={} gaps={} cpu_bytes={} cpu_peak={} {} legacy_renderer=true\n",usize::from(selected.is_some()),s.attempts,s.packed,s.excluded,s.evicted,s.gaps,s.budget.snapshot().current,s.budget.snapshot().peak,s.uploads.report()));

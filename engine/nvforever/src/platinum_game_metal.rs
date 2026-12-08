@@ -1,7 +1,8 @@
 //! Owner-thread direct Metal mesh uploads. The C shim copies the borrowed
 //! input before returning, retains itself through real command completion.
 use platinum_runtime::{Runtime,WorkTicket,gpu_residency::{self,Residency,UploadToken,FrameLease},memory::{Budget,Limits,CLASS_COUNT,Class,Reservation},scene::AssetKey};
-use std::{ffi::c_void,ptr::NonNull,marker::PhantomData,rc::Rc};
+use std::{ffi::c_void,ptr::NonNull,marker::PhantomData,rc::Rc,cell::RefCell};
+use bevy::{asset::AssetId,prelude::Mesh};
 const CEILING:usize=4*1024*1024;
 const SLOTS:usize=3;
 const MAX_PENDING:usize=2;
@@ -79,9 +80,10 @@ fn texture_staging_bytes(t:&PreparedTexture)->Option<usize>{
 }
 const DRAW_GROUPS:usize=8;
 #[repr(C)]
+#[derive(Clone,Copy)]
 struct NativeGroup{mesh:*mut c_void,texture:*mut c_void,rows:*const f32,instances:usize,index_offset:usize,index_count:usize,wide:i32,cutoff:f32,base:[f32;4],material:u32,layer_count:u32,layers:[*mut c_void;6]}
 const _:()=assert!(std::mem::size_of::<NativeGroup>()==128);
-pub(crate) struct DrawGroup{pub key:AssetKey,pub texture:Option<AssetKey>,pub material:Option<([f32;4],f32)>,pub layers:[Option<AssetKey>;6],pub layer_count:u32,pub billboard_camera:Option<[f32;3]>,pub layout:platinum_runtime::world_asset::Layout,pub matrices:[[[f32;4];4];8],pub count:usize}
+pub(crate) struct DrawGroup{pub key:AssetKey,pub texture:Option<AssetKey>,pub material:Option<([f32;4],f32)>,pub layers:[Option<AssetKey>;6],pub layer_count:u32,pub billboard_camera:Option<[f32;3]>,pub source_mesh:Option<AssetId<Mesh>>,pub layout:platinum_runtime::world_asset::Layout,pub matrices:[[[f32;4];4];8],pub count:usize}
 struct Pins{mesh:AssetKey,texture:Option<AssetKey>,layers:[Option<AssetKey>;6],_mesh:FrameLease<Resource>,_texture:Option<FrameLease<Resource>>,_layers:[Option<FrameLease<Resource>>;6]}
 const TARGET_CEILING:usize=512*1024;
 struct Target{raw:NonNull<c_void>,actual:usize,_charge:Reservation}
@@ -105,6 +107,7 @@ pub(crate) struct Uploads{
     scope:&'static str,paused:bool,pause_count:u64,upload_credits:Credits,draw_credit:Credits,compressed_verified:u64,upload_gpu_us:u64,upload_timed:u64,draw_gpu_us:u64,draw_timed:u64,
     staging:[Option<Staging>;MAX_PENDING],stage_allocations:u64,stage_reuses:u64,stage_trims:u64,stage_fallback:u64,
     target:Option<Target>,target_allocations:u64,target_reuses:u64,target_trims:u64,target_peak:usize,
+    unified_offers:u64,
     draw:Option<Draw>,draw_submitted:u64,draw_completed:u64,draw_pixels:u64,draw_nonempty:u64,draw_failed:u64,draw_revoked:u64,draw_textured:u64,draw_instances:u64,draw_multi:u64,draw_groups:u64,draw_multigroup:u64,
     table:Residency<Resource>,pending:Vec<Pending>,budget:Budget,slots:usize,
     submitted:u64,verified:u64,failed:u64,revoked:u64,denied:u64,texture_submitted:u64,texture_verified:u64,allocation_attempts:u64,evicted:u64,
@@ -117,7 +120,7 @@ impl Uploads{
         if !(1..=8).contains(&slots){return None;}
         let n=slots*CEILING+1024*1024;let budget=Budget::new(Limits{total:n,classes:[n;CLASS_COUNT]}).ok()?;
         let table=Residency::new(&budget,slots).ok()?;let mut pending=Vec::new();pending.try_reserve_exact(MAX_PENDING).ok()?;
-        Some(Self{scope,paused:false,pause_count:0,upload_credits:Credits::new(0),draw_credit:Credits::new(0),compressed_verified:0,upload_gpu_us:0,upload_timed:0,draw_gpu_us:0,draw_timed:0,staging:std::array::from_fn(|_|None),stage_allocations:0,stage_reuses:0,stage_trims:0,stage_fallback:0,target:None,target_allocations:0,target_reuses:0,target_trims:0,target_peak:0,draw:None,draw_submitted:0,draw_completed:0,draw_pixels:0,draw_nonempty:0,draw_failed:0,draw_revoked:0,draw_textured:0,draw_instances:0,draw_multi:0,draw_groups:0,draw_multigroup:0,table,pending,budget,slots,submitted:0,verified:0,failed:0,revoked:0,denied:0,texture_submitted:0,texture_verified:0,allocation_attempts:0,evicted:0})
+        Some(Self{scope,paused:false,pause_count:0,upload_credits:Credits::new(0),draw_credit:Credits::new(0),compressed_verified:0,upload_gpu_us:0,upload_timed:0,draw_gpu_us:0,draw_timed:0,staging:std::array::from_fn(|_|None),stage_allocations:0,stage_reuses:0,stage_trims:0,stage_fallback:0,target:None,target_allocations:0,target_reuses:0,target_trims:0,target_peak:0,unified_offers:0,draw:None,draw_submitted:0,draw_completed:0,draw_pixels:0,draw_nonempty:0,draw_failed:0,draw_revoked:0,draw_textured:0,draw_instances:0,draw_multi:0,draw_groups:0,draw_multigroup:0,table,pending,budget,slots,submitted:0,verified:0,failed:0,revoked:0,denied:0,texture_submitted:0,texture_verified:0,allocation_attempts:0,evicted:0})
     }
     /// Sample-boundary guard; no per-frame system memory queries. Preserve
     /// completion polling while suspended, with conservative recovery hysteresis.
@@ -127,20 +130,22 @@ impl Uploads{
         let allow=thermal.is_some_and(|v|v<2)&&headroom>=if self.paused{384}else{256};
         if !allow&&!self.paused{self.pause_count+=1;self.reset();}
         if self.paused==allow{crate::ios_platform::append_diagnostics(format!("Platinum native guard scope={} paused={} thermal={thermal:?} headroom_mib={headroom} {}\n",self.scope,!allow,self.report()));}
-        self.paused=!allow;
+        self.paused=!allow;if !allow{world_guard_pause();}
         self.upload_credits.refill(if allow{2}else{0});self.draw_credit.refill(if allow{1}else{0});allow
     }
-    pub(crate) fn revoke_draw(&mut self){if let Some(d)=&mut self.draw{d.revoked=true;}}
+    pub(crate) fn revoke_draw(&mut self){world_revoke(self.scope,None);if let Some(d)=&mut self.draw{d.revoked=true;}}
     pub(crate) fn reset(&mut self){
+        world_revoke(self.scope,None);
         self.trim_idle_staging();for p in &mut self.pending{p.trim_stage=true;}
         if self.target.take().is_some(){self.target_trims+=1;}
         if let Some(d)=&mut self.draw{d.revoked=true;d.trim_target=true;}
         self.table.trim_all();while self.table.collect_one(){}
     }
-    pub(crate) fn invalidate(&mut self,key:AssetKey){if let Some(d)=&mut self.draw{if d.pins.iter().flatten().any(|p|p.mesh.key==key.key||p.texture.is_some_and(|t|t.key==key.key)||p.layers.iter().flatten().any(|t|t.key==key.key)){d.revoked=true;}}self.table.invalidate_asset(key.key);while self.table.collect_one(){}}
+    pub(crate) fn invalidate(&mut self,key:AssetKey){world_revoke(self.scope,Some(key.key));if let Some(d)=&mut self.draw{if d.pins.iter().flatten().any(|p|p.mesh.key==key.key||p.texture.is_some_and(|t|t.key==key.key)||p.layers.iter().flatten().any(|t|t.key==key.key)){d.revoked=true;}}self.table.invalidate_asset(key.key);while self.table.collect_one(){}}
     pub(crate) fn poll(&mut self,r:&Runtime,mut current:impl FnMut(AssetKey)->bool){
         let mut changed=false;
         self.table.invalidate_stale(r);
+        world_validate(self.scope,r,&mut current);
         if let Some(d)=&mut self.draw{
             if !r.accepts(d.ticket)||d.pins.iter().flatten().any(|p|!current(p.mesh)||p.texture.is_some_and(|k|!current(k))||p.layers.iter().flatten().any(|&k|!current(k))){d.revoked=true;}
             let mut covered=0;let mut us=0;let status=unsafe{platinum_game_draw_status(d.raw.as_ptr(),&mut covered,&mut us)};
@@ -182,6 +187,7 @@ impl Uploads{
         if key.key>=TEXTURE_DOMAIN{self.admit(r,t,key,texture.layout().desc.format.compressed(),texture_staging_bytes(texture),|stage|Resource::texture(texture,stage));}
     }
     pub(crate) fn prefer(&mut self,t:WorkTicket,wanted:&[AssetKey]){
+        world_validate_keys(self.scope,t,wanted);
         self.evicted+=self.table.retain_wanted(t,wanted) as u64;while self.table.collect_one(){}
     }
     fn trim_idle_staging(&mut self){
@@ -254,6 +260,8 @@ impl Uploads{
             let (texture_key,texture)=match texture{Some((k,p))=>(Some(k),Some(p)),None=>(None,None)};
             pins[i]=Some(Pins{mesh:g.key,texture:texture_key,layers:g.layers,_mesh:mesh,_texture:texture,_layers:layer_pins});
         }
+        // Move exact residency pins and inline matrices into the shared pass.
+        if let Some(accepted)=world_offer(self.scope,t,groups,&native,&mut pins){if accepted{self.unified_offers+=1;}return accepted;}
         let reused=self.target.is_some();
         let target=match self.target.take(){Some(t)=>t,None=>{
             let Some(t)=Target::new(&self.budget)else{self.draw_failed+=1;return false;};
@@ -269,6 +277,138 @@ impl Uploads{
         self.draw=Some(Draw{raw,ticket:t,pins,target:Some(target),revoked:false,trim_target:false});true
     }
     pub(crate) fn report(&self)->String{
-        let s=self.table.stats();let target=self.target.as_ref().or_else(||self.draw.as_ref().and_then(|d|d.target.as_ref()));let stages=self.staging.iter().flatten().chain(self.pending.iter().filter_map(|p|p.stage.as_ref()));let (stage_count,stage_bytes,stage_charged)=stages.fold((0usize,0usize,0usize),|(n,a,c),s|(n+1,a+s.actual,c+s._charge.bytes()));format!("gpu_submitted={} gpu_verified={} gpu_failed={} gpu_revoked={} gpu_denied={} gpu_ready={} gpu_pending={} gpu_retiring={} gpu_charged={} gpu_peak={} gpu_texture_submitted={} gpu_texture_verified={} draw_submitted={} draw_completed={} draw_nonempty={} draw_pixels={} draw_textured={} draw_failed={} draw_revoked={} draw_pending={} draw_instances={} draw_multi={} draw_groups={} draw_multigroup={} allocation_attempts={} gpu_evicted={} gpu_compressed_verified={} upload_gpu_us={} upload_timed={} draw_gpu_us={} draw_timed={} guard_pauses={} target_allocations={} target_reuses={} target_trims={} target_actual_bytes={} target_charged_bytes={} target_peak_bytes={} staging_allocations={} staging_reuses={} staging_trims={} staging_fallback={} staging_pairs={} staging_actual_bytes={} staging_charged_bytes={}",self.submitted,self.verified,self.failed,self.revoked,self.denied,s.ready,s.pending,s.retiring,s.charged_bytes,self.budget.snapshot().peak,self.texture_submitted,self.texture_verified,self.draw_submitted,self.draw_completed,self.draw_nonempty,self.draw_pixels,self.draw_textured,self.draw_failed,self.draw_revoked,usize::from(self.draw.is_some()),self.draw_instances,self.draw_multi,self.draw_groups,self.draw_multigroup,self.allocation_attempts,self.evicted,self.compressed_verified,self.upload_gpu_us,self.upload_timed,self.draw_gpu_us,self.draw_timed,self.pause_count,self.target_allocations,self.target_reuses,self.target_trims,target.map_or(0,|t|t.actual),target.map_or(0,|t|t._charge.bytes()),self.target_peak,self.stage_allocations,self.stage_reuses,self.stage_trims,self.stage_fallback,stage_count,stage_bytes,stage_charged)
+        let s=self.table.stats();let target=self.target.as_ref().or_else(||self.draw.as_ref().and_then(|d|d.target.as_ref()));let stages=self.staging.iter().flatten().chain(self.pending.iter().filter_map(|p|p.stage.as_ref()));let (stage_count,stage_bytes,stage_charged)=stages.fold((0usize,0usize,0usize),|(n,a,c),s|(n+1,a+s.actual,c+s._charge.bytes()));format!("gpu_submitted={} gpu_verified={} gpu_failed={} gpu_revoked={} gpu_denied={} gpu_ready={} gpu_pending={} gpu_retiring={} gpu_charged={} gpu_peak={} gpu_texture_submitted={} gpu_texture_verified={} draw_submitted={} draw_completed={} draw_nonempty={} draw_pixels={} draw_textured={} draw_failed={} draw_revoked={} draw_pending={} draw_instances={} draw_multi={} draw_groups={} draw_multigroup={} allocation_attempts={} gpu_evicted={} gpu_compressed_verified={} upload_gpu_us={} upload_timed={} draw_gpu_us={} draw_timed={} guard_pauses={} target_allocations={} target_reuses={} target_trims={} target_actual_bytes={} target_charged_bytes={} target_peak_bytes={} staging_allocations={} staging_reuses={} staging_trims={} staging_fallback={} staging_pairs={} staging_actual_bytes={} staging_charged_bytes={} unified_offers={}",self.submitted,self.verified,self.failed,self.revoked,self.denied,s.ready,s.pending,s.retiring,s.charged_bytes,self.budget.snapshot().peak,self.texture_submitted,self.texture_verified,self.draw_submitted,self.draw_completed,self.draw_nonempty,self.draw_pixels,self.draw_textured,self.draw_failed,self.draw_revoked,usize::from(self.draw.is_some()),self.draw_instances,self.draw_multi,self.draw_groups,self.draw_multigroup,self.allocation_attempts,self.evicted,self.compressed_verified,self.upload_gpu_us,self.upload_timed,self.draw_gpu_us,self.draw_timed,self.pause_count,self.target_allocations,self.target_reuses,self.target_trims,target.map_or(0,|t|t.actual),target.map_or(0,|t|t._charge.bytes()),self.target_peak,self.stage_allocations,self.stage_reuses,self.stage_trims,self.stage_fallback,stage_count,stage_bytes,stage_charged,self.unified_offers)
     }
+}
+
+// Unified owner-thread pass; resource identity includes owner scope.
+const WORLD_GROUPS:usize=16;
+struct WorldGroup{
+    scope:&'static str,native:NativeGroup,matrices:[[[f32;4];4];8],
+    pins:Pins,source:Option<AssetId<Mesh>>,
+}
+impl WorldGroup{
+    fn has_key(&self,key:u64)->bool{self.pins.mesh.key==key||self.pins.texture.is_some_and(|k|k.key==key)||self.pins.layers.iter().flatten().any(|k|k.key==key)}
+    fn current(&self,current:&mut impl FnMut(AssetKey)->bool)->bool{
+        if !current(self.pins.mesh){return false;}
+        if let Some(k)=self.pins.texture{if !current(k){return false;}}
+        self.pins.layers.iter().flatten().all(|&k|current(k))
+    }
+}
+struct WorldFlight{
+    raw:NonNull<c_void>,ticket:WorkTicket,groups:[Option<WorldGroup>;WORLD_GROUPS],target:Option<Target>,revoked:bool,trim:bool,
+}
+impl Drop for WorldFlight{fn drop(&mut self){unsafe{platinum_game_draw_release(self.raw.as_ptr())}}}
+struct WorldPass{
+    budget:Budget,target:Option<Target>,flight:Option<WorldFlight>,
+    pending:[Option<WorldGroup>;WORLD_GROUPS],collecting:bool,blocked:bool,ticket:Option<WorkTicket>,
+    submitted:u64,completed:u64,revoked:u64,failed:u64,nonempty:u64,pixels:u64,gpu_us:u64,timed:u64,
+    mixed:u64,groups:u64,overlap:u64,skipped:u64,allocations:u64,reuses:u64,trims:u64,
+}
+impl WorldPass{
+    fn new()->Option<Self>{
+        let b=Budget::new(Limits{total:TARGET_CEILING,classes:[TARGET_CEILING;CLASS_COUNT]}).ok()?;
+        Some(Self{budget:b,target:None,flight:None,pending:std::array::from_fn(|_|None),collecting:false,blocked:false,ticket:None,submitted:0,completed:0,revoked:0,failed:0,nonempty:0,pixels:0,gpu_us:0,timed:0,mixed:0,groups:0,overlap:0,skipped:0,allocations:0,reuses:0,trims:0})
+    }
+    fn clear_pending(&mut self){for p in &mut self.pending{*p=None;}}
+    fn trim(&mut self){if self.target.take().is_some(){self.trims+=1;}if let Some(f)=&mut self.flight{f.revoked=true;f.trim=true;}}
+    fn report(&self){
+        let target=self.target.as_ref().or_else(||self.flight.as_ref().and_then(|f|f.target.as_ref()));
+        crate::ios_platform::append_diagnostics(format!("Platinum unified world submitted={} completed={} revoked={} failed={} nonempty={} pixels={} mixed={} groups={} overlap_removed={} skipped={} gpu_us={} timed={} target_allocations={} target_reuses={} target_trims={} target_actual_bytes={} target_charged_bytes={} pending={} legacy_renderer=true\n",self.submitted,self.completed,self.revoked,self.failed,self.nonempty,self.pixels,self.mixed,self.groups,self.overlap,self.skipped,self.gpu_us,self.timed,self.allocations,self.reuses,self.trims,target.map_or(0,|t|t.actual),self.budget.snapshot().current,usize::from(self.flight.is_some())));
+    }
+}
+thread_local!{static WORLD:RefCell<Option<WorldPass>>=const{RefCell::new(None)};}
+pub(crate) fn world_begin(r:&Runtime){
+    WORLD.with(|slot|{
+        let mut slot=slot.borrow_mut();
+        if slot.is_none(){*slot=WorldPass::new();}
+        let Some(w)=slot.as_mut()else{return;};w.clear_pending();w.collecting=true;w.ticket=r.admit_work();w.blocked=w.ticket.is_none()||w.flight.is_some()||w.failed>=3;
+    });
+}
+fn world_offer(scope:&'static str,t:WorkTicket,groups:&[DrawGroup],native:&[NativeGroup;DRAW_GROUPS],pins:&mut [Option<Pins>;DRAW_GROUPS])->Option<bool>{
+    WORLD.with(|slot|{
+        let mut slot=slot.borrow_mut();let w=slot.as_mut()?;
+        if !w.collecting{return None;}
+        if w.blocked||w.ticket!=Some(t){return Some(false);}
+        if w.pending.iter().filter(|p|p.is_none()).count()<groups.len(){w.skipped+=1;return Some(false);}
+        for (i,g) in groups.iter().enumerate(){
+            let Some(pin)=pins[i].take()else{w.blocked=true;return Some(false);};
+            let Some(dst)=w.pending.iter_mut().find(|p|p.is_none())else{w.blocked=true;return Some(false);};
+            let mut n=native[i];n.rows=std::ptr::null();
+            *dst=Some(WorldGroup{scope,native:n,matrices:g.matrices,pins:pin,source:g.source_mesh});
+        }
+        Some(true)
+    })
+}
+fn world_revoke(scope:&'static str,key:Option<u64>){
+    WORLD.with(|slot|{if let Some(w)=slot.borrow_mut().as_mut(){
+        let matches=|g:&WorldGroup|g.scope==scope&&key.is_none_or(|k|g.has_key(k));
+        for p in &mut w.pending{if p.as_ref().is_some_and(&matches){*p=None;}}
+        if let Some(f)=&mut w.flight{if f.groups.iter().flatten().any(matches){f.revoked=true;}}
+    }});
+}
+fn world_validate(scope:&'static str,r:&Runtime,current:&mut impl FnMut(AssetKey)->bool){
+    WORLD.with(|slot|{if let Some(w)=slot.borrow_mut().as_mut(){
+        if let Some(f)=&mut w.flight{
+            if !r.accepts(f.ticket)||f.groups.iter().flatten().any(|g|g.scope==scope&&!g.current(current)){f.revoked=true;}
+        }
+    }});
+}
+fn world_validate_keys(scope:&'static str,t:WorkTicket,wanted:&[AssetKey]){
+    WORLD.with(|slot|{if let Some(w)=slot.borrow_mut().as_mut(){
+        if let Some(f)=&mut w.flight{if f.ticket!=t||f.groups.iter().flatten().any(|g|g.scope==scope&&!g.current(&mut |k|wanted.contains(&k))){f.revoked=true;}}
+    }});
+}
+fn world_guard_pause(){
+    WORLD.with(|slot|{if let Some(w)=slot.borrow_mut().as_mut(){w.blocked=true;w.clear_pending();w.trim();}});
+}
+pub(crate) fn world_reset(){
+    WORLD.with(|slot|{if let Some(w)=slot.borrow_mut().as_mut(){w.collecting=false;w.blocked=true;w.ticket=None;w.clear_pending();w.trim();}});
+}
+pub(crate) fn world_poll(r:&Runtime){
+    WORLD.with(|slot|{if let Some(w)=slot.borrow_mut().as_mut(){
+        if r.admit_work().is_none(){w.trim();}
+        if let Some(f)=&mut w.flight{
+            if !r.accepts(f.ticket){f.revoked=true;f.trim=true;}
+            let mut covered=0;let mut us=0;
+            let status=unsafe{platinum_game_draw_status(f.raw.as_ptr(),&mut covered,&mut us)};
+            if status==1{return;}
+            w.completed+=1;
+            if status==2&&us>0{w.gpu_us=w.gpu_us.saturating_add(us);w.timed+=1;}
+            if status!=2{w.failed+=1;}else if f.revoked{w.revoked+=1;}else{w.pixels+=u64::from(covered);if covered>0{w.nonempty+=1;}}
+            if let Some(target)=f.target.take(){if status==2&&!f.trim&&r.accepts(f.ticket){w.target=Some(target);}else{w.trims+=1;}}
+            w.flight=None;w.report();
+        }
+    }});
+}
+pub(crate) fn world_finish(r:&Runtime){
+    WORLD.with(|slot|{
+        let mut slot=slot.borrow_mut();let Some(w)=slot.as_mut()else{return;};
+        w.collecting=false;
+        let Some(t)=w.ticket.take()else{w.clear_pending();return;};
+        if w.blocked||w.flight.is_some()||!r.accepts(t){w.clear_pending();return;}
+        let mut remove=[false;WORLD_GROUPS];
+        for (i,g) in w.pending.iter().enumerate(){
+            let Some(g)=g else{continue;};
+            if g.scope!="terrain_lod"||g.source.is_none()||g.native.instances!=1{continue;}
+            remove[i]=w.pending.iter().flatten().any(|h|h.scope=="folded_terrain"&&h.source==g.source&&h.native.instances==1&&h.matrices[0]==g.matrices[0]);
+        }
+        for (p,remove) in w.pending.iter_mut().zip(remove){if remove{*p=None;w.overlap+=1;}}
+        let count=w.pending.iter().flatten().count();if count==0{return;}
+        let mut native:Vec<NativeGroup>=Vec::new();if native.try_reserve_exact(WORLD_GROUPS).is_err(){w.clear_pending();w.failed+=1;return;}
+        let mut first=None;let mut mixed=false;
+        for kind in [0u32,1,3,2]{for g in w.pending.iter().flatten().filter(|g|g.native.material==kind){
+            mixed|=first.is_some_and(|s|s!=g.scope);first=Some(g.scope);
+            let mut n=g.native;n.rows=g.matrices.as_ptr().cast();native.push(n);
+        }}
+        if native.len()!=count{w.clear_pending();w.failed+=1;return;}
+        let reused=w.target.is_some();
+        let target=match w.target.take(){Some(t)=>t,None=>{let Some(t)=Target::new(&w.budget)else{w.clear_pending();w.failed+=1;w.report();return;};w.allocations+=1;t}};
+        let raw=unsafe{platinum_game_draw(target.raw.as_ptr(),native.as_ptr(),native.len())};
+        let Some(raw)=NonNull::new(raw)else{w.clear_pending();w.failed+=1;w.trims+=1;w.report();return;};
+        if reused{w.reuses+=1;}if mixed{w.mixed+=1;}
+        w.submitted+=1;w.groups+=count as u64;
+        let groups=std::mem::replace(&mut w.pending,std::array::from_fn(|_|None));
+        w.flight=Some(WorldFlight{raw,ticket:t,groups,target:Some(target),revoked:false,trim:false});w.report();
+    });
 }

@@ -203,7 +203,7 @@ void platinum_game_upload_release(void *handle){
 }
 
 // One bounded offscreen scene sample. No visible surface or gameplay mutation.
-enum { DrawSide=128, DrawRow=512, DrawLimit=512*1024, DrawInstances=8, DrawGroups=8 };
+enum { DrawSide=128, DrawRow=512, DrawLimit=512*1024, DrawInstances=8, DrawGroups=16 };
 typedef struct {void *mesh,*texture;const float *rows;size_t instances,indexOffset,indexCount;int32_t wide;float cutoff;float base[4];uint32_t material,layerCount;void *layers[6];} PGGroup;
 _Static_assert(sizeof(PGGroup)==128,"PGGroup ABI");
 @interface PGDraw : NSObject {

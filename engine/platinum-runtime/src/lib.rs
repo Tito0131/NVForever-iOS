@@ -5,6 +5,7 @@ use std::{marker::PhantomData, rc::Rc, sync::atomic::{AtomicU64, Ordering}};
 
 pub mod timing;
 pub mod scheduler;
+pub mod memory;
 
 static NEXT_SESSION: AtomicU64 = AtomicU64::new(1);
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

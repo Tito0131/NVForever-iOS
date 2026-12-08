@@ -1052,6 +1052,8 @@ fn model_in_use(m: &Arc<PreparedModel>) -> bool {
 pub(crate) trait ModelSink: TextureSource {
     fn data(&self) -> &GameData;
     fn mesh(&mut self, mesh: Mesh) -> Handle<Mesh>;
+    // Diagnostic publication credit is reserved for source-admitted static shapes.
+    fn platinum_static_mesh(&mut self, mesh: Mesh) -> Handle<Mesh> { self.mesh(mesh) }
     fn material(&mut self, material: NifMaterial) -> Handle<NifMaterial>;
     fn bindposes(&mut self, binds: SkinnedMeshInverseBindposes) -> Handle<SkinnedMeshInverseBindposes>;
     /// A morphing shape's mesh ([`crate::morph::MorphMeshes`]).
@@ -1098,8 +1100,9 @@ impl ModelSink for Stores<'_> {
     fn data(&self) -> &GameData {
         self.textures.data
     }
-    fn mesh(&mut self, mesh: Mesh) -> Handle<Mesh> {
-        let h = self.meshes.add(mesh);
+    fn mesh(&mut self, mesh: Mesh) -> Handle<Mesh> { self.meshes.add(mesh) }
+    fn platinum_static_mesh(&mut self, mesh: Mesh) -> Handle<Mesh> {
+        let h = self.mesh(mesh);
         #[cfg(target_os = "ios")]
         geometry::observe_platinum_publication(h.id(), self.meshes);
         h
@@ -1148,7 +1151,7 @@ impl Deferred {
 /// What a worker made for one model, by the handles it reserved.
 #[derive(Default)]
 pub(crate) struct DeferredAssets {
-    meshes: Vec<(Handle<Mesh>, Mesh)>,
+    meshes: Vec<(Handle<Mesh>, Mesh, bool)>,
     materials: Vec<(Handle<NifMaterial>, NifMaterial)>,
     bindposes: Vec<(Handle<SkinnedMeshInverseBindposes>, SkinnedMeshInverseBindposes)>,
     morphs: Vec<(AssetId<Mesh>, Arc<crate::morph::ShapeMorph>)>,
@@ -1197,7 +1200,12 @@ impl ModelSink for Deferred {
     }
     fn mesh(&mut self, mesh: Mesh) -> Handle<Mesh> {
         let h = self.providers.meshes.reserve_handle().typed::<Mesh>();
-        self.out.meshes.push((h.clone(), mesh));
+        self.out.meshes.push((h.clone(), mesh, false));
+        h
+    }
+    fn platinum_static_mesh(&mut self, mesh: Mesh) -> Handle<Mesh> {
+        let h = self.providers.meshes.reserve_handle().typed::<Mesh>();
+        self.out.meshes.push((h.clone(), mesh, true));
         h
     }
     fn material(&mut self, material: NifMaterial) -> Handle<NifMaterial> {
@@ -1489,13 +1497,13 @@ impl ModelCtx<'_> {
     }
 
     fn insert_deferred(&mut self, out: DeferredAssets) {
-        for (h, mesh) in out.meshes {
+        for (h, mesh, diagnostic_static) in out.meshes {
             let inserted = self.meshes.insert(h.id(), mesh);
             #[cfg(target_os = "ios")]
-            if inserted.is_ok() {
+            if diagnostic_static && inserted.is_ok() {
                 geometry::observe_platinum_publication(h.id(), &self.meshes);
             }
-            let _ = inserted;
+            let _ = (inserted, diagnostic_static);
         }
         for (h, material) in out.materials {
             let _ = self.materials.insert(h.id(), material);
@@ -1930,10 +1938,10 @@ fn prepare_unguarded(sink: &mut impl ModelSink, path: &str, keep_cpu: bool, firs
         // Observe the real admitted static arrays, before the render-only asset
         // can lose CPU data. Exclude known animated/skinned/morphing and special
         // model variants; this is not a live placed-reference classification.
+        let diagnostic_static = !hidden && skin.is_none() && morph.is_none() && managed_morph.is_none()
+            && rig.is_none() && !first_person && !attachments && external.is_none();
         #[cfg(target_os = "ios")]
-        if !hidden && skin.is_none() && morph.is_none() && managed_morph.is_none()
-            && rig.is_none() && !first_person && !attachments && external.is_none()
-        {
+        if diagnostic_static {
             geometry::observe_platinum_shape(geometry::AdmittedShapeSample {
                 mesh: &mesh, material: &material, path, block: o.block, swaps,
             });
@@ -1964,6 +1972,8 @@ fn prepare_unguarded(sink: &mut impl ModelSink, path: &str, keep_cpu: bool, firs
         if skin.is_some() {
             out.skinned += 1;
         }
+        // Only consume the bounded publication cache on the supported opaque/cutout subset.
+        let diagnostic_static = diagnostic_static && matches!(material.base.alpha_mode, AlphaMode::Opaque | AlphaMode::Mask(_));
         let material = sink.material(material);
         let cpu = keep_cpu.then(|| Arc::new(mesh.clone()));
         // Ranges into the mesh's triangles: only when `build_mesh` kept every one.
@@ -1985,7 +1995,7 @@ fn prepare_unguarded(sink: &mut impl ModelSink, path: &str, keep_cpu: bool, firs
             }
             _ => None,
         };
-        let mesh = sink.mesh(mesh);
+        let mesh = if cfg!(target_os = "ios") && diagnostic_static { sink.platinum_static_mesh(mesh) } else { sink.mesh(mesh) };
         if let Some(m) = &morph {
             sink.morph(mesh.id(), m.clone());
             if let Some((skinned, ..)) = &rig_skinned {

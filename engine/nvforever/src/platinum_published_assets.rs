@@ -139,6 +139,8 @@ fn observe_image(id:AssetId<Image>,image:&Image,usage:TextureUsage){
     STORE.with(|slot|{
         let Ok(mut state)=slot.try_borrow_mut()else{return;};let Some(s)=state.as_mut()else{return;};
         if s.stopped{return;}
+        // This diagnostic only draws diffuse color; never spend its scarce slots on normals/height.
+        if usage!=TextureUsage::Color{return;}
         if let Some(i)=s.textures.iter().position(|e|e.id==id){let e=s.textures.swap_remove(i);s.uploads.invalidate(e.key);return;}
         let victim=if s.textures.len()>=TEXTURE_SLOTS{s.textures.iter().position(|e|e.replaceable&&e.added)}else{None};
         if s.textures.len()>=TEXTURE_SLOTS&&victim.is_none(){return;}
@@ -153,10 +155,25 @@ fn observe_image(id:AssetId<Image>,image:&Image,usage:TextureUsage){
         else{s.texture_excluded+=1;}
     });
 }
-pub(crate) fn prepare_image(b:&Budget,key:AssetKey,image:&Image,usage:TextureUsage)->Option<PreparedTexture>{
-            let td=&image.texture_descriptor;
-            if td.dimension!=TextureDimension::D2||td.size.depth_or_array_layers!=1||td.sample_count!=1{return None;}
-            let format=match td.format{
+// Reuse exact previously observed color bytes when Bevy has extracted an image.
+// The receiver owns a separately budgeted copy with its own key. Its independent
+// asset event cursor still invalidates the dependency on any mutation or gap.
+pub(crate) fn prepare_color_dependency(b:&Budget,key:AssetKey,id:AssetId<Image>,image:&Image)->Option<PreparedTexture>{
+    if image.data.is_some(){return prepare_image(b,key,image,TextureUsage::Color);}
+    STORE.with(|slot|{
+        let state=slot.try_borrow().ok()?;let s=state.as_ref()?;if s.stopped{return None;}
+        let e=s.textures.iter().find(|e|e.id==id&&e.added&&e.payload.layout().desc.role==Role::Color)?;
+        let mut desc=e.payload.layout().desc;
+        let td=&image.texture_descriptor;
+        if td.dimension!=TextureDimension::D2||td.size.depth_or_array_layers!=1||td.sample_count!=1||td.size.width!=desc.width||td.size.height!=desc.height||td.mip_level_count!=u32::from(desc.mip_count){return None;}
+        // Exact descriptor format, not an inferred conversion.
+        if image_format(td.format)?!=desc.format{return None;}
+        desc.key=key;
+        world_texture::prepare(b,desc,e.payload.bytes(),MAX_PAYLOAD,crate::platinum_game_metal::texture_supported).ok()
+    })
+}
+fn image_format(format:TextureFormat)->Option<Format>{
+    Some(match format{
                 TextureFormat::Rgba8Unorm=>Format::Rgba8,TextureFormat::Rgba8UnormSrgb=>Format::Rgba8Srgb,
                 TextureFormat::R8Unorm=>Format::R8,TextureFormat::R8Snorm=>Format::R8Snorm,TextureFormat::Rg8Unorm=>Format::Rg8,TextureFormat::Rg8Snorm=>Format::Rg8Snorm,
                 TextureFormat::Bc1RgbaUnorm=>Format::Bc1,TextureFormat::Bc1RgbaUnormSrgb=>Format::Bc1Srgb,
@@ -164,7 +181,12 @@ pub(crate) fn prepare_image(b:&Budget,key:AssetKey,image:&Image,usage:TextureUsa
                 TextureFormat::Bc3RgbaUnorm=>Format::Bc3,TextureFormat::Bc3RgbaUnormSrgb=>Format::Bc3Srgb,
                 TextureFormat::Bc4RUnorm=>Format::Bc4,TextureFormat::Bc4RSnorm=>Format::Bc4Snorm,
                 TextureFormat::Bc5RgUnorm=>Format::Bc5,TextureFormat::Bc5RgSnorm=>Format::Bc5Snorm,
-                TextureFormat::Bc7RgbaUnorm=>Format::Bc7,TextureFormat::Bc7RgbaUnormSrgb=>Format::Bc7Srgb,_=>return None};
+                TextureFormat::Bc7RgbaUnorm=>Format::Bc7,TextureFormat::Bc7RgbaUnormSrgb=>Format::Bc7Srgb,_=>return None})
+}
+pub(crate) fn prepare_image(b:&Budget,key:AssetKey,image:&Image,usage:TextureUsage)->Option<PreparedTexture>{
+            let td=&image.texture_descriptor;
+            if td.dimension!=TextureDimension::D2||td.size.depth_or_array_layers!=1||td.sample_count!=1{return None;}
+            let format=image_format(td.format)?;
             let role=match usage{TextureUsage::Color=>Role::Color,TextureUsage::Linear=>Role::Linear,TextureUsage::Normal=>Role::Normal,TextureUsage::NormalTwoChannel=>Role::NormalTwoChannel,
                 // Derived DXT5 alpha-height maps have specialized terrain semantics;
                 // this diffuse diagnostic does not consume them.

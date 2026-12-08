@@ -374,7 +374,7 @@ pub(crate) fn world_begin_resident(r:&Runtime,aspect:f32)->bool{
         w.clear_pending();w.aspect=aspect;w.resident=true;w.collecting=true;w.ticket=Some(ticket);w.blocked=false;true
     })
 }
-pub(crate) fn world_revoke_resident(){WORLD.with(|slot|{if let Some(w)=slot.borrow_mut().as_mut(){if let Some(f)=&mut w.flight{if f.resident{f.revoked=true;}}}});}
+pub(crate) fn world_revoke_resident(live_eligible:bool){WORLD.with(|slot|{if let Some(w)=slot.borrow_mut().as_mut(){if let Some(f)=&mut w.flight{if f.resident&&(!live_eligible||f.groups.iter().flatten().any(|g|g.scope=="objects")){f.revoked=true;}}}});}
 fn world_offer(scope:&'static str,t:WorkTicket,groups:&[DrawGroup],native:&[NativeGroup;DRAW_GROUPS],pins:&mut [Option<Pins>;DRAW_GROUPS])->Option<bool>{
     WORLD.with(|slot|{
         let mut slot=slot.borrow_mut();let w=slot.as_mut()?;
@@ -503,7 +503,7 @@ pub(crate) fn world_finish(r:&Runtime){
         if w.resident&&!reused{w.clear_pending();return;}
         let target=match w.target.take(){Some(t)=>t,None=>{let Some(t)=Target::new(&w.budget)else{w.clear_pending();w.failed+=1;w.report();return;};w.allocations+=1;t}};
         // Intermediate resident draws are completion-only, not pixel parity samples.
-        let gpu_only=w.resident||crate::ios_platform::platinum_gpu_preview_enabled();
+        let gpu_only=w.resident||(crate::ios_platform::platinum_gpu_preview_enabled()&&w.gpu_present_failed<3);
         let raw=unsafe{if gpu_only{platinum_game_draw_gpu_only(target.raw.as_ptr(),native.as_ptr(),encoded)}else{platinum_game_draw(target.raw.as_ptr(),native.as_ptr(),encoded)}};
         let Some(raw)=NonNull::new(raw)else{w.clear_pending();w.failed+=1;w.trims+=1;w.report();return;};
         if reused{w.reuses+=1;}if mixed{w.mixed+=1;}

@@ -67,7 +67,7 @@ pub(crate) fn published_folded(meshes:&Assets<Mesh>,id:AssetId<Mesh>,mid:AssetId
         if f.stopped||f.entry.is_some()||!f.publication_credit||f.attempts>=(1u64<<59)-1{return;}
         f.publication_credit=false;f.attempts+=1;f.publication_attempts+=1;
         let result=meshes.get(id).zip(materials.get(mid)).ok_or("source_missing")
-            .and_then(|(mesh,mat)|capture_folded(&f.budget,f.attempts,id,mid,mesh,mat,images));
+            .and_then(|(mesh,mat)|capture_folded(&f.budget,f.attempts,id,mid,mesh,mat,images,false));
         match result{
             Ok(mut entry)=>{entry.mesh_added=false;f.entry=Some(entry);f.packed+=1;f.publication_packed+=1;}
             Err(reason)=>{f.excluded+=1;f.last_rejection=reason;}
@@ -248,7 +248,7 @@ impl FoldedStore{
             if n>0&&self.attempts<(1u64<<59)-1{
                 let (id,mid,affine,matrix)=candidates[self.attempts as usize%n].unwrap();
                 self.attempts+=1;
-                match meshes.get(id).zip(materials.get(mid)).ok_or("source_missing").and_then(|(mesh,mat)|capture_folded(&self.budget,self.attempts,id,mid,mesh,mat,images)){
+                match meshes.get(id).zip(materials.get(mid)).ok_or("source_missing").and_then(|(mesh,mat)|capture_folded(&self.budget,self.attempts,id,mid,mesh,mat,images,true)){
                     Ok(entry) if spatial::transform_bounds(affine,entry.mesh.layout().bounds).is_ok_and(|b|frustum.intersects(b))=>{self.packed+=1;self.entry=Some(entry);selected=Some(matrix);}
                     Ok(_)=>{self.excluded+=1;self.last_rejection="outside_frustum";}
                     Err(reason)=>{self.excluded+=1;self.last_rejection=reason;}
@@ -270,7 +270,7 @@ impl FoldedStore{
             self.attempts,self.packed,self.excluded,self.publication_attempts,self.publication_packed,self.last_rejection,self.gaps,self.invalidated,usize::from(self.entry.is_some()),self.entry.as_ref().map_or(0,|e|e.count),self.entry.as_ref().is_some_and(|e|e.simplified),self.budget.snapshot().current,self.budget.snapshot().peak,self.uploads.report()));
     }
 }
-fn capture_folded(b:&Budget,serial:u64,id:AssetId<Mesh>,material:AssetId<TerrainMaterial>,mesh:&Mesh,mat:&TerrainMaterial,images:&Assets<Image>)->Result<FoldedEntry,&'static str>{
+fn capture_folded(b:&Budget,serial:u64,id:AssetId<Mesh>,material:AssetId<TerrainMaterial>,mesh:&Mesh,mat:&TerrainMaterial,images:&Assets<Image>,allow_observed:bool)->Result<FoldedEntry,&'static str>{
     if mesh.try_attributes().is_err(){return Err("mesh_cpu_unavailable");}
     let x=&mat.extension;let n=x.count as usize;
     if !(1..=6).contains(&n)||mesh.primitive_topology()!=PrimitiveTopology::TriangleList{return Err("layer_count_or_topology");}
@@ -295,8 +295,7 @@ fn capture_folded(b:&Budget,serial:u64,id:AssetId<Mesh>,material:AssetId<Terrain
         if let Some((_,t))=retained.iter().flatten().find(|(other,_)|*other==id){keys[i]=Some(t.layout().desc.key);continue;}
         let tk=AssetKey{key:TEXTURE_DOMAIN|(serial*8+i as u64),revision:1};
         let image=images.get(id).ok_or("image_missing")?;
-        if image.data.is_none(){return Err("image_cpu_unavailable");}
-        let t=crate::platinum_published_assets::prepare_image(b,tk,image,TextureUsage::Color).ok_or("texture_prepare")?;
+        let t=if allow_observed{crate::platinum_published_assets::prepare_color_dependency(b,tk,id,image)}else{crate::platinum_published_assets::prepare_image(b,tk,image,TextureUsage::Color)}.ok_or(if image.data.is_none(){"image_cpu_unavailable"}else{"texture_prepare"})?;
         retained[i]=Some((id,t));keys[i]=Some(tk);
     }
     Ok(FoldedEntry{id,material,mesh,key,images:retained,keys,count:x.count,base,simplified:x.height_blend||x.anti_tiling||x.parallax||x.burn.is_some(),mesh_added:true})

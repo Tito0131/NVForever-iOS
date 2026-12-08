@@ -52,7 +52,7 @@ pub(crate) fn published(id:AssetId<Mesh>,meshes:&Assets<Mesh>,mid:AssetId<Billbo
     });
 }
 pub(crate) fn reset(){
-    STORE.with(|slot|{if let Some(s)=slot.borrow_mut().as_mut(){s.entries.clear();s.uploads.reset();s.credits.refill(8);}});
+    STORE.with(|slot|{if let Some(s)=slot.borrow_mut().as_mut(){for e in &mut s.entries{e.selected=false;e.replaceable=false;}s.uploads.reset();s.credits.refill(8);}});
 }
 fn event<A:Asset>(e:&AssetEvent<A>)->(AssetId<A>,bool){
     match *e{AssetEvent::Added{id}=>(id,true),AssetEvent::Modified{id}|AssetEvent::LoadedWithDependencies{id}|AssetEvent::Removed{id}|AssetEvent::Unused{id}=>(id,false)}

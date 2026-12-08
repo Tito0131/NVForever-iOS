@@ -1,3 +1,4 @@
-Approved consolidated CPU handoff device validation IPA.
-Source implementation f45b3ebeb02428152d84e839133ad79a6c1b016a passed integration check18; standalone42 passed; Build55 C2a device parity passed within recorded scope.
-Preserve existing app identity and optimized build cache. No new code changes.
+Platinum Phase 3 consolidated native world diagnostic IPA
+Verified source: 98746b49ba44d46c11e010f6c2fd2b2b2515fbce
+Fast iOS integration check #36: success (48083568422).
+Purpose: physical device validation of real game mesh/texture uploads, compressed mip transfers, sampled world-space grouped draws, near/distant terrain geometry, residency and thermal/headroom guards. Legacy renderer remains authoritative. Not production performance or phase closure.

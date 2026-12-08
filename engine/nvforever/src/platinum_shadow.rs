@@ -347,7 +347,9 @@ fn capture(mut shadow:NonSendMut<Shadow>,
     state:Res<State<PlayState>>,loading:Res<Loading>,menu:Option<Res<MainMenu>>,
     sim:Res<SimState>,phys:Res<PhysState>,location:Res<Location>,epoch:Res<PlatinumWorldEpoch>,
     cameras:Query<(&Camera,&GlobalTransform,&Projection),With<PlayerCamera>>,
-    visuals:MeshQuery,meshes:Res<Assets<Mesh>>,materials:Res<Assets<NifMaterial>>,images:Res<Assets<Image>>,cache:Option<Res<VisualRootCache>>,land:crate::platinum_land::LandQuery,folded:Option<Res<Assets<crate::terrain::TerrainMaterial>>>,boards:crate::platinum_billboards::BoardQuery){
+    // Group immutable asset stores into one Bevy SystemParam tuple; the
+    // capture system must remain within Bevy's function-parameter arity limit.
+    visuals:MeshQuery,(meshes,materials,images):(Res<Assets<Mesh>>,Res<Assets<NifMaterial>>,Res<Assets<Image>>),cache:Option<Res<VisualRootCache>>,land:crate::platinum_land::LandQuery,folded:Option<Res<Assets<crate::terrain::TerrainMaterial>>>,boards:crate::platinum_billboards::BoardQuery){
     let s=&mut *shadow;
     if !s.sync_lifecycle(){return;}
     let Some(pending)=s.pending.take()else{return;};s.attempt=s.attempt.saturating_add(1);

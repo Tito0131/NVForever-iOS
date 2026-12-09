@@ -315,8 +315,9 @@ pub(crate) struct PreparedUpscale {
     // The corrected depth allocation lives for this prepared view. Reuse its
     // default view instead of allocating a fresh handle each SGSR frame.
     pub(crate) depth_view: wgpu::TextureView,
-    expanded_depth: wgpu::Texture,
-    expanded_depth_view: wgpu::TextureView,
+    // Full-output depth is only needed when an early upscale is followed by
+    // depth-dependent effects. Allocate on first use, and retain until resize.
+    expanded_depth: std::sync::OnceLock<(wgpu::Texture, wgpu::TextureView)>,
     // One source texture and layout per view. All contents are still refreshed
     // by the existing depth passes; only binding/view objects are retained.
     depth_binding: std::sync::Mutex<Option<(wgpu::Texture, wgpu::BindGroupLayout, wgpu::BindGroup)>>,
@@ -332,13 +333,20 @@ pub(crate) struct PreparedUpscale {
 impl PreparedUpscale {
     fn new(device: &RenderDevice, camera: UpscaleCamera, render_size: UVec2, output_size: UVec2) -> Self {
         let device = device.wgpu_device();
-        let [depth, expanded_depth] = common_textures(render_size, output_size).map(|a| a.create(device));
+        let [depth_spec, expanded_spec] = common_textures(render_size, output_size);
+        let depth = depth_spec.create(device);
+        let expanded_depth = std::sync::OnceLock::new();
+        // Preserve the desktop allocation contract; only iOS defers this target.
+        if !cfg!(target_os="ios") {
+            let texture = expanded_spec.create(device);
+            let view = texture.create_view(&default());
+            let _ = expanded_depth.set((texture,view));
+        }
         let resolution_bytes: Vec<u8> = [render_size.x, render_size.y, output_size.x, output_size.y].into_iter().flat_map(u32::to_ne_bytes).collect();
         Self {
             render_size, output_size, camera, reset: true,
             depth_view: depth.create_view(&default()),
             depth,
-            expanded_depth_view: expanded_depth.create_view(&default()),
             expanded_depth,
             depth_binding: std::sync::Mutex::new(None),
             #[cfg(target_os="ios")]
@@ -639,9 +647,14 @@ impl Pipelines {
     /// texels and copied back over it, for the screen-space effects after the upscaler.
     pub(crate) fn expand_depth(&self, device: &wgpu::Device, encoder: &mut wgpu::CommandEncoder, prepared: &PreparedUpscale, depth: &wgpu::Texture) {
         if prepared.render_size == prepared.output_size { return; }
+        let (expanded,view) = prepared.expanded_depth.get_or_init(|| {
+            let texture = common_textures(prepared.render_size,prepared.output_size)[1].create(device);
+            let view = texture.create_view(&default());
+            (texture,view)
+        });
         let group = self.source_depth_group(device, prepared, depth);
-        Self::draw_depth(encoder, &prepared.expanded_depth_view, &self.expand_depth, &group);
-        encoder.copy_texture_to_texture(prepared.expanded_depth.as_image_copy(), depth.as_image_copy(), prepared.expanded_depth.size());
+        Self::draw_depth(encoder, view, &self.expand_depth, &group);
+        encoder.copy_texture_to_texture(expanded.as_image_copy(), depth.as_image_copy(), expanded.size());
     }
 
     /// The render rectangle scaled up to the display size without history, when the upscaler

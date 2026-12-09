@@ -1112,8 +1112,9 @@ fn apply(
     msaa: Res<MsaaSetting>,
     fsr_support: Res<crate::fsr::FsrSupport>,
     status: Option<Res<UpscalerStatus>>,
+    spatial: Option<Res<crate::upscaler::sgsr2::SpatialScaling>>,
     mut sky: ResMut<SkyState>,
-    cams: Query<(Entity, &Msaa, Option<&FsrUpscaling>, Option<&DlssUpscaling>, Option<&crate::upscaler::sgsr2::Sgsr2Upscaling>, Has<crate::taa::TemporalAa>, Has<Fxaa>, Has<Smaa>), With<FlyCam>>,
+    cams: Query<(Entity, &Msaa, Option<&FsrUpscaling>, Option<&DlssUpscaling>, Option<&crate::upscaler::sgsr2::Sgsr2Upscaling>, Has<crate::taa::TemporalAa>, Has<Fxaa>, Has<Smaa>, Has<bevy::core_pipeline::prepass::MotionVectorPrepass>), With<FlyCam>>,
     suns: Query<(Entity, &DirectionalLight), With<Sun>>,
     eye: Res<crate::eye_adapt::EyeCurve>,
     cutouts: Option<ResMut<nvf_assets::nif_material::BlendedCutouts>>,
@@ -1129,15 +1130,27 @@ fn apply(
     let upscaler = crate::upscaler::effective_temporal(g.upscaler, fsr_support.0, status.as_deref());
     let (fsr, dlss, sgsr2) = (upscaler.fsr(), upscaler.dlss(), upscaler.sgsr2());
     let temporal = upscaler != UpscalerChoice::Off;
+    // Keep motion vectors for temporal reconstruction and for advanced effects
+    // whose render contracts have not been changed. Spatial filtering in the
+    // ordinary mobile path never reads the motion attachment.
+    let omit_motion = sgsr2.is_some() && spatial.as_ref().is_some_and(|s|s.0)
+        && !g.glow && !g.bloom && !g.sharpen && !g.ambient_occlusion
+        && !g.light_shafts && !g.heat_haze && !g.volumetric_clouds
+        && !g.volumetric_light && !crate::ssgi::effective_enabled(g.ssgi)
+        && !nvf_assets::authored::physical_pbr()
+        && !crate::hdr::on()
+        && !air.as_ref().is_some_and(|a|a.0);
+    let want_motion = temporal && !omit_motion;
     // Blended shapes that draw the same as cut-outs (the corn rows) are cut-outs for a
     // temporal upscaler, which needs their depth and motion (nif_material::BlendedCutouts).
     if let Some(mut cutouts) = cutouts {
         cutouts.set_if_neq(nvf_assets::nif_material::BlendedCutouts(temporal));
     }
     let want_msaa = if g.screen_aa == ScreenAa::Off && !temporal { msaa.0 } else { Msaa::Off };
-    let aa_matches = cams.iter().all(|(_, actual_msaa, actual_fsr, actual_dlss, actual_sgsr2, taa, fxaa, smaa)| {
+    let aa_matches = cams.iter().all(|(_, actual_msaa, actual_fsr, actual_dlss, actual_sgsr2, taa, fxaa, smaa, motion)| {
         *actual_msaa == want_msaa && actual_fsr.map(|f| f.quality) == fsr && actual_dlss.map(|d| d.quality) == dlss
             && actual_sgsr2.map(|s| s.0) == sgsr2
+            && motion == want_motion
             && taa == (g.screen_aa == ScreenAa::Taa && !temporal)
             && fxaa == (g.screen_aa == ScreenAa::Fxaa && !temporal)
             && smaa == (g.screen_aa == ScreenAa::Smaa && !temporal)
@@ -1245,7 +1258,11 @@ fn apply(
         } else {
             e.remove::<crate::upscaler::sgsr2::Sgsr2Upscaling>();
         }
-        if !temporal {
+        // Explicitly restore on a live transition from spatial to temporal.
+        // Required components are not necessarily reinserted on replacement.
+        if want_motion {
+            e.insert(bevy::core_pipeline::prepass::MotionVectorPrepass);
+        } else {
             e.remove::<bevy::core_pipeline::prepass::MotionVectorPrepass>();
         }
         if g.screen_aa == ScreenAa::Fxaa && !temporal {
@@ -1338,6 +1355,37 @@ mod tests {
         assert_eq!(camera.contains::<Fxaa>(), selected == ScreenAa::Fxaa);
         assert_eq!(camera.contains::<Smaa>(), selected == ScreenAa::Smaa);
         assert!(!camera.contains::<bevy::core_pipeline::prepass::MotionVectorPrepass>());
+    }
+
+    #[test]
+    fn spatial_sgsr_drops_unused_motion_and_restores_it_on_temporal_or_glow() {
+        use crate::upscaler::{DlssState, Session, UpscaleQuality};
+        use crate::upscaler::sgsr2::SpatialScaling;
+        use bevy::core_pipeline::prepass::{DepthPrepass, MotionVectorPrepass};
+        let (mut app, camera) = aa_app(ScreenAa::Off, true);
+        let requested = UpscalerChoice::Sgsr2(UpscaleQuality::Balanced);
+        let mut status = UpscalerStatus::new(Session {
+            streamline_loaded:false, dlss:DlssState::NotLoaded, fsr:None, sgsr2:None,
+        });
+        status.update(requested);
+        app.insert_resource(status).insert_resource(SpatialScaling(true));
+        {
+            let mut g=app.world_mut().resource_mut::<Graphics>();
+            g.upscaler=requested;
+            g.glow=false;
+        }
+        app.update();
+        assert!(app.world().entity(camera).contains::<DepthPrepass>());
+        assert!(!app.world().entity(camera).contains::<MotionVectorPrepass>());
+        app.world_mut().resource_mut::<SpatialScaling>().0=false;
+        app.update();
+        assert!(app.world().entity(camera).contains::<MotionVectorPrepass>());
+        app.world_mut().resource_mut::<SpatialScaling>().0=true;
+        app.update();
+        assert!(!app.world().entity(camera).contains::<MotionVectorPrepass>());
+        app.world_mut().resource_mut::<Graphics>().glow=true;
+        app.update();
+        assert!(app.world().entity(camera).contains::<MotionVectorPrepass>());
     }
 
     #[test]

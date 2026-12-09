@@ -383,8 +383,8 @@ impl super::CommandEncoder {
                         binding: *binding_location,
                     };
                     if let Some(size) = binding_size {
-                        let previous=self.state.storage_buffer_length_map.insert((br, 0), *size);
-                        changes_sizes_buffer |= !platinum_submission_enabled()||previous!=Some(*size);
+                        self.state.storage_buffer_length_map.insert((br, 0), *size);
+                        changes_sizes_buffer = true;
                     }
                 }
                 super::BufferLikeResource::StorageBindingArray {
@@ -400,8 +400,10 @@ impl super::CommandEncoder {
                         binding: *binding_location,
                     };
                     for &(array_idx, size) in array_element_sizes {
-                        let previous=self.state.storage_buffer_length_map.insert((br, array_idx), size);
-                        changes_sizes_buffer |= !platinum_submission_enabled()||previous!=Some(size);
+                        self.state
+                            .storage_buffer_length_map
+                            .insert((br, array_idx), size);
+                        changes_sizes_buffer = true;
                     }
                 }
                 super::BufferLikeResource::AccelerationStructure(ptr) => {

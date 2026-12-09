@@ -187,7 +187,7 @@ pub(crate) fn setup(app: &mut App) {
     let list = TileMenus::list_for_run(std::env::var(AID).ok(), &SettingsFile::for_run(unattended));
     let (mut menus, other) = TileMenus::for_run(list.as_ref().map(|(l, _)| l.as_str()));
     // Mojave uses the engine's hand-built mobile HUD so health/ammo move above controls.
-    if cfg!(target_os = "ios") { menus.hud = false; menus.container=false; menus.barter=false; menus.quantity=false; }
+    if cfg!(target_os = "ios") { menus.hud = false; menus.container=false; menus.barter=false; menus.quantity=false; menus.recipe=false; menus.repair_services=false; }
     app.insert_resource(menus);
     app.add_systems(Startup, move || {
         let (list, from) = list.as_ref().map(|(l, f)| (l.as_str(), f.as_str()))

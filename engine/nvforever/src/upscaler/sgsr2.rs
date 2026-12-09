@@ -120,7 +120,11 @@ pub(crate) fn policy(
     Some(Policy {
         render_size,
         jitter_phases: wgpu_ffx::get_jitter_phase_count(render_size.x as i32, output.x as i32),
-        mip_bias: (render_size.x as f32 / output.x as f32).log2() - 1.0,
+        // Reduced texture detail explicitly trades sharpness for bandwidth.
+        // Avoid an additional aggressive mip bias in this mode; full detail
+        // keeps the original sharp reconstruction policy.
+        mip_bias: (render_size.x as f32 / output.x as f32).log2()
+            - if cfg!(target_os="ios") && nvf_assets::texture::mobile_texture_detail()!=0 {0.0}else{1.0},
     })
 }
 

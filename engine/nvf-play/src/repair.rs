@@ -55,7 +55,7 @@ use fnv_sim::FormId;
 use nvf_assets::GameData;
 
 /// The menu's size [documented: repair_services_menu.xml `RSM_MainRect`].
-const MAIN: Vec2 = Vec2::new(1020.0, 680.0);
+const MAIN: Vec2 = if cfg!(target_os="ios") { crate::menu::look::MAIN } else { Vec2::new(1020.0, 680.0) };
 /// The list's box: its top and height; a row's left and width within the menu
 /// [documented: `RSM_RepairList` at (-15, 60), 580 high; the template's rows at 32, 440
 /// wide].
@@ -637,7 +637,7 @@ const YSI_ICON_ADVANCE: f32 = 30.0;
 
 /// A row's height: its name's lines and the padding (the barter menu's rule).
 fn row_height(f: &Face, label: &str, wrap: f32) -> f32 {
-    (crate::menu::look::row_height(f.font.lines(label, Some(wrap/f.scale)).len().max(1))*f.scale).max(crate::menu::look::row_height(1))
+    (crate::menu::look::row_height(f.font.lines(label, Some(wrap/f.scale)).len().max(1))*f.scale).max(if cfg!(target_os="ios"){LIST_HEIGHT/5.0}else{crate::menu::look::row_height(1)})
 }
 
 fn at(x: f32, y: f32, w: f32, h: f32) -> Node {
@@ -709,6 +709,9 @@ fn spawn(commands: &mut Commands, look: &mut RepairLook, presentation:(&View,cra
         })
         .collect();
     commands.spawn((RepairRoot, crate::menu::normal_services::Rendered::new(guard,look.row.scale), Node { position_type: PositionType::Absolute, width: Val::Percent(100.0), height: Val::Percent(100.0), ..default() }, GlobalZIndex(crate::interface::TOP_MENU_Z), crate::interface::top_menu_backing())).with_children(|root| {
+        if cfg!(target_os="ios") {
+            root.spawn((Node{position_type:PositionType::Absolute,width:Val::Percent(100.0),height:Val::Percent(100.0),..default()},BackgroundColor(Color::srgb(0.02,0.02,0.02)),Pickable::IGNORE));
+        }
         root.spawn(node).with_children(|m| {
             // The headline: the title, the vendor's skill and the player's caps, each part
             // closed by a short side fading down [documented]. The words here and on the
@@ -819,17 +822,23 @@ fn spawn(commands: &mut Commands, look: &mut RepairLook, presentation:(&View,cra
             };
             let done = format!("{}  {}", word("sDone"), crate::pad::hint_as(&[KeyCode::KeyE, KeyCode::Escape], hint_at, v.labels));
             let button_h = (48.0 * look.row.scale).max(48.0);
+            if cfg!(target_os="ios") {
+                let label=if v.confirming {format!("Confirm ({})",v.total)}else{format!("Repair all ({})",v.total)};
+                crate::menu::look::mobile_action(m,RepairButton::All,&label,at(BUTTONS.x-300.0,BUTTONS.y,290.0,72.0),v.all_ready);
+            } else {
             for (k, (label, b, on)) in [(all.as_str(), RepairButton::All, v.all_ready), (done.as_str(), RepairButton::Done, true)].into_iter().enumerate() {
                 let w = crate::pad::hint_width(&look.row, label, glyphs);
                 m.spawn((Button, b, at(BUTTONS.x - w - 16.0, BUTTONS.y + k as f32 * BUTTON_STEP, w + 24.0, button_h))).with_children(|t| {
                     crate::pad::set_hint(t, &look.row, label, 6.0, crate::pipboy::frame::base(&look.row.font), if on { bright } else { dim }, glyphs);
                 });
             }
+            }
             // The bottom bracket: a line along 680 with short sides fading up.
             rule(m, 0.0, MAIN.y, MAIN.x, LINE);
             rule(m, 0.0, MAIN.y - 40.0, LINE, 40.0);
             rule(m, MAIN.x - LINE, MAIN.y - 40.0, LINE, 40.0);
         });
+        if cfg!(target_os="ios") { crate::menu::look::mobile_back(root,RepairButton::Done); }
     });
 }
 

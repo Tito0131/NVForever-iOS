@@ -128,6 +128,17 @@ pub fn run() -> AppExit {
     std::env::set_var("NVFOREVER_HOME",&home);
     std::env::set_var("NVF_REPORTS","0");
     std::env::set_var("WGPU_BACKEND","metal");
+    // Apply saved texture detail before any image loader or worker can run.
+    // The ordinary settings loader reads the same canonical key later.
+    let detail=nvf_play::settings::SettingsFile::for_run(false).0
+        .and_then(|p|fs::read_to_string(p).ok())
+        .and_then(|ini|fnv_install::ini_get(&ini,nvf_play::settings::SECTION,"mobile-texture-detail").map(str::to_owned));
+    nvf_assets::texture::set_mobile_texture_detail(match detail.as_deref().map(str::trim) {
+        Some("Half")=>1,Some("Quarter")=>2,_=>0,
+    });
+    if let Ok(mut out)=fs::OpenOptions::new().append(true).open(&log) {
+        let _=writeln!(out,"texture_detail_startup_mip_skip={}",nvf_assets::texture::mobile_texture_detail());
+    }
     let install=fnv_install::GameInstall::open(&game).and_then(|i|{i.check_files()?;Ok(i)});
     if let Err(e)=install {
         let message=format!("PLATINUM ENGINE {VERSION}\n{BUILD_ID}\n\nImport your own Fallout New Vegas files into\nPlatinum Engine / Game / Data in Files.\nClose and reopen Platinum Engine after copying.\n\n{e}");

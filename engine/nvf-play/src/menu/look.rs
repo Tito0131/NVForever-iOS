@@ -428,6 +428,21 @@ impl Ctx<'_> {
     }
 }
 
+/// Shared iOS action style for container, barter and services. The command
+/// components remain the existing touch router's authoritative targets.
+pub(crate) fn mobile_action<T: Component>(p:&mut ChildSpawnerCommands, action:T, label:&str, mut node:Node, enabled:bool) {
+    node.align_items=AlignItems::Center;
+    node.justify_content=JustifyContent::Center;
+    node.border=UiRect::all(Val::Px(1.0));
+    node.border_radius=BorderRadius::all(Val::Px(5.0));
+    let ink=amber(255.0);
+    p.spawn((Button,action,node,BackgroundColor(Color::srgb(0.065,0.065,0.065)),BorderColor::all(ink.with_alpha(if enabled{0.55}else{0.18})))).with_children(|b| {
+        b.spawn((Text::new(label.to_string()),TextFont{font_size:FontSize::Px(14.0),..default()},TextColor(ink.with_alpha(if enabled{1.0}else{0.45})),Pickable::IGNORE));
+    });
+}
+pub(crate) fn mobile_back<T: Component>(p:&mut ChildSpawnerCommands, action:T) {
+    mobile_action(p,action,"Back",Node{position_type:PositionType::Absolute,right:Val::Percent(4.0),top:Val::Percent(3.0),width:Val::Percent(12.0),height:Val::Percent(9.0),..default()},true);
+}
 /// Spawn the menu under `root`. `note`: the line under the menu.
 #[allow(clippy::too_many_arguments)]
 pub fn spawn(root: &mut ChildSpawnerCommands, m: &MenuModel, note: Option<&str>, info: Option<&Info>, kit: &mut Kit, data: Option<&GameData>, images: &mut Assets<Image>, bc: bool, glyphs: &crate::pad::PadGlyphs) {
@@ -438,11 +453,14 @@ pub fn spawn(root: &mut ChildSpawnerCommands, m: &MenuModel, note: Option<&str>,
         height: crate::interface::u(MAIN.y),
         ..default()
     };
+    if cfg!(target_os="ios") {
+        root.spawn((Node{position_type:PositionType::Absolute,width:Val::Percent(100.0),height:Val::Percent(100.0),..default()},BackgroundColor(Color::srgb(0.02,0.02,0.02)),Pickable::IGNORE));
+    }
     root.spawn(main).with_children(|p| {
         // [documented] The dark picture behind, 40 left of and 105 above the menu.
         let behind = at(-40.0, -105.0, 1144.0, 970.0);
         let shade = Color::srgba(0.0, 0.0, 0.0, SHADE);
-        if c.image(p, "interface\\shared\\background\\solid_black.dds", behind.clone(), shade).is_none() {
+        if !cfg!(target_os="ios") && c.image(p, "interface\\shared\\background\\solid_black.dds", behind.clone(), shade).is_none() {
             p.spawn((behind, BackgroundColor(shade)));
         }
         for side in [Side::Player, Side::Container] {
@@ -476,6 +494,9 @@ pub fn spawn(root: &mut ChildSpawnerCommands, m: &MenuModel, note: Option<&str>,
             c.text(p, false, n, MAIN.x / 2.0, NOTE_Y + (31.0 + 20.0) / 2.0 + 20.0, Align::Centre, bright);
         }
     });
+    if cfg!(target_os="ios") && m.quantity.is_none() {
+        mobile_back(root,CmdButton(Command::Close));
+    }
 }
 
 /// [design: barter-menu.md section 9] Keep the model's own refusal note over the tiled
@@ -639,6 +660,12 @@ fn buttons(p: &mut ChildSpawnerCommands, c: &mut Ctx, m: &MenuModel) {
     };
     let h = (31.0 + BUTTON_PAD)*c.kit.text_size;
     for (i, (label, hint, cmd, on)) in list.into_iter().enumerate() {
+        if cfg!(target_os="ios") {
+            if cmd != Command::Close {
+                mobile_action(p,CmdButton(cmd),label,at(BUTTONS_RIGHT-220.0,BUTTONS_Y+40.0,210.0,72.0),on);
+            }
+            continue;
+        }
         let color = amber(255.0).with_alpha(if on { 1.0 } else { DIM });
         let y = BUTTONS_Y + i as f32*h - 2.0*(h-(31.0+BUTTON_PAD));
         let w = c.text(p, false, label, BUTTONS_RIGHT, y + BUTTON_PAD, Align::Right, color);

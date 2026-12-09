@@ -866,7 +866,7 @@ fn brackets(p: &mut ChildSpawnerCommands, x: f32, y: f32, w: f32, bottom: f32, t
 fn recipe_row_height(face:&Face,label:&str)->f32 {
     let wrap=(BOX_WIDTH-15.0-ROWS_BAR_W-52.0)/face.scale;
     let lines=face.font.lines(label,Some(wrap)).len().max(1);
-    ((ROW.max(face.font.size*0.9*lines as f32+12.0))*face.scale).max(ROW)
+    ((ROW.max(face.font.size*0.9*lines as f32+12.0))*face.scale).max(if cfg!(target_os="ios"){ROWS as f32*ROW/5.0}else{ROW})
 }
 fn recipe_window(look:&RecipeLook,v:&View,follow:bool)->std::ops::Range<usize> {
     let heights:Vec<_>=v.rows.iter().map(|r|recipe_row_height(&look.row,&r.label)).collect();
@@ -886,6 +886,9 @@ fn spawn(commands: &mut Commands, look: &RecipeLook, presentation:(&View,crate::
     let (v,guard)=presentation;
     let left = Node { position_type: PositionType::Absolute, left: Val::Percent(50.0), margin: UiRect::left(u(-MAIN.x / 2.0)), top: crate::interface::from_top((960.0 - MAIN.y) / 2.0, 0.5), width: u(MAIN.x), height: u(MAIN.y), ..default() };
     commands.spawn((RecipeRoot, crate::menu::normal_services::Rendered::new(guard,look.row.scale), Node { position_type: PositionType::Absolute, width: Val::Percent(100.0), height: Val::Percent(100.0), ..default() }, GlobalZIndex(crate::interface::TOP_MENU_Z), crate::interface::top_menu_backing())).with_children(|root| {
+        if cfg!(target_os="ios") {
+            root.spawn((Node{position_type:PositionType::Absolute,width:Val::Percent(100.0),height:Val::Percent(100.0),..default()},BackgroundColor(Color::srgb(0.02,0.02,0.02)),Pickable::IGNORE));
+        }
         root.spawn(left).with_children(|m| {
             let bright = color(Shade::Bright);
             // The list's box: "◀ RECIPES ▶" in the top line.
@@ -1014,6 +1017,10 @@ fn spawn(commands: &mut Commands, look: &RecipeLook, presentation:(&View,crate::
             let hint_at = crate::pad::at_menu(fnv_game::crafting::RECIPE_MENU);
             let accept = format!("Accept  {}", crate::pad::hint_as(&[KeyCode::KeyA], hint_at, v.labels));
             let exit = format!("Exit  {}", crate::pad::hint_as(&[KeyCode::KeyX, KeyCode::Escape], hint_at, v.labels));
+            if cfg!(target_os="ios") {
+                crate::menu::look::mobile_action(m,RecipeButton::Accept,"Craft",at(rx+BOX_WIDTH-220.0,BUTTONS_TOP,210.0,72.0),ready);
+                return;
+            }
             for (k, (label, b, on)) in [(accept.as_str(), RecipeButton::Accept, ready), (exit.as_str(), RecipeButton::Exit, true)].into_iter().enumerate() {
                 let w = crate::pad::hint_width(&look.row, label, glyphs)*look.row.scale;
                 let step=48.0*look.row.scale;
@@ -1024,6 +1031,9 @@ fn spawn(commands: &mut Commands, look: &RecipeLook, presentation:(&View,crate::
                 });
             }
         });
+        if cfg!(target_os="ios") && v.quantity.is_none() {
+            crate::menu::look::mobile_back(root,RecipeButton::Exit);
+        }
         // The "How many?" prompt over the menu (module notes).
         if let Some(quantity) = v.quantity {
             spawn_prompt(root, quantity, words, kit, data, images, bc, glyphs);

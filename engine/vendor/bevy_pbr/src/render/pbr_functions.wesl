@@ -968,21 +968,14 @@ fn apply_pbr_lighting(
     return output_color;
 }
 
-// Shared fog inputs for multiple colours at the same fragment. No colour
-// dependence in distance, scattering or shadow-map selection.
 @if(DISTANCE_FOG)
-struct NvfFogSample {
-    distance: f32,
-    scattering: vec3<f32>,
-}
-
-@if(DISTANCE_FOG)
-fn nvf_sample_fog(
+fn apply_fog(
     fog_params: mesh_view_types::Fog,
+    input_color: vec4<f32>,
     fragment_world_position: vec3<f32>,
     view_world_position: vec3<f32>,
     frag_coord_xy: vec2<f32>,
-) -> NvfFogSample {
+) -> vec4<f32> {
     let view_to_world = fragment_world_position.xyz - view_world_position.xyz;
 
     // `length()` is used here instead of just `view_to_world.z` since that produces more
@@ -991,14 +984,16 @@ fn nvf_sample_fog(
     // fog shape that looks a bit fake
     let distance = length(view_to_world);
 
-    // These values are only consumed by directional shadow sampling.
-    // Scope them to the active scattering branch; preserve all formulas.
+    // Calculate view_z for shadow cascade selection
+    let view_pos = view_transformations::position_world_to_view(fragment_world_position);
+    let view_z = view_pos.z;
+
+    // Approximate surface normal using view direction for shadow sampling
+    let view_direction_normal = normalize(-view_to_world);
+    let fragment_world_position_vec4 = vec4<f32>(fragment_world_position, 1.0);
+
     var scattering = vec3<f32>(0.0);
     if fog_params.directional_light_color.a > 0.0 {
-        let view_pos = view_transformations::position_world_to_view(fragment_world_position);
-        let view_z = view_pos.z;
-        let view_direction_normal = normalize(-view_to_world);
-        let fragment_world_position_vec4 = vec4<f32>(fragment_world_position, 1.0);
         let view_to_world_normalized = view_to_world / distance;
         let n_directional_lights = view_bindings::lights.n_directional_lights;
         for (var i: u32 = 0u; i < n_directional_lights; i = i + 1u) {
@@ -1011,11 +1006,6 @@ fn nvf_sample_fog(
                 fog_params.directional_light_exponent
             ) * light.color.rgb * view_bindings::view.exposure;
 
-            // Eligible transparent variants do not need a shadow read
-            // for an exactly black scattering contribution. Preserve the
-            // signed finite nonzero cases and the original legacy path.
-            @if(PLATINUM_TRANSPARENT_ZERO)
-            if all(scattering_contribution == vec3(0.0)) {continue;}
             // Sample shadow map to attenuate inscattering in shadowed areas
             var shadow: f32 = 1.0;
             if ((light.flags & mesh_view_types::DIRECTIONAL_LIGHT_FLAGS_SHADOWS_ENABLED_BIT) != 0u) {
@@ -1025,17 +1015,6 @@ fn nvf_sample_fog(
         }
     }
 
-    return NvfFogSample(distance, scattering);
-}
-
-@if(DISTANCE_FOG)
-fn nvf_apply_sampled_fog(
-    fog_params: mesh_view_types::Fog,
-    input_color: vec4<f32>,
-    fog_sample: NvfFogSample,
-) -> vec4<f32> {
-    let distance = fog_sample.distance;
-    let scattering = fog_sample.scattering;
     if fog_params.mode == mesh_view_types::FOG_MODE_LINEAR {
         return package::render::fog::linear_fog(fog_params, input_color, distance, scattering);
     } else if fog_params.mode == mesh_view_types::FOG_MODE_EXPONENTIAL {
@@ -1049,20 +1028,10 @@ fn nvf_apply_sampled_fog(
     }
 }
 
-@if(DISTANCE_FOG)
-fn apply_fog(
-    fog_params: mesh_view_types::Fog,
-    input_color: vec4<f32>,
-    fragment_world_position: vec3<f32>,
-    view_world_position: vec3<f32>,
-    frag_coord_xy: vec2<f32>,
-) -> vec4<f32> {
-    let fog_sample = nvf_sample_fog(fog_params, fragment_world_position, view_world_position, frag_coord_xy);
-    return nvf_apply_sampled_fog(fog_params, input_color, fog_sample);
-}
-
-// Keep both original colour evaluations and their subtraction. Only the
-// colour-independent setup and directional shadow reads are shared.
+// Keep the original complete fog scope: the runtime desert-haze and aerial
+// hooks rewrite the atmospheric call using both world-space ray variables.
+// Until those hooks are refactored and composed together, evaluate the two
+// colours through the known-working apply_fog rather than split its scope.
 @if(DISTANCE_FOG)
 fn nvf_fogged_additive_pair(
     fog_params: mesh_view_types::Fog,
@@ -1071,9 +1040,8 @@ fn nvf_fogged_additive_pair(
     view_world_position: vec3<f32>,
     frag_coord_xy: vec2<f32>,
 ) -> vec3<f32> {
-    let fog_sample = nvf_sample_fog(fog_params, fragment_world_position, view_world_position, frag_coord_xy);
-    let black = nvf_apply_sampled_fog(fog_params, vec4(0.0, 0.0, 0.0, 1.0), fog_sample);
-    let lit = nvf_apply_sampled_fog(fog_params, vec4(colour, 1.0), fog_sample);
+    let black = apply_fog(fog_params, vec4(0.0, 0.0, 0.0, 1.0), fragment_world_position, view_world_position, frag_coord_xy);
+    let lit = apply_fog(fog_params, vec4(colour, 1.0), fragment_world_position, view_world_position, frag_coord_xy);
     return max(lit.rgb - black.rgb, vec3(0.0));
 }
 

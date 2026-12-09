@@ -187,4 +187,27 @@ assert "if !marked && neutral_grade" in grade
 assert "if count_attachments { super::platinum_gpu::attachments(actions); }" in metal_command
 assert "metal_attachment_diagnostics:Option<bool>" in ios_source
 assert "NVF_IOS_METAL_ATTACHMENT_DIAGNOSTICS" in metal
+
+# Runtime haze/aerial patches replace the atmospheric fog call using the ray
+# variables declared in apply_fog. Rust type checking cannot detect a shader
+# scope regression. Reject moving that call into a different helper until
+# both production hooks have been updated and compiler-tested together.
+pbr = read("engine/vendor/bevy_pbr/src/render/pbr_functions.wesl")
+fog_anchor = "return package::render::fog::atmospheric_fog(fog_params, input_color, distance, scattering);"
+assert pbr.count(fog_anchor) == 1, "Atmospheric fog hook must have one target"
+fog_head = "@if(DISTANCE_FOG)\nfn apply_fog("
+assert pbr.count(fog_head) == 1
+# Function closing braces are at column zero in this vendored module.
+fog_body = pbr.split(fog_head, 1)[1].split("\n}\n", 1)[0]
+assert "view_world_position: vec3<f32>" in fog_body
+assert "let view_to_world = fragment_world_position.xyz - view_world_position.xyz;" in fog_body
+assert "let distance = length(view_to_world);" in fog_body
+assert "var scattering = vec3<f32>(0.0);" in fog_body
+assert fog_anchor in fog_body, "Atmospheric fog hook lost its ray scope"
+assert fog_body.index("let view_to_world =") < fog_body.index(fog_anchor)
+haze = read("engine/nvforever/src/haze.rs")
+aerial = read("engine/nvforever/src/aerial.rs")
+assert "nvf_haze(fog_params, view_to_world, view_world_position, distance, scattering)" in haze
+assert "nvf_aerial(fog_params, input_color, view_to_world, distance," in aerial
+
 print(f"Platinum Engine {version}: profile, cache, packaging, shader, visibility, Metal, streaming and lifetime guards passed.")

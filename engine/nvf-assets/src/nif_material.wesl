@@ -88,6 +88,7 @@ import bevy_pbr::{
     render::view_transformations::{position_ndc_to_world, depth_ndc_to_view_z},
 };
 @if(!PREPASS_PIPELINE && BLEND_MULTIPLY && DISTANCE_FOG && NVF_PHYSICAL_PBR) import bevy_pbr::render::pbr_functions::apply_fog;
+@if(!PREPASS_PIPELINE && PLATINUM_TRANSPARENT_ZERO && !TONEMAP_IN_SHADER && DISTANCE_FOG && BLEND_PREMULTIPLIED_ALPHA && !BLEND_MULTIPLY) import bevy_pbr::render::pbr_functions::nvf_fogged_additive_pair;
 @if(!PREPASS_PIPELINE && DEPTH_PREPASS) import bevy_pbr::prepass::utils as prepass_utils;
 @if(!PREPASS_PIPELINE) import bevy_pbr::render::mesh_functions::get_world_from_local;
 @if(!PREPASS_PIPELINE) import nvf_assets::first_person_depth;
@@ -1515,7 +1516,18 @@ fn nif_fragment(
         // Fogged as a surface, black vertex colour still added the room's fog colour, and
         // a ONE / ONE glow card with no texture (Gomorrah's wall sconces) was a flat,
         // hard-edged board of fog colour.
+        // Without shader tonemapping, post-lighting only fogs and
+        // premultiplies by the supplied alpha of 1. Share the exact fog
+        // samples for both colours; keep the old path for tone/dither.
+        @if(PLATINUM_TRANSPARENT_ZERO && !TONEMAP_IN_SHADER)
+        var fogged = vec4(max(out.color.rgb, vec3(0.0)), 1.0);
+        @if(PLATINUM_TRANSPARENT_ZERO && !TONEMAP_IN_SHADER && DISTANCE_FOG)
+        if (pbr_input.material.flags & STANDARD_MATERIAL_FLAGS_FOG_ENABLED_BIT) != 0u {
+            fogged = vec4(nvf_fogged_additive_pair(fog, out.color.rgb, pbr_input.world_position.xyz, view.world_position.xyz, pbr_input.frag_coord.xy), 1.0);
+        }
+        @if(!PLATINUM_TRANSPARENT_ZERO || TONEMAP_IN_SHADER)
         let fogged_black = main_pass_post_lighting_processing(pbr_input, vec4(0.0, 0.0, 0.0, 1.0));
+        @if(!PLATINUM_TRANSPARENT_ZERO || TONEMAP_IN_SHADER)
         let fogged = vec4(fogged_addition(main_pass_post_lighting_processing(pbr_input, vec4(out.color.rgb, 1.0)).rgb, fogged_black.rgb), 1.0);
         @if(!ADD_LINEAR) let behind = textureSampleLevel(view_transmission_texture, view_transmission_sampler, transmission_uv(frag_coord_to_uv(in.position.xy)), 0.0).rgb;
         @if(!ADD_LINEAR) out.color = vec4(add_display(fogged.rgb, add_a, behind), 0.0);

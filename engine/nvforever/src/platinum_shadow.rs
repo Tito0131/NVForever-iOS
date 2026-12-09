@@ -145,6 +145,101 @@ fn report_shadow_source(
     }
     crate::ios_platform::append_diagnostics(format!("Platinum phase4 shadow source frame={} matched_views={} mismatched_views={} cascades={} invalid={} held_bits={} local_hold_views={} overflow={} meaning=prepared_binding_identity_not_GPU_completion_or_visibility\n",source.frame,matched,mismatch,cascades,invalid,held,local_holds,source.overflow));
 }
+// The existing renderer owns both the texture and its hazard tracking. Run a
+// tiny diagnostic on that same queue after the graph Submit set. No HAL/raw
+// handles, CPU depth transfer, full map copy, wait or second shadow pass.
+const PLATINUM_SHADOW_ACCESS_WGSL:&str=r#"
+@group(0) @binding(0) var shadow: texture_depth_2d_array;
+@group(0) @binding(1) var<storage,read_write> result: array<u32,2>;
+@compute @workgroup_size(1)
+fn verify() {
+    let size = textureDimensions(shadow, 0);
+    let p = vec2<i32>(size / 2u);
+    let d = textureLoad(shadow,p,0,0);
+    let valid = d >= 0.0 && d <= 1.0;
+    result[0] = select(0u,0x504c4154u,valid);
+    result[1] = select(0u,0x53484457u,valid);
+}
+"#;
+#[derive(Default)]
+struct ShadowAccessProbe{
+    pipeline:Option<wgpu::ComputePipeline>,
+    result:Option<wgpu::Buffer>,
+    readback:Option<wgpu::Buffer>,
+    pending:Option<(u64,std::sync::Arc<std::sync::atomic::AtomicU8>)>,
+    last_frame:u64,submitted:u64,completed:u64,failed:u64,skipped:u64,
+}
+fn prove_shadow_access(
+    source:Res<bevy::pbr::PlatinumShadowSourceCapture>,
+    views:Query<(&bevy::render::view::ExtractedView,&bevy::pbr::ViewShadowBindings,&bevy::pbr::ViewLightsUniformOffset)>,
+    device:Res<bevy::render::renderer::RenderDevice>,
+    queue:Res<bevy::render::renderer::RenderQueue>,
+    mut probe:Local<ShadowAccessProbe>,
+){
+    use std::sync::{Arc,atomic::{AtomicU8,Ordering}};
+    let p=&mut *probe;
+    if let Some((frame,state))=&p.pending{
+        let status=state.load(Ordering::Acquire);
+        if status==0{return;}
+        let frame=*frame;
+        p.pending=None;
+        if status==1{p.completed+=1;}else{p.failed+=1;}
+        crate::ios_platform::append_diagnostics(format!("Platinum phase4 same_queue_shadow completion_frame={frame} valid={status} submitted={} completed={} failed={} meaning=GPU_access_status_not_depth_values_or_visibility_parity\n",p.submitted,p.completed,p.failed));
+    }
+    if !source.sampled||source.frame==p.last_frame||p.failed>=3{return;}
+    p.last_frame=source.frame;
+    // The original shadow array can be reused across camera views. Admit
+    // only a single exact view and a freshly drawn directional layer zero.
+    let mut candidates=source.views.iter().flatten();
+    let Some(s)=candidates.next()else{return;};
+    if source.overflow||candidates.next().is_some()||s.hold_directional!=0||s.cascade(0,0).is_none_or(|c|c.0!=0){p.skipped+=1;return;}
+    let Ok((v,b,o))=views.get(s.render_view)else{p.skipped+=1;return;};
+    if !s.matches_bindings(source.frame,v,b,o)||b.directional_light_depth_texture.format()!=wgpu::TextureFormat::Depth32Float||
+        !b.directional_light_depth_texture.usage().contains(wgpu::TextureUsages::TEXTURE_BINDING){p.skipped+=1;return;}
+    let d=device.wgpu_device();
+    if p.pipeline.is_none(){
+        let shader=d.create_shader_module(wgpu::ShaderModuleDescriptor{
+            label:Some("Platinum shadow access status"),source:wgpu::ShaderSource::Wgsl(PLATINUM_SHADOW_ACCESS_WGSL.into()),
+        });
+        let pipeline=d.create_compute_pipeline(&wgpu::ComputePipelineDescriptor{
+            label:Some("Platinum same queue shadow access"),layout:None,module:&shader,entry_point:Some("verify"),
+            compilation_options:Default::default(),cache:None,
+        });
+        p.result=Some(d.create_buffer(&wgpu::BufferDescriptor{label:Some("Platinum shadow status"),size:8,usage:wgpu::BufferUsages::STORAGE|wgpu::BufferUsages::COPY_SRC,mapped_at_creation:false}));
+        p.readback=Some(d.create_buffer(&wgpu::BufferDescriptor{label:Some("Platinum shadow status readback"),size:8,usage:wgpu::BufferUsages::MAP_READ|wgpu::BufferUsages::COPY_DST,mapped_at_creation:false}));
+        p.pipeline=Some(pipeline);
+    }
+    let (Some(pipeline),Some(result),Some(readback))=(&p.pipeline,&p.result,&p.readback)else{return;};
+    let bindings=d.create_bind_group(&wgpu::BindGroupDescriptor{
+        label:Some("Platinum exact current shadow bindings"),layout:&pipeline.get_bind_group_layout(0),
+        entries:&[
+            wgpu::BindGroupEntry{binding:0,resource:wgpu::BindingResource::TextureView(&b.directional_light_depth_texture_view)},
+            wgpu::BindGroupEntry{binding:1,resource:result.as_entire_binding()},
+        ],
+    });
+    let mut encoder=d.create_command_encoder(&wgpu::CommandEncoderDescriptor{label:Some("Platinum post-shadow access")});
+    {
+        let mut pass=encoder.begin_compute_pass(&wgpu::ComputePassDescriptor{label:Some("Platinum shadow access"),timestamp_writes:None});
+        pass.set_pipeline(pipeline);pass.set_bind_group(0,&bindings,&[]);pass.dispatch_workgroups(1,1,1);
+    }
+    encoder.copy_buffer_to_buffer(result,0,readback,0,8);
+    queue.submit([encoder.finish()]);
+    let status=Arc::new(AtomicU8::new(0));
+    let done=status.clone();let owned=readback.clone();
+    readback.slice(..).map_async(wgpu::MapMode::Read,move |r|{
+        let mut valid=false;
+        if r.is_ok(){
+            if let Ok(data)=owned.slice(..).get_mapped_range(){
+                valid=data.len()==8&&data[..4]==0x504c4154u32.to_le_bytes()&&data[4..8]==0x53484457u32.to_le_bytes();
+                drop(data);
+            }
+            owned.unmap();
+        }
+        done.store(if valid{1}else{2},Ordering::Release);
+    });
+    p.pending=Some((source.frame,status));p.submitted+=1;
+    crate::ios_platform::append_diagnostics(format!("Platinum phase4 same_queue_shadow submitted_frame={} submitted={} skipped={} bytes_readback=8 meaning=status_only_single_directional_layer_no_depth_export\n",source.frame,p.submitted,p.skipped));
+}
 pub(crate) fn install(app:&mut App){
     let start=Instant::now();
     let attachments=match PlatinumAttachmentEvents::new(ATTACHMENT_NOTICES){Ok(q)=>q,Err(e)=>{crate::ios_platform::append_diagnostics(format!("Platinum shadow CPU-closure attachment allocation failed: {e}\n"));return;}};
@@ -160,10 +255,11 @@ pub(crate) fn install(app:&mut App){
     app.insert_resource(attachments);
     if crate::ios_platform::platinum_phase4_live_enabled(){
         crate::platinum_game_metal::capture_dfg_source(app);
-        use bevy::render::{RenderApp,Render,RenderSystems};
+        use bevy::render::{RenderApp,Render,RenderSystems,renderer::{RenderGraph,RenderGraphSystems}};
         if let Some(render)=app.get_sub_app_mut(RenderApp){
             render.init_resource::<bevy::pbr::PlatinumShadowSourceCapture>()
-                .add_systems(Render,report_shadow_source.in_set(RenderSystems::PrepareResourcesFlush));
+                .add_systems(Render,report_shadow_source.in_set(RenderSystems::PrepareResourcesFlush))
+                .add_systems(RenderGraph,prove_shadow_access.in_set(RenderGraphSystems::Finish));
         }
     }
     app.init_resource::<PlatinumWorldEpoch>();

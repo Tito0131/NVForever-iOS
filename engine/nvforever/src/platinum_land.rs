@@ -213,7 +213,7 @@ pub(crate) fn sample(runtime:&Runtime,view:&FrameView,land:&LandQuery,meshes:&As
             let Ok(bounds)=spatial::transform_bounds(affine,layout.bounds)else{excluded+=1;continue;};
             if !frustum.intersects(bounds){continue;}
             let Some(matrix)=view.clip_rows(affine)else{excluded+=1;continue;};
-            let g=groups[j].get_or_insert_with(||DrawGroup{key:e.key,texture:None,material:None,layers:[None;6],layer_count:0,billboard_camera:None,source_mesh:Some(e.id),layout,matrices:[[[0.;4];4];8],rigid:[None;8],phase4_material:None,count:0});
+            let g=groups[j].get_or_insert_with(||DrawGroup{key:e.key,texture:None,material:None,layers:[None;6],layer_count:0,billboard_camera:None,source_mesh:Some(e.id),layout,matrices:[[[0.;4];4];8],rigid:[None;8],phase4_material:None,phase4_normal:None,count:0});
             if g.count<8{g.matrices[g.count]=matrix;g.count+=1;selected[i]+=1;}
         }
         if overflow{if !resident{s.uploads.reset();for e in &mut s.entries{e.selected=false;}}return;}
@@ -339,7 +339,7 @@ impl FoldedStore{
             if self.uploads.ready(r,ticket,e.key)&&e.keys.iter().flatten().all(|&k|self.uploads.ready(r,ticket,k)){
                 let mut matrices=[[[0.;4];4];8];matrices[0]=matrix;
                 let layers=std::array::from_fn(|i|e.keys[i+1]);
-                let groups=[DrawGroup{key:e.key,texture:e.keys[0],material:Some((e.base,0.)),layers,layer_count:e.count,billboard_camera:None,source_mesh:Some(e.id),layout:e.mesh.layout(),matrices,rigid:[None;8],phase4_material:None,count:1}];
+                let groups=[DrawGroup{key:e.key,texture:e.keys[0],material:Some((e.base,0.)),layers,layer_count:e.count,billboard_camera:None,source_mesh:Some(e.id),layout:e.mesh.layout(),matrices,rigid:[None;8],phase4_material:None,phase4_normal:None,count:1}];
                 if resident{self.uploads.draw_resident(r,ticket,&groups);}else{self.uploads.draw(r,ticket,&groups);}
             }
             }

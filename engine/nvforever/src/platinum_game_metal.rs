@@ -93,8 +93,10 @@ struct NativeGroup{mesh:*mut c_void,texture:*mut c_void,rows:*const f32,instance
 const _:()=assert!(std::mem::size_of::<NativeGroup>()==128);
 const EMPTY_NATIVE_GROUP:NativeGroup=NativeGroup{mesh:std::ptr::null_mut(),texture:std::ptr::null_mut(),rows:std::ptr::null(),instances:0,index_offset:0,index_count:0,wide:0,cutoff:0.,base:[1.;4],material:0,layer_count:0,layers:[std::ptr::null_mut();6]};
 use platinum_runtime::graphics_target_reference::{RigidUniform,ViewUniform};
-pub(crate) struct DrawGroup{pub key:AssetKey,pub texture:Option<AssetKey>,pub material:Option<([f32;4],f32)>,pub layers:[Option<AssetKey>;6],pub layer_count:u32,pub billboard_camera:Option<[f32;3]>,pub source_mesh:Option<AssetId<Mesh>>,pub layout:platinum_runtime::world_asset::Layout,pub matrices:[[[f32;4];4];8],pub rigid:[Option<RigidUniform>;8],pub phase4_material:Option<platinum_runtime::material_reference::MaterialUniform>,pub count:usize}
-struct Pins{mesh:AssetKey,texture:Option<AssetKey>,layers:[Option<AssetKey>;6],_mesh:FrameLease<Resource>,_texture:Option<FrameLease<Resource>>,_layers:[Option<FrameLease<Resource>>;6]}
+#[derive(Clone,Copy)]
+pub(crate) struct Phase4Normal{pub key:AssetKey,pub xy:bool,pub mask:bool}
+pub(crate) struct DrawGroup{pub key:AssetKey,pub texture:Option<AssetKey>,pub material:Option<([f32;4],f32)>,pub layers:[Option<AssetKey>;6],pub layer_count:u32,pub billboard_camera:Option<[f32;3]>,pub source_mesh:Option<AssetId<Mesh>>,pub layout:platinum_runtime::world_asset::Layout,pub matrices:[[[f32;4];4];8],pub rigid:[Option<RigidUniform>;8],pub phase4_material:Option<platinum_runtime::material_reference::MaterialUniform>,pub phase4_normal:Option<Phase4Normal>,pub count:usize}
+struct Pins{mesh:AssetKey,texture:Option<AssetKey>,layers:[Option<AssetKey>;6],_mesh:FrameLease<Resource>,_texture:Option<FrameLease<Resource>>,_layers:[Option<FrameLease<Resource>>;6],phase4_normal:Option<(Phase4Normal,FrameLease<Resource>)>}
 const TARGET_CEILING:usize=512*1024;
 struct Target{raw:NonNull<c_void>,actual:usize,_charge:Reservation}
 impl Target{
@@ -270,7 +272,8 @@ impl Uploads{
             instances+=g.count as u64;multi|=g.count>1;
             if texture.is_some(){textured+=1;}
             let (texture_key,texture)=match texture{Some((k,p))=>(Some(k),Some(p)),None=>(None,None)};
-            pins[i]=Some(Pins{mesh:g.key,texture:texture_key,layers:g.layers,_mesh:mesh,_texture:texture,_layers:layer_pins});
+            let phase4_normal=if resident{None}else{g.phase4_normal.and_then(|n|self.table.pin(r,t,n.key).map(|p|(n,p)))};
+            pins[i]=Some(Pins{mesh:g.key,texture:texture_key,layers:g.layers,_mesh:mesh,_texture:texture,_layers:layer_pins,phase4_normal});
         }
         // Move exact residency pins and inline matrices into the shared pass.
         if let Some(accepted)=world_offer(self.scope,t,groups,&native,&mut pins){if accepted{self.unified_offers+=1;}return accepted;}
@@ -313,7 +316,7 @@ impl WorldGroup{
     }
 }
 struct WorldFlight{
-    raw:NonNull<c_void>,ticket:WorkTicket,aspect:f32,resident:bool,gpu_only:bool,groups:[Option<WorldGroup>;WORLD_GROUPS],target:Option<Target>,revoked:bool,trim:bool,
+    raw:NonNull<c_void>,ticket:WorkTicket,aspect:f32,resident:bool,gpu_only:bool,phase4_view:Option<ViewUniform>,phase4_lights:Option<platinum_runtime::scene_lighting::LightSample>,phase4_revoked:bool,groups:[Option<WorldGroup>;WORLD_GROUPS],target:Option<Target>,revoked:bool,trim:bool,
 }
 impl Drop for WorldFlight{fn drop(&mut self){unsafe{platinum_game_draw_release(self.raw.as_ptr())}}}
 #[derive(Clone,Copy)]
@@ -333,7 +336,7 @@ const PRESENT_CEILING:usize=512*1024;
 struct GpuPresent{raw:NonNull<c_void>,target:Option<Target>,ticket:WorkTicket,trim:bool,charge:Option<Reservation>}
 impl Drop for GpuPresent{fn drop(&mut self){unsafe{platinum_game_gpu_preview_release(self.raw.as_ptr())}}}
 struct WorldPass{
-    aspect:f32,phase4_view:Option<ViewUniform>,phase4_lights:Option<platinum_runtime::scene_lighting::LightSample>,phase4_views:u64,phase4_instances:u64,phase4_rejected:u64,phase4_materials:u64,phase4_basic:u64,phase4_requirements:u32,preview:[Option<PreviewKeys>;WORLD_GROUPS],preview_ticket:Option<WorkTicket>,preview_shown:u64,preview_hidden:u64,preview_failed:u64,
+    aspect:f32,phase4_view:Option<ViewUniform>,phase4_lights:Option<platinum_runtime::scene_lighting::LightSample>,phase4_views:u64,phase4_instances:u64,phase4_rejected:u64,phase4_materials:u64,phase4_basic:u64,phase4_requirements:u32,phase4_normal_completed:u64,phase4_normal_revoked:u64,phase4_frame_metadata:u64,preview:[Option<PreviewKeys>;WORLD_GROUPS],preview_ticket:Option<WorkTicket>,preview_shown:u64,preview_hidden:u64,preview_failed:u64,
     budget:Budget,target:Option<Target>,flight:Option<WorldFlight>,present:Option<GpuPresent>,preview_charge:Option<Reservation>,
     gpu_only_submitted:u64,gpu_only_accepted:u64,coverage_samples:u64,gpu_present_submitted:u64,gpu_present_completed:u64,gpu_present_failed:u64,gpu_present_revoked:u64,gpu_present_us:u64,
     pending:[Option<WorldGroup>;WORLD_GROUPS],collecting:bool,blocked:bool,ticket:Option<WorkTicket>,
@@ -345,7 +348,7 @@ impl WorldPass{
     fn new()->Option<Self>{
         let n=TARGET_CEILING+if crate::ios_platform::platinum_gpu_preview_enabled(){PRESENT_CEILING}else{0};
         let b=Budget::new(Limits{total:n,classes:[n;CLASS_COUNT]}).ok()?;
-        Some(Self{aspect:1.,phase4_view:None,phase4_lights:None,phase4_views:0,phase4_instances:0,phase4_rejected:0,phase4_materials:0,phase4_basic:0,phase4_requirements:0,preview:[None;WORLD_GROUPS],preview_ticket:None,preview_shown:0,preview_hidden:0,preview_failed:0,budget:b,target:None,flight:None,present:None,preview_charge:None,gpu_only_submitted:0,gpu_only_accepted:0,coverage_samples:0,gpu_present_submitted:0,gpu_present_completed:0,gpu_present_failed:0,gpu_present_revoked:0,gpu_present_us:0,pending:std::array::from_fn(|_|None),collecting:false,blocked:false,ticket:None,submitted:0,completed:0,revoked:0,failed:0,nonempty:0,pixels:0,gpu_us:0,timed:0,mixed:0,groups:0,overlap:0,skipped:0,allocations:0,reuses:0,trims:0,scope_submitted:[0;5],scope_accepted:[0;5],resident:false,resident_submitted:0,resident_accepted:0,resident_revoked:0})
+        Some(Self{aspect:1.,phase4_view:None,phase4_lights:None,phase4_views:0,phase4_instances:0,phase4_rejected:0,phase4_materials:0,phase4_basic:0,phase4_requirements:0,phase4_normal_completed:0,phase4_normal_revoked:0,phase4_frame_metadata:0,preview:[None;WORLD_GROUPS],preview_ticket:None,preview_shown:0,preview_hidden:0,preview_failed:0,budget:b,target:None,flight:None,present:None,preview_charge:None,gpu_only_submitted:0,gpu_only_accepted:0,coverage_samples:0,gpu_present_submitted:0,gpu_present_completed:0,gpu_present_failed:0,gpu_present_revoked:0,gpu_present_us:0,pending:std::array::from_fn(|_|None),collecting:false,blocked:false,ticket:None,submitted:0,completed:0,revoked:0,failed:0,nonempty:0,pixels:0,gpu_us:0,timed:0,mixed:0,groups:0,overlap:0,skipped:0,allocations:0,reuses:0,trims:0,scope_submitted:[0;5],scope_accepted:[0;5],resident:false,resident_submitted:0,resident_accepted:0,resident_revoked:0})
     }
     fn clear_pending(&mut self){for p in &mut self.pending{*p=None;}}
     fn hide_preview(&mut self){if self.preview_ticket.take().is_some(){unsafe{platinum_game_preview_hide()};self.preview.fill(None);self.preview_charge=None;self.preview_hidden+=1;}}
@@ -353,6 +356,7 @@ impl WorldPass{
     fn report(&self){
         let target=self.target.as_ref().or_else(||self.flight.as_ref().and_then(|f|f.target.as_ref())).or_else(||self.present.as_ref().and_then(|p|p.target.as_ref()));
         crate::ios_platform::append_diagnostics(format!("Platinum phase4 material metadata_groups={} basic_color_groups={} requirements_seen=0x{:x} meaning=source_metadata_not_full_shading_admission\n",self.phase4_materials,self.phase4_basic,self.phase4_requirements));
+        crate::ios_platform::append_diagnostics(format!("Platinum phase4 flight metadata_frames={} normal_pin_groups_completed={} normal_pin_groups_revoked={} meaning=frame_matched_resource_leases_not_phase4_shader_execution\n",self.phase4_frame_metadata,self.phase4_normal_completed,self.phase4_normal_revoked));
         crate::ios_platform::append_diagnostics(format!("Platinum phase4 live_bridge views={} static_instances={} rejected={} meaning=source_packet_metadata_not_phase4_gpu_execution\n",self.phase4_views,self.phase4_instances,self.phase4_rejected));
         crate::ios_platform::append_diagnostics(format!("Platinum unified world submitted={} completed={} revoked={} failed={} nonempty={} pixels={} mixed={} groups={} overlap_removed={} skipped={} gpu_us={} timed={} target_allocations={} target_reuses={} target_trims={} target_actual_bytes={} target_charged_bytes={} pending={} preview_shown={} preview_hidden={} preview_failed={} preview_admitted={} scope_order=objects,terrain_lod,folded_terrain,distant_billboards,other scope_submitted={:?} scope_accepted={:?} resident_submitted={} resident_accepted={} resident_revoked={} gpu_only_submitted={} gpu_only_accepted={} coverage_samples={} gpu_present_submitted={} gpu_present_completed={} gpu_present_failed={} gpu_present_revoked={} gpu_present_us={} gpu_present_pending={} legacy_renderer=true\n",self.submitted,self.completed,self.revoked,self.failed,self.nonempty,self.pixels,self.mixed,self.groups,self.overlap,self.skipped,self.gpu_us,self.timed,self.allocations,self.reuses,self.trims,target.map_or(0,|t|t.actual),self.budget.snapshot().current,usize::from(self.flight.is_some()),self.preview_shown,self.preview_hidden,self.preview_failed,self.preview_ticket.is_some(),self.scope_submitted,self.scope_accepted,self.resident_submitted,self.resident_accepted,self.resident_revoked,self.gpu_only_submitted,self.gpu_only_accepted,self.coverage_samples,self.gpu_present_submitted,self.gpu_present_completed,self.gpu_present_failed,self.gpu_present_revoked,self.gpu_present_us,self.present.is_some()));
     }
@@ -397,8 +401,10 @@ fn world_revoke(scope:&'static str,key:Option<u64>){
     WORLD.with(|slot|{if let Some(w)=slot.borrow_mut().as_mut(){
         if w.preview.iter().flatten().any(|g|g.scope==scope&&key.is_none_or(|k|g.has_key(k))){w.hide_preview();}
         let matches=|g:&WorldGroup|g.scope==scope&&key.is_none_or(|k|g.has_key(k));
-        for p in &mut w.pending{if p.as_ref().is_some_and(&matches){*p=None;}}
-        if let Some(f)=&mut w.flight{if f.groups.iter().flatten().any(matches){f.revoked=true;}}
+        for p in &mut w.pending{if p.as_ref().is_some_and(&matches){*p=None;}else if let Some(g)=p{if g.scope==scope&&key.is_some_and(|k|g.pins.phase4_normal.as_ref().is_some_and(|(n,_)|n.key.key==k)){g.pins.phase4_normal=None;}}}
+        if let Some(f)=&mut w.flight{if f.groups.iter().flatten().any(matches){f.revoked=true;f.phase4_revoked=true;}
+            if f.groups.iter().flatten().any(|g|g.scope==scope&&g.pins.phase4_normal.as_ref().is_some_and(|(n,_)|key.is_none_or(|k|k==n.key.key))){f.phase4_revoked=true;}}
+
     }});
 }
 fn world_validate(scope:&'static str,r:&Runtime,current:&mut impl FnMut(AssetKey)->bool){
@@ -406,13 +412,15 @@ fn world_validate(scope:&'static str,r:&Runtime,current:&mut impl FnMut(AssetKey
         if w.preview_ticket.is_some_and(|t|!r.accepts(t))||w.preview.iter().flatten().any(|g|g.scope==scope&&!g.current(current)){w.hide_preview();}
         if let Some(f)=&mut w.flight{
             if !r.accepts(f.ticket)||f.groups.iter().flatten().any(|g|g.scope==scope&&!g.current(current)){f.revoked=true;}
+            if f.groups.iter().flatten().any(|g|g.scope==scope&&g.pins.phase4_normal.as_ref().is_some_and(|(n,_)|!current(n.key))){f.phase4_revoked=true;}
         }
     }});
 }
 fn world_validate_keys(scope:&'static str,t:WorkTicket,wanted:&[AssetKey]){
     WORLD.with(|slot|{if let Some(w)=slot.borrow_mut().as_mut(){
         if w.preview_ticket.is_some_and(|v|v!=t)||w.preview.iter().flatten().any(|g|g.scope==scope&&!g.current(&mut |k|wanted.contains(&k))){w.hide_preview();}
-        if let Some(f)=&mut w.flight{if f.ticket!=t||f.groups.iter().flatten().any(|g|g.scope==scope&&!g.current(&mut |k|wanted.contains(&k))){f.revoked=true;}}
+        if let Some(f)=&mut w.flight{if f.ticket!=t||f.groups.iter().flatten().any(|g|g.scope==scope&&!g.current(&mut |k|wanted.contains(&k))){f.revoked=true;}
+            if f.groups.iter().flatten().any(|g|g.scope==scope&&g.pins.phase4_normal.as_ref().is_some_and(|(n,_)|!wanted.contains(&n.key))){f.phase4_revoked=true;}}
     }});
 }
 fn world_guard_pause(){
@@ -446,6 +454,13 @@ pub(crate) fn world_poll(r:&Runtime){
             let status=unsafe{platinum_game_draw_status(f.raw.as_ptr(),&mut covered,&mut us)};
             if status==1{return;}
             w.completed+=1;
+            if !f.resident{
+                let normals=f.groups.iter().flatten().filter(|g|g.pins.phase4_normal.is_some()).count()as u64;
+                if status==2&&!f.revoked&&!f.phase4_revoked{
+                    if f.phase4_view.as_ref().is_some_and(ViewUniform::valid)&&f.phase4_lights.is_some(){w.phase4_frame_metadata+=1;}
+                    w.phase4_normal_completed+=normals;
+                }else{w.phase4_normal_revoked+=normals;}
+            }
             if f.resident&&status==2{if f.revoked{w.resident_revoked+=1;}else{w.resident_accepted+=1;}}
             if status==2&&us>0{w.gpu_us=w.gpu_us.saturating_add(us);w.timed+=1;}
             if status!=2{w.failed+=1;}else if f.revoked{w.revoked+=1;}else{
@@ -515,15 +530,16 @@ pub(crate) fn world_finish(r:&Runtime){
         if !w.resident{
             let valid_view=w.phase4_view.as_ref().is_some_and(ViewUniform::valid);
             if valid_view{w.phase4_views+=1;}
-            if let Some(l)=w.phase4_lights.take(){crate::ios_platform::append_diagnostics(format!("Platinum phase4 light source directional={} local={} shadow_required={} ambient_present={} display_model={} rejected={} overflow={} unsupported={} visits={} visit_limit={} complete_source={} exposure=unknown meaning=pre_exposure_source_metadata_not_cluster_or_shading_parity\n",l.directional_count,l.local_count,l.shadow_required(),l.ambient.is_some(),l.display_model,l.rejected,l.overflow,l.unsupported,l.visits,l.visit_limit,l.complete_source()));}
+            if let Some(l)=w.phase4_lights.as_ref(){crate::ios_platform::append_diagnostics(format!("Platinum phase4 light source directional={} local={} shadow_required={} ambient_present={} display_model={} rejected={} overflow={} unsupported={} visits={} visit_limit={} complete_source={} exposure=unknown meaning=pre_exposure_source_metadata_not_cluster_or_shading_parity\n",l.directional_count,l.local_count,l.shadow_required(),l.ambient.is_some(),l.display_model,l.rejected,l.overflow,l.unsupported,l.visits,l.visit_limit,l.complete_source()));}
             for g in w.pending.iter().flatten().filter(|g|g.scope=="objects"){
                 if let Some(m)=g.phase4_material.filter(|m|m.valid()){w.phase4_materials+=1;w.phase4_requirements|=m.flags[1];if m.basic_color_supported(){w.phase4_basic+=1;}}
+                if let Some((n,_))=&g.pins.phase4_normal{crate::ios_platform::append_diagnostics(format!("Platinum phase4 normal pin key={} xy={} alpha_mask={} meaning=lease_only\n",n.key.key,n.xy,n.mask));}
                 for instance in &g.rigid[..g.native.instances]{
                     if valid_view&&instance.as_ref().is_some_and(RigidUniform::valid){w.phase4_instances+=1;}else{w.phase4_rejected+=1;}
                 }
             }
         }
         let groups=std::mem::replace(&mut w.pending,std::array::from_fn(|_|None));
-        w.flight=Some(WorldFlight{raw,ticket:t,aspect:w.aspect,resident:w.resident,gpu_only,groups,target:Some(target),revoked:false,trim:false});if !w.resident{w.report();}
+        w.flight=Some(WorldFlight{raw,ticket:t,aspect:w.aspect,resident:w.resident,gpu_only,phase4_view:w.phase4_view.take(),phase4_lights:w.phase4_lights.take(),phase4_revoked:false,groups,target:Some(target),revoked:false,trim:false});if !w.resident{w.report();}
     });
 }

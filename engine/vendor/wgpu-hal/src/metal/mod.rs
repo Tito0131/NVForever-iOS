@@ -1503,6 +1503,8 @@ struct CommandState {
     render: Option<Retained<ProtocolObject<dyn MTLRenderCommandEncoder>>>,
     compute: Option<Retained<ProtocolObject<dyn MTLComputeCommandEncoder>>>,
     raw_primitive_type: MTLPrimitiveType,
+    #[cfg(target_os = "ios")]
+    platinum_raster: command::PlatinumRasterState,
     index: Option<IndexState>,
     stage_infos: MultiStageData<PipelineStageInfo>,
 

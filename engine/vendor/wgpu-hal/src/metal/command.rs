@@ -29,6 +29,32 @@ use smallvec::SmallVec;
 // has to match `Temp::binding_sizes`
 const WORD_SIZE: usize = 4;
 
+// Pass-local scalar cache only. No raw object pointer, resource retention or
+// cross-pass assumption. First use always encodes the source state.
+#[cfg(target_os = "ios")]
+#[derive(Default)]
+pub(super) struct PlatinumRasterState {
+    winding: Option<objc2_metal::MTLWinding>,
+    cull: Option<objc2_metal::MTLCullMode>,
+    fill: Option<objc2_metal::MTLTriangleFillMode>,
+    clip: Option<objc2_metal::MTLDepthClipMode>,
+    bias: Option<[u32;3]>,
+}
+#[cfg(target_os = "ios")]
+fn changed<T: Copy + PartialEq>(old:&mut Option<T>, new:T)->bool{
+    if *old==Some(new){false}else{*old=Some(new);true}
+}
+fn platinum_submission_enabled()->bool{
+    #[cfg(target_os = "ios")]
+    {
+        static ENABLED:std::sync::OnceLock<bool>=std::sync::OnceLock::new();
+        *ENABLED.get_or_init(||std::env::var_os("NVF_PLATINUM_GAMEPLAY_RENDERER").as_deref()!=Some(std::ffi::OsStr::new("0")))
+    }
+    #[cfg(not(target_os = "ios"))]
+    {false}
+}
+
+
 impl Default for super::CommandState {
     fn default() -> Self {
         Self {
@@ -37,6 +63,8 @@ impl Default for super::CommandState {
             render: None,
             compute: None,
             raw_primitive_type: MTLPrimitiveType::Point,
+            #[cfg(target_os = "ios")]
+            platinum_raster: Default::default(),
             index: None,
             stage_infos: Default::default(),
             storage_buffer_length_map: Default::default(),
@@ -355,8 +383,8 @@ impl super::CommandEncoder {
                         binding: *binding_location,
                     };
                     if let Some(size) = binding_size {
-                        self.state.storage_buffer_length_map.insert((br, 0), *size);
-                        changes_sizes_buffer = true;
+                        let previous=self.state.storage_buffer_length_map.insert((br, 0), *size);
+                        changes_sizes_buffer |= !platinum_submission_enabled()||previous!=Some(*size);
                     }
                 }
                 super::BufferLikeResource::StorageBindingArray {
@@ -372,10 +400,8 @@ impl super::CommandEncoder {
                         binding: *binding_location,
                     };
                     for &(array_idx, size) in array_element_sizes {
-                        self.state
-                            .storage_buffer_length_map
-                            .insert((br, array_idx), size);
-                        changes_sizes_buffer = true;
+                        let previous=self.state.storage_buffer_length_map.insert((br, array_idx), size);
+                        changes_sizes_buffer |= !platinum_submission_enabled()||previous!=Some(size);
                     }
                 }
                 super::BufferLikeResource::AccelerationStructure(ptr) => {
@@ -432,6 +458,8 @@ impl super::CommandState {
     fn reset(&mut self) {
         self.storage_buffer_length_map.clear();
         self.vertex_buffer_size_map.clear();
+        #[cfg(target_os = "ios")]
+        {self.platinum_raster=Default::default();}
         self.stage_infos.vs.clear();
         self.stage_infos.fs.clear();
         self.stage_infos.cs.clear();
@@ -1132,6 +1160,7 @@ impl crate::CommandEncoder for super::CommandEncoder {
                 group_index,
                 group,
             );
+            if !platinum_submission_enabled()||group.counters.ts.buffers!=0||group.counters.ts.textures!=0||group.counters.ts.samplers!=0 {
             self.update_bind_group_state(
                 Encoder::Task(&encoder),
                 // All zeros, as ts comes first
@@ -1141,6 +1170,8 @@ impl crate::CommandEncoder for super::CommandEncoder {
                 group_index,
                 group,
             );
+            }
+            if !platinum_submission_enabled()||group.counters.ms.buffers!=0||group.counters.ms.textures!=0||group.counters.ms.samplers!=0 {
             self.update_bind_group_state(
                 Encoder::Mesh(&encoder),
                 group.counters.ts.clone(),
@@ -1149,6 +1180,7 @@ impl crate::CommandEncoder for super::CommandEncoder {
                 group_index,
                 group,
             );
+            }
             self.update_bind_group_state(
                 Encoder::Fragment(&encoder),
                 super::ResourceData {
@@ -1318,6 +1350,27 @@ impl crate::CommandEncoder for super::CommandEncoder {
 
         let encoder = self.state.render.as_ref().unwrap();
         encoder.setRenderPipelineState(&pipeline.raw);
+        #[cfg(target_os = "ios")]
+        let optimized=platinum_submission_enabled();
+        #[cfg(not(target_os = "ios"))]
+        let optimized=false;
+        #[cfg(target_os = "ios")]
+        if optimized {
+            let cache=&mut self.state.platinum_raster;
+            if changed(&mut cache.winding,pipeline.raw_front_winding){encoder.setFrontFacingWinding(pipeline.raw_front_winding);}
+            if changed(&mut cache.cull,pipeline.raw_cull_mode){encoder.setCullMode(pipeline.raw_cull_mode);}
+            if changed(&mut cache.fill,pipeline.raw_triangle_fill_mode){encoder.setTriangleFillMode(pipeline.raw_triangle_fill_mode);}
+            if let Some(depth_clip)=pipeline.raw_depth_clip_mode{
+                if changed(&mut cache.clip,depth_clip){encoder.setDepthClipMode(depth_clip);}
+            }
+            if let Some((ref state,bias))=pipeline.depth_stencil{
+                // Depth-stencil objects and pipeline layouts always bind.
+                encoder.setDepthStencilState(Some(state));
+                let key=[(bias.constant as f32).to_bits(),bias.slope_scale.to_bits(),bias.clamp.to_bits()];
+                if changed(&mut cache.bias,key){encoder.setDepthBias_slopeScale_clamp(bias.constant as f32,bias.slope_scale,bias.clamp);}
+            }
+        }
+        if !optimized {
         encoder.setFrontFacingWinding(pipeline.raw_front_winding);
         encoder.setCullMode(pipeline.raw_cull_mode);
         encoder.setTriangleFillMode(pipeline.raw_triangle_fill_mode);
@@ -1331,6 +1384,7 @@ impl crate::CommandEncoder for super::CommandEncoder {
                 bias.slope_scale,
                 bias.clamp,
             );
+        }
         }
 
         if pipeline.vs_info.is_some() {

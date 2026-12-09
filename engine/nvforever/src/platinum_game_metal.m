@@ -368,8 +368,10 @@ int platinum_game_phase4_prepare(const uint8_t *bytes,size_t len){
         static dispatch_once_t once;
         dispatch_once(&once,^{
             id<MTLDevice> device=Device();if(!device)return;
-            // Bytes are immutable static Rust executable data for process life.
-            dispatch_data_t data=dispatch_data_create(bytes,len,dispatch_get_global_queue(QOS_CLASS_UTILITY,0),DISPATCH_DATA_DESTRUCTOR_NONE);
+            // Copy the embedded bytes once into dispatch-owned storage. The public
+            // DEFAULT destructor copies on creation; it never frees Rust static data.
+            dispatch_data_t data=dispatch_data_create(bytes,len,dispatch_get_global_queue(QOS_CLASS_UTILITY,0),DISPATCH_DATA_DESTRUCTOR_DEFAULT);
+            if(!data)return;
             NSError *error=nil;id<MTLLibrary> library=[device newLibraryWithData:data error:&error];if(!library)return;
             id<MTLFunction> vertex=[library newFunctionWithName:@"pg4_rigid_vertex"];
             if(!vertex)return;

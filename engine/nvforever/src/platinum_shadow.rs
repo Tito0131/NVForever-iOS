@@ -148,23 +148,70 @@ fn report_shadow_source(
 // The existing renderer owns both the texture and its hazard tracking. Run a
 // tiny diagnostic on that same queue after the graph Submit set. No HAL/raw
 // handles, CPU depth transfer, full map copy, wait or second shadow pass.
-const PLATINUM_SHADOW_ACCESS_WGSL:&str=r#"
-@group(0) @binding(0) var shadow: texture_depth_2d_array;
-@group(0) @binding(1) var<storage,read_write> result: array<u32,2>;
-@compute @workgroup_size(1)
-fn verify() {
-    let size = textureDimensions(shadow, 0);
-    let p = vec2<i32>(size / 2u);
-    let d = textureLoad(shadow,p,0,0);
-    let valid = d >= 0.0 && d <= 1.0;
-    result[0] = select(0u,0x504c4154u,valid);
-    result[1] = select(0u,0x53484457u,valid);
+const PLATINUM_SHADOW_ACCESS_WGSL:&str=include_str!("platinum_shadow_access.wgsl");
+// Storage layout: two vec4 headers, four 80-byte cascades, eight 80-byte
+// cases. Explicit little-endian scalar encoding avoids Rust padding/ABI guesses.
+const SHADOW_PACKET_BYTES:usize=992;
+fn directional_shadow_packet(s:&bevy::pbr::PlatinumShadowSource)->Option<([u8;SHADOW_PACKET_BYTES],usize)>{
+    let (_,direction,normal_bias,depth_bias,overlap,_)=s.directional_parameters(0)?;
+    if !direction.is_finite()||direction.length_squared()<0.9||![normal_bias,depth_bias,overlap].iter().all(|v|v.is_finite())||!(0. ..1.).contains(&overlap){return None;}
+    let mut cascades=[None;4];let mut count=0usize;let mut previous=0.;
+    for (i,dst) in cascades.iter_mut().enumerate(){
+        let Some((layer,clip,texel,far))=s.cascade(0,i)else{break;};
+        if layer>=s.directional_layers||!clip.is_finite()||!clip.determinant().is_finite()||clip.determinant()==0.||!texel.is_finite()||texel<=0.||!far.is_finite()||far<=previous{return None;}
+        *dst=Some((layer,clip,texel,far));previous=far;count+=1;
+    }
+    if count==0{return None;}
+    let mut out=[0u8;SHADOW_PACKET_BYTES];
+    let mut write=|offset:usize,values:&[f32]|{for (i,v) in values.iter().enumerate(){out[offset+4*i..offset+4*i+4].copy_from_slice(&v.to_le_bytes());}};
+    write(0,&[direction.x,direction.y,direction.z,normal_bias]);
+    write(16,&[depth_bias,overlap,count as f32,0.]);
+    for (i,c) in cascades.iter().flatten().enumerate(){
+        write(32+80*i,&c.1.to_cols_array());write(96+80*i,&[c.2,c.3,c.0 as f32,0.]);
+    }
+    // Independent CPU projection reference using f64 column-major products.
+    let project=|c:(u32,Mat4,f32,f32),point:Vec3,n:Vec3|->Option<[f32;4]>{
+        let p:[f64;4]=std::array::from_fn(|i|if i==3{1.}else{f64::from(point[i])+f64::from(normal_bias)*f64::from(c.2)*f64::from(n[i])+f64::from(depth_bias)*f64::from(direction[i])});
+        let m=c.1.to_cols_array_2d();
+        let q:[f64;4]=std::array::from_fn(|i|(0..4).map(|j|f64::from(m[j][i])*p[j]).sum());
+        if !q.iter().all(|x|x.is_finite()){return None;}
+        if q[3]<=0.{return Some([0.;4]);}
+        let x=q[0]/q[3];let y=q[1]/q[3];let z=q[2]/q[3];
+        if x.abs()>1.||y.abs()>1.||!(0. ..=1.).contains(&z){return Some([0.;4]);}
+        Some([(x*0.5+0.5)as f32,(-y*0.5+0.5)as f32,z as f32,1.])
+    };
+    let mut cases=0usize;let mut in_bounds=0usize;
+    for i in 0..count{
+        let c=cascades[i]?;let lower=if i==0{0.}else{cascades[i-1]?.3};
+        // Known clip-space interior point transformed through the real source
+        // matrix. Synthetic receiver, not a claim of actual surface visibility.
+        let world=c.1.inverse()*Vec4::new(0.17,-0.21,0.45,1.);
+        if !world.is_finite()||world.w==0.{return None;}
+        let point=world.truncate()/world.w;
+        let n=direction.normalize();
+        let blend_start=(1.-overlap)*c.3;
+        let interior=(lower+blend_start.max(lower))*0.5;
+        for (distance,weight) in [(interior,0.),((blend_start+ c.3)*0.5,0.5)]{
+            if distance<lower||distance>=c.3||!distance.is_finite(){continue;}
+            let actual_weight=if i+1<count&&overlap>0.&&distance>=blend_start{((distance-blend_start)/(c.3-blend_start)).clamp(0.,1.)}else{0.};
+            if weight!=0.&&(i+1==count||overlap==0.){continue;}
+            let a=project(c,point,n)?;
+            let b=if actual_weight>0.{project(cascades[i+1]?,point,n)?}else{[0.;4]};
+            in_bounds+=usize::from(a[3]==1.);
+            let off=352+80*cases;
+            write(off,&[point.x,point.y,point.z,distance]);write(off+16,&[n.x,n.y,n.z,0.]);
+            write(off+32,&[i as f32,actual_weight,0.,0.]);write(off+48,&a);write(off+64,&b);cases+=1;
+        }
+    }
+    if cases==0||in_bounds==0||cases>8{return None;}
+    write(28,&[cases as f32]);Some((out,cases))
 }
-"#;
+
 #[derive(Default)]
 struct ShadowAccessProbe{
     pipeline:Option<wgpu::ComputePipeline>,
     result:Option<wgpu::Buffer>,
+    packet:Option<wgpu::Buffer>,
     readback:Option<wgpu::Buffer>,
     pending:Option<(u64,std::sync::Arc<std::sync::atomic::AtomicU8>)>,
     last_frame:u64,submitted:u64,completed:u64,failed:u64,skipped:u64,
@@ -174,6 +221,7 @@ fn prove_shadow_access(
     views:Query<(&bevy::render::view::ExtractedView,&bevy::pbr::ViewShadowBindings,&bevy::pbr::ViewLightsUniformOffset)>,
     device:Res<bevy::render::renderer::RenderDevice>,
     queue:Res<bevy::render::renderer::RenderQueue>,
+    samplers:Option<Res<bevy::pbr::ShadowSamplers>>,
     mut probe:Local<ShadowAccessProbe>,
 ){
     use std::sync::{Arc,atomic::{AtomicU8,Ordering}};
@@ -184,7 +232,7 @@ fn prove_shadow_access(
         let frame=*frame;
         p.pending=None;
         if status==1{p.completed+=1;}else{p.failed+=1;}
-        crate::ios_platform::append_diagnostics(format!("Platinum phase4 same_queue_shadow completion_frame={frame} valid={status} submitted={} completed={} failed={} meaning=GPU_access_status_not_depth_values_or_visibility_parity\n",p.submitted,p.completed,p.failed));
+        crate::ios_platform::append_diagnostics(format!("Platinum phase4 same_queue_shadow completion_frame={frame} valid={status} submitted={} completed={} failed={} meaning=GPU_cascade_projection_and_PCF_status_not_gameplay_visibility_parity\n",p.submitted,p.completed,p.failed));
     }
     if !source.sampled||source.frame==p.last_frame||p.failed>=3{return;}
     p.last_frame=source.frame;
@@ -196,6 +244,8 @@ fn prove_shadow_access(
     let Ok((v,b,o))=views.get(s.render_view)else{p.skipped+=1;return;};
     if !s.matches_bindings(source.frame,v,b,o)||b.directional_light_depth_texture.format()!=wgpu::TextureFormat::Depth32Float||
         !b.directional_light_depth_texture.usage().contains(wgpu::TextureUsages::TEXTURE_BINDING){p.skipped+=1;return;}
+    let Some(samplers)=samplers else{p.skipped+=1;return;};
+    let Some((packet,cases))=directional_shadow_packet(s)else{p.skipped+=1;return;};
     let d=device.wgpu_device();
     if p.pipeline.is_none(){
         let shader=d.create_shader_module(wgpu::ShaderModuleDescriptor{
@@ -207,14 +257,18 @@ fn prove_shadow_access(
         });
         p.result=Some(d.create_buffer(&wgpu::BufferDescriptor{label:Some("Platinum shadow status"),size:8,usage:wgpu::BufferUsages::STORAGE|wgpu::BufferUsages::COPY_SRC,mapped_at_creation:false}));
         p.readback=Some(d.create_buffer(&wgpu::BufferDescriptor{label:Some("Platinum shadow status readback"),size:8,usage:wgpu::BufferUsages::MAP_READ|wgpu::BufferUsages::COPY_DST,mapped_at_creation:false}));
+        p.packet=Some(d.create_buffer(&wgpu::BufferDescriptor{label:Some("Platinum cascade packet"),size:SHADOW_PACKET_BYTES as u64,usage:wgpu::BufferUsages::STORAGE|wgpu::BufferUsages::COPY_DST,mapped_at_creation:false}));
         p.pipeline=Some(pipeline);
     }
-    let (Some(pipeline),Some(result),Some(readback))=(&p.pipeline,&p.result,&p.readback)else{return;};
+    let (Some(pipeline),Some(result),Some(readback),Some(packet_buffer))=(&p.pipeline,&p.result,&p.readback,&p.packet)else{return;};
+    queue.write_buffer(packet_buffer,0,&packet);
     let bindings=d.create_bind_group(&wgpu::BindGroupDescriptor{
         label:Some("Platinum exact current shadow bindings"),layout:&pipeline.get_bind_group_layout(0),
         entries:&[
             wgpu::BindGroupEntry{binding:0,resource:wgpu::BindingResource::TextureView(&b.directional_light_depth_texture_view)},
             wgpu::BindGroupEntry{binding:1,resource:result.as_entire_binding()},
+            wgpu::BindGroupEntry{binding:2,resource:packet_buffer.as_entire_binding()},
+            wgpu::BindGroupEntry{binding:3,resource:wgpu::BindingResource::Sampler(&samplers.directional_light_comparison_sampler)},
         ],
     });
     let mut encoder=d.create_command_encoder(&wgpu::CommandEncoderDescriptor{label:Some("Platinum post-shadow access")});
@@ -238,7 +292,7 @@ fn prove_shadow_access(
         done.store(if valid{1}else{2},Ordering::Release);
     });
     p.pending=Some((source.frame,status));p.submitted+=1;
-    crate::ios_platform::append_diagnostics(format!("Platinum phase4 same_queue_shadow submitted_frame={} submitted={} skipped={} bytes_readback=8 meaning=status_only_single_directional_layer_no_depth_export\n",source.frame,p.submitted,p.skipped));
+    crate::ios_platform::append_diagnostics(format!("Platinum phase4 same_queue_shadow submitted_frame={} submitted={} skipped={} cases={} bytes_readback=8 meaning=synthetic_receivers_live_cascades_hardware_PCF_no_depth_export\n",source.frame,p.submitted,p.skipped,cases));
 }
 pub(crate) fn install(app:&mut App){
     let start=Instant::now();

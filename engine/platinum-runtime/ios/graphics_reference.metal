@@ -248,6 +248,39 @@ fragment float4 pg4_material_display_detail(PG4RigidVarying v [[stage_in]],
     }
     return float4(color,1.0);
 }
+// Live directional-only dielectric highlight diagnostic using the actual
+// legacy F_AB LUT. No supplied fixture coefficients or local specular guess.
+fragment float4 pg4_live_display_specular(PG4RigidVarying v [[stage_in]],
+    constant PG4Material& m [[buffer(0)]],constant PG4LightHeader& header [[buffer(1)]],
+    constant PG4SceneLight* lights [[buffer(2)]],constant PG4DetailUniform& detail [[buffer(3)]],
+    texture2d<float> diffuse [[texture(0)]],texture2d<float> normal_map [[texture(1)]],
+    texture2d<float> dfg [[texture(2)]],sampler source_sampler [[sampler(0)]],
+    sampler normal_sampler [[sampler(1)]],sampler dfg_sampler [[sampler(2)]]){
+    uint mode=detail.flags.x;
+    if(mode>2u||detail.flags.y>1u||(detail.flags.y!=0u&&mode!=1u)||m.parameters.z!=0.0)discard_fragment();
+    float4 c=pg4_material_color_allowed(v,m,diffuse,source_sampler,mode==0u?0u:1u);
+    if((m.flags.x&4u)!=0u)return c;
+    if(header.counts.x>4u||header.ambient_exposure.w<=0.0||any(header.counts.yzw!=uint3(0)))discard_fragment();
+    float4 texel=float4(0.5,0.5,1.0,1.0);
+    float3 n=pg4_safe_unit(v.normal);
+    if(mode!=0u){texel=normal_map.sample(normal_sampler,pg4_material_uv(m,v.uv));n=pg4_mikk_normal(v.normal,v.tangent,texel.rgb,uint3(mode==2u,(m.flags.x&32u)!=0u,0u));}
+    if(dot(n,n)==0.0)discard_fragment();
+    float exposure=header.ambient_exposure.w;
+    float3 direct=pg4_direct_diffuse(n,v.relative_world,header,lights);
+    float3 color=pg4_diffuse(c.rgb,float3(header.ambient_exposure.xyz)*exposure,direct*exposure,float2(1.0));
+    float3 view=pg4_safe_unit(-v.relative_world);
+    float nv=max(dot(n,view),0.0001);
+    float2 fab=dfg.sample(dfg_sampler,float2(nv,m.parameters.y),level(0.0)).rg;
+    if(!all(isfinite(fab))||any(fab<0.0)||fab.x+fab.y<=0.0)discard_fragment();
+    for(uint i=0;i<header.counts.x;i++){
+        PG4SceneLight l=lights[i];if(l.direction_kind.w!=0.0)discard_fragment();
+        float3 toward=float3(l.direction_kind.xyz);
+        float nl=saturate(dot(n,toward));if(nl<=0.0)continue;
+        float fr=pg4_display_specular(n,view,toward,float4(m.parameters.y,m.parameters.w,1.0,1.0),float4(fab,1.0,0.0),texel.a,detail.flags.y!=0u).z;
+        color+=fr*nl*pow(max(float3(l.color.xyz)*exposure,0.0),float3(2.2));
+    }
+    return float4(color,1.0);
+}
 // Live source diagnostic only: actual texture binding and tangent frame.
  // No assumed light exposure, DFG or shadow visibility.
 fragment float4 pg4_live_normal_diagnostic(PG4RigidVarying v [[stage_in]],constant PG4Material& m [[buffer(0)]],

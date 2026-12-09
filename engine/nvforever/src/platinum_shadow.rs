@@ -135,6 +135,7 @@ pub(crate) fn install(app:&mut App){
     app.world_mut().resource_mut::<PhysState>().install_platinum_residency(residency);
     app.insert_non_send(shadow);
     app.insert_resource(attachments);
+    if crate::ios_platform::platinum_phase4_live_enabled(){crate::platinum_game_metal::capture_dfg_source(app);}
     app.init_resource::<PlatinumWorldEpoch>();
     app.add_schedule(Schedule::new(ShadowCapture));
     app.world_mut().resource_mut::<MainScheduleOrder>().insert_after(Last,ShadowCapture);

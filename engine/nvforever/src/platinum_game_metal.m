@@ -356,14 +356,16 @@ typedef struct {float clip_rows[4][4],camera_origin[4],viewport[4];} PG4LiveView
 typedef struct {float world_rows[3][4],normal_rows[3][4],orientation[4];} PG4LiveRigid;
 typedef struct {float base[4],emissive[4],parameters[4],uv_rows[2][4],emissive_rule[4];uint32_t flags[4];} PG4LiveMaterial;
 typedef struct {void *mesh,*diffuse,*normal;const PG4LiveRigid *rigid;size_t instances,indexOffset,indexCount;
-    uint32_t wide,xy;PG4LiveMaterial material;uint32_t diffuseSampler,normalSampler;} PG4LiveGroup;
-_Static_assert(sizeof(PG4LiveView)==96&&sizeof(PG4LiveRigid)==112&&sizeof(PG4LiveMaterial)==112&&sizeof(PG4LiveGroup)==184&&offsetof(PG4LiveGroup,material)==64&&offsetof(PG4LiveGroup,diffuseSampler)==176,"Phase4 live ABI");
+    uint32_t wide,xy;PG4LiveMaterial material;uint32_t diffuseSampler,normalSampler,specularMask,specularAllowed;} PG4LiveGroup;
+_Static_assert(sizeof(PG4LiveView)==96&&sizeof(PG4LiveRigid)==112&&sizeof(PG4LiveMaterial)==112&&sizeof(PG4LiveGroup)==192&&offsetof(PG4LiveGroup,material)==64&&offsetof(PG4LiveGroup,diffuseSampler)==176,"Phase4 live ABI");
 typedef struct {float ambientExposure[4];uint32_t counts[4];} PG4LightHeader;
 typedef struct {float positionRange[4],directionKind[4],color[4],cone[4];uint32_t flags[4];} PG4Light;
 typedef struct {PG4LightHeader header;PG4Light lights[36];} PG4LightPacket;
 typedef struct {uint32_t flags[4];float dfg[4];} PG4Detail;
 _Static_assert(sizeof(PG4LightHeader)==32&&sizeof(PG4Light)==80&&sizeof(PG4LightPacket)==2912&&offsetof(PG4LightPacket,lights)==32&&sizeof(PG4Detail)==32,"Phase4 light ABI");
-static id<MTLRenderPipelineState> PG4Color,PG4Normal,PG4Lit;
+static id<MTLRenderPipelineState> PG4Color,PG4Normal,PG4Lit,PG4Specular;
+static id<MTLTexture> PG4DFG;
+static id<MTLSamplerState> PG4DFGSampler;
 static id<MTLDepthStencilState> PG4Depth;
 static id<MTLSamplerState> PG4Sampler;
 static id<MTLTexture> PG4White;
@@ -384,7 +386,7 @@ static id<MTLSamplerState> PG4SourceSampler(uint32_t code){
     if(state)PG4SourceSamplers[index]=state;
     return state;
 }
-int platinum_game_phase4_prepare(const uint8_t *bytes,size_t len){
+int platinum_game_phase4_prepare(const uint8_t *bytes,size_t len,const uint8_t *dfg,size_t dfgLen){
     @autoreleasepool{
         if(!bytes||!len)return 0;
         static dispatch_once_t once;
@@ -436,6 +438,26 @@ int platinum_game_phase4_prepare(const uint8_t *bytes,size_t len){
                 error=nil;lit=[device newRenderPipelineStateWithDescriptor:p error:&error];
                 if(!lit)NSLog(@"Platinum phase4 optional lighting pipeline failed error=%@",error);
             }else{NSLog(@"Platinum phase4 optional lighting function missing");}
+            // Optional, fixed 64x64 RG16Float copy of the actual legacy LUT.
+            // Only create this pipeline if the source was captured and checked.
+            if(lit&&dfg&&dfgLen==64*64*4){
+                MTLTextureDescriptor *lutDesc=[MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRG16Float width:64 height:64 mipmapped:NO];
+                lutDesc.storageMode=MTLStorageModeShared;lutDesc.usage=MTLTextureUsageShaderRead;
+                id<MTLTexture> lut=[device newTextureWithDescriptor:lutDesc];
+                MTLSamplerDescriptor *ls=[MTLSamplerDescriptor new];
+                ls.minFilter=MTLSamplerMinMagFilterLinear;ls.magFilter=MTLSamplerMinMagFilterLinear;ls.mipFilter=MTLSamplerMipFilterNotMipmapped;
+                ls.sAddressMode=MTLSamplerAddressModeClampToEdge;ls.tAddressMode=MTLSamplerAddressModeClampToEdge;ls.rAddressMode=MTLSamplerAddressModeClampToEdge;
+                id<MTLSamplerState> lutSampler=[device newSamplerStateWithDescriptor:ls];
+                id<MTLFunction> spec=[library newFunctionWithName:@"pg4_live_display_specular"];
+                if(lut&&lut.allocatedSize<=64*1024&&lutSampler&&spec){
+                    [lut replaceRegion:MTLRegionMake2D(0,0,64,64) mipmapLevel:0 withBytes:dfg bytesPerRow:256];
+                    MTLRenderPipelineDescriptor *p=[MTLRenderPipelineDescriptor new];p.label=@"pg4_live_display_specular";
+                    p.vertexFunction=vertex;p.fragmentFunction=spec;p.colorAttachments[0].pixelFormat=MTLPixelFormatRGBA8Unorm;p.depthAttachmentPixelFormat=MTLPixelFormatDepth32Float;
+                    error=nil;id<MTLRenderPipelineState> pipeline=[device newRenderPipelineStateWithDescriptor:p error:&error];
+                    if(pipeline){PG4DFG=lut;PG4DFGSampler=lutSampler;PG4Specular=pipeline;}
+                    else NSLog(@"Platinum phase4 optional specular pipeline failed error=%@",error);
+                }
+            }
             // Publish the complete required set only after all resources succeeded.
             // ARC releases every local resource on a failed initialization.
             PG4Color=color;PG4Normal=normal;PG4Lit=lit;PG4Depth=depth;PG4Sampler=sampler;PG4White=whiteTexture;
@@ -445,14 +467,19 @@ int platinum_game_phase4_prepare(const uint8_t *bytes,size_t len){
     }
 }
 int platinum_game_phase4_lighting_ready(void){return PG4Lit?1:0;}
+int platinum_game_phase4_specular_ready(void){return PG4Specular&&PG4DFG&&PG4DFGSampler?1:0;}
 void *platinum_game_phase4_draw(void *targetHandle,const PG4LiveView *view,const PG4LiveGroup *groups,size_t count,const PG4LightPacket *lighting){
     @autoreleasepool{
         PGTarget *target=(__bridge PGTarget *)targetHandle;
         if(!target||!view||!groups||!count||count>DrawGroups||!PG4Color||!PG4Normal||!PG4Depth||!PG4Sampler||!PG4White||
             atomic_load_explicit(&target->busy,memory_order_acquire))return NULL;
+        BOOL directionalOnly=lighting&&lighting->header.counts[0]>0;
         if(lighting){
             if(!PG4Lit||lighting->header.counts[0]>36||lighting->header.counts[1]||lighting->header.counts[2]||lighting->header.counts[3]||!isfinite(lighting->header.ambientExposure[3])||lighting->header.ambientExposure[3]<=0)return NULL;
-            for(uint32_t i=0;i<lighting->header.counts[0];i++)if(lighting->lights[i].flags[0]||lighting->lights[i].flags[1]||lighting->lights[i].flags[2]||lighting->lights[i].flags[3])return NULL;
+            for(uint32_t i=0;i<lighting->header.counts[0];i++){
+                if(lighting->lights[i].flags[0]||lighting->lights[i].flags[1]||lighting->lights[i].flags[2]||lighting->lights[i].flags[3])return NULL;
+                if(lighting->lights[i].directionKind[3]!=0)directionalOnly=NO;
+            }
         }
         for(NSUInteger i=0;i<count;i++){
             PG4LiveGroup q=groups[i];PGUpload *g=(__bridge PGUpload *)q.mesh,*d=(__bridge PGUpload *)q.diffuse,*n=(__bridge PGUpload *)q.normal;
@@ -462,6 +489,7 @@ void *platinum_game_phase4_draw(void *targetHandle,const PG4LiveView *view,const
             if(((q.material.flags[0]&1u)!=0)!=(d!=nil)||q.material.flags[1]!=(n?1u:0u)||(!n&&q.xy))return NULL;
             if(d&&(!d->texture||atomic_load_explicit(&d->status,memory_order_acquire)!=2))return NULL;
             if(n&&(!n->texture||atomic_load_explicit(&n->status,memory_order_acquire)!=2))return NULL;
+            if(q.specularMask>1||q.specularAllowed>1||(q.specularMask&&(!n||q.xy)))return NULL;
             if((q.diffuseSampler!=0)!=(d!=nil)||(q.normalSampler!=0)!=(n!=nil)||q.diffuseSampler>64||q.normalSampler>64)return NULL;
             if(!PG4SourceSampler(q.diffuseSampler)||(n&&!PG4SourceSampler(q.normalSampler)))return NULL;
         }
@@ -482,7 +510,8 @@ void *platinum_game_phase4_draw(void *targetHandle,const PG4LiveView *view,const
         id<MTLRenderPipelineState> last=nil;
         for(NSUInteger i=0;i<count;i++){
             PG4LiveGroup q=groups[i];PGUpload *g=(__bridge PGUpload *)q.mesh,*d=(__bridge PGUpload *)q.diffuse,*n=(__bridge PGUpload *)q.normal;
-            id<MTLRenderPipelineState> pipeline=lighting?PG4Lit:(n?PG4Normal:PG4Color);
+            BOOL specular=directionalOnly&&q.specularAllowed&&platinum_game_phase4_specular_ready();
+            id<MTLRenderPipelineState> pipeline=lighting?(specular?PG4Specular:PG4Lit):(n?PG4Normal:PG4Color);
             if(last!=pipeline){[e setRenderPipelineState:pipeline];last=pipeline;}
             [e setVertexBuffer:g->destination offset:0 atIndex:0];[e setVertexBytes:q.rigid length:q.instances*sizeof(PG4LiveRigid) atIndex:2];
             [e setFragmentBytes:&q.material length:sizeof(q.material) atIndex:0];
@@ -491,7 +520,8 @@ void *platinum_game_phase4_draw(void *targetHandle,const PG4LiveView *view,const
             if(lighting){
                 // Existing verified detail shader, diffuse-only. No invented DFG
                 // or specular contribution; absent normal binds unused white.
-                PG4Detail detail={.flags={n?(q.xy?2u:1u):0u,0,0,0},.dfg={0,0,0,0}};
+                PG4Detail detail={.flags={n?(q.xy?2u:1u):0u,specular?q.specularMask:0u,0,0},.dfg={0,0,0,0}};
+                if(specular){[e setFragmentTexture:PG4DFG atIndex:2];[e setFragmentSamplerState:PG4DFGSampler atIndex:2];}
                 [e setFragmentBytes:&detail length:sizeof(detail) atIndex:3];
                 [e setFragmentTexture:n?n->texture:PG4White atIndex:1];
                 [e setFragmentSamplerState:PG4SourceSampler(q.normalSampler) atIndex:1];

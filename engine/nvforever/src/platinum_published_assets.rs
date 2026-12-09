@@ -135,7 +135,7 @@ fn phase4_material(mat:&NifMaterial,base:[f32;4],cutoff:f32)->Option<pm::Materia
     if b.flip_normal_map_y{flags|=pm::FLIP_NORMAL_Y;}if x.hard_edges{flags|=pm::HARD_EDGES;}if x.shade_light{flags|=pm::SHADE_LIGHT;}
     if b.normal_map_texture.is_some(){needs|=pm::NORMAL_MAP;}
     if b.emissive_texture.is_some()||[b.emissive.red,b.emissive.green,b.emissive.blue].iter().any(|&v|v!=0.){needs|=pm::EMISSIVE;}
-    if b.metallic_roughness_texture.is_some()||b.occlusion_texture.is_some()||b.depth_map.is_some(){needs|=pm::PBR_MAPS;}
+    if b.metallic_roughness_texture.is_some()||b.occlusion_texture.is_some()||b.depth_map.is_some()||b.specular_tint_texture.is_some()||b.specular_texture.as_ref().is_some_and(|h|b.normal_map_texture.as_ref().is_none_or(|n|n.id()!=h.id())){needs|=pm::PBR_MAPS;}
     if b.base_color_texture.is_some()&&!matches!(b.base_color_channel,bevy::mesh::UvChannel::Uv0){needs|=pm::SECOND_UV;}
     if x.emissive_rule.z!=0.{needs|=pm::VERTEX_DISPLAY;}
     if b.diffuse_transmission!=0.||b.specular_transmission!=0.{needs|=pm::TRANSMISSION;}

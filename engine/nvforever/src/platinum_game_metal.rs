@@ -34,7 +34,8 @@ unsafe extern "C"{
     fn platinum_game_gpu_preview_release(handle:*mut c_void);
     fn platinum_game_gpu_preview_current()->i32;
     fn platinum_game_gpu_preview_reveal(handle:*mut c_void)->i32;
-    fn platinum_game_phase4_prepare(bytes:*const u8,len:usize)->i32;
+    fn platinum_game_phase4_prepare(bytes:*const u8,len:usize,dfg:*const u8,dfg_len:usize)->i32;
+    fn platinum_game_phase4_specular_ready()->i32;
     fn platinum_game_phase4_lighting_ready()->i32;
     fn platinum_game_phase4_draw(target:*mut c_void,view:*const ViewUniform,groups:*const NativePhase4Group,count:usize,lighting:*const platinum_runtime::scene_lighting::DiffusePacket)->*mut c_void;
     fn platinum_game_draw_status(handle:*mut c_void,covered:*mut u32,gpu_us:*mut u64)->i32;
@@ -98,14 +99,42 @@ const EMPTY_NATIVE_GROUP:NativeGroup=NativeGroup{mesh:std::ptr::null_mut(),textu
 use platinum_runtime::graphics_target_reference::{RigidUniform,ViewUniform};
 use platinum_runtime::material_reference::{self as pm,MaterialUniform};
 static PHASE4_LIBRARY:&[u8]=include_bytes!(concat!(env!("OUT_DIR"),"/platinum_phase4.metallib"));
+thread_local!{static DFG_SOURCE:RefCell<Option<Box<[u8]>>>=const{RefCell::new(None)};}
+// The vendored renderer's real LUT handle is known before the first asset
+// extraction. Capture only its exact supported descriptor; never recover a
+// default image, invent coefficients, or read pixels back from the GPU.
+pub(crate) fn capture_dfg_source(app:&bevy::prelude::App){
+    use bevy::{image::{ImageSampler,ImageAddressMode as A,ImageFilterMode as F},prelude::{Assets,Image},render::{RenderApp,render_resource::{TextureFormat,TextureDimension}}};
+    let source=(||{
+        let lut=app.get_sub_app(RenderApp)?.world().get_resource::<bevy::pbr::DfgLut>()?;
+        let image=app.world().get_resource::<Assets<Image>>()?.get(&lut.texture)?;
+        let d=&image.texture_descriptor;
+        if d.format!=TextureFormat::Rg16Float||d.dimension!=TextureDimension::D2||d.size.width!=64||d.size.height!=64||d.size.depth_or_array_layers!=1||d.mip_level_count!=1||d.sample_count!=1||image.texture_view_descriptor.is_some(){return None;}
+        let ImageSampler::Descriptor(s)=&image.sampler else{return None;};
+        if s.address_mode_u!=A::ClampToEdge||s.address_mode_v!=A::ClampToEdge||s.address_mode_w!=A::ClampToEdge||s.min_filter!=F::Linear||s.mag_filter!=F::Linear||s.anisotropy_clamp!=1||s.lod_min_clamp!=0.||s.lod_max_clamp<0.||s.compare.is_some()||s.border_color.is_some(){return None;}
+        let bytes=image.data.as_deref()?;
+        if bytes.len()!=64*64*4{return None;}
+        // RG16Float must contain finite nonnegative coefficients. Zero is
+        // legal in one channel; the shader gates their sum independently.
+        if bytes.chunks_exact(2).any(|b|{let v=u16::from_le_bytes([b[0],b[1]]);v&0x8000!=0||v&0x7c00==0x7c00}){return None;}
+        Some(bytes.to_vec().into_boxed_slice())
+    })();
+    crate::ios_platform::append_diagnostics(format!("Platinum phase4 DFG source captured_bytes={} meaning=source_LUT_not_GPU_specular_validation\n",source.as_ref().map_or(0,|b|b.len())));
+    DFG_SOURCE.with(|slot|*slot.borrow_mut()=source);
+}
+fn phase4_prepare()->bool{
+    let source=DFG_SOURCE.with(|slot|slot.borrow_mut().take());
+    let (ptr,len)=source.as_deref().map_or((std::ptr::null(),0),|b|(b.as_ptr(),b.len()));
+    !PHASE4_LIBRARY.is_empty()&&unsafe{platinum_game_phase4_prepare(PHASE4_LIBRARY.as_ptr(),PHASE4_LIBRARY.len(),ptr,len)}!=0
+}
 #[repr(C)]
 #[derive(Clone,Copy)]
 struct NativePhase4Group{
     mesh:*mut c_void,diffuse:*mut c_void,normal:*mut c_void,rigid:*const RigidUniform,
-    instances:usize,index_offset:usize,index_count:usize,wide:u32,xy:u32,material:MaterialUniform,diffuse_sampler:u32,normal_sampler:u32,
+    instances:usize,index_offset:usize,index_count:usize,wide:u32,xy:u32,material:MaterialUniform,diffuse_sampler:u32,normal_sampler:u32,specular_mask:u32,specular_allowed:u32,
 }
-const _:()=assert!(std::mem::size_of::<NativePhase4Group>()==184&&std::mem::offset_of!(NativePhase4Group,material)==64&&std::mem::offset_of!(NativePhase4Group,diffuse_sampler)==176);
-const EMPTY_PHASE4:NativePhase4Group=NativePhase4Group{mesh:std::ptr::null_mut(),diffuse:std::ptr::null_mut(),normal:std::ptr::null_mut(),rigid:std::ptr::null(),instances:0,index_offset:0,index_count:0,wide:0,xy:0,material:MaterialUniform{base:[0.;4],emissive:[0.;4],parameters:[0.;4],uv_rows:[[0.;4];2],emissive_rule:[0.;4],flags:[0;4]},diffuse_sampler:0,normal_sampler:0};
+const _:()=assert!(std::mem::size_of::<NativePhase4Group>()==192&&std::mem::offset_of!(NativePhase4Group,material)==64&&std::mem::offset_of!(NativePhase4Group,diffuse_sampler)==176);
+const EMPTY_PHASE4:NativePhase4Group=NativePhase4Group{mesh:std::ptr::null_mut(),diffuse:std::ptr::null_mut(),normal:std::ptr::null_mut(),rigid:std::ptr::null(),instances:0,index_offset:0,index_count:0,wide:0,xy:0,material:MaterialUniform{base:[0.;4],emissive:[0.;4],parameters:[0.;4],uv_rows:[[0.;4];2],emissive_rule:[0.;4],flags:[0;4]},diffuse_sampler:0,normal_sampler:0,specular_mask:0,specular_allowed:0};
 const EMPTY_RIGID:RigidUniform=RigidUniform{world_rows:[[0.;4];3],normal_rows:[[0.;4];3],orientation:[0.;4]};
 #[derive(Clone,Copy)]
 pub(crate) struct Phase4Normal{pub key:AssetKey,pub xy:bool,pub mask:bool,pub sampler:Option<u32>}
@@ -574,7 +603,7 @@ pub(crate) fn world_finish(r:&Runtime){
 fn phase4_submit(w:&mut WorldPass,r:&Runtime,t:WorkTicket)->bool{
     if !r.accepts(t){return false;}
     let Some(view)=w.phase4_view.filter(ViewUniform::valid)else{w.phase4_draw_skipped+=1;return false;};
-    let ready=*w.phase4_library_ready.get_or_insert_with(||!PHASE4_LIBRARY.is_empty()&&unsafe{platinum_game_phase4_prepare(PHASE4_LIBRARY.as_ptr(),PHASE4_LIBRARY.len())}!=0);
+    let ready=*w.phase4_library_ready.get_or_insert_with(phase4_prepare);
     if !ready{w.phase4_draw_skipped+=1;return false;}
     let mut native=[EMPTY_PHASE4;WORLD_GROUPS];let mut rigid=[[EMPTY_RIGID;8];WORLD_GROUPS];
     let mut selected=[false;WORLD_GROUPS];let mut count=0usize;let mut normal_draws=0usize;
@@ -591,7 +620,7 @@ fn phase4_submit(w:&mut WorldPass,r:&Runtime,t:WorkTicket)->bool{
         for (dst,src) in rigid[count].iter_mut().zip(g.rigid.iter().flatten()){*dst=*src;}
         native[count]=NativePhase4Group{mesh:g.pins._mesh.resource().raw.as_ptr(),diffuse:g.pins._texture.as_ref().map_or(std::ptr::null_mut(),|p|p.resource().raw.as_ptr()),
             normal:normal.map_or(std::ptr::null_mut(),|(_,p)|p.resource().raw.as_ptr()),rigid:std::ptr::null(),instances:g.native.instances,index_offset:g.native.index_offset,index_count:g.native.index_count,
-            wide:u32::from(g.native.wide!=0),xy:u32::from(normal.is_some_and(|(n,_)|n.xy)),material:m,diffuse_sampler,normal_sampler:normal.and_then(|(n,_)|n.sampler).unwrap_or(0)};
+            wide:u32::from(g.native.wide!=0),xy:u32::from(normal.is_some_and(|(n,_)|n.xy)),material:m,diffuse_sampler,normal_sampler:normal.and_then(|(n,_)|n.sampler).unwrap_or(0),specular_mask:u32::from(normal.is_some_and(|(n,_)|n.mask)),specular_allowed:u32::from(m.flags[0]&(pm::UNLIT|pm::DOUBLE_SIDED|pm::SHADE_LIGHT)==0&&m.parameters[2]==0.&&m.parameters[1]<=1.&&m.parameters[3]<=1.)};
         selected[i]=true;count+=1;normal_draws+=usize::from(normal.is_some());
     }
     if count==0{w.phase4_draw_skipped+=1;return false;}
@@ -600,6 +629,7 @@ fn phase4_submit(w:&mut WorldPass,r:&Runtime,t:WorkTicket)->bool{
     let Some(target)=w.target.take().or_else(||Target::new(&w.budget))else{w.phase4_draw_failed+=1;return false;};
     if !reused{w.allocations+=1;}
     let lighting=if unsafe{platinum_game_phase4_lighting_ready()}!=0{w.phase4_lights.as_ref().and_then(|l|l.diffuse_packet())}else{None};
+    let specular_groups=if unsafe{platinum_game_phase4_specular_ready()}!=0&&lighting.as_ref().is_some_and(|p|p.header.counts[0]>0&&p.lights[..p.header.counts[0]as usize].iter().all(|l|l.direction_kind[3]==0.)){native[..count].iter().filter(|g|g.specular_allowed!=0).count()}else{0};
     let lighting_ptr=lighting.as_ref().map_or(std::ptr::null(),|p|p as *const _);
     let raw=unsafe{platinum_game_phase4_draw(target.raw.as_ptr(),&view,native.as_ptr(),count,lighting_ptr)};
     let Some(raw)=NonNull::new(raw)else{w.phase4_draw_failed+=1;w.target=Some(target);return false;};
@@ -608,7 +638,7 @@ fn phase4_submit(w:&mut WorldPass,r:&Runtime,t:WorkTicket)->bool{
     for (g,keep) in w.pending.iter_mut().zip(selected){if !keep{*g=None;}}
     let groups=std::mem::replace(&mut w.pending,std::array::from_fn(|_|None));
     w.phase4_draw_submitted+=1;w.submitted+=1;
-    if let Some(p)=&lighting{w.phase4_lit_submitted+=1;crate::ios_platform::append_diagnostics(format!("Platinum phase4 lighting mode=live_diffuse lights={} exposure={} specular=false shadows=false target=RGBA8\n",p.header.counts[0],p.header.ambient_exposure[3]));}else{w.phase4_lit_unavailable+=1;} 
+    if let Some(p)=&lighting{w.phase4_lit_submitted+=1;crate::ios_platform::append_diagnostics(format!("Platinum phase4 lighting mode=live_diffuse lights={} exposure={} specular_groups={} shadows=false target=RGBA8\n",p.header.counts[0],p.header.ambient_exposure[3],specular_groups));}else{w.phase4_lit_unavailable+=1;} 
     w.flight=Some(WorldFlight{raw,ticket:t,aspect:w.aspect,resident:false,gpu_only:false,phase4_view:Some(view),phase4_lights:w.phase4_lights.take(),phase4_revoked:false,phase4_encoded:true,phase4_lit:lighting.is_some(),phase4_normal_draws:normal_draws,groups,target:Some(target),revoked:false,trim:false});
     w.phase4_view=None;w.report();true
 }

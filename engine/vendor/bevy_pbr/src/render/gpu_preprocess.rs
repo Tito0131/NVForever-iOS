@@ -799,6 +799,14 @@ impl Plugin for GpuMeshPreprocessPlugin {
             return;
         }
 
+        // Keep the same compute-pass barriers, but record the three consecutive
+        // early mesh steps through one RenderContext on iOS. Desktop retains
+        // its original independent encoders and parallel finishing.
+        #[cfg(target_os = "ios")]
+        let early_mesh_steps = platinum_early_mesh_steps;
+        #[cfg(not(target_os = "ios"))]
+        let early_mesh_steps = (allocate_uniforms, unpack_bins, early_gpu_preprocess).chain();
+
         render_app
             .init_gpu_resource::<BinUnpackingBindGroups>()
             .init_gpu_resource::<UniformAllocationBindGroups>()
@@ -829,9 +837,7 @@ impl Plugin for GpuMeshPreprocessPlugin {
                 Core3d,
                 (
                     (
-                        allocate_uniforms,
-                        unpack_bins,
-                        early_gpu_preprocess,
+                        early_mesh_steps,
                         early_prepass_build_indirect_parameters.run_if(any_match_filter::<(
                             With<PreprocessBindGroups>,
                             Without<SkipGpuPreprocess>,
@@ -888,6 +894,22 @@ pub fn allocate_uniforms(
     uniform_allocation_bind_groups: Res<UniformAllocationBindGroups>,
     mut render_context: RenderContext,
 ) {
+    let view_entity = current_view.entity();
+    let shadow_cascade_views = current_view.into_inner();
+    let all_views =
+        gather_shadow_cascades_for_view(view_entity, shadow_cascade_views, &light_query, hold_directional.as_deref(), nvf_shared.as_deref());
+    allocate_uniforms_record(&all_views, &view_query, &batched_instance_buffers, &pipeline_cache, &preprocess_pipelines, &uniform_allocation_bind_groups, &mut render_context);
+}
+
+fn allocate_uniforms_record(
+    all_views: &[Entity],
+    view_query: &Query<&ExtractedView, Without<SkipGpuPreprocess>>,
+    batched_instance_buffers: &BatchedInstanceBuffers<MeshUniform, MeshInputUniform>,
+    pipeline_cache: &PipelineCache,
+    preprocess_pipelines: &PreprocessPipelines,
+    uniform_allocation_bind_groups: &UniformAllocationBindGroups,
+    render_context: &mut RenderContext,
+) {
     let diagnostics = render_context.diagnostic_recorder();
     let diagnostics = diagnostics.as_deref();
 
@@ -933,14 +955,10 @@ pub fn allocate_uniforms(
 
     let pass_span = diagnostics.pass_span(&mut compute_pass, "uniform_allocation");
 
-    // Gather up all views.
-    let view_entity = current_view.entity();
-    let shadow_cascade_views = current_view.into_inner();
-    let all_views =
-        gather_shadow_cascades_for_view(view_entity, shadow_cascade_views, &light_query, hold_directional.as_deref(), nvf_shared.as_deref());
+
 
     // Loop over each view…
-    for view_entity in all_views {
+    for view_entity in all_views.iter().copied() {
         let Ok(view) = view_query.get(view_entity) else {
             continue;
         };
@@ -1019,6 +1037,22 @@ pub fn unpack_bins(
     bin_unpacking_bind_groups: Res<BinUnpackingBindGroups>,
     mut render_context: RenderContext,
 ) {
+    let view_entity = current_view.entity();
+    let shadow_cascade_views = current_view.into_inner();
+    let all_views =
+        gather_shadow_cascades_for_view(view_entity, shadow_cascade_views, &light_query, hold_directional.as_deref(), nvf_shared.as_deref());
+    unpack_bins_record(&all_views, &view_query, &batched_instance_buffers, &pipeline_cache, &preprocess_pipelines, &bin_unpacking_bind_groups, &mut render_context);
+}
+
+fn unpack_bins_record(
+    all_views: &[Entity],
+    view_query: &Query<&ExtractedView, Without<SkipGpuPreprocess>>,
+    batched_instance_buffers: &BatchedInstanceBuffers<MeshUniform, MeshInputUniform>,
+    pipeline_cache: &PipelineCache,
+    preprocess_pipelines: &PreprocessPipelines,
+    bin_unpacking_bind_groups: &BinUnpackingBindGroups,
+    render_context: &mut RenderContext,
+) {
     let diagnostics = render_context.diagnostic_recorder();
     let diagnostics = diagnostics.as_deref();
 
@@ -1030,11 +1064,7 @@ pub fn unpack_bins(
 
     let pass_span = diagnostics.pass_span(&mut compute_pass, "bin_unpacking");
 
-    // Gather up all views.
-    let view_entity = current_view.entity();
-    let shadow_cascade_views = current_view.into_inner();
-    let all_views =
-        gather_shadow_cascades_for_view(view_entity, shadow_cascade_views, &light_query, hold_directional.as_deref(), nvf_shared.as_deref());
+
 
     // Don't run if the shaders haven't been compiled yet.
     if let Some(bin_unpacking_pipeline_id) = preprocess_pipelines.bin_unpacking.pipeline_id
@@ -1044,7 +1074,7 @@ pub fn unpack_bins(
         compute_pass.set_pipeline(bin_unpacking_pipeline);
 
         // Loop over each view…
-        for view_entity in all_views {
+        for view_entity in all_views.iter().copied() {
             let Ok(view) = view_query.get(view_entity) else {
                 continue;
             };
@@ -1108,6 +1138,30 @@ pub fn early_gpu_preprocess(
     preprocess_pipelines: Res<PreprocessPipelines>,
     mut ctx: RenderContext,
 ) {
+    let view_entity = current_view.entity();
+    let shadow_cascade_views = current_view.into_inner();
+    let all_views =
+        gather_shadow_cascades_for_view(view_entity, shadow_cascade_views, &light_query, hold_directional.as_deref(), nvf_shared.as_deref());
+    early_gpu_preprocess_record(&all_views, &view_query, &batched_instance_buffers, &pipeline_cache, &preprocess_pipelines, &mut ctx);
+}
+
+fn early_gpu_preprocess_record(
+    all_views: &[Entity],
+    view_query: &Query<
+        (
+            &ExtractedView,
+            Option<&PreprocessBindGroups>,
+            Option<&ViewUniformOffset>,
+            Has<NoIndirectDrawing>,
+            Has<OcclusionCulling>,
+        ),
+        Without<SkipGpuPreprocess>,
+    >,
+    batched_instance_buffers: &BatchedInstanceBuffers<MeshUniform, MeshInputUniform>,
+    pipeline_cache: &PipelineCache,
+    preprocess_pipelines: &PreprocessPipelines,
+    ctx: &mut RenderContext,
+) {
     let diagnostics = ctx.diagnostic_recorder();
     let diagnostics = diagnostics.as_deref();
 
@@ -1120,13 +1174,10 @@ pub fn early_gpu_preprocess(
 
     let pass_span = diagnostics.pass_span(&mut compute_pass, "early_mesh_preprocessing");
 
-    let view_entity = current_view.entity();
-    let shadow_cascade_views = current_view.into_inner();
-    let all_views =
-        gather_shadow_cascades_for_view(view_entity, shadow_cascade_views, &light_query, hold_directional.as_deref(), nvf_shared.as_deref());
+
 
     // Run the compute passes.
-    for view_entity in all_views {
+    for view_entity in all_views.iter().copied() {
         let Ok((view, bind_groups, view_uniform_offset, no_indirect_drawing, occlusion_culling)) =
             view_query.get(view_entity)
         else {
@@ -1279,6 +1330,46 @@ pub fn early_gpu_preprocess(
     }
 
     pass_span.end(&mut compute_pass);
+}
+
+// The three original systems only read ECS resources and record GPU work.
+// Reuse the identical view list and retain every compute-pass boundary. The
+// indirect parameter build still executes afterward in its established system.
+#[cfg(target_os = "ios")]
+fn platinum_early_mesh_steps(
+    current_view: ViewQuery<Option<&ViewLightEntities>, Without<SkipGpuPreprocess>>,
+    view_query: Query<&ExtractedView, Without<SkipGpuPreprocess>>,
+    preprocess_view_query: Query<
+        (
+            &ExtractedView,
+            Option<&PreprocessBindGroups>,
+            Option<&ViewUniformOffset>,
+            Has<NoIndirectDrawing>,
+            Has<OcclusionCulling>,
+        ),
+        Without<SkipGpuPreprocess>,
+    >,
+    light_query: Query<&LightEntity>,
+    hold_directional: Option<Res<crate::HoldDirectionalShadowMaps>>,
+    nvf_shared: Option<Res<crate::NvfSharedShadowViews>>,
+    batched_instance_buffers: Res<BatchedInstanceBuffers<MeshUniform, MeshInputUniform>>,
+    pipeline_cache: Res<PipelineCache>,
+    preprocess_pipelines: Res<PreprocessPipelines>,
+    uniform_allocation_bind_groups: Res<UniformAllocationBindGroups>,
+    bin_unpacking_bind_groups: Res<BinUnpackingBindGroups>,
+    mut ctx: RenderContext,
+) {
+    let view_entity = current_view.entity();
+    let all_views = gather_shadow_cascades_for_view(
+        view_entity, current_view.into_inner(), &light_query,
+        hold_directional.as_deref(), nvf_shared.as_deref(),
+    );
+    allocate_uniforms_record(&all_views, &view_query, &batched_instance_buffers,
+        &pipeline_cache, &preprocess_pipelines, &uniform_allocation_bind_groups, &mut ctx);
+    unpack_bins_record(&all_views, &view_query, &batched_instance_buffers,
+        &pipeline_cache, &preprocess_pipelines, &bin_unpacking_bind_groups, &mut ctx);
+    early_gpu_preprocess_record(&all_views, &preprocess_view_query, &batched_instance_buffers,
+        &pipeline_cache, &preprocess_pipelines, &mut ctx);
 }
 
 /// A helper function that returns all the shadow cascades that need to be

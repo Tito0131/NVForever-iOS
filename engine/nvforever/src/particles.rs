@@ -366,6 +366,8 @@ struct ParticleGeometry {
     uvs: Vec<[f32; 2]>,
     colors: Vec<[f32; 4]>,
     indices: Vec<u32>,
+    indices16: Vec<u16>,
+    compact_indices: bool,
     /// A ribbon's points (its trail and its place), reused from ribbon to ribbon.
     points: Vec<Vec3>,
 }
@@ -384,6 +386,7 @@ impl ParticleGeometry {
         self.uvs.clear();
         self.colors.clear();
         self.indices.clear();
+        self.indices16.clear();
     }
 
     fn trim(&mut self) {
@@ -392,15 +395,27 @@ impl ParticleGeometry {
         trim(&mut self.uvs);
         trim(&mut self.colors);
         trim(&mut self.indices);
+        trim(&mut self.indices16);
     }
 
     fn rebuild(&mut self, d: &ParticleSystemDef, particles: &[Particle], right: Vec3, up: Vec3, back: Vec3) {
+        self.rebuild_with_index_mode(d, particles, right, up, back, false);
+    }
+
+    fn rebuild_with_index_mode(&mut self, d: &ParticleSystemDef, particles: &[Particle], right: Vec3, up: Vec3, back: Vec3, compact: bool) {
         self.clear();
         let n = particles.len();
+        // Four sequential vertices per billboard; 16,384 quads reach
+        // index 65,535 exactly. Ribbons have variable topology.
+        self.compact_indices = compact && d.strip.is_none() && n <= 16_384;
         self.positions.reserve(n * 4);
         self.uvs.reserve(n * 4);
         self.colors.reserve(n * 4);
-        self.indices.reserve(n * 6);
+        if self.compact_indices {
+            self.indices16.reserve(n * 6);
+        } else {
+            self.indices.reserve(n * 6);
+        }
         if d.strip.is_some() {
             // Ribbons through each particle's recorded points and its place, facing the
             // camera; the texture rectangle's width across, its height along, the oldest
@@ -447,8 +462,13 @@ impl ParticleGeometry {
             let tint = d.tint(t);
             let e = d.emitter.color;
             self.colors.extend([display_colour([tint[0] * e[0], tint[1] * e[1], tint[2] * e[2], tint[3] * e[3] * keyed_alpha(d, q)]); 4]);
-            let b = (k * 4) as u32;
-            self.indices.extend([b, b + 1, b + 2, b, b + 2, b + 3]);
+            if self.compact_indices {
+                let b = (k * 4) as u16;
+                self.indices16.extend([b, b + 1, b + 2, b, b + 2, b + 3]);
+            } else {
+                let b = (k * 4) as u32;
+                self.indices.extend([b, b + 1, b + 2, b, b + 2, b + 3]);
+            }
         }
         self.normals.resize(self.positions.len(), back.to_array());
         self.trim();
@@ -460,6 +480,10 @@ impl ParticleGeometry {
     /// should a mesh lack one or hold another type, the geometry is inserted instead
     /// (that set's capacity goes to the mesh) and false is returned.
     fn swap_into_mesh(&mut self, mesh: &mut Mesh) -> bool {
+        self.swap_into_mesh_with_index_mode(mesh, false)
+    }
+
+    fn swap_into_mesh_with_index_mode(&mut self, mesh: &mut Mesh, allow_width_transition: bool) -> bool {
         let mut matched = swap_attribute(mesh, Mesh::ATTRIBUTE_POSITION, &mut self.positions, |v| match v {
             VertexAttributeValues::Float32x3(v) => Some(v),
             _ => None,
@@ -476,11 +500,32 @@ impl ParticleGeometry {
             VertexAttributeValues::Float32x4(v) => Some(v),
             _ => None,
         });
-        if let Some(Indices::U32(values)) = mesh.indices_mut() {
-            std::mem::swap(values, &mut self.indices);
+        if self.compact_indices {
+            match mesh.indices_mut() {
+                Some(Indices::U16(values)) => std::mem::swap(values, &mut self.indices16),
+                Some(slot @ Indices::U32(_)) => {
+                    // Expected first publication or return from a large burst.
+                    *slot = Indices::U16(std::mem::take(&mut self.indices16));
+                }
+                None => {
+                    mesh.insert_indices(Indices::U16(std::mem::take(&mut self.indices16)));
+                    matched = false;
+                }
+            }
         } else {
-            mesh.insert_indices(Indices::U32(std::mem::take(&mut self.indices)));
-            matched = false;
+            match mesh.indices_mut() {
+                Some(Indices::U32(values)) => std::mem::swap(values, &mut self.indices),
+                Some(slot @ Indices::U16(_)) => {
+                    *slot = Indices::U32(std::mem::take(&mut self.indices));
+                    // The legacy mismatch contract remains unchanged. The
+                    // gameplay draw uses the explicit mode-aware publisher.
+                    matched &= allow_width_transition;
+                }
+                None => {
+                    mesh.insert_indices(Indices::U32(std::mem::take(&mut self.indices)));
+                    matched = false;
+                }
+            }
         }
         matched
     }
@@ -1337,13 +1382,13 @@ fn draw(
         }
         let Some(mut mesh) = meshes.get_mut(&live.mesh) else { continue };
         live.geometry.rebuild(&live.def, &live.particles, right, up, back);
-        let matched = live.geometry.swap_into_mesh(&mut mesh);
+        let matched = live.geometry.swap_into_mesh_with_index_mode(&mut mesh, true);
         debug_assert!(matched, "particles: {}: mesh layout differs from particle_mesh's; geometry inserted", live.def.name);
     }
     if parallel{
         let build=|(live,basis):&mut (&mut Live,[Vec3;3])|{
             let [right,up,back]=*basis;
-            live.geometry.rebuild(&live.def,&live.particles,right,up,back);
+            live.geometry.rebuild_with_index_mode(&live.def,&live.particles,right,up,back,true);
         };
         // Use the existing configured Rayon pool, not another thread pool.
         // Avoid waking workers for small or single-emitter effects.
@@ -1353,7 +1398,7 @@ fn draw(
         }else{jobs.iter_mut().for_each(build);}
         for (live,_) in jobs{
             if let Some(mut mesh)=meshes.get_mut(&live.mesh){
-                let matched=live.geometry.swap_into_mesh(&mut mesh);
+                let matched=live.geometry.swap_into_mesh_with_index_mode(&mut mesh,true);
                 debug_assert!(matched,"particles: {}: mesh layout differs from particle_mesh's; geometry inserted",live.def.name);
             }
         }
@@ -1695,7 +1740,7 @@ mod tests {
             let b = (k * 4) as u32;
             indices.extend([b, b + 1, b + 2, b, b + 2, b + 3]);
         }
-        ParticleGeometry { normals: vec![back.to_array(); positions.len()], positions, uvs, colors, indices, points: Vec::new() }
+        ParticleGeometry { normals: vec![back.to_array(); positions.len()], positions, uvs, colors, indices, ..Default::default() }
     }
 
     fn assert_geometry_eq(actual: &ParticleGeometry, expected: &ParticleGeometry) {
@@ -1726,6 +1771,45 @@ mod tests {
         actual.rebuild(&d, smaller, right, up, back);
         assert_geometry_eq(&actual, &reference_geometry(&d, smaller, right, up, back));
         assert!(actual.positions.capacity() >= capacities.0 && actual.normals.capacity() >= capacities.1 && actual.uvs.capacity() >= capacities.2 && actual.colors.capacity() >= capacities.3 && actual.indices.capacity() >= capacities.4);
+    }
+
+    #[test]
+    fn compact_billboards_preserve_geometry_and_index_order_across_width_changes() {
+        let d = test_def(None);
+        let particles: Vec<_> = (0..16_385).map(|i| test_particle(Vec3::splat(i as f32), Vec::new())).collect();
+        let mut g = ParticleGeometry::default();
+        let mut mesh = particle_mesh();
+        for count in [2, 16_384, 16_385, 1, 2, 0] {
+            let expected = reference_geometry(&d, &particles[..count], Vec3::X, Vec3::Z, Vec3::Y);
+            g.rebuild_with_index_mode(&d, &particles[..count], Vec3::X, Vec3::Z, Vec3::Y, true);
+            assert_eq!(g.positions, expected.positions);
+            assert_eq!(g.normals, expected.normals);
+            assert_eq!(g.uvs, expected.uvs);
+            assert_eq!(g.colors, expected.colors);
+            assert_eq!(g.compact_indices, count <= 16_384);
+            assert!(g.swap_into_mesh_with_index_mode(&mut mesh, true));
+            let indices = match mesh.indices().unwrap() {
+                Indices::U16(v) => {
+                    assert!(count <= 16_384);
+                    v.iter().map(|&i| u32::from(i)).collect::<Vec<_>>()
+                }
+                Indices::U32(v) => {
+                    assert!(count > 16_384);
+                    v.clone()
+                }
+            };
+            assert_eq!(indices, expected.indices);
+        }
+    }
+
+    #[test]
+    fn compact_mode_preserves_ribbon_indices() {
+        let d = test_def(Some(Strip { max_points: 4, step: 0.1 }));
+        let particles = [test_particle(Vec3::X, vec![Vec3::ZERO])];
+        let mut g = ParticleGeometry::default();
+        g.rebuild_with_index_mode(&d, &particles, Vec3::X, Vec3::Z, Vec3::Y, true);
+        assert!(!g.compact_indices);
+        assert_geometry_eq(&g, &reference_geometry(&d, &particles, Vec3::X, Vec3::Z, Vec3::Y));
     }
 
     #[test]

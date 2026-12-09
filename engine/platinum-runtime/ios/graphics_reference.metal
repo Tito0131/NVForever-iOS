@@ -79,13 +79,14 @@ inline float2 pg4_material_uv(constant PG4Material& m,float2 uv){
     float4 p=float4(uv,1.0,0.0);
     return float2(dot(float4(m.uv_rows[0]),p),dot(float4(m.uv_rows[1]),p));
 }
-inline float4 pg4_material_color(PG4RigidVarying v,constant PG4Material& m,texture2d<float> diffuse,sampler source_sampler){
-    if(m.flags.y!=0u)discard_fragment();
+inline float4 pg4_material_color_allowed(PG4RigidVarying v,constant PG4Material& m,texture2d<float> diffuse,sampler source_sampler,uint allowed){
+    if(m.flags.y!=allowed)discard_fragment();
     float4 texel=(m.flags.x&1u)!=0u?diffuse.sample(source_sampler,pg4_material_uv(m,v.uv)):float4(1.0);
     float4 c=float4(m.base)*v.color*texel;
     if((m.flags.x&2u)!=0u&&c.a<m.parameters.x)discard_fragment();
     return float4(c.rgb,1.0);
 }
+inline float4 pg4_material_color(PG4RigidVarying v,constant PG4Material& m,texture2d<float> diffuse,sampler source_sampler){return pg4_material_color_allowed(v,m,diffuse,source_sampler,0u);}
 fragment float4 pg4_material_prelight(PG4RigidVarying v [[stage_in]],constant PG4Material& m [[buffer(0)]],texture2d<float> diffuse [[texture(0)]],sampler source_sampler [[sampler(0)]]){
     return pg4_material_color(v,m,diffuse,source_sampler);
 }
@@ -135,6 +136,28 @@ struct PG4SceneLight{
 struct PG4LightHeader{packed_float4 ambient_exposure;packed_uint4 counts;};
 static_assert(sizeof(PG4SceneLight)==80,"scene light ABI");
 static_assert(sizeof(PG4LightHeader)==32,"light header ABI");
+inline float3 pg4_direct_diffuse(float3 n,float3 position,constant PG4LightHeader& header,constant PG4SceneLight* lights){
+    float3 direct=float3(0.0);
+    for(uint i=0;i<header.counts.x;i++){
+        PG4SceneLight l=lights[i];
+        // No shadow or volumetric visibility data in this subset.
+        if(l.flags.x!=0u)discard_fragment();
+        float k=0.0;
+        if(l.direction_kind.w==0.0)k=saturate(dot(n,float3(l.direction_kind.xyz)));
+        else if(l.direction_kind.w==1.0||l.direction_kind.w==2.0){
+            float3 delta=float3(l.position_range.xyz)-position;
+            float d2=dot(delta,delta),range=l.position_range.w;
+            if(range<=0.0)discard_fragment();
+            k=pg4_attenuation(d2,range)*saturate(dot(n,delta*rsqrt(max(d2,0.0001))));
+            if(l.direction_kind.w==2.0){
+                float cone=saturate(dot(-float3(l.direction_kind.xyz),pg4_safe_unit(delta))*l.cone.x+l.cone.y);
+                k*=cone*cone;
+            }
+        }else discard_fragment();
+        direct+=float3(l.color.xyz)*k;
+    }
+    return direct;
+}
 // Exposure-scaled legacy diffuse only, not full final-pixel shading.
 // Source selection and shadow visibility must be supplied separately.
 fragment float4 pg4_material_display_diffuse(PG4RigidVarying v [[stage_in]],
@@ -146,25 +169,7 @@ fragment float4 pg4_material_display_diffuse(PG4RigidVarying v [[stage_in]],
     if(header.counts.x>36u||header.ambient_exposure.w<=0.0||any(header.counts.yzw!=uint3(0)))discard_fragment();
     float3 n=pg4_safe_unit(v.normal);
     if(dot(n,n)==0.0)discard_fragment();
-    float3 direct=float3(0.0);
-    for(uint i=0;i<header.counts.x;i++){
-        PG4SceneLight l=lights[i];
-        // No shadow or volumetric visibility data in this subset.
-        if(l.flags.x!=0u)discard_fragment();
-        float k=0.0;
-        if(l.direction_kind.w==0.0)k=saturate(dot(n,float3(l.direction_kind.xyz)));
-        else if(l.direction_kind.w==1.0||l.direction_kind.w==2.0){
-            float3 delta=float3(l.position_range.xyz)-v.relative_world;
-            float d2=dot(delta,delta),range=l.position_range.w;
-            if(range<=0.0)discard_fragment();
-            k=pg4_attenuation(d2,range)*saturate(dot(n,delta*rsqrt(max(d2,0.0001))));
-            if(l.direction_kind.w==2.0){
-                float cone=saturate(dot(-float3(l.direction_kind.xyz),pg4_safe_unit(delta))*l.cone.x+l.cone.y);
-                k*=cone*cone;
-            }
-        }else discard_fragment();
-        direct+=float3(l.color.xyz)*k;
-    }
+    float3 direct=pg4_direct_diffuse(n,v.relative_world,header,lights);
     float exposure=header.ambient_exposure.w;
     return float4(pg4_diffuse(c.rgb,float3(header.ambient_exposure.xyz)*exposure,direct*exposure,float2(1.0)),1.0);
 }
@@ -202,6 +207,46 @@ kernel void pg4_surface_detail_fixture(const device PG4SurfaceDetail* inputs [[b
     out[id*2]=float4(n,0.16*r*r);
     out[id*2+1]=pg4_display_specular(n,pg4_safe_unit(float3(i.view.xyz)),pg4_safe_unit(float3(i.light.xyz)),
         float4(i.params),float4(i.dfg),i.texel.w,i.flags.w!=0u);
+}
+struct PG4DetailUniform{packed_uint4 flags;packed_float4 dfg;};
+static_assert(sizeof(PG4DetailUniform)==32,"detail uniform ABI");
+// Bounded diagnostic subset: actual linear normal texture, diffuse for all
+// admitted lights, directional-only dielectric specular, explicit DFG.
+fragment float4 pg4_material_display_detail(PG4RigidVarying v [[stage_in]],
+    constant PG4Material& m [[buffer(0)]],constant PG4LightHeader& header [[buffer(1)]],
+    constant PG4SceneLight* lights [[buffer(2)]],constant PG4DetailUniform& detail [[buffer(3)]],
+    texture2d<float> diffuse [[texture(0)]],texture2d<float> normal_map [[texture(1)]],
+    sampler source_sampler [[sampler(0)]],sampler normal_sampler [[sampler(1)]]){
+    uint mode=detail.flags.x;
+    if(mode>2u||detail.flags.y>1u||detail.flags.z>1u||detail.flags.w!=0u||
+       (detail.flags.y!=0u&&mode==0u))discard_fragment();
+    float4 c=pg4_material_color_allowed(v,m,diffuse,source_sampler,mode==0u?0u:1u);
+    if((m.flags.x&4u)!=0u)return c;
+    if(header.counts.x>36u||header.ambient_exposure.w<=0.0||any(header.counts.yzw!=uint3(0)))discard_fragment();
+    float4 texel=float4(0.5,0.5,1.0,1.0);
+    float3 n=pg4_safe_unit(v.normal);
+    if(mode!=0u){
+        texel=normal_map.sample(normal_sampler,pg4_material_uv(m,v.uv));
+        n=pg4_mikk_normal(v.normal,v.tangent,texel.rgb,uint3(mode==2u,(m.flags.x&32u)!=0u,0u));
+    }
+    if(dot(n,n)==0.0)discard_fragment();
+    float exposure=header.ambient_exposure.w;
+    float3 direct=pg4_direct_diffuse(n,v.relative_world,header,lights);
+    float3 color=pg4_diffuse(c.rgb,float3(header.ambient_exposure.xyz)*exposure,direct*exposure,float2(1.0));
+    if(detail.flags.z!=0u){
+        if(detail.dfg.x<=0.0||detail.dfg.y<=0.0||m.parameters.z!=0.0)discard_fragment();
+        float3 view=pg4_safe_unit(-v.relative_world);
+        for(uint i=0;i<header.counts.x;i++){
+            PG4SceneLight l=lights[i];
+            if(l.direction_kind.w!=0.0)continue; // local highlights not admitted in this fixture
+            float3 toward=float3(l.direction_kind.xyz);
+            float4 params=float4(m.parameters.y,m.parameters.w,1.0,1.0);
+            float4 dfg=float4(detail.dfg.x,detail.dfg.y,1.0,0.0);
+            float fr=pg4_display_specular(n,view,toward,params,dfg,texel.a,detail.flags.y!=0u).z;
+            color+=fr*saturate(dot(n,toward))*pow(max(float3(l.color.xyz)*exposure,0.0),float3(2.2));
+        }
+    }
+    return float4(color,1.0);
 }
 inline float pg4_fog_share(float distance,float near_value,float far_value,float power,float strength) {
     float t=saturate((distance-near_value)/max(far_value-near_value,1.0));

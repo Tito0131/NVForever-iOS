@@ -38,6 +38,9 @@ fn linear(x:f64)->f64{if x<=0.04045{x/12.92}else{((x+0.055)/1.055).powf(2.4)}}
 fn shade(mode:usize,instance:usize,p:[f64;3],color:[f64;3])->[f64;3]{
     if mode==2&&instance==0{return color;} // true unlit foreground
     let n=normalized(if instance==0{[1./1.5,0.,1./0.75]}else{[-1.,0.,1./1.5]});
+    shade_normal(mode,p,color,n)
+}
+pub(crate) fn shade_normal(mode:usize,p:[f64;3],color:[f64;3],n:[f64;3])->[f64;3]{
     let sun=n[2].max(0.);
     let point=if mode==0{0.}else{local(p,n,POINT_POS,5.,false)};
     let spot=if mode==0{0.}else{local(p,n,SPOT_POS,6.,true)};

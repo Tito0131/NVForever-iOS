@@ -26,6 +26,9 @@ pub fn fixture()->MaterialRasterFixture{fixture_with_shade(|_,_,_,c|c)}
 /// Share the independent geometry and texture oracle without quantizing
 /// albedo before lighting. Positions are camera-relative in game axes.
 pub(crate) fn fixture_with_shade(mut shade:impl FnMut(usize,usize,[f64;3],[f64;3])->[f64;3])->MaterialRasterFixture{
+    fixture_with_texel_shade(|mode,instance,p,c,_|shade(mode,instance,p,c))
+}
+pub(crate) fn fixture_with_texel_shade(mut shade:impl FnMut(usize,usize,[f64;3],[f64;3],Option<usize>)->[f64;3])->MaterialRasterFixture{
     let r=rigid_raster_reference::fixture();
     let opaque=MaterialUniform{base:[0.75,0.5,0.625,0.5],emissive:[0.,0.,0.,1.],
         parameters:[0.,0.5,0.,0.5],uv_rows:[[1.5,0.,-0.125,0.],[0.,1.25,0.125,0.]],
@@ -71,10 +74,10 @@ pub(crate) fn fixture_with_shade(mut shade:impl FnMut(usize,usize,[f64;3],[f64;3
             let px=if let Some(w)=near{
                 let m=f.materials[mode];
                 let color=std::array::from_fn(|k|f64::from(m.base[k])*interp(w,k)*if mode==2{1.}else{srgb(f.atlas[sample.unwrap()+k])});
-                let c=shade(mode,0,[p[0]*3.,3.,p[1]*3.],color).map(quant);[c[0],c[1],c[2],255]
+                let c=shade(mode,0,[p[0]*3.,3.,p[1]*3.],color,sample).map(quant);[c[0],c[1],c[2],255]
             }else if let Some(w)=weights[1]{
                 let color=std::array::from_fn(|k|f64::from(far.base[k])*interp(w,k));
-                let c=shade(mode,1,[p[0]*4.,4.,p[1]*4.],color).map(quant);[c[0],c[1],c[2],255]
+                let c=shade(mode,1,[p[0]*4.,4.,p[1]*4.],color,None).map(quant);[c[0],c[1],c[2],255]
             }else{[0;4]};
             f.expected[mode][at*4..at*4+4].copy_from_slice(&px);
         }

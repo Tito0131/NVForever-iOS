@@ -496,13 +496,21 @@ where
         // buffer for a slab we're about to throw away.
         self.allocator.free_empty_slabs(self.empty_slabs.drain());
 
+        // On iOS, batch independent old-to-new slab copies in one encoder
+        // and submit before any subsequent mesh writes. The legacy path
+        // keeps one submit per grown slab.
+        let batch = cfg!(target_os="ios") && std::env::var_os("NVF_PLATINUM_GAMEPLAY_RENDERER").as_deref()!=Some(std::ffi::OsStr::new("0"));
+        let mut copy_encoder = None;
         for (slab_id, slab_to_grow) in self.slabs_to_reallocate.drain() {
             // The slab may have been freed just above.
             if !self.allocator.slabs.contains_key(&slab_id) {
                 continue;
             }
             self.allocator
-                .reallocate_slab(render_device, render_queue, slab_id, slab_to_grow);
+                .reallocate_slab(render_device, render_queue, slab_id, slab_to_grow, batch.then_some(&mut copy_encoder));
+        }
+        if let Some(encoder) = copy_encoder {
+            render_queue.submit([encoder.finish()]);
         }
     }
 }
@@ -939,6 +947,7 @@ where
         render_queue: &RenderQueue,
         slab_id: SlabId<I>,
         slab_to_grow: SlabToReallocate,
+        batch_encoder: Option<&mut Option<wgpu::CommandEncoder>>,
     ) {
         let Some(Slab::General(slab)) = self.slabs.get_mut(&slab_id) else {
             error!("Couldn't find slab {} to grow", slab_id);
@@ -977,7 +986,15 @@ where
 
         let Some(old_buffer) = old_buffer else { return };
 
-        // In order to do buffer copies, we need a command encoder.
+        let copy_size = slab_to_grow.old_slot_capacity as u64 * slab.element_layout.slot_size();
+        if let Some(batch) = batch_encoder {
+            let encoder = batch.get_or_insert_with(|| render_device.create_command_encoder(&CommandEncoderDescriptor {
+                label: Some("Platinum slab growth copies"),
+            }));
+            encoder.copy_buffer_to_buffer(&old_buffer, 0, &new_buffer, 0, copy_size);
+            return;
+        }
+        // Legacy individual growth submission.
         let mut encoder = render_device.create_command_encoder(&CommandEncoderDescriptor {
             label: Some(&*format!("{} slab resize encoder", I::label())),
         });

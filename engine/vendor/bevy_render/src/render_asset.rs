@@ -400,8 +400,8 @@ pub fn prepare_assets<A: RenderAsset>(
     let mut wrote_asset_count = 0;
 
     let mut param = param.into_inner();
-    let queued_assets = core::mem::take(&mut prepare_next_frame.assets);
-    for (id, extracted_asset) in queued_assets {
+    let mut queued_assets = core::mem::take(&mut prepare_next_frame.assets);
+    for (id, extracted_asset) in queued_assets.drain(..) {
         if extracted_assets.removed.contains(&id) || extracted_assets.added.contains(&id) {
             // skip previous frame's assets that have been removed or updated
             continue;
@@ -479,6 +479,14 @@ pub fn prepare_assets<A: RenderAsset>(
         }
     }
 
+    // Reuse the drained queue's allocation when there is no pending work.
+    // Bound retained capacity so a one-off streaming burst does not pin it.
+    #[cfg(target_os="ios")]
+    if std::env::var_os("NVF_PLATINUM_GAMEPLAY_RENDERER").as_deref()!=Some(std::ffi::OsStr::new("0")) &&
+        prepare_next_frame.assets.is_empty() && queued_assets.capacity()<=1024 &&
+        queued_assets.capacity()>prepare_next_frame.assets.capacity() {
+        prepare_next_frame.assets=queued_assets;
+    }
     if bpf.exhausted() && !prepare_next_frame.assets.is_empty() {
         debug!(
             "{} write budget exhausted with {} assets remaining (wrote {})",

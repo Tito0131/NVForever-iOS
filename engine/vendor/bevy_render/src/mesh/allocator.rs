@@ -80,6 +80,8 @@ pub struct MeshAllocator {
 
     /// Dense O(1) slab buffer lookup table indexed by `SlabId::id`.
     dense_buffers: Vec<Option<Buffer>>,
+    #[cfg(target_os="ios")]
+    dense_live_slots: Vec<bool>,
 }
 
 /// Tunable parameters that customize the behavior of the allocator.
@@ -266,6 +268,8 @@ impl FromWorld for MeshAllocator {
             general_vertex_slabs_supported,
             dense_cache: Vec::new(),
             dense_buffers: Vec::new(),
+            #[cfg(target_os="ios")]
+            dense_live_slots: Vec::new(),
         }
     }
 }
@@ -403,6 +407,28 @@ impl MeshAllocator {
     }
 
     fn refresh_dense_buffers(&mut self) {
+        #[cfg(target_os="ios")]
+        if std::env::var_os("NVF_PLATINUM_GAMEPLAY_RENDERER").as_deref()!=Some(std::ffi::OsStr::new("0")) {
+            // Keep exact BufferId ownership; avoid dropping and recloning
+            // every unchanged GPU handle after routine particle updates.
+            let slabs=&self.slab_allocator.slabs;
+            let len=slabs.keys().map(|id|id.id.get() as usize+1).max().unwrap_or(0);
+            self.dense_buffers.resize_with(len,||None);
+            self.dense_live_slots.clear();
+            self.dense_live_slots.resize(len,false);
+            for (id, slab) in slabs {
+                self.dense_live_slots[id.id.get() as usize]=true;
+                let slot=&mut self.dense_buffers[id.id.get() as usize];
+                let next=slab.buffer();
+                if slot.as_ref().map(Buffer::id)!=next.map(Buffer::id) {
+                    *slot=next.cloned();
+                }
+            }
+            for (slot, live) in self.dense_buffers.iter_mut().zip(&self.dense_live_slots) {
+                if !*live {*slot=None;}
+            }
+            return;
+        }
         let max_id = self
             .slab_allocator
             .slabs
@@ -780,7 +806,12 @@ impl MeshAllocator {
                 .iter()
                 .map(|k| k.mesh_id)
                 .collect();
+            #[cfg(target_os="ios")]
+            let mut seen=bevy_platform::collections::HashSet::new();
             for mesh_id in displaced {
+                #[cfg(target_os="ios")]
+                if std::env::var_os("NVF_PLATINUM_GAMEPLAY_RENDERER").as_deref()!=Some(std::ffi::OsStr::new("0")) &&
+                    (extracted_meshes.added.contains(&mesh_id)||!seen.insert(mesh_id)) {continue;}
                 self.refresh_dense_mesh(&mesh_id);
             }
         }
@@ -1121,6 +1152,8 @@ mod tests {
             general_vertex_slabs_supported,
             dense_cache: Vec::new(),
             dense_buffers: Vec::new(),
+            #[cfg(target_os="ios")]
+            dense_live_slots: Vec::new(),
         }
     }
 

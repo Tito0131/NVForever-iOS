@@ -7,7 +7,7 @@ use std::time::Instant;
 use std::fmt::Write as _;
 
 const LIMITS: [u64; 23] = [500,1000,2000,3000,4000,5000,6000,8000,10000,12000,14000,16000,16667,20000,25000,33333,50000,66667,100000,150000,250000,500000,1000000];
-const NAMES: [&str; 43] = [
+const NAMES: [&str; 44] = [
     "frame_interval", "main_schedule", "extract_handoff_including_wait", "limiter_actual_sleep",
     "input_segment", "physics_segment", "activation_segment", "scripts_segment", "ui_segment", "sync_segment",
     "render_schedule", "render_extract_commands", "render_assets_meshes", "render_views",
@@ -19,6 +19,7 @@ const NAMES: [&str; 43] = [
     "physics_stream", "player_physics", "script_runtime",
     "gpu_queue_completion_notification_delay", "gpu_render_bracket",
     "render_world_return_including_executor", "ecs_render_extract", "render_world_send",
+    "returned_render_world_update",
 ];
 const N: usize = NAMES.len();
 const ENGINE_BASE:usize=18;
@@ -40,7 +41,7 @@ impl Histogram {
     }
 }
 #[derive(Clone,Copy)]
-struct MainSpike { id:u64, interval:u64, main:Option<u64>, handoff:u64, handoff_parts:[u64;3], limiter:u64, phases:[u64;6], systems:[u64;18], state:Option<nvf_play::PlayState>, menu:&'static str, pip_tab:Option<usize> }
+struct MainSpike { id:u64, interval:u64, main:Option<u64>, handoff:u64, handoff_parts:[u64;3], returned_render_update:u64, limiter:u64, phases:[u64;6], systems:[u64;18], state:Option<nvf_play::PlayState>, menu:&'static str, pip_tab:Option<usize> }
 #[derive(Clone,Copy)]
 struct RenderSpike { id:u64, total:u64, phases:[u64;7], window:u64, acquire:u64, present:u64 }
 struct Window { metrics:[Histogram;N], main:[Option<MainSpike>;8], render:[Option<RenderSpike>;8] }
@@ -50,6 +51,9 @@ static MISSED:AtomicU64=AtomicU64::new(0);
 static HANDOFF:AtomicU64=AtomicU64::new(0);
 static LIMITER:AtomicU64=AtomicU64::new(0);
 static HANDOFF_PARTS:[AtomicU64;3]=[const{AtomicU64::new(0)};3];
+static RETURN_READY:AtomicU64=AtomicU64::new(0);
+static RETURN_WAIT:AtomicU64=AtomicU64::new(0);
+static RETURN_UPDATE:AtomicU64=AtomicU64::new(0);
 static DEVICE_FEATURES:AtomicU64=AtomicU64::new(0);
 static DEVICE_SEEN:AtomicU64=AtomicU64::new(0);
 // 0 = not sampled, 1 = CPU only, 2 = GPU preprocessing, 3 = GPU culling capable.
@@ -82,6 +86,9 @@ pub(crate) fn handoff(at:Instant) {
     let us=micros(at.elapsed()); HANDOFF.store(us,Relaxed); record(2,us);
     let parts=bevy::render::pipelined_rendering::mojave_handoff_phases_us();
     for (i,us) in parts.into_iter().enumerate(){HANDOFF_PARTS[i].store(us,Relaxed);record(40+i,us);}
+    let (update,ready,wait)=bevy::render::pipelined_rendering::platinum_return_metrics();
+    RETURN_READY.store(ready,Relaxed);RETURN_WAIT.store(wait,Relaxed);RETURN_UPDATE.store(update,Relaxed);
+    if update>0{record(43,update);}
 }
 pub(crate) fn limiter(at:Instant) {let us=micros(at.elapsed()); LIMITER.store(us,Relaxed); record(3,us);}
 pub(crate) fn phase(index:usize,us:u64) {record(4+index,us);}
@@ -98,6 +105,7 @@ fn main_begin(mut trace:ResMut<MainTrace>) {
     let handoff=HANDOFF.swap(0,Relaxed);
     let limiter=LIMITER.swap(0,Relaxed);
     let handoff_parts=std::array::from_fn(|i|HANDOFF_PARTS[i].swap(0,Relaxed));
+    let returned_render_update=RETURN_UPDATE.swap(0,Relaxed);
     let engine:[u64;6]=std::array::from_fn(|i|ENGINE_WORK[i].swap(0,Relaxed));
     let gameplay=nvf_play::ios_diagnostics::take_frame();
     let systems=std::array::from_fn(|i|if i<engine.len(){engine[i]}else{gameplay[i-engine.len()].0});
@@ -108,7 +116,7 @@ fn main_begin(mut trace:ResMut<MainTrace>) {
                 w.metrics[0].add(interval);
                 for (i,(us,calls)) in gameplay.into_iter().enumerate(){if calls>0 {w.metrics[PLAY_BASE+i].add(us);}}
                 if interval>25_000 {
-                    let spike=MainSpike{id:trace.id,interval,main:trace.wall,handoff,handoff_parts,limiter,phases:trace.phases,systems,state:trace.state,menu:trace.menu,pip_tab:trace.pip_tab};
+                    let spike=MainSpike{id:trace.id,interval,main:trace.wall,handoff,handoff_parts,returned_render_update,limiter,phases:trace.phases,systems,state:trace.state,menu:trace.menu,pip_tab:trace.pip_tab};
                     keep_peak(&mut w.main,spike,|s|s.interval);
                 }
             } else {MISSED.fetch_add(1,Relaxed);}
@@ -221,7 +229,7 @@ pub(super) fn report(line:&mut String, previous_swap:&mut Option<(u64,u64,u64,u6
     let w=&mut snapshot;
     // Release the lock before formatting so render and worker systems never wait on report construction.
     let missed=MISSED.swap(0,Relaxed);
-    let _=writeln!(line,"profile_schema=3 units=us percentile=histogram_upper_bound missed_records={missed} wall_spans_overlap=true");
+    let _=writeln!(line,"profile_schema=4 units=us percentile=histogram_upper_bound missed_records={missed} wall_spans_overlap=true");
     let _=writeln!(line,"gpu_timestamp_features device_seen={} query={} encoder={} pass={} pipeline_statistics={}",
         DEVICE_SEEN.load(Relaxed),DEVICE_FEATURES.load(Relaxed)&1!=0,DEVICE_FEATURES.load(Relaxed)&2!=0,DEVICE_FEATURES.load(Relaxed)&4!=0,DEVICE_FEATURES.load(Relaxed)&8!=0);
     let _=writeln!(line,"gpu_queue_probe pending={} issued_main_id={} completed_main_id={} meaning=callback_delay_not_gpu_execution",QUEUE_PENDING.load(Relaxed),QUEUE_ISSUED_FRAME.load(Relaxed),QUEUE_COMPLETED_FRAME.load(Relaxed));
@@ -281,10 +289,11 @@ pub(super) fn report(line:&mut String, previous_swap:&mut Option<(u64,u64,u64,u6
     }
     w.main.sort_unstable_by_key(|s|std::cmp::Reverse(s.map_or(0,|x|x.interval)));
     let _=writeln!(line,"handoff_parts_order=[render_world_return_including_executor,ecs_render_extract,render_world_send]");
+    let _=writeln!(line,"render_return_paths ready_total={} executor_wait_total={} meaning=successful_channel_receives_cumulative",RETURN_READY.load(Relaxed),RETURN_WAIT.load(Relaxed));
     let _=writeln!(line,"main_stall_system_order={:?} + {:?}",&NAMES[ENGINE_BASE..ENGINE_BASE+6],nvf_play::ios_diagnostics::NAMES);
     for x in w.main.iter().copied().flatten(){
         let residual=x.main.map(|m|x.interval.saturating_sub(m.saturating_add(x.handoff).saturating_add(x.limiter)));
-        let _=writeln!(line,"main_stall id={} state={:?} menu={} pip_tab={:?} interval_us={} main_us={:?} handoff_us={} handoff_parts_us={:?} cap_sleep_us={} residual_unattributed_us={:?} update_us={:?} system_us={:?}",x.id,x.state,x.menu,x.pip_tab,x.interval,x.main,x.handoff,x.handoff_parts,x.limiter,residual,x.phases,x.systems);
+        let _=writeln!(line,"main_stall id={} state={:?} menu={} pip_tab={:?} interval_us={} main_us={:?} handoff_us={} handoff_parts_us={:?} returned_render_update_us={} cap_sleep_us={} residual_unattributed_us={:?} update_us={:?} system_us={:?}",x.id,x.state,x.menu,x.pip_tab,x.interval,x.main,x.handoff,x.handoff_parts,x.returned_render_update,x.limiter,residual,x.phases,x.systems);
     }
     w.render.sort_unstable_by_key(|s|std::cmp::Reverse(s.map_or(0,|x|x.total)));
     for x in w.render.iter().copied().flatten(){

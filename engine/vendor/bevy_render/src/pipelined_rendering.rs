@@ -55,6 +55,16 @@ impl RenderAppChannels {
         self.render_app_in_render_thread = true;
     }
 
+    /// A completed render world can be received without spawning a wait task.
+    /// Empty/closed channels leave ownership unchanged; caller uses the
+    /// existing executor-pumping receive to handle waits and thread failure.
+    #[cfg(any(target_os="ios",test))]
+    fn try_recv_ready(&mut self)->Option<SubApp>{
+        let render_app=self.render_to_app_receiver.try_recv().ok()?;
+        self.render_app_in_render_thread=false;
+        Some(render_app)
+    }
+
     /// Receive the `render_app` from the rendering thread.
     /// Return `None` if the render thread has panicked.
     pub async fn recv(&mut self) -> Option<SubApp> {
@@ -200,7 +210,13 @@ impl Plugin for PipelinedRenderingPlugin {
                         #[cfg(feature = "trace")]
                         let _sub_app_span =
                             bevy_log::info_span!("sub app", name = ?RenderApp).entered();
+                        #[cfg(target_os="ios")]
+                        let update_at=std::time::Instant::now();
                         render_app.update();
+                        // Publish before the channel send. The next update cannot
+                        // begin until the consumer returns this exact SubApp.
+                        #[cfg(target_os="ios")]
+                        RENDER_UPDATE_US.store(update_at.elapsed().as_micros().min(u128::from(u64::MAX)) as u64,core::sync::atomic::Ordering::Relaxed);
                     }
 
                     if render_to_app_sender.send_blocking(render_app).is_err() {
@@ -219,6 +235,21 @@ impl Plugin for PipelinedRenderingPlugin {
 #[cfg(target_os="ios")]
 static HANDOFF_PHASE_US:[core::sync::atomic::AtomicU64;3]=[const{core::sync::atomic::AtomicU64::new(0)};3];
 #[cfg(target_os="ios")]
+static RENDER_UPDATE_US:core::sync::atomic::AtomicU64=core::sync::atomic::AtomicU64::new(0);
+#[cfg(target_os="ios")]
+static READY_RETURNS:core::sync::atomic::AtomicU64=core::sync::atomic::AtomicU64::new(0);
+#[cfg(target_os="ios")]
+static WAIT_RETURNS:core::sync::atomic::AtomicU64=core::sync::atomic::AtomicU64::new(0);
+#[cfg(target_os="ios")]
+static RETURNED_UPDATE_US:core::sync::atomic::AtomicU64=core::sync::atomic::AtomicU64::new(0);
+/// Latest successfully returned render update (zero for initial world) and
+/// cumulative ready/wait path counts. Durations overlap main simulation.
+#[cfg(target_os="ios")]
+pub fn platinum_return_metrics()->(u64,u64,u64){
+    use core::sync::atomic::Ordering::Relaxed;
+    (RETURNED_UPDATE_US.swap(0,Relaxed),READY_RETURNS.load(Relaxed),WAIT_RETURNS.load(Relaxed))
+}
+#[cfg(target_os="ios")]
 pub fn mojave_handoff_phases_us()->[u64;3] {
     core::array::from_fn(|i|HANDOFF_PHASE_US[i].swap(0,core::sync::atomic::Ordering::Relaxed))
 }
@@ -235,15 +266,26 @@ fn renderer_extract(app_world: &mut World, _world: &mut World) {
             // while we wait for the render world to be received.
             #[cfg(target_os="ios")]
             let receive_at=std::time::Instant::now();
-            if let Some(mut render_app) = ComputeTaskPool::get()
+            #[cfg(target_os="ios")]
+            let ready=render_channels.try_recv_ready();
+            #[cfg(not(target_os="ios"))]
+            let ready:Option<SubApp>=None;
+            #[cfg(target_os="ios")]
+            let was_ready=ready.is_some();
+            let returned=ready.or_else(||ComputeTaskPool::get()
                 .scope_with_executor(true, Some(&*main_thread_executor.0), |s| {
                     s.spawn(async { render_channels.recv().await });
                 })
                 .pop()
-                .unwrap()
-            {
+                .unwrap());
+            if let Some(mut render_app) = returned {
                 #[cfg(target_os="ios")]
-                handoff_phase(0,receive_at);
+                {
+                    use core::sync::atomic::Ordering::Relaxed;
+                    handoff_phase(0,receive_at);
+                    if was_ready{READY_RETURNS.fetch_add(1,Relaxed);}else{WAIT_RETURNS.fetch_add(1,Relaxed);}
+                    RETURNED_UPDATE_US.store(RENDER_UPDATE_US.swap(0,Relaxed),Relaxed);
+                }
                 #[cfg(target_os="ios")]
                 let extract_at=std::time::Instant::now();
                 render_app.extract(world);
@@ -330,6 +372,22 @@ mod tests {
         fn drop(&mut self) {
             panic!("render app drop panic");
         }
+    }
+
+    #[test]
+    fn ready_receive_preserves_ownership_on_empty_and_clears_it_on_success() {
+        run_on_main_thread(|| {
+            let (to_render,_receiver)=async_channel::bounded::<SubApp>(1);
+            let (sender,from_render)=async_channel::bounded::<SubApp>(1);
+            let mut channels=RenderAppChannels::new(to_render,from_render,MainThreadExecutor::new());
+            channels.render_app_in_render_thread=true;
+            assert!(channels.try_recv_ready().is_none());
+            assert!(channels.render_app_in_render_thread);
+            sender.send_blocking(SubApp::new()).ok().unwrap();
+            assert!(channels.try_recv_ready().is_some());
+            assert!(!channels.render_app_in_render_thread);
+            assert!(channels.try_recv_ready().is_none());
+        });
     }
 
     #[test]

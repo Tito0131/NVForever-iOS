@@ -367,32 +367,47 @@ int platinum_game_phase4_prepare(const uint8_t *bytes,size_t len){
         if(!bytes||!len)return 0;
         static dispatch_once_t once;
         dispatch_once(&once,^{
-            id<MTLDevice> device=Device();if(!device)return;
-            // Copy the embedded bytes once into dispatch-owned storage. The public
-            // DEFAULT destructor copies on creation; it never frees Rust static data.
+            id<MTLDevice> device=Device();
+            if(!device){NSLog(@"Platinum phase4 init failed stage=device");return;}
+            // One owned copy; the public DEFAULT destructor does not free Rust static data.
             dispatch_data_t data=dispatch_data_create(bytes,len,dispatch_get_global_queue(QOS_CLASS_UTILITY,0),DISPATCH_DATA_DESTRUCTOR_DEFAULT);
-            if(!data)return;
-            NSError *error=nil;id<MTLLibrary> library=[device newLibraryWithData:data error:&error];if(!library)return;
+            if(!data){NSLog(@"Platinum phase4 init failed stage=dispatch_data");return;}
+            NSError *error=nil;
+            id<MTLLibrary> library=[device newLibraryWithData:data error:&error];
+            if(!library){NSLog(@"Platinum phase4 init failed stage=library error=%@",error);return;}
             id<MTLFunction> vertex=[library newFunctionWithName:@"pg4_rigid_vertex"];
-            if(!vertex)return;
+            if(!vertex){NSLog(@"Platinum phase4 init failed stage=vertex");return;}
+            id<MTLRenderPipelineState> color=nil,normal=nil;
             for(NSUInteger mode=0;mode<2;mode++){
+                NSString *name=mode?@"pg4_live_normal_diagnostic":@"pg4_material_prelight";
                 MTLRenderPipelineDescriptor *p=[MTLRenderPipelineDescriptor new];
-                p.vertexFunction=vertex;p.fragmentFunction=[library newFunctionWithName:mode?@"pg4_live_normal_diagnostic":@"pg4_material_prelight"];
-                if(!p.fragmentFunction)return;
+                p.vertexFunction=vertex;p.fragmentFunction=[library newFunctionWithName:name];
+                if(!p.fragmentFunction){NSLog(@"Platinum phase4 init failed stage=fragment name=%@",name);return;}
+                p.label=name;
                 p.colorAttachments[0].pixelFormat=MTLPixelFormatRGBA8Unorm;p.depthAttachmentPixelFormat=MTLPixelFormatDepth32Float;
+                error=nil;
                 id<MTLRenderPipelineState> state=[device newRenderPipelineStateWithDescriptor:p error:&error];
-                if(mode)PG4Normal=state;else PG4Color=state;
+                if(!state){NSLog(@"Platinum phase4 init failed stage=pipeline name=%@ error=%@",name,error);return;}
+                if(mode)normal=state;else color=state;
             }
             MTLDepthStencilDescriptor *ds=[MTLDepthStencilDescriptor new];ds.depthCompareFunction=MTLCompareFunctionGreaterEqual;ds.depthWriteEnabled=YES;
-            PG4Depth=[device newDepthStencilStateWithDescriptor:ds];
+            id<MTLDepthStencilState> depth=[device newDepthStencilStateWithDescriptor:ds];
+            if(!depth){NSLog(@"Platinum phase4 init failed stage=depth");return;}
             // Controlled sampler for source diagnostic, not sampler parity.
             MTLSamplerDescriptor *sd=[MTLSamplerDescriptor new];sd.minFilter=MTLSamplerMinMagFilterLinear;sd.magFilter=MTLSamplerMinMagFilterLinear;sd.mipFilter=MTLSamplerMipFilterLinear;
             sd.sAddressMode=MTLSamplerAddressModeRepeat;sd.tAddressMode=MTLSamplerAddressModeRepeat;
-            PG4Sampler=[device newSamplerStateWithDescriptor:sd];
+            id<MTLSamplerState> sampler=[device newSamplerStateWithDescriptor:sd];
+            if(!sampler){NSLog(@"Platinum phase4 init failed stage=sampler");return;}
             MTLTextureDescriptor *td=[MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm_sRGB width:1 height:1 mipmapped:NO];
             td.storageMode=MTLStorageModeShared;td.usage=MTLTextureUsageShaderRead;
-            PG4White=[device newTextureWithDescriptor:td];uint8_t white[4]={255,255,255,255};
-            if(PG4White)[PG4White replaceRegion:MTLRegionMake2D(0,0,1,1) mipmapLevel:0 withBytes:white bytesPerRow:4];
+            id<MTLTexture> whiteTexture=[device newTextureWithDescriptor:td];
+            if(!whiteTexture){NSLog(@"Platinum phase4 init failed stage=white_texture");return;}
+            uint8_t white[4]={255,255,255,255};
+            [whiteTexture replaceRegion:MTLRegionMake2D(0,0,1,1) mipmapLevel:0 withBytes:white bytesPerRow:4];
+            // Publish the complete set only after all resources succeeded.
+            // ARC releases every local resource on a failed initialization.
+            PG4Color=color;PG4Normal=normal;PG4Depth=depth;PG4Sampler=sampler;PG4White=whiteTexture;
+            NSLog(@"Platinum phase4 init ready embedded_bytes=%zu",len);
         });
         return PG4Color&&PG4Normal&&PG4Depth&&PG4Sampler&&PG4White?1:0;
     }

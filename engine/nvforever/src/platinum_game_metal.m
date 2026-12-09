@@ -356,12 +356,29 @@ typedef struct {float clip_rows[4][4],camera_origin[4],viewport[4];} PG4LiveView
 typedef struct {float world_rows[3][4],normal_rows[3][4],orientation[4];} PG4LiveRigid;
 typedef struct {float base[4],emissive[4],parameters[4],uv_rows[2][4],emissive_rule[4];uint32_t flags[4];} PG4LiveMaterial;
 typedef struct {void *mesh,*diffuse,*normal;const PG4LiveRigid *rigid;size_t instances,indexOffset,indexCount;
-    uint32_t wide,xy;PG4LiveMaterial material;} PG4LiveGroup;
-_Static_assert(sizeof(PG4LiveView)==96&&sizeof(PG4LiveRigid)==112&&sizeof(PG4LiveMaterial)==112&&sizeof(PG4LiveGroup)==176&&offsetof(PG4LiveGroup,material)==64,"Phase4 live ABI");
+    uint32_t wide,xy;PG4LiveMaterial material;uint32_t diffuseSampler,normalSampler;} PG4LiveGroup;
+_Static_assert(sizeof(PG4LiveView)==96&&sizeof(PG4LiveRigid)==112&&sizeof(PG4LiveMaterial)==112&&sizeof(PG4LiveGroup)==184&&offsetof(PG4LiveGroup,material)==64&&offsetof(PG4LiveGroup,diffuseSampler)==176,"Phase4 live ABI");
 static id<MTLRenderPipelineState> PG4Color,PG4Normal;
 static id<MTLDepthStencilState> PG4Depth;
 static id<MTLSamplerState> PG4Sampler;
 static id<MTLTexture> PG4White;
+// Fixed owner-thread cache: only requested explicit variants allocate.
+static id<MTLSamplerState> PG4SourceSamplers[64];
+static id<MTLSamplerState> PG4SourceSampler(uint32_t code){
+    if(!code)return PG4Sampler; // dummy white binding only
+    if(code>64)return nil;
+    NSUInteger index=code-1;
+    if(PG4SourceSamplers[index])return PG4SourceSamplers[index];
+    MTLSamplerDescriptor *s=[MTLSamplerDescriptor new];
+    s.minFilter=MTLSamplerMinMagFilterLinear;s.magFilter=MTLSamplerMinMagFilterLinear;s.mipFilter=MTLSamplerMipFilterLinear;
+    s.sAddressMode=(index&1)?MTLSamplerAddressModeRepeat:MTLSamplerAddressModeClampToEdge;
+    s.tAddressMode=(index&2)?MTLSamplerAddressModeRepeat:MTLSamplerAddressModeClampToEdge;
+    s.rAddressMode=MTLSamplerAddressModeClampToEdge;s.normalizedCoordinates=YES;
+    s.lodMinClamp=0;s.lodMaxClamp=32;s.maxAnisotropy=1+index/4;
+    id<MTLSamplerState> state=[Device() newSamplerStateWithDescriptor:s];
+    if(state)PG4SourceSamplers[index]=state;
+    return state;
+}
 int platinum_game_phase4_prepare(const uint8_t *bytes,size_t len){
     @autoreleasepool{
         if(!bytes||!len)return 0;
@@ -425,6 +442,8 @@ void *platinum_game_phase4_draw(void *targetHandle,const PG4LiveView *view,const
             if(((q.material.flags[0]&1u)!=0)!=(d!=nil)||q.material.flags[1]!=(n?1u:0u)||(!n&&q.xy))return NULL;
             if(d&&(!d->texture||atomic_load_explicit(&d->status,memory_order_acquire)!=2))return NULL;
             if(n&&(!n->texture||atomic_load_explicit(&n->status,memory_order_acquire)!=2))return NULL;
+            if((q.diffuseSampler!=0)!=(d!=nil)||(q.normalSampler!=0)!=(n!=nil)||q.diffuseSampler>64||q.normalSampler>64)return NULL;
+            if(!PG4SourceSampler(q.diffuseSampler)||(n&&!PG4SourceSampler(q.normalSampler)))return NULL;
         }
         id<MTLCommandBuffer> cmd=[Queue() commandBuffer];if(!cmd)return NULL;
         MTLRenderPassDescriptor *pass=[MTLRenderPassDescriptor renderPassDescriptor];
@@ -433,7 +452,7 @@ void *platinum_game_phase4_draw(void *targetHandle,const PG4LiveView *view,const
         pass.depthAttachment.texture=target->depth;pass.depthAttachment.loadAction=MTLLoadActionClear;pass.depthAttachment.storeAction=MTLStoreActionDontCare;pass.depthAttachment.clearDepth=0;
         id<MTLRenderCommandEncoder> e=[cmd renderCommandEncoderWithDescriptor:pass];if(!e)return NULL;
         [e setDepthStencilState:PG4Depth];[e setCullMode:MTLCullModeNone];
-        [e setVertexBytes:view length:sizeof(*view) atIndex:1];[e setFragmentSamplerState:PG4Sampler atIndex:0];
+        [e setVertexBytes:view length:sizeof(*view) atIndex:1];
         id<MTLRenderPipelineState> last=nil;
         for(NSUInteger i=0;i<count;i++){
             PG4LiveGroup q=groups[i];PGUpload *g=(__bridge PGUpload *)q.mesh,*d=(__bridge PGUpload *)q.diffuse,*n=(__bridge PGUpload *)q.normal;
@@ -442,7 +461,8 @@ void *platinum_game_phase4_draw(void *targetHandle,const PG4LiveView *view,const
             [e setVertexBuffer:g->destination offset:0 atIndex:0];[e setVertexBytes:q.rigid length:q.instances*sizeof(PG4LiveRigid) atIndex:2];
             [e setFragmentBytes:&q.material length:sizeof(q.material) atIndex:0];
             [e setFragmentTexture:d?d->texture:PG4White atIndex:0];
-            if(n){[e setFragmentTexture:n->texture atIndex:1];[e setFragmentBytes:&q.xy length:sizeof(q.xy) atIndex:1];}
+            [e setFragmentSamplerState:PG4SourceSampler(q.diffuseSampler) atIndex:0];
+            if(n){[e setFragmentTexture:n->texture atIndex:1];[e setFragmentSamplerState:PG4SourceSampler(q.normalSampler) atIndex:1];[e setFragmentBytes:&q.xy length:sizeof(q.xy) atIndex:1];}
             [e drawIndexedPrimitives:MTLPrimitiveTypeTriangle indexCount:q.indexCount indexType:q.wide?MTLIndexTypeUInt32:MTLIndexTypeUInt16 indexBuffer:g->destination indexBufferOffset:q.indexOffset instanceCount:q.instances];
         }
         [e endEncoding];

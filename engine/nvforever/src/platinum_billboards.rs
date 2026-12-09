@@ -165,7 +165,7 @@ pub(crate) fn sample(r:&Runtime,view:&FrameView,boards:&BoardQuery,meshes:&Asset
             if !resident{s.uploads.mesh(r,ticket,e.key,e.mesh.bytes());s.uploads.texture(r,ticket,e.texture,tex);}
             if s.uploads.ready(r,ticket,e.key)&&s.uploads.ready(r,ticket,e.texture){
                 let mut matrices=[[[0.;4];4];8];matrices[0]=matrix;
-                let groups=[DrawGroup{key:e.key,texture:Some(e.texture),material:Some(([1.;4],0.5)),layers:[None;6],layer_count:0,billboard_camera:Some(local),source_mesh:None,layout:e.mesh.layout(),matrices,rigid:[None;8],phase4_material:None,phase4_normal:None,count:1}];
+                let groups=[DrawGroup{key:e.key,texture:Some(e.texture),material:Some(([1.;4],0.5)),layers:[None;6],layer_count:0,billboard_camera:Some(local),source_mesh:None,layout:e.mesh.layout(),matrices,rigid:[None;8],phase4_material:None,phase4_normal:None,phase4_sampler:None,count:1}];
                 if resident{s.uploads.draw_resident(r,ticket,&groups);}else{s.uploads.draw(r,ticket,&groups);}
             }
             }

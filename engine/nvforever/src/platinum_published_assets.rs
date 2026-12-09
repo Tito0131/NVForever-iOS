@@ -167,6 +167,32 @@ struct HeldTexture{id:AssetId<Image>,payload:PreparedTexture,key:AssetKey,added:
 const NORMAL_SLOTS:usize=4;
 const NORMAL_RETAIN_LIMIT:usize=2*1024*1024;
 struct HeldNormal{id:AssetId<Image>,payload:PreparedTexture,added:bool}
+// Exact explicit DDS sampler subset. Code 0 is reserved for an absent map.
+// Codes 1..64 encode U/V repeat bits and requested 1..16 anisotropy.
+fn phase4_sampler_code(s:&bevy::image::ImageSampler)->Option<u32>{
+    use bevy::image::{ImageAddressMode as A,ImageFilterMode as F,ImageSampler as S};
+    let S::Descriptor(d)=s else{return None;};
+    if d.mag_filter!=F::Linear||d.min_filter!=F::Linear||d.mipmap_filter!=F::Linear||
+        d.address_mode_w!=A::ClampToEdge||d.lod_min_clamp!=0.||d.lod_max_clamp!=32.||
+        d.compare.is_some()||d.border_color.is_some()||!(1..=16).contains(&d.anisotropy_clamp){return None;}
+    let address=|a:&A|match a{A::ClampToEdge=>Some(0u32),A::Repeat=>Some(1u32),_=>None};
+    Some(1+4*(u32::from(d.anisotropy_clamp)-1)+address(&d.address_mode_u)?+2*address(&d.address_mode_v)?)
+}
+#[cfg(test)]
+mod phase4_sampler_tests{
+    use super::phase4_sampler_code;
+    use bevy::image::{ImageAddressMode as A,ImageFilterMode as F,ImageSampler as S,ImageSamplerDescriptor as D};
+    #[test]
+    fn dds_sampler_codes_and_rejections(){
+        let mut d=D{address_mode_u:A::Repeat,address_mode_v:A::Repeat,mag_filter:F::Linear,min_filter:F::Linear,mipmap_filter:F::Linear,anisotropy_clamp:1,..D::linear()};
+        assert_eq!(phase4_sampler_code(&S::Descriptor(d.clone())),Some(4));
+        d.anisotropy_clamp=16;assert_eq!(phase4_sampler_code(&S::Descriptor(d.clone())),Some(64));
+        d.address_mode_v=A::ClampToEdge;assert_eq!(phase4_sampler_code(&S::Descriptor(d.clone())),Some(62));
+        d.mag_filter=F::Nearest;assert_eq!(phase4_sampler_code(&S::Descriptor(d.clone())),None);
+        d.mag_filter=F::Linear;d.lod_max_clamp=4.;assert_eq!(phase4_sampler_code(&S::Descriptor(d)),None);
+        assert_eq!(phase4_sampler_code(&S::Default),None);
+    }
+}
 fn normal_usage(image:&Image)->Option<TextureUsage>{
     let role=world_texture::normal_role(image_format(image.texture_descriptor.format)?)?;
     Some(match role{Role::Normal=>TextureUsage::Normal,Role::NormalTwoChannel=>TextureUsage::NormalTwoChannel,_=>return None})
@@ -883,11 +909,12 @@ pub(crate) fn match_scene(runtime:&Runtime,assets:&AssetChanges,rows:&[Record],s
                             s.normals.iter().find(|e|e.added&&e.id==need.image&&e.payload.layout().desc.key==k&&m.flags[1]==pm::NORMAL_MAP).and_then(|e|{
                                 let role=e.payload.layout().desc.role;let xy=role==Role::NormalTwoChannel;
                                 if !normal_gpu_ready||xy&&need.mask{return None;}
-                                Some(crate::platinum_game_metal::Phase4Normal{key:k,xy,mask:need.mask})
+                                Some(crate::platinum_game_metal::Phase4Normal{key:k,xy,mask:need.mask,sampler:images.get(need.image).and_then(|image|phase4_sampler_code(&image.sampler))})
                             })
                         }else{None};
+                        let phase4_sampler=match diffuse{Some(id)=>images.get(*id).and_then(|image|phase4_sampler_code(&image.sampler)),None=>Some(0)};
                         let j=groups.len();pairs[j]=Some(pair);
-                        groups.push(DrawGroup{key:k,texture,material:Some((*base,*cutoff)),layers:[None;6],layer_count:0,billboard_camera:None,source_mesh:None,layout:e.payload.layout(),matrices:[[[0.;4];4];8],rigid:[None;8],phase4_material:*phase4,phase4_normal,count:0});j
+                        groups.push(DrawGroup{key:k,texture,material:Some((*base,*cutoff)),layers:[None;6],layer_count:0,billboard_camera:None,source_mesh:None,layout:e.payload.layout(),matrices:[[[0.;4];4];8],rigid:[None;8],phase4_material:*phase4,phase4_normal,phase4_sampler,count:0});j
                     };
                     let g=&mut groups[j];if g.count==8{instance_overflow+=1;continue;}
                     g.matrices[g.count]=matrix;g.rigid[g.count]=view.rigid_uniform(row.transform);g.count+=1;
@@ -928,7 +955,7 @@ pub(crate) fn draw_resident(runtime:&Runtime,view:&platinum_runtime::world_draw:
                     let Some(x)=s.textures.iter().find(|x|x.matched&&x.id==*id&&x.payload.layout().desc.role==Role::Color&&s.uploads.ready(runtime,ticket,x.key))else{continue;};Some(x.key)
                 }else{None};
                 let j=groups.len();pairs[j]=Some(pair);
-                groups.push(DrawGroup{key:k,texture,material:Some((*base,*cutoff)),layers:[None;6],layer_count:0,billboard_camera:None,source_mesh:None,layout:e.payload.layout(),matrices:[[[0.;4];4];8],rigid:[None;8],phase4_material:None,phase4_normal:None,count:0});j
+                groups.push(DrawGroup{key:k,texture,material:Some((*base,*cutoff)),layers:[None;6],layer_count:0,billboard_camera:None,source_mesh:None,layout:e.payload.layout(),matrices:[[[0.;4];4];8],rigid:[None;8],phase4_material:None,phase4_normal:None,phase4_sampler:None,count:0});j
             };
             let g=&mut groups[j];if g.count<8{g.matrices[g.count]=matrix;g.count+=1;}
         }

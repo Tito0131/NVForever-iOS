@@ -101,14 +101,14 @@ static PHASE4_LIBRARY:&[u8]=include_bytes!(concat!(env!("OUT_DIR"),"/platinum_ph
 #[derive(Clone,Copy)]
 struct NativePhase4Group{
     mesh:*mut c_void,diffuse:*mut c_void,normal:*mut c_void,rigid:*const RigidUniform,
-    instances:usize,index_offset:usize,index_count:usize,wide:u32,xy:u32,material:MaterialUniform,
+    instances:usize,index_offset:usize,index_count:usize,wide:u32,xy:u32,material:MaterialUniform,diffuse_sampler:u32,normal_sampler:u32,
 }
-const _:()=assert!(std::mem::size_of::<NativePhase4Group>()==176&&std::mem::offset_of!(NativePhase4Group,material)==64);
-const EMPTY_PHASE4:NativePhase4Group=NativePhase4Group{mesh:std::ptr::null_mut(),diffuse:std::ptr::null_mut(),normal:std::ptr::null_mut(),rigid:std::ptr::null(),instances:0,index_offset:0,index_count:0,wide:0,xy:0,material:MaterialUniform{base:[0.;4],emissive:[0.;4],parameters:[0.;4],uv_rows:[[0.;4];2],emissive_rule:[0.;4],flags:[0;4]}};
+const _:()=assert!(std::mem::size_of::<NativePhase4Group>()==184&&std::mem::offset_of!(NativePhase4Group,material)==64&&std::mem::offset_of!(NativePhase4Group,diffuse_sampler)==176);
+const EMPTY_PHASE4:NativePhase4Group=NativePhase4Group{mesh:std::ptr::null_mut(),diffuse:std::ptr::null_mut(),normal:std::ptr::null_mut(),rigid:std::ptr::null(),instances:0,index_offset:0,index_count:0,wide:0,xy:0,material:MaterialUniform{base:[0.;4],emissive:[0.;4],parameters:[0.;4],uv_rows:[[0.;4];2],emissive_rule:[0.;4],flags:[0;4]},diffuse_sampler:0,normal_sampler:0};
 const EMPTY_RIGID:RigidUniform=RigidUniform{world_rows:[[0.;4];3],normal_rows:[[0.;4];3],orientation:[0.;4]};
 #[derive(Clone,Copy)]
-pub(crate) struct Phase4Normal{pub key:AssetKey,pub xy:bool,pub mask:bool}
-pub(crate) struct DrawGroup{pub key:AssetKey,pub texture:Option<AssetKey>,pub material:Option<([f32;4],f32)>,pub layers:[Option<AssetKey>;6],pub layer_count:u32,pub billboard_camera:Option<[f32;3]>,pub source_mesh:Option<AssetId<Mesh>>,pub layout:platinum_runtime::world_asset::Layout,pub matrices:[[[f32;4];4];8],pub rigid:[Option<RigidUniform>;8],pub phase4_material:Option<platinum_runtime::material_reference::MaterialUniform>,pub phase4_normal:Option<Phase4Normal>,pub count:usize}
+pub(crate) struct Phase4Normal{pub key:AssetKey,pub xy:bool,pub mask:bool,pub sampler:Option<u32>}
+pub(crate) struct DrawGroup{pub key:AssetKey,pub texture:Option<AssetKey>,pub material:Option<([f32;4],f32)>,pub layers:[Option<AssetKey>;6],pub layer_count:u32,pub billboard_camera:Option<[f32;3]>,pub source_mesh:Option<AssetId<Mesh>>,pub layout:platinum_runtime::world_asset::Layout,pub matrices:[[[f32;4];4];8],pub rigid:[Option<RigidUniform>;8],pub phase4_material:Option<platinum_runtime::material_reference::MaterialUniform>,pub phase4_normal:Option<Phase4Normal>,pub phase4_sampler:Option<u32>,pub count:usize}
 struct Pins{mesh:AssetKey,texture:Option<AssetKey>,layers:[Option<AssetKey>;6],_mesh:FrameLease<Resource>,_texture:Option<FrameLease<Resource>>,_layers:[Option<FrameLease<Resource>>;6],phase4_normal:Option<(Phase4Normal,FrameLease<Resource>)>}
 const TARGET_CEILING:usize=512*1024;
 struct Target{raw:NonNull<c_void>,actual:usize,_charge:Reservation}
@@ -318,7 +318,7 @@ const WORLD_GROUPS:usize=16;
 fn world_scope_index(scope:&str)->usize{match scope{"objects"=>0,"terrain_lod"=>1,"folded_terrain"=>2,"distant_billboards"=>3,_=>4}}
 struct WorldGroup{
     scope:&'static str,native:NativeGroup,matrices:[[[f32;4];4];8],
-    pins:Pins,source:Option<AssetId<Mesh>>,rigid:[Option<RigidUniform>;8],phase4_material:Option<platinum_runtime::material_reference::MaterialUniform>,
+    pins:Pins,source:Option<AssetId<Mesh>>,rigid:[Option<RigidUniform>;8],phase4_material:Option<platinum_runtime::material_reference::MaterialUniform>,phase4_sampler:Option<u32>,
 }
 impl WorldGroup{
     fn has_key(&self,key:u64)->bool{self.pins.mesh.key==key||self.pins.texture.is_some_and(|k|k.key==key)||self.pins.layers.iter().flatten().any(|k|k.key==key)}
@@ -406,7 +406,7 @@ fn world_offer(scope:&'static str,t:WorkTicket,groups:&[DrawGroup],native:&[Nati
             let Some(pin)=pins[i].take()else{w.blocked=true;return Some(false);};
             let Some(dst)=w.pending.iter_mut().find(|p|p.is_none())else{w.blocked=true;return Some(false);};
             let mut n=native[i];n.rows=std::ptr::null();
-            *dst=Some(WorldGroup{scope,native:n,matrices:g.matrices,pins:pin,source:g.source_mesh,rigid:g.rigid,phase4_material:g.phase4_material});
+            *dst=Some(WorldGroup{scope,native:n,matrices:g.matrices,pins:pin,source:g.source_mesh,rigid:g.rigid,phase4_material:g.phase4_material,phase4_sampler:g.phase4_sampler});
         }
         Some(true)
     })
@@ -579,16 +579,17 @@ fn phase4_submit(w:&mut WorldPass,r:&Runtime,t:WorkTicket)->bool{
     for (i,g) in w.pending.iter().enumerate(){
         let Some(g)=g else{continue;};if g.scope!="objects"||g.native.material!=1||g.native.instances==0||g.native.instances>8{continue;}
         let Some(m)=g.phase4_material.filter(MaterialUniform::valid)else{continue;};
+        let Some(diffuse_sampler)=g.phase4_sampler else{continue;};
         let normal=match m.flags[1]{
             0=>None,
-            pm::NORMAL_MAP=>{let Some((n,p))=&g.pins.phase4_normal else{continue;};Some((n,p))},
+            pm::NORMAL_MAP=>{let Some((n,p))=&g.pins.phase4_normal else{continue;};if n.sampler.is_none(){continue;}Some((n,p))},
             _=>continue,
         };
         if (m.flags[0]&pm::DIFFUSE!=0)!=g.pins.texture.is_some()||!g.rigid[..g.native.instances].iter().all(|v|v.as_ref().is_some_and(RigidUniform::valid)){continue;}
         for (dst,src) in rigid[count].iter_mut().zip(g.rigid.iter().flatten()){*dst=*src;}
         native[count]=NativePhase4Group{mesh:g.pins._mesh.resource().raw.as_ptr(),diffuse:g.pins._texture.as_ref().map_or(std::ptr::null_mut(),|p|p.resource().raw.as_ptr()),
             normal:normal.map_or(std::ptr::null_mut(),|(_,p)|p.resource().raw.as_ptr()),rigid:std::ptr::null(),instances:g.native.instances,index_offset:g.native.index_offset,index_count:g.native.index_count,
-            wide:u32::from(g.native.wide!=0),xy:u32::from(normal.is_some_and(|(n,_)|n.xy)),material:m};
+            wide:u32::from(g.native.wide!=0),xy:u32::from(normal.is_some_and(|(n,_)|n.xy)),material:m,diffuse_sampler,normal_sampler:normal.and_then(|(n,_)|n.sampler).unwrap_or(0)};
         selected[i]=true;count+=1;normal_draws+=usize::from(normal.is_some());
     }
     if count==0{w.phase4_draw_skipped+=1;return false;}

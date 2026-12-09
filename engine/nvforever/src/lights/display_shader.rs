@@ -682,6 +682,8 @@ pub(crate) fn platinum_live_functions(source:&str)->Option<String>{
     let spot_entry="    // Spot lights (direct)\n    for (var i: u32 = clusterable_object_index_ranges.first_spot_light_index_offset;\n            i < clusterable_object_index_ranges.first_rect_light_index_offset;\n            i = i + 1u) {\n        let light_id = clustering::get_clusterable_object_id(i);";
     if result.matches(spot_entry).count()!=1{return None;}
     result=result.replace(spot_entry,&format!(r#"{spot_entry}
+        {gate}
+        var platinum_spot_cone = -1.0;
         {gate} {{
             let platinum_light=&view_bindings::clustered_lights.data[light_id];
             let platinum_to=(*platinum_light).position_radius.xyz-in.world_position.xyz;
@@ -692,6 +694,7 @@ pub(crate) fn platinum_live_functions(source:&str)->Option<String>{
                 let platinum_cd=dot(-platinum_dir,normalize(platinum_to));
                 let platinum_cone=saturate(platinum_cd*(*platinum_light).light_custom_data.z+(*platinum_light).light_custom_data.w);
                 if platinum_cone==0.0 {{continue;}}
+                platinum_spot_cone=platinum_cone;
             }}
         }}"#));
     for anchor in [
@@ -719,6 +722,23 @@ pub(crate) fn platinum_live_functions(source:&str)->Option<String>{
             || !next_display.contains("direct_light += light_contrib * (max(shadow, 0.0) * select(1.0, 0.10, nvf_is_flashlight(light_id)));"){return None;}
         result=result.replace(anchor,&format!("        var light_contrib = vec3<f32>(0.0);\n        {gate}\n        let platinum_eval_local_highlight = !(shadow < 0.0);\n        @else\n        let platinum_eval_local_highlight = true;\n        if platinum_eval_local_highlight {{ light_contrib = {call}; }}"));
     }
+    // The positive cone already evaluated before shadow sampling is also
+    // the exact display diffuse cone. Keep the original on degenerate
+    // vectors and specialized material variants.
+    let spot_display="if nvf_display { nvf_direct += nvf_spot_display(light_id, in.world_position.xyz, in.N) * shadow; }";
+    if result.matches(spot_display).count()!=1{return None;}
+    result=result.replace(spot_display,&format!(r#"if nvf_display {{
+        {gate} {{
+            if platinum_spot_cone > 0.0 {{
+                nvf_direct += (nvf_point_display(light_id, in.world_position.xyz, in.N) * (platinum_spot_cone * platinum_spot_cone)) * shadow;
+            }} else {{
+                nvf_direct += nvf_spot_display(light_id, in.world_position.xyz, in.N) * shadow;
+            }}
+        }}
+        @else {{
+            nvf_direct += nvf_spot_display(light_id, in.world_position.xyz, in.N) * shadow;
+        }}
+    }}"#));
     Some(result)
 }
 #[cfg(test)]
@@ -739,9 +759,11 @@ mod platinum_live_tests{
         assert_eq!(funcs.matches("if platinum_cone==0.0 {continue;}").count(),1);
         assert_eq!(funcs.matches("let platinum_eval_local_highlight = !(shadow < 0.0);").count(),2);
         assert_eq!(funcs.matches("if platinum_eval_local_highlight { light_contrib =").count(),2);
-        for display in ["nvf_point_display","nvf_spot_display"] {
-            assert!(funcs.contains(&format!("if nvf_display {{ nvf_direct += {display}(light_id, in.world_position.xyz, in.N) * shadow; }}")));
-        }
+        assert!(funcs.contains("if nvf_display { nvf_direct += nvf_point_display(light_id, in.world_position.xyz, in.N) * shadow; }"));
+        assert_eq!(funcs.matches("platinum_spot_cone=platinum_cone;").count(),1);
+        assert_eq!(funcs.matches("if platinum_spot_cone > 0.0").count(),1);
+        assert_eq!(funcs.matches("nvf_direct += nvf_spot_display(light_id, in.world_position.xyz, in.N) * shadow;").count(),2);
+        assert!(funcs.contains("(nvf_point_display(light_id, in.world_position.xyz, in.N) * (platinum_spot_cone * platinum_spot_cone)) * shadow"));
         assert!(funcs.find("if platinum_cone==0.0").unwrap()<funcs.find("shadows::nvf_fetch_spot_shadow_weighed").unwrap());
         assert!(platinum_live_lighting("").is_none());
         assert!(platinum_live_functions("").is_none());

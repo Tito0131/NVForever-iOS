@@ -1186,9 +1186,22 @@ fn nif_fragment(
     @if(REFRACT) return refracted;
     // |N·V|: the normal is already flipped towards the viewer on back faces of double-sided
     // shapes; abs() also covers single-sided ones seen edge-on.
+    // Constant no-falloff is the canonical CPU-authored value. Avoid
+    // normalizing and interpolating it for ordinary transparent effects.
+    // Keep soft_fade outside the branch: its screen derivatives must stay
+    // in uniform control flow.
+    @if(PLATINUM_TRANSPARENT_ZERO && !PREPASS_PIPELINE)
+    var angular_falloff = 1.0;
+    @if(PLATINUM_TRANSPARENT_ZERO && !PREPASS_PIPELINE)
+    if any(surface.falloff != vec4(1.0, 0.0, 1.0, 1.0)) {
+        angular_falloff = falloff_opacity(abs(dot(normalize(pbr_input.world_normal), pbr_input.V)), surface.falloff);
+    }
+    @if(!PLATINUM_TRANSPARENT_ZERO || PREPASS_PIPELINE)
     let cos_angle = abs(dot(normalize(pbr_input.world_normal), pbr_input.V));
-    @if(PREPASS_PIPELINE) let falloff = falloff_opacity(cos_angle, surface.falloff);
-    @if(!PREPASS_PIPELINE) let falloff = falloff_opacity(cos_angle, surface.falloff) * soft_fade(in.position, pbr_input.world_position.xyz, surface.soft.x);
+    @if(!PLATINUM_TRANSPARENT_ZERO || PREPASS_PIPELINE)
+    let angular_falloff = falloff_opacity(cos_angle, surface.falloff);
+    @if(PREPASS_PIPELINE) let falloff = angular_falloff;
+    @if(!PREPASS_PIPELINE) let falloff = angular_falloff * soft_fade(in.position, pbr_input.world_position.xyz, surface.soft.x);
     pbr_input.material.base_color.a *= falloff;
     if pbr_input.material.base_color.a < surface.alpha_cut {
         discard;
@@ -1529,6 +1542,11 @@ fn nif_fragment(
         let fogged_black = main_pass_post_lighting_processing(pbr_input, vec4(0.0, 0.0, 0.0, 1.0));
         @if(!PLATINUM_TRANSPARENT_ZERO || TONEMAP_IN_SHADER)
         let fogged = vec4(fogged_addition(main_pass_post_lighting_processing(pbr_input, vec4(out.color.rgb, 1.0)).rgb, fogged_black.rgb), 1.0);
+        // Linear additive black has an exactly neutral RGB/alpha blend.
+        // Do not use this on display addition: its power-law round trip
+        // is deliberately retained, nor on diagnostic/coverage variants.
+        @if(PLATINUM_TRANSPARENT_ZERO && ADD_LINEAR && !TONEMAP_IN_SHADER && !SOFT_EDGES && !PREPASS_COVERAGE && !NVF_PBR_VIEW && !NVF_PHYSICAL_PBR && !MESH_TERRAIN_BLEND)
+        if all(fogged.rgb == vec3(0.0)) && saturate(add_a)>=0.0 {discard;}
         @if(!ADD_LINEAR) let behind = textureSampleLevel(view_transmission_texture, view_transmission_sampler, transmission_uv(frag_coord_to_uv(in.position.xy)), 0.0).rgb;
         @if(!ADD_LINEAR) out.color = vec4(add_display(fogged.rgb, add_a, behind), 0.0);
         // NifSurface::add_linear: the colour added as it is, in linear light.

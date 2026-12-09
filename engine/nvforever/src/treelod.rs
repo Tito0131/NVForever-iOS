@@ -76,6 +76,7 @@ pub struct DistantTrees {
     drawn: HashMap<Grid, DrawnCell>,
     fade_inputs:Vec<(Grid,u8)>,
     fade_scratch:Vec<(Grid,u8)>,
+    fade_initialized: bool,
     /// Trees drawn as distant billboards.
     pub count: usize,
 }
@@ -99,6 +100,7 @@ impl DistantTrees {
         self.want.clear();
         self.reading.clear();
         self.fade_inputs.clear();self.fade_scratch.clear();
+        self.fade_initialized = false;
         self.count = 0;
     }
 
@@ -121,6 +123,36 @@ impl DistantTrees {
 /// `LodSettings::terrain_reach`) [design, #3016, #3055].
 pub fn part_reach(far: f32, part: f32) -> f32 {
     (far.max(0.0) * part.clamp(0.0, 1.0)).round()
+}
+
+/// Merge the sorted, unique, nonzero fade signatures. Absent cells have
+/// step zero. Only changed keys need an entity lookup, even if thousands of
+/// distant cells are drawn. Do not allocate a third change list.
+fn changed_tree_fades(old: &[(Grid, u8)], new: &[(Grid, u8)], mut changed: impl FnMut(Grid, u8)) {
+    let (mut i, mut j) = (0, 0);
+    while i < old.len() || j < new.len() {
+        match (old.get(i), new.get(j)) {
+            (Some(&(a, before)), Some(&(b, after))) if a == b => {
+                if before != after { changed(b, after); }
+                i += 1; j += 1;
+            }
+            (Some(&(a, _)), Some(&(b, _))) if a < b => {
+                changed(a, 0); i += 1;
+            }
+            (_, Some(&(b, after))) => { changed(b, after); j += 1; }
+            (Some(&(a, _)), None) => { changed(a, 0); i += 1; }
+            (None, None) => break,
+        }
+    }
+}
+
+fn apply_tree_fade(commands: &mut Commands, d: &mut DrawnCell, k: u8) {
+    if k != d.step {
+        d.step = k;
+        for &e in &d.entities {
+            commands.entity(e).insert(fade::complement(k));
+        }
+    }
 }
 
 /// The billboards' reach in game units: `part` of `far` ([`part_reach`]), none while
@@ -314,24 +346,35 @@ pub fn update_distant_trees(
         trees.cells.retain(|g, _| (g.0 - c.0).abs() <= r && (g.1 - c.1).abs() <= r);
         trees.reading.retain(|g, _| (g.0 - c.0).abs() <= r && (g.1 - c.1).abs() <= r);
     }
-    // The only tree fade inputs are nearby loaded/fading/ring cells. When
-    // unchanged, thousands of distant billboards need no CPU fade walk.
+    // Only loaded/fading/ring cells can have nonzero fade. Update the
+    // exact sparse difference, including cells leaving the signature.
+    // A newly built cell receives its current step below.
     #[cfg(target_os="ios")]
     let fast_path=crate::ios_platform::platinum_gameplay_renderer_enabled();
     #[cfg(not(target_os="ios"))]
     let fast_path=false;
-    if fast_path{drawn.tree_fade_signature(&mut trees.fade_scratch);}
-    if !fast_path||trees.fade_inputs!=trees.fade_scratch{
-    for (g, d) in trees.drawn.iter_mut() {
-        let k = fade::step(drawn.tree_level(*g));
-        if k != d.step {
-            d.step = k;
-            for &e in &d.entities {
-                commands.entity(e).insert(fade::complement(k));
+    if fast_path {
+        drawn.tree_fade_signature(&mut trees.fade_scratch);
+        if !trees.fade_initialized {
+            // First use or return from the legacy path: establish the invariant.
+            for (g, d) in trees.drawn.iter_mut() {
+                apply_tree_fade(&mut commands, d, fade::step(drawn.tree_level(*g)));
             }
+            trees.fade_initialized = true;
+        } else if trees.fade_inputs != trees.fade_scratch {
+            let drawn_cells = &mut trees.drawn;
+            changed_tree_fades(&trees.fade_inputs, &trees.fade_scratch, |g, k| {
+                if let Some(d) = drawn_cells.get_mut(&g) {
+                    apply_tree_fade(&mut commands, d, k);
+                }
+            });
         }
-    }
-    if fast_path{std::mem::swap(&mut trees.fade_inputs,&mut trees.fade_scratch);}
+        std::mem::swap(&mut trees.fade_inputs, &mut trees.fade_scratch);
+    } else {
+        trees.fade_initialized = false;
+        for (g, d) in trees.drawn.iter_mut() {
+            apply_tree_fade(&mut commands, d, fade::step(drawn.tree_level(*g)));
+        }
     }
     if fast_path&&trees.reading.is_empty()&&trees.drawn.len()==trees.want.len(){return;}
     // The cells' TREE references are read on the read pool, nearest first; a cell's cards
@@ -472,6 +515,40 @@ mod tests {
         t.centre = Some((3, 4));
         assert_eq!(t.follow_reach(40_000.0), Some(10_000.0));
         assert_eq!(t.centre, None);
+    }
+
+    #[test]
+    fn sparse_tree_fades_include_insert_remove_change_and_skip_equal() {
+        let old = [((-3, 0), 2), ((0, 0), 4), ((1, 1), 16), ((4, 0), 1)];
+        let new = [((-2, 0), 8), ((0, 0), 4), ((1, 1), 3), ((5, 0), 16)];
+        let mut changes = Vec::new();
+        changed_tree_fades(&old, &new, |g, k| changes.push((g, k)));
+        assert_eq!(changes, vec![((-3, 0), 0), ((-2, 0), 8), ((1, 1), 3), ((4, 0), 0), ((5, 0), 16)]);
+        changes.clear();
+        changed_tree_fades(&new, &new, |g, k| changes.push((g, k)));
+        assert!(changes.is_empty());
+        changed_tree_fades(&[], &new, |g, k| changes.push((g, k)));
+        assert_eq!(changes.as_slice(), &new);
+        changes.clear();
+        changed_tree_fades(&old, &[], |g, k| changes.push((g, k)));
+        assert_eq!(changes, old.iter().map(|&(g, _)| (g, 0)).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn sparse_tree_fades_match_full_scan_for_every_small_signature() {
+        let keys = [(-1, 0), (0, 1), (4, -2), (10, 10)];
+        let states = [0u8, 1, 8, 16];
+        for a in 0usize..256 {
+            for b in 0usize..256 {
+                let before = keys.map(|g| (g, states[(a >> (2 * keys.iter().position(|k| *k == g).unwrap())) & 3]));
+                let after = keys.map(|g| (g, states[(b >> (2 * keys.iter().position(|k| *k == g).unwrap())) & 3]));
+                let old: Vec<_> = before.iter().copied().filter(|&(_, k)| k != 0).collect();
+                let new: Vec<_> = after.iter().copied().filter(|&(_, k)| k != 0).collect();
+                let mut actual = before;
+                changed_tree_fades(&old, &new, |g, k| actual[keys.iter().position(|&x| x == g).unwrap()].1 = k);
+                assert_eq!(actual, after);
+            }
+        }
     }
 
     #[test]

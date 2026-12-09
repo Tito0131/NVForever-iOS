@@ -1048,6 +1048,73 @@ pub struct ViewShadowBindings {
     pub directional_light_depth_texture_view: TextureView,
 }
 
+// Platinum: bounded opt-in render-owner metadata capture. No resource is
+// exported from this owner and a prepared binding is NOT GPU completion.
+const PLATINUM_SHADOW_VIEWS:usize=8;
+#[derive(Clone,Copy,Debug)]
+pub struct PlatinumShadowSource {
+    pub frame:u64,
+    pub camera:RetainedViewEntity,
+    pub render_view:Entity,
+    pub point_texture:TextureId,
+    pub directional_texture:TextureId,
+    pub point_view:TextureViewId,
+    pub directional_view:TextureViewId,
+    pub far_view:TextureViewId,
+    pub uniform_offset:u32,
+    pub directional_layers:u32,
+    pub point_layers:u32,
+    pub hold_directional:u32,
+    pub hold_local:bool,
+    pub directional_count:u32,
+    pub spot_layer_offset:i32,
+    pub light_ids:[Option<MainEntity>;MAX_DIRECTIONAL_LIGHTS],
+    directional:[GpuDirectionalLight;MAX_DIRECTIONAL_LIGHTS],
+}
+impl PlatinumShadowSource {
+    /// The exact prepared directional cascade, still in Bevy world coordinates.
+    pub fn cascade(&self,light:usize,cascade:usize)->Option<(u32,Mat4,f32,f32)> {
+        if light>=self.directional_count as usize{return None;}
+        let l=self.directional.get(light)?;
+        if cascade>=l.num_cascades as usize{return None;}
+        let layer=l.depth_texture_base_index.checked_add(cascade as u32)?;
+        if layer>=self.directional_layers{return None;}
+        let c=l.cascades.get(cascade)?;
+        Some((layer,c.clip_from_world,c.texel_size,c.far_bound))
+    }
+    /// Raw source light flags, normal/depth bias, cascade overlap and soft size.
+    pub fn directional_parameters(&self,light:usize)->Option<(u32,Vec3,f32,f32,f32,f32)>{
+        if light>=self.directional_count as usize{return None;}
+        let l=self.directional.get(light)?;
+        Some((l.flags,l.dir_to_light,l.shadow_normal_bias,l.shadow_depth_bias,l.cascades_overlap_proportion,l.soft_shadow_size))
+    }
+    /// This establishes metadata identity only, not access or visibility.
+    pub fn matches_bindings(&self,frame:u64,view:&ExtractedView,b:&ViewShadowBindings,offset:&ViewLightsUniformOffset)->bool{
+        self.frame==frame&&self.camera==view.retained_view_entity&&self.uniform_offset==offset.offset&&
+        self.point_texture==b.point_light_depth_texture.id()&&self.directional_texture==b.directional_light_depth_texture.id()&&
+        self.point_view==b.point_light_depth_texture_view.id()&&self.directional_view==b.directional_light_depth_texture_view.id()&&
+        self.far_view==b.nvf_point_light_far_depth_texture_view.id()
+    }
+}
+#[derive(Resource,Default)]
+pub struct PlatinumShadowSourceCapture{
+    pub frame:u64,
+    pub sampled:bool,
+    pub overflow:bool,
+    pub views:[Option<PlatinumShadowSource>;PLATINUM_SHADOW_VIEWS],
+}
+impl PlatinumShadowSourceCapture{
+    fn begin(&mut self){
+        self.frame=self.frame.saturating_add(1);
+        self.views.fill(None);self.overflow=false;
+        self.sampled=self.frame%120==1;
+    }
+    fn push(&mut self,source:PlatinumShadowSource){
+        if !self.sampled{return;}
+        if let Some(slot)=self.views.iter_mut().find(|s|s.is_none()){*slot=Some(source);}
+        else{self.overflow=true;}
+    }
+}
 /// A component that holds the shadow cascade views for all shadow cascades
 /// associated with a camera.
 ///
@@ -1166,7 +1233,7 @@ pub fn prepare_lights(
     ),
     // NVForever held shadow maps: the hold, and the directional shadow texture of the last
     // frame (see where the texture is taken below).
-    (mut hold_directional, mut last_directional_texture, mut nvf_directional_high_water, mut nvf_last_directional_cascades, nvf_outdoor_sun, hold_lights, mut nvf_light_record, mut nvf_last_point_texture, mut nvf_view_cache, mut nvf_parked, mut nvf_was_on): (
+    (mut hold_directional, mut last_directional_texture, mut nvf_directional_high_water, mut nvf_last_directional_cascades, nvf_outdoor_sun, hold_lights, mut nvf_light_record, mut nvf_last_point_texture, mut nvf_view_cache, mut nvf_parked, mut nvf_was_on, mut platinum_shadow_source): (
         Option<ResMut<HoldDirectionalShadowMaps>>,
         Local<Option<TextureId>>,
         // NVForever held shadow maps (#3779): high-water layer count for the current side.
@@ -1187,8 +1254,11 @@ pub fn prepare_lights(
         Option<ResMut<NvfParkedShadowViews>>,
         // NVForever held light shadow maps: whether the hold was active last frame.
         Local<bool>,
+        Option<ResMut<PlatinumShadowSourceCapture>>,
     ),
 ) {
+    if let Some(capture)=platinum_shadow_source.as_deref_mut(){capture.begin();}
+    let platinum_sample=platinum_shadow_source.as_deref().is_some_and(|s|s.sampled);
     // NVForever held light shadow maps: the hold counts only while the game marks it
     // `active` (its ALC shadows row on). Without it every NVForever path of the point and
     // spot lights below is upstream's: no slots, no held faces, no static cache, no kept
@@ -2491,6 +2561,7 @@ pub fn prepare_lights(
         let ambient_light = maybe_ambient_override.unwrap_or(&ambient_light);
 
         let mut gpu_directional_lights = [GpuDirectionalLight::default(); MAX_DIRECTIONAL_LIGHTS];
+        let mut platinum_light_ids=[None;MAX_DIRECTIONAL_LIGHTS];
         let mut num_directional_cascades_enabled_for_this_view = 0usize;
         let mut num_directional_lights_for_this_view = 0usize;
         for (index, light_entity) in directional_light_entities
@@ -2505,7 +2576,8 @@ pub fn prepare_lights(
             .enumerate()
             .take(MAX_DIRECTIONAL_LIGHTS)
         {
-            let light = directional_lights.get(*light_entity).unwrap().2;
+            let (_, main_light, light, _) = directional_lights.get(*light_entity).unwrap();
+            if platinum_sample{platinum_light_ids[index]=Some(*main_light);}
 
             num_directional_lights_for_this_view += 1;
 
@@ -2823,6 +2895,20 @@ pub fn prepare_lights(
             }
         }
 
+        let uniform_offset=view_gpu_lights_writer.write(&gpu_lights);
+        if platinum_sample{
+            if let Some(capture)=platinum_shadow_source.as_deref_mut(){
+                capture.push(PlatinumShadowSource{
+                    frame:capture.frame,camera:extracted_view.retained_view_entity,render_view:entity,
+                    point_texture:point_light_depth_texture.texture.id(),directional_texture:directional_light_depth_texture.texture.id(),
+                    point_view:point_light_depth_texture_view.id(),directional_view:directional_light_depth_texture_view.id(),far_view:nvf_far_depth_texture_view.id(),
+                    uniform_offset,directional_layers:directional_light_depth_texture.texture.depth_or_array_layers(),point_layers:point_light_depth_texture.texture.depth_or_array_layers(),
+                    hold_directional:hold_directional.as_deref().map_or(0,|h|h.0),hold_local:nvf_on,
+                    directional_count:gpu_lights.n_directional_lights,spot_layer_offset:gpu_lights.spot_light_shadowmap_offset,
+                    light_ids:platinum_light_ids,directional:gpu_lights.directional_lights,
+                });
+            }
+        }
         commands.entity(entity).insert((
             ViewShadowBindings {
                 point_light_depth_texture: point_light_depth_texture.texture.clone(),
@@ -2835,7 +2921,7 @@ pub fn prepare_lights(
                 lights: view_lights,
             },
             ViewLightsUniformOffset {
-                offset: view_gpu_lights_writer.write(&gpu_lights),
+                offset: uniform_offset,
             },
         ));
     }

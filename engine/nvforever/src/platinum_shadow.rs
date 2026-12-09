@@ -122,6 +122,29 @@ impl Shadow{
     }
     fn reset(&mut self){crate::platinum_land::reset();crate::platinum_published_assets::reset();crate::platinum_billboards::reset();crate::platinum_game_metal::world_reset();self.pending=None;self.bridge.invalidate();self.anchor=None;self.ids.clear();self.rows.clear();self.previous.clear();self.sources.clear();self.handles.clear();self.previous_handles.clear();self.assets.reset_for_baseline();self.dependencies.invalidate();self.candidates.clear();self.object_collect_us=0;self.residency_revision=None;self.residency_changed=false;self.prior_unready=0;self.resident_ready=false;self.observed_keys.clear();}
 }
+// Read only the producer's bounded current sample after render-resource
+// preparation. No texture clone, raw handle, GPU readback or additional pass.
+fn report_shadow_source(
+    source:Res<bevy::pbr::PlatinumShadowSourceCapture>,
+    views:Query<(&bevy::render::view::ExtractedView,&bevy::pbr::ViewShadowBindings,&bevy::pbr::ViewLightsUniformOffset)>,
+){
+    if !source.sampled{return;}
+    let mut matched=0usize;let mut mismatch=0usize;let mut cascades=0usize;let mut invalid=0usize;let mut held=0usize;let mut local_holds=0usize;
+    for s in source.views.iter().flatten(){
+        if !views.get(s.render_view).is_ok_and(|(v,b,o)|s.matches_bindings(source.frame,v,b,o)){mismatch+=1;continue;}
+        matched+=1;held+=s.hold_directional.count_ones()as usize;local_holds+=usize::from(s.hold_local);
+        for l in 0..s.directional_count as usize{
+            let Some((_,dir,normal,depth,overlap,soft))=s.directional_parameters(l)else{invalid+=1;continue;};
+            if s.light_ids.get(l).is_none_or(|id|id.is_none())||!dir.is_finite()||![normal,depth,overlap,soft].iter().all(|v|v.is_finite()){invalid+=1;}
+            // Stop at the first absent cascade; never infer texture contents.
+            for c in 0..32{
+                let Some((_,clip,texel,far))=s.cascade(l,c)else{break;};
+                cascades+=1;if !clip.is_finite()||!texel.is_finite()||texel<=0.||!far.is_finite()||far<=0.{invalid+=1;}
+            }
+        }
+    }
+    crate::ios_platform::append_diagnostics(format!("Platinum phase4 shadow source frame={} matched_views={} mismatched_views={} cascades={} invalid={} held_bits={} local_hold_views={} overflow={} meaning=prepared_binding_identity_not_GPU_completion_or_visibility\n",source.frame,matched,mismatch,cascades,invalid,held,local_holds,source.overflow));
+}
 pub(crate) fn install(app:&mut App){
     let start=Instant::now();
     let attachments=match PlatinumAttachmentEvents::new(ATTACHMENT_NOTICES){Ok(q)=>q,Err(e)=>{crate::ios_platform::append_diagnostics(format!("Platinum shadow CPU-closure attachment allocation failed: {e}\n"));return;}};
@@ -135,7 +158,14 @@ pub(crate) fn install(app:&mut App){
     app.world_mut().resource_mut::<PhysState>().install_platinum_residency(residency);
     app.insert_non_send(shadow);
     app.insert_resource(attachments);
-    if crate::ios_platform::platinum_phase4_live_enabled(){crate::platinum_game_metal::capture_dfg_source(app);}
+    if crate::ios_platform::platinum_phase4_live_enabled(){
+        crate::platinum_game_metal::capture_dfg_source(app);
+        use bevy::render::{RenderApp,Render,RenderSystems};
+        if let Some(render)=app.get_sub_app_mut(RenderApp){
+            render.init_resource::<bevy::pbr::PlatinumShadowSourceCapture>()
+                .add_systems(Render,report_shadow_source.in_set(RenderSystems::PrepareResourcesFlush));
+        }
+    }
     app.init_resource::<PlatinumWorldEpoch>();
     app.add_schedule(Schedule::new(ShadowCapture));
     app.world_mut().resource_mut::<MainScheduleOrder>().insert_after(Last,ShadowCapture);

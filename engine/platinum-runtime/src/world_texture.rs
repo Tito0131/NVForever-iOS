@@ -17,6 +17,11 @@ impl Format{
 }
 #[derive(Clone,Copy,Debug,Eq,PartialEq)]
 pub enum Role{Color,Linear,Normal,NormalTwoChannel}
+/// Determine shader decode only for an explicitly authored normal-map
+/// dependency. Never reinterpret an arbitrary linear texture as a normal.
+pub fn normal_role(format:Format)->Option<Role>{
+    match format{Format::Rgba8|Format::Bc1|Format::Bc2|Format::Bc3|Format::Bc7=>Some(Role::Normal),Format::Rg8|Format::Bc5=>Some(Role::NormalTwoChannel),_=>None}
+}
 #[derive(Clone,Copy,Debug,Eq,PartialEq)]
 pub enum Error{Key,Dimensions,MipCount,Role,Length,Capacity,Overflow,UnsupportedFormat,Material,Memory(memory::Error)}
 impl From<memory::Error> for Error{fn from(e:memory::Error)->Self{Self::Memory(e)}}
@@ -104,6 +109,12 @@ mod tests{
     const KEY:AssetKey=AssetKey{key:1,revision:1};
     fn desc(format:Format,role:Role)->Descriptor{Descriptor{key:KEY,width:8,height:4,mip_count:4,format,role}}
     fn budget()->Budget{Budget::new(Limits{total:4096,classes:[4096;CLASS_COUNT]}).unwrap()}
+    #[test]fn normal_roles_preserve_decoder_format_and_alpha_contract(){
+        for f in [Format::Rgba8,Format::Bc1,Format::Bc2,Format::Bc3,Format::Bc7]{assert_eq!(normal_role(f),Some(Role::Normal));}
+        for f in [Format::Rg8,Format::Bc5]{assert_eq!(normal_role(f),Some(Role::NormalTwoChannel));}
+        for f in [Format::Bc5Snorm,Format::Rg8Snorm,Format::Rgba8Srgb,Format::Bc3Srgb,Format::R8]{assert_eq!(normal_role(f),None);}
+        let d=desc(Format::Bc5,Role::NormalTwoChannel);let l=inspect(d,80,4096,|_|true).unwrap();assert_eq!(l.total_bytes,80);
+    }
     #[test]fn block_mip_tail_and_exact_bytes(){
         let d=desc(Format::Bc1Srgb,Role::Color);let b=budget();let bytes=[37u8;40];
         let t=prepare(&b,d,&bytes,4096,|_|true).unwrap();

@@ -28,6 +28,15 @@ type MeshBatch=PublicationBatch<AssetId<Mesh>,Option<AssetId<Image>>,HANDOFF_SLO
 type ColorBatch=PublicationBatch<AssetId<Image>,(),HANDOFF_SLOTS>;
 static MESH_HANDOFF:Mutex<MeshBatch>=Mutex::new(MeshBatch::new());
 static COLOR_HANDOFF:Mutex<ColorBatch>=Mutex::new(ColorBatch::new());
+type NormalBatch=PublicationBatch<AssetId<Image>,TextureUsage,32>;
+static NORMAL_HANDOFF:Mutex<NormalBatch>=Mutex::new(NormalBatch::new());
+fn handoff_normal(id:AssetId<Image>,usage:TextureUsage){
+    if !HANDOFF_ENABLED.load(Ordering::Acquire){return;}
+    if !NORMAL_HANDOFF.try_lock().is_ok_and(|mut q|q.push(id,usage)){HANDOFF_DROPS.fetch_add(1,Ordering::Relaxed);}
+}
+fn take_normal_handoff()->NormalBatch{
+    NORMAL_HANDOFF.try_lock().map(|mut q|std::mem::replace(&mut *q,NormalBatch::new())).unwrap_or_else(|_|NormalBatch::new())
+}
 static HANDOFF_ENABLED:AtomicBool=AtomicBool::new(false);
 static HANDOFF_DROPS:AtomicU64=AtomicU64::new(0);
 fn handoff_mesh(id:AssetId<Mesh>,diffuse:Option<AssetId<Image>>){
@@ -153,11 +162,30 @@ struct Held{
     id:AssetId<Mesh>,payload:PreparedMesh,added:bool,bound:Option<(AssetKey,WorkTicket)>,replaceable:bool,
 }
 struct HeldTexture{id:AssetId<Image>,payload:PreparedTexture,key:AssetKey,added:bool,allow_added:bool,priority:bool,matched:bool,replaceable:bool}
+// CPU normal retention is separate from diffuse slots and shares the
+// existing 18 MiB ledger. Never evict drawable color/mesh data for normals.
+const NORMAL_SLOTS:usize=4;
+const NORMAL_RETAIN_LIMIT:usize=2*1024*1024;
+struct HeldNormal{id:AssetId<Image>,payload:PreparedTexture,added:bool}
+fn normal_usage(image:&Image)->Option<TextureUsage>{
+    let role=world_texture::normal_role(image_format(image.texture_descriptor.format)?)?;
+    Some(match role{Role::Normal=>TextureUsage::Normal,Role::NormalTwoChannel=>TextureUsage::NormalTwoChannel,_=>return None})
+}
+fn normal_descriptor_matches(e:&HeldNormal,image:&Image)->bool{
+    let d=e.payload.layout().desc;let td=&image.texture_descriptor;
+    td.dimension==TextureDimension::D2&&td.sample_count==1&&td.size.depth_or_array_layers==1&&
+        td.size.width==d.width&&td.size.height==d.height&&td.mip_level_count==u32::from(d.mip_count)&&
+        image_format(td.format)==Some(d.format)
+}
+#[derive(Clone,Copy)]
+struct NormalNeed{material:AssetKey,image:AssetId<Image>,mask:bool}
+
 struct MeshJob{id:AssetId<Mesh>,key:AssetKey,ticket:WorkTicket,valid:bool,task:Task<(Option<PreparedMesh>,u64)>}
 struct Store{
     resident_rows:[Option<Record>;RESIDENT_ROWS],resident_surface:[Option<Surface>;MATERIAL_LIMIT],resident_groups:Vec<DrawGroup>,
     material_ids:[Option<AssetId<NifMaterial>>;MATERIAL_LIMIT],material_revocations:u64,unrelated_material_events:u64,
     textures:Vec<HeldTexture>,image_cursor:MessageCursor<AssetEvent<Image>>,
+    normals:Vec<HeldNormal>,normal_wanted:[Option<AssetId<Image>>;NORMAL_SLOTS],normal_credits:Credits,normal_retry:RetryWindow<AssetId<Image>,16>,normal_stats:[u64;5],
     color_proofs:[Option<ColorProof>;COLOR_PROOFS],proof_next:usize,proof_credits:Credits,color_requests:[Option<AssetId<Image>>;COLOR_REQUESTS],color_job:Option<ColorJob>,color_retry:RetryWindow<AssetId<Image>,32>,color_recovery:[u64;4],
     texture_attempts:u64,texture_packed:u64,texture_excluded:u64,priority_requests:u64,priority_packed:u64,priority_hits:u64,priority_credits:Credits,
     uploads:Uploads,
@@ -174,8 +202,9 @@ pub(crate) fn install(){
     let mut entries=Vec::new();if entries.try_reserve_exact(SLOTS).is_err(){return;}
     let Some(uploads)=Uploads::new("objects")else{return;};
     let mut textures=Vec::new();if textures.try_reserve_exact(TEXTURE_SLOTS).is_err(){return;}
+    let mut normals=Vec::new();if normals.try_reserve_exact(NORMAL_SLOTS).is_err(){return;}
     let mut resident_groups=Vec::new();if resident_groups.try_reserve_exact(8).is_err(){return;}
-    STORE.with(|s|*s.borrow_mut()=Some(Store{resident_rows:[None;RESIDENT_ROWS],resident_surface:[None;MATERIAL_LIMIT],resident_groups,material_ids:[None;MATERIAL_LIMIT],material_revocations:0,unrelated_material_events:0,textures,image_cursor:MessageCursor::default(),color_proofs:[None;COLOR_PROOFS],proof_next:0,proof_credits:Credits::new(32),color_requests:[None;COLOR_REQUESTS],color_job:None,color_retry:RetryWindow::new(),color_recovery:[0;4],texture_attempts:0,texture_packed:0,texture_excluded:0,priority_requests:0,priority_packed:0,priority_hits:0,priority_credits:Credits::new(INITIAL_PRIORITY_CREDITS),uploads,budget,entries,cursor:MessageCursor::default(),mesh_proofs:[None;MESH_PROOFS],mesh_proof_next:0,mesh_proof_credits:Credits::new(32),cpu_copy_attempts:0,cpu_copy_snapshots:0,attempts:0,packed:0,excluded:0,invalidated:0,resets:0,gaps:0,pack_us:0,mesh_job:None,mesh_ready:None,worker_submitted:0,worker_finished:0,worker_stale:0,worker_failed:0,worker_us:0,snapshot_us:0,snapshot_reject:[0;6],handoff_mesh_added:0,handoff_color_added:0,handoff_mesh_packed:0,handoff_color_packed:0,sample:0,publication_mesh:Credits::new(INITIAL_MESH_CREDITS),publication_texture:Credits::new(INITIAL_CREDITS),mesh_retry:RetryWindow::new(),texture_retry:RetryWindow::new(),publication_evictions:0,stopped:false,rolling_mesh_attempts:0,rolling_mesh_packed:0,rolling_texture_attempts:0,rolling_texture_packed:0}));
+    STORE.with(|s|*s.borrow_mut()=Some(Store{resident_rows:[None;RESIDENT_ROWS],resident_surface:[None;MATERIAL_LIMIT],resident_groups,material_ids:[None;MATERIAL_LIMIT],material_revocations:0,unrelated_material_events:0,textures,image_cursor:MessageCursor::default(),normals,normal_wanted:[None;NORMAL_SLOTS],normal_credits:Credits::new(4),normal_retry:RetryWindow::new(),normal_stats:[0;5],color_proofs:[None;COLOR_PROOFS],proof_next:0,proof_credits:Credits::new(32),color_requests:[None;COLOR_REQUESTS],color_job:None,color_retry:RetryWindow::new(),color_recovery:[0;4],texture_attempts:0,texture_packed:0,texture_excluded:0,priority_requests:0,priority_packed:0,priority_hits:0,priority_credits:Credits::new(INITIAL_PRIORITY_CREDITS),uploads,budget,entries,cursor:MessageCursor::default(),mesh_proofs:[None;MESH_PROOFS],mesh_proof_next:0,mesh_proof_credits:Credits::new(32),cpu_copy_attempts:0,cpu_copy_snapshots:0,attempts:0,packed:0,excluded:0,invalidated:0,resets:0,gaps:0,pack_us:0,mesh_job:None,mesh_ready:None,worker_submitted:0,worker_finished:0,worker_stale:0,worker_failed:0,worker_us:0,snapshot_us:0,snapshot_reject:[0;6],handoff_mesh_added:0,handoff_color_added:0,handoff_mesh_packed:0,handoff_color_packed:0,sample:0,publication_mesh:Credits::new(INITIAL_MESH_CREDITS),publication_texture:Credits::new(INITIAL_CREDITS),mesh_retry:RetryWindow::new(),texture_retry:RetryWindow::new(),publication_evictions:0,stopped:false,rolling_mesh_attempts:0,rolling_mesh_packed:0,rolling_texture_attempts:0,rolling_texture_packed:0}));
     if !nvf_assets::model::geometry::install_platinum_published_observer(observe){
         STORE.with(|s|*s.borrow_mut()=None);return;
     }
@@ -345,9 +374,13 @@ impl Store{
 }
 fn observe_image(id:AssetId<Image>,image:&Image,usage:TextureUsage){
     STORE.with(|slot|{
-        let Ok(mut state)=slot.try_borrow_mut()else{return;};let Some(s)=state.as_mut()else{if usage==TextureUsage::Color{OFF_OWNER_COLOR.fetch_add(1,Ordering::Relaxed);handoff_color(id);}return;};
+        let Ok(mut state)=slot.try_borrow_mut()else{return;};let Some(s)=state.as_mut()else{if usage==TextureUsage::Color{OFF_OWNER_COLOR.fetch_add(1,Ordering::Relaxed);handoff_color(id);}else if matches!(usage,TextureUsage::Normal|TextureUsage::NormalTwoChannel){handoff_normal(id,usage);}return;};
         if s.stopped{return;}
-        // This diagnostic only draws diffuse color; never spend its scarce slots on normals/height.
+        if matches!(usage,TextureUsage::Normal|TextureUsage::NormalTwoChannel){
+            if let Some(i)=s.normals.iter().position(|e|e.id==id){s.normals.swap_remove(i);s.normal_stats[3]+=1;return;}
+            s.capture_normal(id,image,false);return;
+        }
+        // Height/other linear data cannot be inferred to be normal maps.
         if usage!=TextureUsage::Color{return;}
         s.note_color_proof(id,image,false);
         if let Some(i)=s.textures.iter().position(|e|e.id==id){let e=s.textures.swap_remove(i);s.uploads.invalidate(e.key);return;}
@@ -371,6 +404,23 @@ pub(crate) fn observe_source_color(id:AssetId<Image>,image:&Image){
     STORE.with(|slot|{if let Ok(mut state)=slot.try_borrow_mut(){if let Some(s)=state.as_mut(){s.priority_color(id,image);}else{OFF_OWNER_COLOR.fetch_add(1,Ordering::Relaxed);}}});
 }
 impl Store{
+    fn capture_normal(&mut self,id:AssetId<Image>,image:&Image,added:bool){
+        if self.stopped||self.normals.iter().any(|e|e.id==id)||image.data.is_none(){return;}
+        let Some(usage)=normal_usage(image)else{return;};
+        let victim=if self.normals.len()>=NORMAL_SLOTS{self.normals.iter().position(|e|e.added&&!self.normal_wanted.contains(&Some(e.id)))}else{None};
+        if self.normals.len()>=NORMAL_SLOTS&&victim.is_none(){return;}
+        if !self.normal_credits.take()||self.texture_attempts>=(1u64<<62)-1{return;}
+        self.normal_stats[0]+=1;
+        // Share the exact publication key sequence; do not invent another
+        // overlapping GPU key space. Nothing in this cache is GPU-bound yet.
+        self.texture_attempts+=1;
+        let key=AssetKey{key:TEXTURE_DOMAIN|self.texture_attempts,revision:1};
+        let Some(payload)=prepare_image(&self.budget,key,image,usage)else{self.normal_stats[2]+=1;return;};
+        let held=self.normals.iter().enumerate().filter(|(i,_)|Some(*i)!=victim).map(|(_,e)|e.payload.reserved_bytes()).sum::<usize>();
+        if held.saturating_add(payload.reserved_bytes())>NORMAL_RETAIN_LIMIT{self.normal_stats[2]+=1;return;}
+        if let Some(i)=victim{self.normals.swap_remove(i);self.normal_stats[4]+=1;}
+        self.normals.push(HeldNormal{id,payload,added});self.normal_stats[1]+=1;
+    }
     fn priority_color(&mut self,id:AssetId<Image>,image:&Image){
         if self.stopped{return;}
         self.priority_requests=self.priority_requests.saturating_add(1);
@@ -432,15 +482,15 @@ pub(crate) fn prepare_image(b:&Budget,key:AssetKey,image:&Image,usage:TextureUsa
 pub(crate) fn events(runtime:&Runtime,messages:&Messages<AssetEvent<Mesh>>,images:&Messages<AssetEvent<Image>>,materials:&Messages<AssetEvent<NifMaterial>>,material_cursor:&mut MessageCursor<AssetEvent<NifMaterial>>,live_meshes:&Assets<Mesh>,live_images:&Assets<Image>){
     STORE.with(|slot|{
         let mut state=slot.borrow_mut();let Some(s)=state.as_mut()else{return;};
-        let (mut mesh_handoff,mut color_handoff)=take_handoffs();
+        let (mut mesh_handoff,mut color_handoff)=take_handoffs();let mut normal_handoff=take_normal_handoff();
         if s.stopped{s.poll_worker(runtime);s.poll_color(runtime,live_images);s.uploads.poll(runtime,|_|false);return;}
         if s.cursor.missed_messages(messages)!=0||s.cursor.len(messages)>EVENT_LIMIT
             ||s.image_cursor.missed_messages(images)!=0||s.image_cursor.len(images)>EVENT_LIMIT
             ||material_cursor.missed_messages(materials)!=0||material_cursor.len(materials)>EVENT_LIMIT{
             s.cursor.clear(messages);s.image_cursor.clear(images);material_cursor.clear(materials);
-            s.revoke_all_jobs();if let Some(j)=&mut s.color_job{j.valid=false;}s.color_proofs.fill(None);s.mesh_proofs.fill(None);s.color_requests.fill(None);s.poll_worker(runtime);s.poll_color(runtime,live_images);s.entries.clear();s.textures.clear();s.uploads.reset();s.uploads.poll(runtime,|_|false);s.gaps+=1;s.stopped=true;HANDOFF_ENABLED.store(false,Ordering::Release);return;
+            s.revoke_all_jobs();if let Some(j)=&mut s.color_job{j.valid=false;}s.color_proofs.fill(None);s.mesh_proofs.fill(None);s.color_requests.fill(None);s.poll_worker(runtime);s.poll_color(runtime,live_images);s.entries.clear();s.textures.clear();s.normals.clear();s.normal_wanted.fill(None);s.uploads.reset();s.uploads.poll(runtime,|_|false);s.gaps+=1;s.stopped=true;HANDOFF_ENABLED.store(false,Ordering::Release);return;
         }
-        let mesh_pending=!mesh_handoff.is_empty();let color_pending=!color_handoff.is_empty();
+        let mesh_pending=!mesh_handoff.is_empty();let color_pending=!color_handoff.is_empty();let normal_pending=!normal_handoff.is_empty();
         for event in s.cursor.read(messages){
             let (id,added)=match *event{
                 AssetEvent::Added{id}=>(id,true),
@@ -464,6 +514,11 @@ pub(crate) fn events(runtime:&Runtime,messages:&Messages<AssetEvent<Mesh>>,image
                 AssetEvent::Modified{id}|AssetEvent::LoadedWithDependencies{id}|AssetEvent::Removed{id}|AssetEvent::Unused{id}=>(id,false),
             };
             if color_pending{color_handoff.event(id,added);}
+            if normal_pending{normal_handoff.event(id,added);}
+            if let Some(i)=s.normals.iter().position(|e|e.id==id){
+                if added&&!s.normals[i].added{s.normals[i].added=true;}
+                else{s.normals.swap_remove(i);s.normal_stats[3]+=1;}
+            }
             if let Some(i)=s.color_proofs.iter().position(|p|p.is_some_and(|p|p.id==id)){
                 if added&&s.color_proofs[i].is_some_and(|p|!p.added){if let Some(p)=&mut s.color_proofs[i]{p.added=true;}}
                 else{s.color_proofs[i]=None;if let Some(j)=&mut s.color_job{if j.proof.id==id{j.valid=false;}}}
@@ -510,6 +565,9 @@ pub(crate) fn events(runtime:&Runtime,messages:&Messages<AssetEvent<Mesh>>,image
                 if let Some(e)=s.textures.iter_mut().find(|e|e.id==id){e.allow_added=false;}
             }
         }
+        for (id,usage) in normal_handoff.accepted(){
+            if matches!(usage,TextureUsage::Normal|TextureUsage::NormalTwoChannel){if let Some(image)=live_images.get(id){s.capture_normal(id,image,true);}}
+        }
         s.poll_worker(runtime);s.poll_color(runtime,live_images);
         let entries=&s.entries;let textures=&s.textures;
         s.uploads.poll(runtime,|k|entries.iter().any(|e|e.bound.is_some_and(|(v,t)|v==k&&runtime.accepts(t)))||textures.iter().any(|e|e.matched&&e.key==k));
@@ -521,7 +579,7 @@ pub(crate) fn reset(){
         // Revoke every scene binding and GPU allocation at reset. Immutable
         // publication bytes may remain unbound; the uninterrupted event cursors
         // still revoke stale CPU content, and the next scene must re-admit IDs.
-        s.revoke_all_jobs();if let Some(j)=&mut s.color_job{j.valid=false;}s.color_requests.fill(None);s.color_retry.clear();s.mesh_retry.clear();s.texture_retry.clear();s.resident_rows.fill(None);s.resident_surface.fill(None);s.resident_groups.clear();s.material_ids.fill(None);
+        s.revoke_all_jobs();if let Some(j)=&mut s.color_job{j.valid=false;}s.color_requests.fill(None);s.color_retry.clear();s.mesh_retry.clear();s.texture_retry.clear();s.normal_retry.clear();s.normal_wanted.fill(None);s.resident_rows.fill(None);s.resident_surface.fill(None);s.resident_groups.clear();s.material_ids.fill(None);
         for e in &mut s.entries{e.bound=None;e.replaceable=e.added;}
         for e in &mut s.textures{e.matched=false;e.replaceable=e.added;}
         s.uploads.reset();s.resets+=1;
@@ -542,8 +600,8 @@ pub(crate) fn match_scene(runtime:&Runtime,assets:&AssetChanges,rows:&[Record],s
         s.uploads.revoke_draw();s.material_ids.fill(None);
         s.resident_rows.fill(None);s.resident_surface.fill(None);
         let Some(ticket)=runtime.admit_work()else{return;};
-        if s.stopped||!s.uploads.allow_sample(){s.publication_mesh.refill(0);s.publication_texture.refill(0);s.priority_credits.refill(0);s.proof_credits.refill(0);s.mesh_proof_credits.refill(0);s.revoke_all_jobs();if let Some(j)=&mut s.color_job{j.valid=false;}return;}
-        s.sample=s.sample.saturating_add(1);s.publication_mesh.refill(PUBLICATION_CREDITS);s.publication_texture.refill(PUBLICATION_CREDITS);s.priority_credits.refill(PUBLICATION_CREDITS);s.proof_credits.refill(8);s.mesh_proof_credits.refill(8);
+        if s.stopped||!s.uploads.allow_sample(){s.publication_mesh.refill(0);s.publication_texture.refill(0);s.priority_credits.refill(0);s.normal_credits.refill(0);s.normals.clear();s.normal_wanted.fill(None);s.proof_credits.refill(0);s.mesh_proof_credits.refill(0);s.revoke_all_jobs();if let Some(j)=&mut s.color_job{j.valid=false;}return;}
+        s.sample=s.sample.saturating_add(1);s.publication_mesh.refill(PUBLICATION_CREDITS);s.publication_texture.refill(PUBLICATION_CREDITS);s.priority_credits.refill(PUBLICATION_CREDITS);s.normal_credits.refill(2);s.proof_credits.refill(8);s.mesh_proof_credits.refill(8);
         // Owner-side catch-up: only exact current committed visible mesh keys.
         // At most two new payload attempts per sample; no source file reads.
         let mut desired=Nearest::<AssetKey,WORKING_SET>::new();
@@ -623,6 +681,7 @@ pub(crate) fn match_scene(runtime:&Runtime,assets:&AssetChanges,rows:&[Record],s
             if count<MATERIAL_LIMIT&&!material_keys[..count].contains(&Some(k)){material_keys[count]=Some(k);count+=1;}
         }
         let mut wanted=[None;TEXTURE_SLOTS];let mut n=0usize;
+        let mut normal_needs:[Option<NormalNeed>;MATERIAL_LIMIT]=[None;MATERIAL_LIMIT];let mut normal_count=0usize;let mut normal_unsupported=0usize;
         // Exact unlit albedo subset. Lighting, normal/height mapping, sampler
         // parity and special effects are not represented by this packet.
         let mut surface:[Option<Surface>;MATERIAL_LIMIT]=[None;MATERIAL_LIMIT];let mut surface_count=0usize;
@@ -640,10 +699,26 @@ pub(crate) fn match_scene(runtime:&Runtime,assets:&AssetChanges,rows:&[Record],s
                 let base=[c.red,c.green,c.blue,c.alpha];
                 if !base.iter().all(|v|v.is_finite()&&*v>=0.)||base[3]>1.{continue;}
                 let diffuse=mat.base.base_color_texture.as_ref().map(|h|h.id());
+                if let Some(h)=&mat.base.normal_map_texture{
+                    let same_mask=mat.base.specular_texture.as_ref().is_some_and(|m|m.id()==h.id());
+                    let valid=matches!(mat.base.normal_map_channel,bevy::mesh::UvChannel::Uv0)&&
+                        mat.base.specular_tint_texture.is_none()&&mat.base.specular_texture.as_ref().is_none_or(|_|same_mask&&matches!(mat.base.specular_channel,bevy::mesh::UvChannel::Uv0));
+                    if valid&&normal_count<MATERIAL_LIMIT{normal_needs[normal_count]=Some(NormalNeed{material:k,image:h.id(),mask:same_mask});normal_count+=1;}else{normal_unsupported+=1;}
+                }
                 if surface_count<MATERIAL_LIMIT{surface[surface_count]=Some((k,diffuse,base,cutoff,phase4_material(mat,base,cutoff)));s.material_ids[surface_count]=Some(id);surface_count+=1;}
                 if let Some(id)=diffuse{if n<TEXTURE_SLOTS&&!wanted[..n].contains(&Some(id)){wanted[n]=Some(id);n+=1;}}
             }
         }
+        // Prefer already retained exact normal dependencies, then bounded new
+        // IDs. No normal entry is bound to a draw; this is a source census.
+        s.normal_wanted.fill(None);let mut nn=0usize;
+        for cached in [true,false]{for need in normal_needs.iter().flatten(){
+            if nn==NORMAL_SLOTS{break;}
+            if s.normal_wanted.contains(&Some(need.image))||s.normals.iter().any(|e|e.id==need.image&&e.added)!=cached{continue;}
+            s.normal_wanted[nn]=Some(need.image);nn+=1;
+        }}
+        s.normals.retain(|e|images.get(e.id).is_some_and(|image|normal_descriptor_matches(e,image)));
+        // Reserve the normal census behind existing diffuse admissions below.
         // Capture exact referenced color dependencies that are still CPU-resident.
         // Separate key range from publication observer serials.
         for e in &mut s.textures{e.replaceable=e.added&&!wanted[..n].contains(&Some(e.id));}
@@ -670,6 +745,21 @@ pub(crate) fn match_scene(runtime:&Runtime,assets:&AssetChanges,rows:&[Record],s
             e.matched=live;true
         });
         if let Some((cache,data))=color_source{s.start_color(runtime,ticket,images,cache,data);}
+        for id in s.normal_wanted.into_iter().flatten(){
+            if s.normals.iter().any(|e|e.id==id)||!s.normal_retry.allows(id,s.sample){continue;}
+            let Some(image)=images.get(id)else{continue;};if image.data.is_none(){continue;}
+            s.normal_retry.record(id,s.sample,RETRY_SAMPLES);s.capture_normal(id,image,true);
+        }
+        let mut normal_ready=0usize;let mut normal_masks=0usize;let mut normal_xy=0usize;let mut normal_missing=0usize;
+        for need in normal_needs.iter().flatten(){
+            if !material_keys[..count].contains(&Some(need.material)){continue;}
+            let Some(e)=s.normals.iter().find(|e|e.id==need.image&&e.added)else{normal_missing+=1;continue;};
+            let xy=e.payload.layout().desc.role==Role::NormalTwoChannel;
+            // A two-channel format cannot preserve an authored alpha mask.
+            if xy&&need.mask{normal_unsupported+=1;continue;}
+            normal_ready+=1;normal_masks+=usize::from(need.mask);normal_xy+=usize::from(xy);
+        }
+        crate::ios_platform::append_diagnostics(format!("Platinum phase4 normal source requested_materials={normal_count} retained={} ready_materials={normal_ready} missing={normal_missing} unsupported={normal_unsupported} xy={normal_xy} alpha_masks={normal_masks} bytes={} stats_attempt_packed_rejected_revoked_evicted={:?} meaning=cpu_source_only_not_gpu_binding\\n",s.normals.len(),s.normals.iter().map(|e|e.payload.reserved_bytes()).sum::<usize>(),s.normal_stats));
         let texture_matches=s.textures.iter().filter(|e|e.matched).count();
         // Sampled working set: prioritize in-frustum rigid meshes by distance
         // to bounds; favor a currently ready asset by a modest 20% bias.

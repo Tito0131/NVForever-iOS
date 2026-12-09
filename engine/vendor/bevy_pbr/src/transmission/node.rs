@@ -74,6 +74,10 @@ pub fn main_transmissive_pass_3d(
         return;
     };
 
+    // Acquiring attachment descriptors consumes first-use clear state even
+    // when no render pass is recorded. Do not touch the target on empty views.
+    if transmissive_phase.items.is_empty() { return; }
+
     let Some(physical_target_size) = camera.physical_target_size else {
         return;
     };

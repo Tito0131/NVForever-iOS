@@ -485,7 +485,7 @@ pub(crate) fn sgsr2_pass(
     let diagnostics = diagnostics.as_deref();
     let span = diagnostics.time_span(encoder, "nvf_sgsr_2");
     common.corrected_depth(device, encoder, prepared, &depth.texture.texture);
-    let depth_view = &prepared.depth_view;
+    let depth_view = &prepared.corrected_depth_target(device).1;
     convert.dispatch(
         device,
         encoder,

@@ -311,10 +311,9 @@ pub(crate) struct PreparedUpscale {
     pub(crate) reset: bool,
     /// The depth the upscaler reads (render size, first-person depth unsqueezed); frame
     /// generation's prepare pass reads it too.
-    pub(crate) depth: wgpu::Texture,
-    // The corrected depth allocation lives for this prepared view. Reuse its
-    // default view instead of allocating a fresh handle each SGSR frame.
-    pub(crate) depth_view: wgpu::TextureView,
+    // Spatial reconstruction does not read corrected camera depth. Allocate
+    // this temporal-only target lazily on iOS, retaining its exact view.
+    corrected_depth: std::sync::OnceLock<(wgpu::Texture, wgpu::TextureView)>,
     // Full-output depth is only needed when an early upscale is followed by
     // depth-dependent effects. Allocate on first use, and retain until resize.
     expanded_depth: std::sync::OnceLock<(wgpu::Texture, wgpu::TextureView)>,
@@ -331,13 +330,24 @@ pub(crate) struct PreparedUpscale {
 }
 
 impl PreparedUpscale {
+    pub(crate) fn corrected_depth_target(&self, device: &wgpu::Device) -> &(wgpu::Texture, wgpu::TextureView) {
+        self.corrected_depth.get_or_init(|| {
+            let depth = common_textures(self.render_size,self.output_size)[0].create(device);
+            let view = depth.create_view(&default());
+            (depth,view)
+        })
+    }
+
     fn new(device: &RenderDevice, camera: UpscaleCamera, render_size: UVec2, output_size: UVec2) -> Self {
         let device = device.wgpu_device();
         let [depth_spec, expanded_spec] = common_textures(render_size, output_size);
-        let depth = depth_spec.create(device);
+        let corrected_depth = std::sync::OnceLock::new();
         let expanded_depth = std::sync::OnceLock::new();
         // Preserve the desktop allocation contract; only iOS defers this target.
         if !cfg!(target_os="ios") {
+            let depth = depth_spec.create(device);
+            let depth_view = depth.create_view(&default());
+            let _ = corrected_depth.set((depth,depth_view));
             let texture = expanded_spec.create(device);
             let view = texture.create_view(&default());
             let _ = expanded_depth.set((texture,view));
@@ -345,8 +355,7 @@ impl PreparedUpscale {
         let resolution_bytes: Vec<u8> = [render_size.x, render_size.y, output_size.x, output_size.y].into_iter().flat_map(u32::to_ne_bytes).collect();
         Self {
             render_size, output_size, camera, reset: true,
-            depth_view: depth.create_view(&default()),
-            depth,
+            corrected_depth,
             expanded_depth,
             depth_binding: std::sync::Mutex::new(None),
             #[cfg(target_os="ios")]
@@ -621,18 +630,18 @@ impl Pipelines {
         pass.draw(0..3, 0..1);
     }
 
-    /// The depth prepass (render rectangle) into [`PreparedUpscale::depth`], first-person
+    /// The depth prepass (render rectangle) into [`PreparedUpscale::corrected_depth_target`], first-person
     /// depth unsqueezed (`fsr_depth.wgsl` `prepare_depth`).
     pub(crate) fn corrected_depth(&self, device: &wgpu::Device, encoder: &mut wgpu::CommandEncoder, prepared: &PreparedUpscale, depth: &wgpu::Texture) {
         let group = self.source_depth_group(device, prepared, depth);
-        Self::draw_depth(encoder, &prepared.depth_view, &self.prepare_depth, &group);
+        Self::draw_depth(encoder, &prepared.corrected_depth_target(device).1, &self.prepare_depth, &group);
     }
 
-    /// [`PreparedUpscale::depth`] (drawn by [`Self::corrected_depth`]) again as an R32Float
+    /// [`PreparedUpscale::corrected_depth_target`] (drawn by [`Self::corrected_depth`]) again as an R32Float
     /// colour image, for an FSR given its images through a FidelityFX API library (fsr.rs,
     /// ffx_api.rs `Frame::depth`; `fsr_depth.wgsl` `depth_as_color`).
     pub(crate) fn depth_as_color(&self, device: &wgpu::Device, encoder: &mut wgpu::CommandEncoder, prepared: &PreparedUpscale, target: &wgpu::Texture) {
-        let group = self.depth_group(device, prepared, &prepared.depth_view);
+        let group = self.depth_group(device, prepared, &prepared.corrected_depth_target(device).1);
         let target = target.create_view(&default());
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("fsr_depth_as_color"), color_attachments: &[Some(wgpu::RenderPassColorAttachment { view: &target, depth_slice: None, resolve_target: None, ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::BLACK), store: wgpu::StoreOp::Store } })],

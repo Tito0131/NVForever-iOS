@@ -577,7 +577,7 @@ pub(crate) fn fsr_pass(
     let dispatched: Result<(), String> = match &fsr.upscaler {
         Upscaler::Port { view, dilated_depth, dilated_motion, reconstructed_depth } => {
             let info = FsrDispatchInfo {
-                color: source, depth: prepared.depth.clone(), motion_vectors: motion.texture.texture.deref().clone(),
+                color: source, depth: prepared.corrected_depth_target(device).0.clone(), motion_vectors: motion.texture.texture.deref().clone(),
                 exposure: None, reactive_mask: Some(fsr.reactive.clone()), transparency_and_composition: Some(fsr.composition.clone()),
                 dilated_depth: dilated_depth.clone(), dilated_motion_vectors: dilated_motion.clone(),
                 reconstructed_previous_depth: reconstructed_depth.clone(), output: destination,

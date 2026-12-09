@@ -1019,7 +1019,7 @@ pub(crate) fn dlss_pass(
         &mut ctx,
         &Frame {
             target,
-            depth: &prepared.depth,
+            depth: &prepared.corrected_depth_target(device).0,
             motion: &motion.texture.texture,
             motion_view: &motion.texture.default_view,
             quality,

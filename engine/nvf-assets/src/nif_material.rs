@@ -1128,9 +1128,21 @@ impl MaterialExtension for NifSurface {
             !descriptor.vertex.shader_defs.contains(&ShaderDefVal::from("PREPASS_PIPELINE")) {
             let no_depth_write = !key.bind_group_data.depth_write &&
                 descriptor.depth_stencil.as_ref().is_some_and(|d|d.depth_write_enabled==Some(false) && (d.stencil.write_mask==0 || (d.stencil.front==Default::default() && d.stencil.back==Default::default())));
+            let neutral_coverage = !descriptor.multisample.alpha_to_coverage_enabled;
             if let Some(fragment)=descriptor.fragment.as_mut(){
+                use bevy::render::render_resource::BlendState;
+                // Only one conventional color attachment, with the actual
+                // neutral blend equations. No OIT, extra attachments or
+                // alpha-to-coverage side effects.
+                let neutral_blend = fragment.targets.len()==1 &&
+                    fragment.targets[0].as_ref().is_some_and(|t|
+                        t.blend==Some(BlendState::ALPHA_BLENDING) ||
+                        t.blend==Some(BlendState::PREMULTIPLIED_ALPHA_BLENDING));
+                let oit=fragment.shader_defs.contains(&ShaderDefVal::from("OIT_ENABLED"));
                 fragment.shader_defs.push("PLATINUM_LIVE_MATERIAL".into());
-                if no_depth_write {fragment.shader_defs.push("PLATINUM_TRANSPARENT_ZERO".into());}
+                if no_depth_write && neutral_coverage && neutral_blend && !oit {
+                    fragment.shader_defs.push("PLATINUM_TRANSPARENT_ZERO".into());
+                }
             }
         }
         // StandardMaterial has set the rasteriser's bias from the material's depth bias.

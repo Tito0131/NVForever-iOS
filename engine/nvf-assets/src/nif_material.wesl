@@ -1226,7 +1226,9 @@ fn nif_fragment(
     @if(PLATINUM_TRANSPARENT_ZERO && !PREPASS_PIPELINE && !SOFT_EDGES && !PREPASS_COVERAGE && !REFRACT && !PIPBOY_SCREEN && !NVF_PBR_VIEW && !MESH_TERRAIN_BLEND && !NVF_PHYSICAL_PBR) {
         let platinum_blend=pbr_input.material.flags & STANDARD_MATERIAL_FLAGS_ALPHA_MODE_RESERVED_BITS;
         @if(!BLEND_MULTIPLY && !BLEND_PREMULTIPLIED_ALPHA) if platinum_blend==STANDARD_MATERIAL_FLAGS_ALPHA_MODE_BLEND && pbr_input.material.base_color.a==0.0 {discard;}
-        @if(BLEND_PREMULTIPLIED_ALPHA && !BLEND_MULTIPLY) if platinum_blend==STANDARD_MATERIAL_FLAGS_ALPHA_MODE_ADD && select(pbr_input.material.base_color.a,falloff,surface.add_whole>0.5)==0.0 {discard;}
+        // Nonlinear display addition has a power-law round trip of the
+        // background even at zero alpha. Preserve that original path.
+        @if(BLEND_PREMULTIPLIED_ALPHA && !BLEND_MULTIPLY && ADD_LINEAR) if platinum_blend==STANDARD_MATERIAL_FLAGS_ALPHA_MODE_ADD && select(pbr_input.material.base_color.a,falloff,surface.add_whole>0.5)==0.0 {discard;}
     }
     // [design] Mesh terrain blend (nif_surface_blend.rs; the mesh-terrain-blend settings row),
     // forward only: after the existing coverage tests and normal mapping, before lighting.

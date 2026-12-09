@@ -1032,10 +1032,10 @@ fn nvf_sample_fog(
 fn nvf_apply_sampled_fog(
     fog_params: mesh_view_types::Fog,
     input_color: vec4<f32>,
-    sample: NvfFogSample,
+    fog_sample: NvfFogSample,
 ) -> vec4<f32> {
-    let distance = sample.distance;
-    let scattering = sample.scattering;
+    let distance = fog_sample.distance;
+    let scattering = fog_sample.scattering;
     if fog_params.mode == mesh_view_types::FOG_MODE_LINEAR {
         return package::render::fog::linear_fog(fog_params, input_color, distance, scattering);
     } else if fog_params.mode == mesh_view_types::FOG_MODE_EXPONENTIAL {
@@ -1057,8 +1057,8 @@ fn apply_fog(
     view_world_position: vec3<f32>,
     frag_coord_xy: vec2<f32>,
 ) -> vec4<f32> {
-    let sample = nvf_sample_fog(fog_params, fragment_world_position, view_world_position, frag_coord_xy);
-    return nvf_apply_sampled_fog(fog_params, input_color, sample);
+    let fog_sample = nvf_sample_fog(fog_params, fragment_world_position, view_world_position, frag_coord_xy);
+    return nvf_apply_sampled_fog(fog_params, input_color, fog_sample);
 }
 
 // Keep both original colour evaluations and their subtraction. Only the
@@ -1071,9 +1071,9 @@ fn nvf_fogged_additive_pair(
     view_world_position: vec3<f32>,
     frag_coord_xy: vec2<f32>,
 ) -> vec3<f32> {
-    let sample = nvf_sample_fog(fog_params, fragment_world_position, view_world_position, frag_coord_xy);
-    let black = nvf_apply_sampled_fog(fog_params, vec4(0.0, 0.0, 0.0, 1.0), sample);
-    let lit = nvf_apply_sampled_fog(fog_params, vec4(colour, 1.0), sample);
+    let fog_sample = nvf_sample_fog(fog_params, fragment_world_position, view_world_position, frag_coord_xy);
+    let black = nvf_apply_sampled_fog(fog_params, vec4(0.0, 0.0, 0.0, 1.0), fog_sample);
+    let lit = nvf_apply_sampled_fog(fog_params, vec4(colour, 1.0), fog_sample);
     return max(lit.rgb - black.rgb, vec3(0.0));
 }
 

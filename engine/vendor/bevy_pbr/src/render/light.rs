@@ -1061,6 +1061,7 @@ pub struct PlatinumShadowSource {
     pub point_view:TextureViewId,
     pub directional_view:TextureViewId,
     pub far_view:TextureViewId,
+    pub far_texture:Option<TextureId>,
     pub uniform_offset:u32,
     pub directional_layers:u32,
     pub point_layers:u32,
@@ -1096,18 +1097,85 @@ impl PlatinumShadowSource {
         self.far_view==b.nvf_point_light_far_depth_texture_view.id()
     }
 }
+/// Exact global clustered-light record, not a claim of membership in any
+/// particular pixel's light cluster or completed shadow caster coverage.
+pub const PLATINUM_LOCAL_SHADOW_CAP:usize=32;
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub enum PlatinumLocalShadowKind { PointNear,PointFar,Spot }
+#[derive(Clone,Copy,Debug)]
+pub struct PlatinumLocalShadowSource {
+    pub frame:u64,
+    pub light:MainEntity,
+    pub render_light:Entity,
+    pub gpu_index:u32,
+    pub kind:PlatinumLocalShadowKind,
+    pub slot:u32,
+    pub record_slot:u32,
+    pub texture:TextureId,
+    pub layers:u32,
+    pub flags:u32,
+    pub custom_data:Vec4,
+    pub position_radius:Vec4,
+    pub depth_bias:f32,
+    pub normal_bias:f32,
+    pub near_z:f32,
+    pub spot_tan:f32,
+    pub range:f32,
+    pub soft_size:f32,
+    // Prior producer record only, captured BEFORE this frame updates records.
+    // A matching record is not evidence that the GPU completed its writes.
+    pub prior_owner_faces:u8,
+    pub requested_hold_faces:u8,
+    pub static_write_faces:u8,
+    pub static_composite_faces:u8,
+    pub static_quiet_faces:u8,
+    pub source_draw_enabled:bool,
+}
+impl PlatinumLocalShadowSource {
+    pub fn expected_faces(&self)->u8{if self.kind==PlatinumLocalShadowKind::Spot{1}else{63}}
+    pub fn weight(&self)->f32{
+        let encoded=(self.flags>>24)&255;
+        if encoded==0{1.0}else{(255-encoded)as f32/200.0}
+    }
+    /// Preserve negative display contribution for weights above one; the
+    /// physical highlight consumer separately clamps to zero.
+    pub fn weighted_visibility(&self,visibility:f32)->Option<(f32,f32)>{
+        if !visibility.is_finite()||!(0.0..=1.0).contains(&visibility){return None;}
+        let v=1.0-self.weight()*(1.0-visibility);Some((v,v.max(0.0)))
+    }
+    pub fn valid_layout(&self)->bool{
+        let faces=self.expected_faces();
+        let layout=if self.kind==PlatinumLocalShadowKind::Spot{self.slot<self.layers}else{
+            self.slot.checked_mul(6).and_then(|v|v.checked_add(5)).is_some_and(|v|v<self.layers)
+        };
+        layout&&self.flags&1!=0&&self.position_radius.is_finite()&&self.custom_data.is_finite()&&
+        [self.depth_bias,self.normal_bias,self.near_z,self.spot_tan,self.range,self.soft_size].iter().all(|v|v.is_finite())&&
+        self.near_z>0.0&&self.range>0.0&&self.soft_size>=0.0&&
+        self.prior_owner_faces&!faces==0&&self.requested_hold_faces&!faces==0
+    }
+}
 #[derive(Resource,Default)]
 pub struct PlatinumShadowSourceCapture{
     pub frame:u64,
     pub sampled:bool,
     pub overflow:bool,
     pub views:[Option<PlatinumShadowSource>;PLATINUM_SHADOW_VIEWS],
+    pub locals:[Option<PlatinumLocalShadowSource>;PLATINUM_LOCAL_SHADOW_CAP],
+    pub local_overflow:bool,
+    pub local_seen:usize,
 }
 impl PlatinumShadowSourceCapture{
     fn begin(&mut self){
         self.frame=self.frame.saturating_add(1);
         self.views.fill(None);self.overflow=false;
+        self.locals.fill(None);self.local_overflow=false;self.local_seen=0;
         self.sampled=self.frame%120==1;
+    }
+    fn push_local(&mut self,source:PlatinumLocalShadowSource){
+        if !self.sampled{return;}
+        self.local_seen+=1;
+        if let Some(slot)=self.locals.get_mut(self.local_seen-1){*slot=Some(source);}
+        else{self.local_overflow=true;}
     }
     fn push(&mut self,source:PlatinumShadowSource){
         if !self.sampled{return;}
@@ -1865,9 +1933,7 @@ pub fn prepare_lights(
             }
         };
 
-        global_clusterable_object_meta
-            .gpu_clustered_lights
-            .add(GpuClusteredLight {
+        let gpu_light=GpuClusteredLight {
                 light_custom_data,
                 // premultiply color by intensity
                 // we don't use the alpha at all, so no reason to multiply only [0..3]
@@ -1948,7 +2014,34 @@ pub fn prepare_lights(
                     None if light.soft_shadows_enabled => light.radius,
                     None => 0.0,
                 },
-            });
+            };
+        // Record the exact FINAL shader flags and texture identity while the
+        // producer's prior ownership records still describe the old maps.
+        if platinum_sample&&gpu_light.flags&PointLightFlags::SHADOW_MAPS_ENABLED.bits()!=0 {
+            if let Some(capture)=platinum_shadow_source.as_deref_mut(){
+                let main=*point_lights.get(*entity).unwrap().1;
+                let encoded=((gpu_light.flags>>16)&255) as usize;
+                let is_spot=light.spot_light_angles.is_some();
+                let record_slot=if encoded!=0{encoded-1}else if is_spot{num_directional_cascades_enabled+index-point_light_count}else{index};
+                let far=!is_spot&&encoded!=0&&nvf_far(record_slot);
+                let slot=if far{nvf_slot(record_slot)}else{record_slot};
+                let (kind,texture,layers)=if is_spot{(PlatinumLocalShadowKind::Spot,directional_texture_id,directional_light_depth_texture.texture.depth_or_array_layers())}
+                    else if far{(PlatinumLocalShadowKind::PointFar,nvf_texture_id_of(record_slot),nvf_far_texture.as_ref().map_or(0,|t|t.texture.depth_or_array_layers()))}
+                    else{(PlatinumLocalShadowKind::PointNear,nvf_point_texture_id,point_light_depth_texture.texture.depth_or_array_layers())};
+                let mut owner=0u8;
+                if is_spot{if nvf_light_record.spot.get(&(record_slot as u32))==Some(&(main,texture)){owner=1;}}
+                else{for face in 0..6{if nvf_light_record.point.get(&((record_slot*6+face)as u32))==Some(&(main,texture)){owner|=1<<face;}}}
+                let policy=|m:&EntityHashMap<u8>|m.get(&main.id()).copied().unwrap_or(0);
+                let (held,write,composite,quiet)=hold_lights.as_deref().map_or((0,0,0,0),|h|(policy(&h.held),policy(&h.to_static),policy(&h.on_static),policy(&h.static_quiet)));
+                capture.push_local(PlatinumLocalShadowSource{
+                    frame:capture.frame,light:main,render_light:*entity,gpu_index:index as u32,kind,slot:slot as u32,record_slot:record_slot as u32,texture,layers,flags:gpu_light.flags,
+                    custom_data:gpu_light.light_custom_data,position_radius:gpu_light.position_radius,depth_bias:gpu_light.shadow_depth_bias,normal_bias:gpu_light.shadow_normal_bias,
+                    near_z:gpu_light.shadow_map_near_z,spot_tan:gpu_light.spot_light_tan_angle,range:gpu_light.range,soft_size:gpu_light.soft_shadow_size,
+                    prior_owner_faces:owner,requested_hold_faces:held,static_write_faces:write,static_composite_faces:composite,static_quiet_faces:quiet,source_draw_enabled:light.shadow_maps_enabled,
+                });
+            }
+        }
+        global_clusterable_object_meta.gpu_clustered_lights.add(gpu_light);
         global_clusterable_object_meta
             .entity_to_index
             .insert(*entity, index);
@@ -2902,7 +2995,7 @@ pub fn prepare_lights(
                     frame:capture.frame,camera:extracted_view.retained_view_entity,render_view:entity,
                     point_texture:point_light_depth_texture.texture.id(),directional_texture:directional_light_depth_texture.texture.id(),
                     point_view:point_light_depth_texture_view.id(),directional_view:directional_light_depth_texture_view.id(),far_view:nvf_far_depth_texture_view.id(),
-                    uniform_offset,directional_layers:directional_light_depth_texture.texture.depth_or_array_layers(),point_layers:point_light_depth_texture.texture.depth_or_array_layers(),
+                    far_texture:nvf_far_texture_id,uniform_offset,directional_layers:directional_light_depth_texture.texture.depth_or_array_layers(),point_layers:point_light_depth_texture.texture.depth_or_array_layers(),
                     hold_directional:hold_directional.as_deref().map_or(0,|h|h.0),hold_local:nvf_on,
                     directional_count:gpu_lights.n_directional_lights,spot_layer_offset:gpu_lights.spot_light_shadowmap_offset,
                     light_ids:platinum_light_ids,directional:gpu_lights.directional_lights,

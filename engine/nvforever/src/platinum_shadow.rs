@@ -144,6 +144,25 @@ fn report_shadow_source(
         }
     }
     crate::ios_platform::append_diagnostics(format!("Platinum phase4 shadow source frame={} matched_views={} mismatched_views={} cascades={} invalid={} held_bits={} local_hold_views={} overflow={} meaning=prepared_binding_identity_not_GPU_completion_or_visibility\n",source.frame,matched,mismatch,cascades,invalid,held,local_holds,source.overflow));
+    use bevy::pbr::PlatinumLocalShadowKind as Kind;
+    let mut kinds=[0usize;3];let mut prior_complete=0usize;let mut requested=0usize;let mut disabled=0usize;let mut static_faces=0usize;let mut negative=0usize;let mut local_invalid=0usize;let mut collisions=0usize;
+    for (i,l) in source.locals.iter().flatten().enumerate(){
+        kinds[match l.kind{Kind::PointNear=>0,Kind::PointFar=>1,Kind::Spot=>2}]+=1;
+        let faces=l.expected_faces();
+        prior_complete+=usize::from(l.prior_owner_faces==faces);
+        requested+=(l.requested_hold_faces&faces).count_ones()as usize;
+        static_faces+=((l.static_write_faces|l.static_composite_faces|l.static_quiet_faces)&faces).count_ones()as usize;
+        disabled+=usize::from(!l.source_draw_enabled);
+        negative+=usize::from(l.weighted_visibility(0.).is_some_and(|(display,_)|display<0.));
+        let bound=source.views.iter().flatten().any(|v|match l.kind{
+            Kind::PointNear=>v.point_texture==l.texture,
+            Kind::PointFar=>v.far_texture==Some(l.texture),
+            Kind::Spot=>v.directional_texture==l.texture,
+        });
+        if l.frame!=source.frame||!l.valid_layout()||!bound||(!l.source_draw_enabled&&l.prior_owner_faces!=faces){local_invalid+=1;}
+        if source.locals[..i].iter().flatten().any(|p|p.texture==l.texture&&p.slot==l.slot&&p.kind==l.kind){collisions+=1;}
+    }
+    crate::ios_platform::append_diagnostics(format!("Platinum phase4 local shadow source frame={} seen={} near={} far={} spot={} prior_owner_complete={} requested_hold_faces={} disabled_draw={} static_policy_faces={} negative_display_weights={} invalid={} slot_collisions={} overflow={} meaning=global_source_slots_and_prior_records_not_completed_maps_or_cluster_membership\n",source.frame,source.local_seen,kinds[0],kinds[1],kinds[2],prior_complete,requested,disabled,static_faces,negative,local_invalid,collisions,source.local_overflow));
 }
 // The existing renderer owns both the texture and its hazard tracking. Run a
 // tiny diagnostic on that same queue after the graph Submit set. No HAL/raw

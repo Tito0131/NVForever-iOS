@@ -560,6 +560,8 @@ impl crate::CommandEncoder for super::CommandEncoder {
         // backends, which clear in `begin_encoding` rather than `discard_encoding`.
         debug_assert!(self.state.pending_timer_queries.is_empty());
 
+        #[cfg(target_os = "ios")]
+        debug_assert_eq!(self.platinum_attachment_actions, [0; 7]);
         self.raw_cmd_buf = Some(raw);
 
         Ok(())
@@ -577,6 +579,8 @@ impl crate::CommandEncoder for super::CommandEncoder {
             encoder.endEncoding();
         }
         self.state.pending_timer_queries.clear();
+        #[cfg(target_os = "ios")]
+        super::platinum_gpu::attachments(core::mem::take(&mut self.platinum_attachment_actions));
         let had_command_buffer = self.raw_cmd_buf.is_some();
         // Clear the Option first so the underlying `metal::CommandBuffer` is
         // dropped before we update the counter.
@@ -600,6 +604,9 @@ impl crate::CommandEncoder for super::CommandEncoder {
         debug_assert!(self.state.render.is_none());
         debug_assert!(self.state.compute.is_none());
         debug_assert!(self.state.pending_timer_queries.is_empty());
+
+        #[cfg(target_os = "ios")]
+        super::platinum_gpu::attachments(core::mem::take(&mut self.platinum_attachment_actions));
 
         Ok(super::CommandBuffer {
             raw: self.raw_cmd_buf.take().unwrap(),
@@ -1047,7 +1054,11 @@ impl crate::CommandEncoder for super::CommandEncoder {
             }
 
             #[cfg(target_os = "ios")]
-            if count_attachments { super::platinum_gpu::attachments(actions); }
+            if count_attachments {
+                for (total, count) in self.platinum_attachment_actions.iter_mut().zip(actions) {
+                    *total += count;
+                }
+            }
 
             let mut sba_index = 0;
             let mut next_sba_descriptor = || {

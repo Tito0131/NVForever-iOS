@@ -1543,6 +1543,10 @@ pub struct CommandEncoder {
     shared: Arc<AdapterShared>,
     queue_shared: Arc<QueueShared>,
     raw_cmd_buf: Option<Retained<ProtocolObject<dyn MTLCommandBuffer>>>,
+    // Per-encoder attachment telemetry. Publish once on finish or discard
+    // rather than contending on shared atomics at every render pass.
+    #[cfg(target_os = "ios")]
+    platinum_attachment_actions: [u64; 7],
     state: CommandState,
     temp: Temp,
     counters: Arc<wgt::HalCounters>,

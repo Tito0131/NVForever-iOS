@@ -4866,6 +4866,18 @@ pub struct NvfSharedShadowViews {
 /// NVForever hosted shadow views: how many of them share a command encoder.
 const NVF_HOSTED_VIEWS_PER_ENCODER: usize = 2;
 
+// A point light has six faces. On the iOS live renderer keep up to six
+// admitted hosted views in one command encoder, including the first group
+// in the current per-view encoder. Preserve the desktop/rollback split rule.
+#[cfg(target_os = "ios")]
+fn platinum_hosted_shadow_batching() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var("NVF_PLATINUM_GAMEPLAY_RENDERER").ok().as_deref() != Some("0"))
+}
+
+#[cfg(target_os = "ios")]
+const PLATINUM_HOSTED_VIEWS_PER_ENCODER: usize = 6;
+
 fn nvf_hosted_shadow_views_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
@@ -5034,11 +5046,17 @@ pub fn per_view_shadow_pass<const IS_LATE: bool>(
             .filter(|shared| shared.host == Some(nvf_view_entity))
     {
         let hosted_span = diagnostics.time_span(ctx.command_encoder(), "hosted_shadow_views");
+        #[cfg(target_os = "ios")]
+        let consolidate = platinum_hosted_shadow_batching();
+        #[cfg(not(target_os = "ios"))]
+        let consolidate = false;
+        #[cfg(target_os = "ios")]
+        let mut admitted = 0usize;
         for (nvf_index, view_light_entity) in shared.views.iter().copied().enumerate() {
             // Two views to a command encoder: finishing one is most of what a view costs
             // the processor, and a system's encoders are finished side by side
             // (bevy_render render_context.rs `nvf_split_encoder`).
-            if nvf_index % NVF_HOSTED_VIEWS_PER_ENCODER == 0 {
+            if !consolidate && nvf_index % NVF_HOSTED_VIEWS_PER_ENCODER == 0 {
                 ctx.nvf_split_encoder();
             }
             let Ok((
@@ -5053,6 +5071,16 @@ pub fn per_view_shadow_pass<const IS_LATE: bool>(
             else {
                 continue;
             };
+            #[cfg(target_os = "ios")]
+            if consolidate {
+                // Split only between admitted views, never at index zero or
+                // for a missing entity. Keep each view's indirect build,
+                // shadow draw and cache copy in their existing order.
+                if admitted != 0 && admitted % PLATINUM_HOSTED_VIEWS_PER_ENCODER == 0 {
+                    ctx.nvf_split_encoder();
+                }
+                admitted += 1;
+            }
             if has_preprocess_bind_groups
                 && !has_skip_gpu_preprocess
                 && !has_no_indirect_drawing

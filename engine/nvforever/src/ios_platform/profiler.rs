@@ -189,10 +189,12 @@ fn render_end(mut trace:ResMut<RenderTrace>, tag:Option<Res<FrameTag>>, device:O
             });
         }
     }
-    if let Some(support)=preprocessing {
+    if let Some(support)=preprocessing.filter(|p|GPU_CULL_CAPABILITY.load(Relaxed)==0 || p.is_changed()) {
         GPU_CULL_CAPABILITY.store(if support.is_culling_supported(){3}else if support.is_available(){2}else{1},Relaxed);
     }
-    if let Some(device)=device {
+    // Feature bits belong to the immutable device, not each frame.
+    // A changed/replaced resource is sampled again.
+    if let Some(device)=device.filter(|d|DEVICE_SEEN.load(Relaxed)==0 || d.is_changed()) {
         let f=device.features();
         let bits=u64::from(f.contains(wgpu::Features::TIMESTAMP_QUERY))
             | (u64::from(f.contains(wgpu::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS))<<1)

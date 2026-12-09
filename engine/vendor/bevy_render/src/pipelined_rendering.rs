@@ -195,13 +195,20 @@ impl Plugin for PipelinedRenderingPlugin {
                 let _span = bevy_log::info_span!("render thread").entered();
 
                 let compute_task_pool = ComputeTaskPool::get();
+                #[cfg(target_os="ios")]
+                let fast_receive=std::env::var_os("NVF_PLATINUM_GAMEPLAY_RENDERER").as_deref()!=Some(std::ffi::OsStr::new("0"));
+                #[cfg(not(target_os="ios"))]
+                let fast_receive=false;
                 loop {
-                    // run a scope here to allow main world to use this thread while it's waiting for the render app
-                    let sent_app = compute_task_pool
-                        .scope(|s| {
+                    // Take an already queued world directly. While waiting,
+                    // keep the original scope so this thread can still help
+                    // compute tasks, and retain the existing closed-channel exit.
+                    let ready=if fast_receive {app_to_render_receiver.try_recv().ok()}else{None};
+                    let sent_app = if let Some(app)=ready {Some(Ok(app))}else{
+                        compute_task_pool.scope(|s| {
                             s.spawn(async { app_to_render_receiver.recv().await });
-                        })
-                        .pop();
+                        }).pop()
+                    };
                     let Some(Ok(mut render_app)) = sent_app else {
                         break;
                     };

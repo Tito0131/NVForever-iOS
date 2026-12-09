@@ -479,10 +479,21 @@ pub fn stream(
             retire(&mut commands, &mut streamer.dying, sp.entity);
         }
     }
-    // Cells wanted again while fading out fade back in.
-    for c in want.iter() {
-        if let Some(f) = streamer.fades.get_mut(c) {
-            f.leaving = false;
+    // Cells wanted again while fading out fade back in. Iterate the
+    // smaller set when the live renderer has few changing cells.
+    #[cfg(target_os="ios")]
+    let sparse_fades=reuse && crate::ios_platform::platinum_gameplay_renderer_enabled() && streamer.fades.len()<want.len();
+    #[cfg(not(target_os="ios"))]
+    let sparse_fades=false;
+    if sparse_fades {
+        for (c,f) in &mut streamer.fades {
+            if want.contains(c) {f.leaving=false;}
+        }
+    } else {
+        for c in want.iter() {
+            if let Some(f) = streamer.fades.get_mut(c) {
+                f.leaving = false;
+            }
         }
     }
     let rate = if fading { time.delta_secs() / streamer.fade_secs } else { 1.0 };
@@ -852,6 +863,12 @@ pub struct ReadAhead {
     // Temporary read-ahead lists. Cleared/drained each call, never carry world data.
     far_scratch: Vec<(i32,i32)>,
     done_scratch: Vec<((i32,i32),CellAhead)>,
+    // Immutable grid membership only. Loaded/spawning/queued state and
+    // deadlines are rechecked on every invocation.
+    #[cfg(target_os="ios")]
+    candidate_key: Option<(u32,usize,(i32,i32),i32,i32)>,
+    #[cfg(target_os="ios")]
+    candidate_cells: Vec<(i32,i32)>,
 }
 
 /// How the start's cells came in ([`start_pool_prep`]), for the line logged when they are
@@ -972,9 +989,33 @@ pub(crate) fn read_ahead_cells(world: &WorldData, ahead: &mut ReadAhead, area: A
         nvf_assets::read_pool::read_pool().spawn(async move { drop(left) }).detach();
     }
     ahead.waiting.retain(|c, _| steps(c) <= ring);
-    for dx in (-ring..=ring).filter(|_| start) {
-        for dy in -ring..=ring {
-            let c = (centre.0 + dx, centre.1 + dy);
+    #[cfg(target_os="ios")]
+    let candidates = {
+        let cached=crate::ios_platform::a19_profile() && crate::ios_platform::stream_scratch_reuse() &&
+            crate::ios_platform::platinum_gameplay_renderer_enabled() && (0..=32).contains(&ring);
+        if cached && start {
+            let key=(world.world,world.index as *const WorldIndex as usize,centre,inner,ring);
+            if ahead.candidate_key!=Some(key) {
+                ahead.candidate_cells.clear();
+                // Preserve exact dx-major/dy-minor admission order.
+                for dx in -ring..=ring {
+                    for dy in -ring..=ring {
+                        let c=(centre.0+dx,centre.1+dy);
+                        if steps(&c)>=inner && world.grid_cell(c).is_some() {
+                            ahead.candidate_cells.push(c);
+                        }
+                    }
+                }
+                ahead.candidate_key=Some(key);
+            }
+            Some(ahead.candidate_cells.as_slice())
+        } else {None}
+    };
+    #[cfg(not(target_os="ios"))]
+    let candidates:Option<&[(i32,i32)]>=None;
+    let uncached=(-ring..=ring).filter(|_|start && candidates.is_none())
+        .flat_map(|dx|(-ring..=ring).map(move |dy|(centre.0+dx,centre.1+dy)));
+    for c in candidates.into_iter().flatten().copied().chain(uncached) {
             if steps(&c) < inner || skip(&c) || ahead.listing.contains_key(&c) || ahead.listed.contains_key(&c) || late() {
                 continue;
             }
@@ -993,7 +1034,6 @@ pub(crate) fn read_ahead_cells(world: &WorldData, ahead: &mut ReadAhead, area: A
                 }
             });
             ahead.listing.insert(c, task);
-        }
     }
     ahead.done_scratch.clear();
     let done=&mut ahead.done_scratch;

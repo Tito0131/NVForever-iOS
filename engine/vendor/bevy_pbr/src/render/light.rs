@@ -1113,6 +1113,7 @@ pub struct PlatinumLocalShadowSource {
     pub record_slot:u32,
     pub texture:TextureId,
     pub layers:u32,
+    pub side:u32,
     pub flags:u32,
     pub custom_data:Vec4,
     pub position_radius:Vec4,
@@ -2034,7 +2035,7 @@ pub fn prepare_lights(
                 let policy=|m:&EntityHashMap<u8>|m.get(&main.id()).copied().unwrap_or(0);
                 let (held,write,composite,quiet)=hold_lights.as_deref().map_or((0,0,0,0),|h|(policy(&h.held),policy(&h.to_static),policy(&h.on_static),policy(&h.static_quiet)));
                 capture.push_local(PlatinumLocalShadowSource{
-                    frame:capture.frame,light:main,render_light:*entity,gpu_index:index as u32,kind,slot:slot as u32,record_slot:record_slot as u32,texture,layers,flags:gpu_light.flags,
+                    frame:capture.frame,light:main,render_light:*entity,gpu_index:index as u32,kind,slot:slot as u32,record_slot:record_slot as u32,texture,layers,side:if is_spot{directional_light_depth_texture.texture.width()}else if far{nvf_far_texture.as_ref().map_or(0,|t|t.texture.width())}else{point_light_depth_texture.texture.width()},flags:gpu_light.flags,
                     custom_data:gpu_light.light_custom_data,position_radius:gpu_light.position_radius,depth_bias:gpu_light.shadow_depth_bias,normal_bias:gpu_light.shadow_normal_bias,
                     near_z:gpu_light.shadow_map_near_z,spot_tan:gpu_light.spot_light_tan_angle,range:gpu_light.range,soft_size:gpu_light.soft_shadow_size,
                     prior_owner_faces:owner,requested_hold_faces:held,static_write_faces:write,static_composite_faces:composite,static_quiet_faces:quiet,source_draw_enabled:light.shadow_maps_enabled,

@@ -226,13 +226,71 @@ fn directional_shadow_packet(s:&bevy::pbr::PlatinumShadowSource)->Option<([u8;SH
     write(28,&[cases as f32]);Some((out,cases))
 }
 
+// Local receiver cases use light-relative coordinates to avoid losing precision
+// at large world origins. Each packet is padded to the existing 992-byte buffer.
+const LOCAL_SHADOW_ACCESS_WGSL:&str=include_str!("platinum_local_shadow_access.wgsl");
+fn local_shadow_packet(l:&bevy::pbr::PlatinumLocalShadowSource,near_side:u32,side:u32)->Option<([u8;SHADOW_PACKET_BYTES],usize)>{
+    use bevy::pbr::PlatinumLocalShadowKind as Kind;
+    if !l.valid_layout()||near_side==0||side==0{return None;}
+    let spot=l.kind==Kind::Spot;
+    let scale=if l.kind==Kind::PointFar{f64::from(near_side)/f64::from(side)}else{1.};
+    let mut out=[0u8;SHADOW_PACKET_BYTES];
+    for (i,v) in [l.flags,l.slot,if spot{1}else{0},if spot{3}else{6}].iter().enumerate(){out[32+4*i..36+4*i].copy_from_slice(&v.to_le_bytes());}
+    let mut write=|off:usize,values:&[f32]|{for (i,v) in values.iter().enumerate(){out[off+4*i..off+4*i+4].copy_from_slice(&v.to_le_bytes());}};
+    write(0,&l.custom_data.to_array());write(16,&[l.depth_bias,l.normal_bias,l.near_z,l.spot_tan]);
+    write(48,&[near_side as f32,l.weight(),scale as f32,0.]);
+    let norm=|v:[f64;3]|->Option<[f64;3]>{let len=v.iter().map(|x|x*x).sum::<f64>().sqrt();(len.is_finite()&&len>0.).then(||v.map(|x|x/len))};
+    let distance=(f64::from(l.range)*0.4).max(f64::from(l.near_z)*4.);
+    if distance>=f64::from(l.range)||!distance.is_finite(){return None;}
+    let mut axes=[[1.,0.13,-0.19],[-1.,0.13,0.19],[0.13,1.,0.19],[0.13,-1.,-0.19],[0.13,0.19,1.],[-0.13,0.19,-1.]];
+    let mut forward=[0.;3];let mut right=[0.;3];let mut up=[0.;3];
+    if spot{
+        if l.spot_tan<=0.{return None;}
+        let x=f64::from(l.custom_data.x);let z=f64::from(l.custom_data.y);
+        let y=(1.-x*x-z*z).max(0.).sqrt()*if l.flags&2!=0{-1.}else{1.};
+        forward=[-x,-y,-z];
+        let sign=1f64.copysign(forward[2]);let a=-1./(sign+forward[2]);let b=forward[0]*forward[1]*a;
+        right=[1.+sign*forward[0]*forward[0]*a,sign*b,-sign*forward[0]];
+        up=[b,sign+forward[1]*forward[1]*a,-forward[1]];
+        for (i,(u,v)) in [(0.,0.),(0.17,-0.23),(-0.19,0.13)].into_iter().enumerate(){axes[i]=std::array::from_fn(|j|-forward[j]+f64::from(l.spot_tan)*(u*right[j]+v*up[j]));}
+    }
+    let count=if spot{3}else{6};
+    let dot=|a:[f64;3],b:[f64;3]|->f64{(0..3).map(|j|a[j]*b[j]).sum()};
+    for i in 0..count{
+        // Quantize inputs to the actual packet precision before the CPU reference.
+        let p=axes[i].map(|v|(v*distance)as f32);
+        let p64=p.map(f64::from);let toward=norm(p64.map(|v|-v))?;
+        let n=toward.map(|v|v as f32);let n64=n.map(f64::from);
+        let dist=if spot{dot(forward,p64.map(|v|-v))}else{p64.iter().map(|v|v.abs()).fold(0.,f64::max)};
+        let q:[f64;3]=std::array::from_fn(|j|p64[j]+f64::from(l.depth_bias)*toward[j]+f64::from(l.normal_bias)*scale*dist*n64[j]);
+        let expected=if spot{
+            let z=-dot(q,forward);
+            if z<=0.{return None;}
+            let f=1./(f64::from(l.spot_tan)*z);
+            [0.5+0.5*dot(q,right)*f,0.5-0.5*dot(q,up)*f,f64::from(l.near_z)/z,1.]
+        }else{
+            let major=q.iter().map(|v|v.abs()).fold(0.,f64::max);
+            let dir=norm([q[0],q[1],-q[2]])?;
+            let zw0=-major*f64::from(l.custom_data.x)+f64::from(l.custom_data.z);
+            let zw1=-major*f64::from(l.custom_data.y)+f64::from(l.custom_data.w);
+            [dir[0],dir[1],dir[2],zw0/zw1]
+        };
+        if !expected.iter().all(|v|v.is_finite())||if spot{expected[..3].iter().any(|v|!(0. ..=1.).contains(v))}else{!(0. ..=1.).contains(&expected[3])}{return None;}
+        let off=64+48*i;
+        write(off,&[p[0],p[1],p[2],0.]);write(off+16,&[n[0],n[1],n[2],0.]);write(off+32,&expected.map(|v|v as f32));
+    }
+    Some((out,count))
+}
 #[derive(Default)]
 struct ShadowAccessProbe{
     pipeline:Option<wgpu::ComputePipeline>,
+    point_pipeline:Option<wgpu::ComputePipeline>,
+    spot_pipeline:Option<wgpu::ComputePipeline>,
+    next_kind:usize,
     result:Option<wgpu::Buffer>,
     packet:Option<wgpu::Buffer>,
     readback:Option<wgpu::Buffer>,
-    pending:Option<(u64,std::sync::Arc<std::sync::atomic::AtomicU8>)>,
+    pending:Option<(u64,&'static str,std::sync::Arc<std::sync::atomic::AtomicU8>)>,
     last_frame:u64,submitted:u64,completed:u64,failed:u64,skipped:u64,
 }
 fn prove_shadow_access(
@@ -245,13 +303,13 @@ fn prove_shadow_access(
 ){
     use std::sync::{Arc,atomic::{AtomicU8,Ordering}};
     let p=&mut *probe;
-    if let Some((frame,state))=&p.pending{
+    if let Some((frame,mode,state))=&p.pending{
         let status=state.load(Ordering::Acquire);
         if status==0{return;}
-        let frame=*frame;
+        let frame=*frame;let mode=*mode;
         p.pending=None;
         if status==1{p.completed+=1;}else{p.failed+=1;}
-        crate::ios_platform::append_diagnostics(format!("Platinum phase4 same_queue_shadow completion_frame={frame} valid={status} submitted={} completed={} failed={} meaning=GPU_cascade_projection_and_PCF_status_not_gameplay_visibility_parity\n",p.submitted,p.completed,p.failed));
+        crate::ios_platform::append_diagnostics(format!("Platinum phase4 same_queue_shadow completion_frame={frame} mode={mode} valid={status} submitted={} completed={} failed={} meaning=GPU_cascade_projection_and_PCF_status_not_gameplay_visibility_parity\n",p.submitted,p.completed,p.failed));
     }
     if !source.sampled||source.frame==p.last_frame||p.failed>=3{return;}
     p.last_frame=source.frame;
@@ -259,35 +317,72 @@ fn prove_shadow_access(
     // only a single exact view and a freshly drawn directional layer zero.
     let mut candidates=source.views.iter().flatten();
     let Some(s)=candidates.next()else{return;};
-    if source.overflow||candidates.next().is_some()||s.hold_directional!=0||s.cascade(0,0).is_none_or(|c|c.0!=0){p.skipped+=1;return;}
+    if source.overflow||candidates.next().is_some(){p.skipped+=1;return;}
     let Ok((v,b,o))=views.get(s.render_view)else{p.skipped+=1;return;};
     if !s.matches_bindings(source.frame,v,b,o)||b.directional_light_depth_texture.format()!=wgpu::TextureFormat::Depth32Float||
         !b.directional_light_depth_texture.usage().contains(wgpu::TextureUsages::TEXTURE_BINDING){p.skipped+=1;return;}
     let Some(samplers)=samplers else{p.skipped+=1;return;};
-    let Some((packet,cases))=directional_shadow_packet(s)else{p.skipped+=1;return;};
+    use bevy::pbr::PlatinumLocalShadowKind as Kind;
+    let near_side=b.point_light_depth_texture.width();
+    // Fair rotation between supported modes; missing or inadmissible modes do
+    // not starve the others. Only one sample uses the shared status buffers.
+    let mut selected=None;
+    for offset in 0..4{
+        let kind=(p.next_kind+offset)%4;
+        if kind==0{
+            if s.hold_directional==0&&s.cascade(0,0).is_some_and(|c|c.0==0){
+                if let Some((packet,cases))=directional_shadow_packet(s){selected=Some((kind,packet,cases,None));break;}
+            }
+            continue;
+        }
+        if source.local_overflow||((kind==1||kind==2)&&cfg!(target_abi="sim")){continue;}
+        let expected=match kind{1=>Kind::PointNear,2=>Kind::PointFar,_=>Kind::Spot};
+        for l in source.locals.iter().flatten(){
+            if l.frame!=source.frame||l.kind!=expected||!l.source_draw_enabled||l.requested_hold_faces!=0||
+                (l.static_write_faces|l.static_composite_faces|l.static_quiet_faces)!=0||
+                source.locals.iter().flatten().any(|o|o.gpu_index!=l.gpu_index&&o.kind==l.kind&&o.slot==l.slot&&o.texture==l.texture){continue;}
+            let matches=match expected{Kind::PointNear=>l.texture==s.point_texture,Kind::PointFar=>s.far_texture==Some(l.texture),Kind::Spot=>l.texture==s.directional_texture};
+            if !matches{continue;}
+            // For far cubes the GPU checks the true texture dimensions against
+            // the exact producer-side size; never infer it from a near slot.
+            if let Some((packet,cases))=local_shadow_packet(l,near_side,l.side){selected=Some((kind,packet,cases,Some(l)));break;}
+        }
+        if selected.is_some(){break;}
+    }
+    let Some((kind,packet,cases,local))=selected else{p.skipped+=1;return;};
+    p.next_kind=(kind+1)%4;
+    let mode=["directional","near_point","far_point","spot"][kind];
     let d=device.wgpu_device();
-    if p.pipeline.is_none(){
+    let pipeline_slot=match kind{0=>&mut p.pipeline,3=>&mut p.spot_pipeline,_=>&mut p.point_pipeline};
+    if pipeline_slot.is_none(){
         let shader=d.create_shader_module(wgpu::ShaderModuleDescriptor{
-            label:Some("Platinum shadow access status"),source:wgpu::ShaderSource::Wgsl(PLATINUM_SHADOW_ACCESS_WGSL.into()),
+            label:Some("Platinum shadow access status"),source:wgpu::ShaderSource::Wgsl(if kind==0{PLATINUM_SHADOW_ACCESS_WGSL}else{LOCAL_SHADOW_ACCESS_WGSL}.into()),
         });
         let pipeline=d.create_compute_pipeline(&wgpu::ComputePipelineDescriptor{
-            label:Some("Platinum same queue shadow access"),layout:None,module:&shader,entry_point:Some("verify"),
+            label:Some("Platinum same queue shadow access"),layout:None,module:&shader,entry_point:Some(match kind{0=>"verify",3=>"verify_spot",_=>"verify_point"}),
             compilation_options:Default::default(),cache:None,
         });
+        *pipeline_slot=Some(pipeline);
+    }
+    if p.result.is_none(){
         p.result=Some(d.create_buffer(&wgpu::BufferDescriptor{label:Some("Platinum shadow status"),size:8,usage:wgpu::BufferUsages::STORAGE|wgpu::BufferUsages::COPY_SRC,mapped_at_creation:false}));
         p.readback=Some(d.create_buffer(&wgpu::BufferDescriptor{label:Some("Platinum shadow status readback"),size:8,usage:wgpu::BufferUsages::MAP_READ|wgpu::BufferUsages::COPY_DST,mapped_at_creation:false}));
         p.packet=Some(d.create_buffer(&wgpu::BufferDescriptor{label:Some("Platinum cascade packet"),size:SHADOW_PACKET_BYTES as u64,usage:wgpu::BufferUsages::STORAGE|wgpu::BufferUsages::COPY_DST,mapped_at_creation:false}));
-        p.pipeline=Some(pipeline);
     }
-    let (Some(pipeline),Some(result),Some(readback),Some(packet_buffer))=(&p.pipeline,&p.result,&p.readback,&p.packet)else{return;};
+    let (Some(pipeline),Some(result),Some(readback),Some(packet_buffer))=(pipeline_slot.as_ref(),&p.result,&p.readback,&p.packet)else{return;};
     queue.write_buffer(packet_buffer,0,&packet);
+    let (binding,texture,comparison)=match kind{
+        1=>(4,&b.point_light_depth_texture_view,&samplers.point_light_comparison_sampler),
+        2=>(4,&b.nvf_point_light_far_depth_texture_view,&samplers.point_light_comparison_sampler),
+        _=>(0,&b.directional_light_depth_texture_view,&samplers.directional_light_comparison_sampler),
+    };
     let bindings=d.create_bind_group(&wgpu::BindGroupDescriptor{
         label:Some("Platinum exact current shadow bindings"),layout:&pipeline.get_bind_group_layout(0),
         entries:&[
-            wgpu::BindGroupEntry{binding:0,resource:wgpu::BindingResource::TextureView(&b.directional_light_depth_texture_view)},
+            wgpu::BindGroupEntry{binding,resource:wgpu::BindingResource::TextureView(texture)},
             wgpu::BindGroupEntry{binding:1,resource:result.as_entire_binding()},
             wgpu::BindGroupEntry{binding:2,resource:packet_buffer.as_entire_binding()},
-            wgpu::BindGroupEntry{binding:3,resource:wgpu::BindingResource::Sampler(&samplers.directional_light_comparison_sampler)},
+            wgpu::BindGroupEntry{binding:3,resource:wgpu::BindingResource::Sampler(comparison)},
         ],
     });
     let mut encoder=d.create_command_encoder(&wgpu::CommandEncoderDescriptor{label:Some("Platinum post-shadow access")});
@@ -310,8 +405,8 @@ fn prove_shadow_access(
         }
         done.store(if valid{1}else{2},Ordering::Release);
     });
-    p.pending=Some((source.frame,status));p.submitted+=1;
-    crate::ios_platform::append_diagnostics(format!("Platinum phase4 same_queue_shadow submitted_frame={} submitted={} skipped={} cases={} bytes_readback=8 meaning=synthetic_receivers_live_cascades_hardware_PCF_no_depth_export\n",source.frame,p.submitted,p.skipped,cases));
+    p.pending=Some((source.frame,mode,status));p.submitted+=1;
+    crate::ios_platform::append_diagnostics(format!("Platinum phase4 same_queue_shadow submitted_frame={} mode={mode} local_index={:?} submitted={} skipped={} cases={} bytes_readback=8 meaning=synthetic_receivers_live_shadow_resources_no_depth_export\n",source.frame,local.map(|l|l.gpu_index),p.submitted,p.skipped,cases));
 }
 pub(crate) fn install(app:&mut App){
     let start=Instant::now();

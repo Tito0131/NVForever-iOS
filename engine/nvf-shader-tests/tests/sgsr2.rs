@@ -44,3 +44,24 @@ fn fast_spatial_scaling_shader_validates_and_compiles() {
     }
     assert!(source.contains("textureLoad(source,nearest,0).a"));
 }
+
+
+mod support;
+#[test]
+fn fused_and_separate_tonemapping_variants_compile_production_wesl() {
+    let mut compiler=support::Compiler::new(&[]);
+    for method in ["TONEMAP_METHOD_LINEAR","TONEMAP_METHOD_REINHARD","TONEMAP_METHOD_ACES_FITTED","TONEMAP_METHOD_AGX","TONEMAP_METHOD_TONY_MC_MAPFACE","TONEMAP_METHOD_BLENDER_FILMIC"] {
+        for fused in [false,true] {
+            for dither in [false,true] {
+                let mut flags=vec![method];
+                if fused {flags.push("PLATINUM_POINT_GRADE");}
+                if dither {flags.push("DEBAND_DITHER");}
+                let compiled=compiler.compile("bevy_core_pipeline/tonemapping/tonemapping_frag.wesl",&flags);
+                let has_grade=compiled.module.global_variables.iter().any(|(_,v)|v.binding.as_ref().is_some_and(|b|b.group==1&&b.binding==0));
+                assert_eq!(has_grade,fused,"{method}, {flags:?}");
+                let options=naga::back::spv::PipelineOptions{shader_stage:naga::ShaderStage::Fragment,entry_point:"fragment".into()};
+                naga::back::spv::write_vec(&compiled.module,&compiled.info,&Default::default(),Some(&options)).unwrap();
+            }
+        }
+    }
+}

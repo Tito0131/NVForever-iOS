@@ -196,7 +196,7 @@ pub(crate) fn camera_settings(fsr: Option<&FsrUpscaling>, dlss: Option<&DlssUpsc
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 pub(crate) fn extract(
     mut commands: Commands,
-    cameras: Extract<Query<(RenderEntity, &Camera, &Projection, &GlobalTransform, Option<&FsrUpscaling>, Option<&DlssUpscaling>, Option<&Sgsr2Upscaling>)>>,
+    cameras: Extract<Query<(RenderEntity, &Camera, &Projection, &GlobalTransform, Option<&FsrUpscaling>, Option<&DlssUpscaling>, Option<&Sgsr2Upscaling>, Option<&crate::imagespace::ImageSpaceGrade>)>>,
     existing: Query<Entity, With<UpscaleCamera>>,
     frame: Extract<Res<FrameCount>>,
     time: Extract<Res<Time<Real>>>,
@@ -207,7 +207,7 @@ pub(crate) fn extract(
     graphics: Extract<Option<Res<crate::graphics::Graphics>>>,
 ) {
     let mut active = Vec::new();
-    for (entity, camera, projection, transform, fsr, dlss, sgsr2) in &cameras {
+    for (entity, camera, projection, transform, fsr, dlss, sgsr2, grade) in &cameras {
         let (Some(settings), Projection::Perspective(projection)) = (camera_settings(fsr, dlss, sgsr2, support.0), projection) else { continue };
         if !camera.is_active || camera.physical_viewport_size().is_none_or(|s| s.x < 32 || s.y < 32) {
             continue;
@@ -228,6 +228,14 @@ pub(crate) fn extract(
                     && !nvf_assets::authored::physical_pbr()
             });
         commands.entity(entity).insert(bevy::core_pipeline::PlatinumLateSpatial::new(late_candidate));
+        if let Some(grade)=grade.filter(|g| late_candidate && g.platinum_pointwise_frame()) {
+            commands.entity(entity).insert(bevy::core_pipeline::tonemapping::PlatinumPointGrade {
+                tint: grade.tint, fade: grade.fade,
+                params: Vec4::new(grade.saturation,grade.contrast,grade.contrast_avg_lum,grade.brightness),
+            });
+        } else {
+            commands.entity(entity).remove::<bevy::core_pipeline::tonemapping::PlatinumPointGrade>();
+        }
         commands.entity(entity).insert(UpscaleCamera {
             settings,
             translation: transform.translation(),
@@ -244,7 +252,7 @@ pub(crate) fn extract(
     for entity in &existing {
         if !active.contains(&entity) {
             // A backend's own prepared state goes in its prepare (`fsr::prepare`).
-            commands.entity(entity).remove::<(UpscaleCamera, PreparedUpscale, MainPassResolutionOverride, UnsuitableViewWarned, bevy::core_pipeline::PlatinumLateSpatial)>();
+            commands.entity(entity).remove::<(UpscaleCamera, PreparedUpscale, MainPassResolutionOverride, UnsuitableViewWarned, bevy::core_pipeline::PlatinumLateSpatial, bevy::core_pipeline::tonemapping::PlatinumPointGrade)>();
         }
     }
 }

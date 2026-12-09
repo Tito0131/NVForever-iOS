@@ -345,6 +345,7 @@ pub fn fullscreen_material_system<T: FullscreenMaterial>(
     mut pass_label: Local<String>,
 ) {
     let (view_target, settings_index, bind_groups, pipeline_id, late_spatial) = view.into_inner();
+    if T::platinum_pointwise() && late_spatial.is_some_and(|late| late.grade_fused()) { return; }
 
     let Some(pipeline) = pipeline_cache.get_render_pipeline(pipeline_id.0) else {
         return;

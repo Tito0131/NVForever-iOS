@@ -113,6 +113,7 @@ impl Compiler {
         let mut packages = vec![
             ("bevy_pbr", "vendor/bevy_pbr/src"),
             ("bevy_render", "vendor/bevy_render/src"),
+            ("bevy_core_pipeline", "vendor/bevy_core_pipeline/src"),
             ("nvforever", "nvforever/src"),
         ];
         if ambient_occlusion_hook || physical_pbr {
@@ -254,6 +255,8 @@ impl Compiler {
         );
         definitions.extend([
             ShaderDefVal::UInt("MATERIAL_BIND_GROUP".into(), 3),
+            ShaderDefVal::UInt("TONEMAPPING_LUT_TEXTURE_BINDING_INDEX".into(), 3),
+            ShaderDefVal::UInt("TONEMAPPING_LUT_SAMPLER_BINDING_INDEX".into(), 4),
             ShaderDefVal::UInt("MAX_CASCADES_PER_LIGHT".into(), 4),
             ShaderDefVal::UInt("MAX_DIRECTIONAL_LIGHTS".into(), 10),
             ShaderDefVal::UInt("MAX_RECT_LIGHTS".into(), 1),

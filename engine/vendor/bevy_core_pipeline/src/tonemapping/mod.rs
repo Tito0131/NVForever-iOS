@@ -9,7 +9,7 @@ use bevy_image::{CompressedImageFormats, Image, ImageSampler, ImageType};
 use bevy_log::error;
 use bevy_log::warn;
 use bevy_render::{
-    extract_component::ExtractComponentPlugin,
+    extract_component::{ExtractComponentPlugin, UniformComponentPlugin},
     extract_resource::{ExtractResource, ExtractResourcePlugin},
     render_asset::RenderAssets,
     render_resource::{
@@ -84,6 +84,7 @@ impl Plugin for TonemappingPlugin {
         }
 
         app.add_plugins(ExtractResourcePlugin::<TonemappingLuts>::default());
+        app.add_plugins(UniformComponentPlugin::<PlatinumPointGrade>::default());
 
         app.add_plugins((
             ExtractComponentPlugin::<Tonemapping>::default(),
@@ -145,9 +146,18 @@ pub fn check_tonemapping_none(
     }
 }
 
+// Pointwise subset of the game's grade, copied at extraction.
+#[derive(Component, Clone, Copy, ShaderType)]
+pub struct PlatinumPointGrade {
+    pub tint: bevy_math::Vec4,
+    pub fade: bevy_math::Vec4,
+    // Saturation, contrast, average luminance, brightness.
+    pub params: bevy_math::Vec4,
+}
 #[derive(Resource)]
 pub struct TonemappingPipeline {
     texture_bind_group: BindGroupLayoutDescriptor,
+    point_grade_layout: BindGroupLayoutDescriptor,
     sampler: Sampler,
     fullscreen_shader: FullscreenShader,
     fragment_shader: Handle<Shader>,
@@ -175,6 +185,7 @@ pub struct TonemappingPipelineKey {
     deband_dither: DebandDither,
     tonemapping: Tonemapping,
     flags: TonemappingPipelineKeyFlags,
+    fused_grade: bool,
 }
 
 impl SpecializedRenderPipeline for TonemappingPipeline {
@@ -254,9 +265,14 @@ impl SpecializedRenderPipeline for TonemappingPipeline {
             }
             Tonemapping::KhronosPbrNeutral => shader_defs.push("TONEMAP_METHOD_PBR_NEUTRAL".into()),
         }
+        let mut layout = vec![self.texture_bind_group.clone()];
+        if key.fused_grade {
+            shader_defs.push("PLATINUM_POINT_GRADE".into());
+            layout.push(self.point_grade_layout.clone());
+        }
         RenderPipelineDescriptor {
-            label: Some("tonemapping pipeline".into()),
-            layout: vec![self.texture_bind_group.clone()],
+            label: Some(if key.fused_grade { "platinum fused tonemapping and grade".into() } else { "tonemapping pipeline".into() }),
+            layout,
             vertex: self.fullscreen_shader.to_vertex_state(),
             fragment: Some(FragmentState {
                 shader: self.fragment_shader.clone(),
@@ -298,8 +314,13 @@ pub fn init_tonemapping_pipeline(
 
     let sampler = render_device.create_sampler(&SamplerDescriptor::default());
 
+    let point_grade_layout = BindGroupLayoutDescriptor::new(
+        "platinum point grade uniform layout",
+        &BindGroupLayoutEntries::sequential(ShaderStages::FRAGMENT, (uniform_buffer::<PlatinumPointGrade>(true),)),
+    );
     commands.insert_resource(TonemappingPipeline {
         texture_bind_group: tonemap_texture_bind_group,
+        point_grade_layout,
         sampler,
         fullscreen_shader: fullscreen_shader.clone(),
         fragment_shader: load_embedded_asset!(asset_server.as_ref(), "tonemapping_frag.wesl"),
@@ -307,7 +328,7 @@ pub fn init_tonemapping_pipeline(
 }
 
 #[derive(Component)]
-pub struct ViewTonemappingPipeline(CachedRenderPipelineId);
+pub struct ViewTonemappingPipeline(CachedRenderPipelineId, Option<CachedRenderPipelineId>);
 
 pub fn prepare_view_tonemapping_pipelines(
     mut commands: Commands,
@@ -320,11 +341,12 @@ pub fn prepare_view_tonemapping_pipelines(
             &ExtractedView,
             Option<&Tonemapping>,
             Option<&DebandDither>,
+            Option<&PlatinumPointGrade>,
         ),
         With<ViewTarget>,
     >,
 ) {
-    for (entity, view, tonemapping, dither) in view_targets.iter() {
+    for (entity, view, tonemapping, dither, point_grade) in view_targets.iter() {
         // As an optimization, we omit parts of the shader that are unneeded.
         let mut flags = TonemappingPipelineKeyFlags::empty();
         flags.set(
@@ -347,12 +369,14 @@ pub fn prepare_view_tonemapping_pipelines(
             deband_dither: *dither.unwrap_or(&DebandDither::Disabled),
             tonemapping: *tonemapping.unwrap_or(&Tonemapping::None),
             flags,
+            fused_grade: false,
         };
         let pipeline = pipelines.specialize(&pipeline_cache, &upscaling_pipeline, key);
+        let fused = point_grade.is_some().then(|| pipelines.specialize(&pipeline_cache, &upscaling_pipeline, TonemappingPipelineKey { fused_grade: true, ..key }));
 
         commands
             .entity(entity)
-            .insert(ViewTonemappingPipeline(pipeline));
+            .insert(ViewTonemappingPipeline(pipeline, fused));
     }
 }
 

@@ -1,9 +1,10 @@
-use crate::tonemapping::{TonemappingLuts, TonemappingPipeline, ViewTonemappingPipeline};
+use crate::tonemapping::{PlatinumPointGrade, TonemappingLuts, TonemappingPipeline, ViewTonemappingPipeline};
 
 use bevy_ecs::prelude::*;
 use bevy_render::{
     camera::ExtractedCamera,
     diagnostic::RecordDiagnostics,
+    extract_component::{ComponentUniforms, DynamicUniformIndex},
     render_asset::RenderAssets,
     render_resource::{
         BindGroup, BindGroupEntries, BufferId, LoadOp, Operations, PipelineCache,
@@ -35,6 +36,7 @@ pub fn tonemapping(
         &ViewTonemappingPipeline,
         &Tonemapping,
         Option<&crate::PlatinumLateSpatial>,
+        Option<&DynamicUniformIndex<PlatinumPointGrade>>,
     )>,
     pipeline_cache: Res<PipelineCache>,
     tonemapping_pipeline: Res<TonemappingPipeline>,
@@ -43,9 +45,11 @@ pub fn tonemapping(
     view_uniforms: Res<ViewUniforms>,
     tonemapping_luts: Res<TonemappingLuts>,
     mut cache: Local<TonemappingBindGroupCache>,
+    point_uniforms: Res<ComponentUniforms<PlatinumPointGrade>>,
+    mut point_binding: Local<Option<(BufferId, bevy_render::render_resource::BindGroupLayoutId, BindGroup)>>,
     mut ctx: RenderContext,
 ) {
-    let (camera, view_uniform_offset, target, view_tonemapping_pipeline, tonemapping, late_spatial) =
+    let (camera, view_uniform_offset, target, view_tonemapping_pipeline, tonemapping, late_spatial, point_index) =
         view.into_inner();
 
     if !tonemapping.is_enabled() {
@@ -56,9 +60,26 @@ pub fn tonemapping(
         return;
     }
 
-    let Some(pipeline) = pipeline_cache.get_render_pipeline(view_tonemapping_pipeline.0) else {
-        return;
-    };
+    // Never skip the separate grade unless the complete fused draw is recorded.
+    let fused = late_spatial.filter(|late| late.rect().is_some())
+        .and_then(|_| point_index)
+        .and_then(|index| {
+            let pipeline = pipeline_cache.get_render_pipeline(view_tonemapping_pipeline.1?)?;
+            let uniforms = point_uniforms.uniforms();
+            let buffer = uniforms.buffer()?;
+            let binding = uniforms.binding()?;
+            let layout = pipeline_cache.get_bind_group_layout(&tonemapping_pipeline.point_grade_layout);
+            let key = (buffer.id(), layout.id());
+            if point_binding.as_ref().is_none_or(|(b,l,_)| (*b,*l) != key) {
+                let group = ctx.render_device().create_bind_group(
+                    "platinum point grade uniform", &layout, &BindGroupEntries::sequential((binding,)),
+                );
+                *point_binding = Some((key.0,key.1,group));
+            }
+            Some((pipeline,index.index()))
+        });
+    let Some(pipeline) = fused.as_ref().map(|(pipeline,_)| *pipeline)
+        .or_else(|| pipeline_cache.get_render_pipeline(view_tonemapping_pipeline.0)) else { return; };
 
     let view_uniforms_buffer = &view_uniforms.uniforms;
     let view_uniforms_id = view_uniforms_buffer.buffer().unwrap().id();
@@ -154,8 +175,14 @@ pub fn tonemapping(
         }
         render_pass.set_pipeline(pipeline);
         render_pass.set_bind_group(0, bind_group, &[view_uniform_offset.offset]);
+        if let Some((_,index))=fused {
+            render_pass.set_bind_group(1, &point_binding.as_ref().expect("fused binding prepared").2, &[index]);
+        }
         render_pass.draw(0..3, 0..1);
     }
 
     time_span.end(ctx.command_encoder());
+    if fused.is_some() {
+        if let Some(late)=late_spatial { late.mark_grade_fused(); }
+    }
 }

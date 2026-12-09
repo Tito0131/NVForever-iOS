@@ -558,6 +558,8 @@ mod tests {
 // Cumulative counter is reported with the existing iOS diagnostics.
 static LATE_SPATIAL_FRAMES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 pub(crate) fn late_spatial_frames() -> u64 { LATE_SPATIAL_FRAMES.load(Ordering::Relaxed) }
+static FUSED_GRADE_FRAMES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub(crate) fn fused_grade_frames() -> u64 { FUSED_GRADE_FRAMES.load(Ordering::Relaxed) }
 
 fn late_spatial_pass(
     view: ViewQuery<(&ViewTarget,&PreparedUpscale,&bevy::core_pipeline::PlatinumLateSpatial)>,
@@ -575,4 +577,5 @@ fn late_spatial_pass(
     common.spatial(device.wgpu_device(),encoder,prepared,target);
     span.end(encoder);
     LATE_SPATIAL_FRAMES.fetch_add(1,Ordering::Relaxed);
+    if late.grade_fused() { FUSED_GRADE_FRAMES.fetch_add(1,Ordering::Relaxed); }
 }

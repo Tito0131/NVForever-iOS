@@ -297,6 +297,10 @@ pub(crate) struct PreparedUpscale {
     // by the existing depth passes; only binding/view objects are retained.
     depth_binding: std::sync::Mutex<Option<(wgpu::Texture, wgpu::BindGroupLayout, wgpu::BindGroup)>>,
     resolution: wgpu::Buffer,
+    // Two ping-pong sources are normal; exact resource identity prevents reuse
+    // across recreated targets or layouts. Bounded per prepared view.
+    #[cfg(target_os="ios")]
+    fallback_bindings: std::sync::Mutex<Vec<(wgpu::TextureView, wgpu::BindGroupLayout, wgpu::Sampler, wgpu::BindGroup)>>,
     /// The upscaler reconstructed this frame (not the spatial fallback).
     pub(crate) history_valid: AtomicBool,
 }
@@ -313,6 +317,8 @@ impl PreparedUpscale {
             expanded_depth_view: expanded_depth.create_view(&default()),
             expanded_depth,
             depth_binding: std::sync::Mutex::new(None),
+            #[cfg(target_os="ios")]
+            fallback_bindings: std::sync::Mutex::new(Vec::with_capacity(2)),
             resolution: device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: Some("fsr_resolution"), contents: &resolution_bytes, usage: wgpu::BufferUsages::UNIFORM,
             }),
@@ -553,11 +559,23 @@ impl Pipelines {
 
     /// A bind group of the fallback layout: `source`, the resolution uniform and the sampler.
     pub(crate) fn fallback_group(&self, device: &wgpu::Device, label: &str, prepared: &PreparedUpscale, source: &wgpu::TextureView) -> wgpu::BindGroup {
-        device.create_bind_group(&wgpu::BindGroupDescriptor { label: Some(label), layout: &self.fallback_layout, entries: &[
+        #[cfg(target_os="ios")]
+        let mut cached = prepared.fallback_bindings.lock().unwrap_or_else(|e| e.into_inner());
+        #[cfg(target_os="ios")]
+        if let Some((_,_,_,group)) = cached.iter().find(|(view,layout,sampler,_)| view == source && layout == &self.fallback_layout && sampler == &self.sampler) {
+            return group.clone();
+        }
+        let group = device.create_bind_group(&wgpu::BindGroupDescriptor { label: Some(label), layout: &self.fallback_layout, entries: &[
             wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(source) },
             wgpu::BindGroupEntry { binding: 1, resource: prepared.resolution.as_entire_binding() },
             wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(&self.sampler) },
-        ] })
+        ] });
+        #[cfg(target_os="ios")]
+        {
+            if cached.len() >= 2 { cached.remove(0); }
+            cached.push((source.clone(),self.fallback_layout.clone(),self.sampler.clone(),group.clone()));
+        }
+        group
     }
 
     fn draw_depth(encoder: &mut wgpu::CommandEncoder, target: &wgpu::TextureView, pipeline: &wgpu::RenderPipeline, group: &wgpu::BindGroup) {

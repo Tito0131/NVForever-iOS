@@ -22,7 +22,10 @@ const _:()=assert!(std::mem::offset_of!(MaterialRasterFixture,compare_mask)==174
 fn srgb(v:u8)->f64{let x=f64::from(v)/255.;if x<=0.04045{x/12.92}else{((x+0.055)/1.055).powf(2.4)}}
 fn quant(x:f64)->u8{(x.clamp(0.,1.)*255.).round()as u8}
 fn edge(a:[f64;2],b:[f64;2],p:[f64;2])->f64{(b[0]-a[0])*(p[1]-a[1])-(b[1]-a[1])*(p[0]-a[0])}
-pub fn fixture()->MaterialRasterFixture{
+pub fn fixture()->MaterialRasterFixture{fixture_with_shade(|_,_,_,c|c)}
+/// Share the independent geometry and texture oracle without quantizing
+/// albedo before lighting. Positions are camera-relative in game axes.
+pub(crate) fn fixture_with_shade(mut shade:impl FnMut(usize,usize,[f64;3],[f64;3])->[f64;3])->MaterialRasterFixture{
     let r=rigid_raster_reference::fixture();
     let opaque=MaterialUniform{base:[0.75,0.5,0.625,0.5],emissive:[0.,0.,0.,1.],
         parameters:[0.,0.5,0.,0.5],uv_rows:[[1.5,0.,-0.125,0.],[0.,1.25,0.125,0.]],
@@ -66,11 +69,12 @@ pub fn fixture()->MaterialRasterFixture{
         for mode in 0..MODES{
             let near=weights[0].filter(|_|match mode{0|2=>true,1=>sample.is_some_and(|i|f.atlas[i+3]==255),_=>false});
             let px=if let Some(w)=near{
-                let mut c=[0,0,0,255];let m=f.materials[mode];
-                for k in 0..3{c[k]=quant(f64::from(m.base[k])*interp(w,k)*if mode==2{1.}else{srgb(f.atlas[sample.unwrap()+k])});}
-                c
+                let m=f.materials[mode];
+                let color=std::array::from_fn(|k|f64::from(m.base[k])*interp(w,k)*if mode==2{1.}else{srgb(f.atlas[sample.unwrap()+k])});
+                let c=shade(mode,0,[p[0]*3.,3.,p[1]*3.],color).map(quant);[c[0],c[1],c[2],255]
             }else if let Some(w)=weights[1]{
-                let mut c=[0,0,0,255];for k in 0..3{c[k]=quant(f64::from(far.base[k])*interp(w,k));}c
+                let color=std::array::from_fn(|k|f64::from(far.base[k])*interp(w,k));
+                let c=shade(mode,1,[p[0]*4.,4.,p[1]*4.],color).map(quant);[c[0],c[1],c[2],255]
             }else{[0;4]};
             f.expected[mode][at*4..at*4+4].copy_from_slice(&px);
         }

@@ -526,7 +526,15 @@ fn wait_for_cap(world: &mut World) {
         let profile_at=Instant::now();
         std::thread::sleep(left);
         #[cfg(target_os="ios")]
-        crate::ios_platform::profiler::limiter(profile_at);
+        {
+            crate::ios_platform::profiler::limiter(profile_at);
+            // Record actual release, not the requested wake deadline. An
+            // OS oversleep must not compress the next frame's interval.
+            if crate::ios_platform::a19_profile()&&crate::ios_platform::platinum_gameplay_renderer_enabled() {
+                let released=Instant::now();
+                clock.0=Some((next.0,released.max(next.1)));
+            }
+        }
     } else {
         if let Some(sleep) = left.checked_sub(Duration::from_millis(1)) { std::thread::sleep(sleep); }
         while Instant::now() < start { std::hint::spin_loop(); }

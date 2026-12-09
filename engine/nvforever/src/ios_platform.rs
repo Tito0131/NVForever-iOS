@@ -26,6 +26,7 @@ fn device_model() -> Option<String> {
 #[path = "ios_hardware_policy.rs"]
 mod hardware_policy;
 use hardware_policy::select_a19_profile;
+pub(crate) use hardware_policy::{A19_IO,A19_ASYNC,A19_COMPUTE,A19_RAYON,A19_BEVY_TOTAL};
 static A19_PROFILE:std::sync::OnceLock<bool>=std::sync::OnceLock::new();
 pub(crate) fn a19_profile()->bool { *A19_PROFILE.get_or_init(||select_a19_profile(&device_model().unwrap_or_default(),std::thread::available_parallelism().ok().map(|n|n.get()),BENCHMARK.get().is_some_and(|b|b.baseline_cpu_pools))) }
 pub(crate) fn benchmark_cap(requested:u32)->u32 { BENCHMARK.get().and_then(|b|b.frame_cap).unwrap_or(requested) }
@@ -119,7 +120,8 @@ pub fn run() -> AppExit {
             option_env!("PLATINUM_IOS_CPU").unwrap_or("unspecified"),
             cfg!(target_feature = "neon"), cfg!(debug_assertions),
             std::thread::available_parallelism().ok().map(|n| n.get()));
-        let _=writeln!(out,"hardware model={} runtime_cpu_profile={} requested_pools={} parallel_update_benchmark={} affinity=os_managed",model,profile,if a19_profile() {"io=1,async=2,compute=3"} else {"bevy_default"},benchmark_parallel_update());
+        let pools=if a19_profile(){format!("io={A19_IO},async={A19_ASYNC},compute={A19_COMPUTE},rayon_default={A19_RAYON}")}else{"bevy_default".into()};
+        let _=writeln!(out,"hardware model={} runtime_cpu_profile={} requested_pools={} parallel_update_benchmark={} affinity=os_managed",model,profile,pools,benchmark_parallel_update());
     }
     // Before the engine creates worker threads. Keep the established iOS landscape adapter.
     std::env::set_var("MOJAVE_LANDSCAPE","1");

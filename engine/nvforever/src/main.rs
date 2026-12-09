@@ -1288,17 +1288,18 @@ fn task_pools(placed: Option<usize>) -> TaskPoolPlugin {
     }
     #[cfg(target_os="ios")]
     if crate::ios_platform::a19_profile() {
-        // Redistribute the existing Bevy worker budget, not pin threads or keep
-        // every core awake. Separate file-read and Rayon pools remain unchanged.
-        task_pool_options.min_total_threads = 6;
-        task_pool_options.max_total_threads = 6;
-        task_pool_options.io.min_threads = 1;
-        task_pool_options.io.max_threads = 1;
-        task_pool_options.async_compute.min_threads = 2;
-        task_pool_options.async_compute.max_threads = 2;
-        task_pool_options.compute.min_threads = 3;
-        task_pool_options.compute.max_threads = 3;
-        info!("iOS A19 compute-balanced worker profile: io=1 async=2 compute=3; OS-managed placement");
+        use crate::ios_platform::{A19_BEVY_TOTAL,A19_IO,A19_ASYNC,A19_COMPUTE,A19_RAYON};
+        // Separate bounded budgets, not pinning. The global Rayon budget
+        // is applied before any worker pool starts (cpu_placement).
+        task_pool_options.min_total_threads = A19_BEVY_TOTAL;
+        task_pool_options.max_total_threads = A19_BEVY_TOTAL;
+        task_pool_options.io.min_threads = A19_IO;
+        task_pool_options.io.max_threads = A19_IO;
+        task_pool_options.async_compute.min_threads = A19_ASYNC;
+        task_pool_options.async_compute.max_threads = A19_ASYNC;
+        task_pool_options.compute.min_threads = A19_COMPUTE;
+        task_pool_options.compute.max_threads = A19_COMPUTE;
+        info!("iOS A19 compute-balanced worker profile: io={A19_IO} async={A19_ASYNC} compute={A19_COMPUTE} rayon_default={A19_RAYON}; OS-managed placement");
     }
     if let Some(n) = std::env::var("NVF_PLAY_TEST_ASYNC_THREADS").ok().and_then(|v| v.parse::<usize>().ok()) {
         task_pool_options.async_compute.min_threads = n;

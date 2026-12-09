@@ -51,6 +51,11 @@ pub(crate) fn quiet() -> RwLockWriteGuard<'static, ()> {
 
 /// How long the thread sleeps between polls.
 const PERIOD: Duration = Duration::from_millis(1);
+const IDLE_MAX:Duration=Duration::from_millis(4);
+
+fn next_poll_delay(adaptive:bool,empty:bool,last:Duration)->Duration {
+    if adaptive&&empty {last.saturating_mul(2).min(IDLE_MAX)}else{PERIOD}
+}
 
 pub struct GpuPollPlugin;
 
@@ -68,9 +73,14 @@ fn start_poll(device: Res<RenderDevice>, mut started: Local<bool>) {
         return;
     }
     let device = device.wgpu_device().clone();
-    let spawned = Poller::spawn(move || {
+    #[cfg(target_os="ios")]
+    let adaptive=crate::ios_platform::a19_profile()&&crate::ios_platform::platinum_gameplay_renderer_enabled();
+    #[cfg(not(target_os="ios"))]
+    let adaptive=false;
+    let spawned = Poller::spawn_with_idle(adaptive, move || {
         let _gate = GATE.read().unwrap_or_else(PoisonError::into_inner);
-        device.poll(wgpu::PollType::Poll).map(drop).map_err(|e| e.to_string())
+        device.poll(wgpu::PollType::Poll)
+            .map(|status|status.is_queue_empty()).map_err(|e| e.to_string())
     });
     match spawned {
         Ok(p) => *POLLER.lock().unwrap_or_else(PoisonError::into_inner) = Some(p),
@@ -97,18 +107,24 @@ struct Poller {
 }
 
 impl Poller {
+    #[cfg(test)]
     fn spawn(mut poll: impl FnMut() -> Result<(), String> + Send + 'static) -> std::io::Result<Self> {
+        Self::spawn_with_idle(false, move ||poll().map(|_|false))
+    }
+
+    fn spawn_with_idle(adaptive:bool,mut poll: impl FnMut() -> Result<bool, String> + Send + 'static) -> std::io::Result<Self> {
         let stop = Arc::new(AtomicBool::new(false));
         let stopping = Arc::clone(&stop);
         let thread = std::thread::Builder::new().name("gpu poll".into()).spawn(move || {
+            let mut delay=PERIOD;
             while !stopping.load(Ordering::Acquire) {
-                std::thread::sleep(PERIOD);
+                std::thread::park_timeout(delay);
                 if stopping.load(Ordering::Acquire) {
                     break;
                 }
-                if let Err(e) = poll() {
-                    warn!("gpu poll: stopped, {e}");
-                    return;
+                match poll() {
+                    Ok(empty)=>{delay=next_poll_delay(adaptive,empty,delay);}
+                    Err(e)=>{warn!("gpu poll: stopped, {e}");return;}
                 }
             }
         })?;
@@ -119,6 +135,7 @@ impl Poller {
     /// `poll` (and the device it holds) is dropped on that thread.
     fn stop(self) {
         self.stop.store(true, Ordering::Release);
+        self.thread.thread().unpark();
         if self.thread.join().is_err() {
             warn!("gpu poll: the thread panicked");
         }
@@ -138,6 +155,17 @@ mod tests {
         fn drop(&mut self) {
             self.0.fetch_add(1, Ordering::SeqCst);
         }
+    }
+
+    #[test]
+    fn idle_polling_backs_off_only_on_empty_queue() {
+        use super::{next_poll_delay,PERIOD,IDLE_MAX};
+        let idle=next_poll_delay(true,true,PERIOD);
+        assert_eq!(idle,Duration::from_millis(2));
+        assert_eq!(next_poll_delay(true,true,idle),IDLE_MAX);
+        assert_eq!(next_poll_delay(true,true,IDLE_MAX),IDLE_MAX);
+        assert_eq!(next_poll_delay(true,false,IDLE_MAX),PERIOD);
+        assert_eq!(next_poll_delay(false,true,IDLE_MAX),PERIOD);
     }
 
     #[test]

@@ -309,9 +309,12 @@ impl Placement {
     /// Nothing is done without a restriction, or when the player set
     /// `RAYON_NUM_THREADS` (their choice stands).
     pub fn size_rayon(&mut self) {
-        let Some(threads) = rayon_threads(self.pool_threads, std::env::var_os("RAYON_NUM_THREADS").is_some()) else { return };
+        let budget=self.pool_threads;
+        #[cfg(target_os="ios")]
+        let budget=budget.or_else(||crate::ios_platform::a19_profile().then_some(crate::ios_platform::A19_RAYON));
+        let Some(threads) = rayon_threads(budget, std::env::var_os("RAYON_NUM_THREADS").is_some()) else { return };
         match rayon_pool(threads).build_global() {
-            Ok(()) => self.rayon_line = Some(format!("cpu placement: rayon's pool {threads} threads, as the task pools")),
+            Ok(()) => self.rayon_line = Some(format!("cpu placement: rayon's pool {threads} threads, explicit worker budget")),
             Err(e) => self.warnings.push(format!("cpu placement: rayon's pool keeps its own size ({e})")),
         }
     }

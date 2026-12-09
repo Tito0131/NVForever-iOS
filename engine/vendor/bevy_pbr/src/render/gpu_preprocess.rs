@@ -1549,14 +1549,7 @@ pub(crate) fn run_build_indirect_parameters(
         return;
     };
 
-    let command_encoder = ctx.command_encoder();
-
-    let mut compute_pass = command_encoder.begin_compute_pass(&ComputePassDescriptor {
-        label: Some(label),
-        timestamp_writes: None,
-    });
-
-    // Fetch the pipeline.
+    // Fetch all required pipelines before creating an encoder or compute pass.
     let (
         Some(reset_indirect_batch_sets_pipeline_id),
         Some(build_indexed_indirect_params_pipeline_id),
@@ -1590,6 +1583,26 @@ pub(crate) fn run_build_indirect_parameters(
         // This will happen while the pipeline is being compiled and is fine.
         return;
     };
+
+    // On iOS do not allocate a command buffer for a view with no actual
+    // reset/build dispatch. Even a reset-only phase is real work and must run.
+    #[cfg(target_os = "ios")]
+    if !build_indirect_params_bind_groups.iter().any(|(phase_id, groups)| {
+        let Some(buffers) = indirect_parameters_buffers.get(phase_id) else { return false; };
+        let Some(indices) = view_build_indirect_parameters_uniform_indices.get(phase_id) else { return false; };
+        (groups.reset_indexed_indirect_batch_sets.is_some()
+            && groups.build_indexed_indirect.is_some()
+            && (buffers.batch_set_count(true) > 0 || indices.indexed.iter().any(|m| m.batch_count > 0)))
+        || (groups.reset_non_indexed_indirect_batch_sets.is_some()
+            && groups.build_non_indexed_indirect.is_some()
+            && (buffers.batch_set_count(false) > 0 || indices.non_indexed.iter().any(|m| m.batch_count > 0)))
+    }) {
+        return;
+    }
+    let mut compute_pass = ctx.command_encoder().begin_compute_pass(&ComputePassDescriptor {
+        label: Some(label),
+        timestamp_writes: None,
+    });
 
     // Loop over each phase. As each has as separate set of buffers, we need to
     // build indirect parameters individually for each phase.

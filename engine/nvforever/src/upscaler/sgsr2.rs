@@ -73,11 +73,20 @@ impl Plugin for Sgsr2Plugin {
             )
             .add_systems(
                 Core3d,
-                sgsr2_pass
-                    .in_set(Core3dSystems::EarlyPostProcess)
-                    .before(crate::fsr::fsr_pass)
-                    .before(bevy::post_process::bloom::bloom)
-                    .before(crate::post::bright_pass_hdr),
+                (
+                    sgsr2_pass
+                        .in_set(Core3dSystems::EarlyPostProcess)
+                        .before(crate::fsr::fsr_pass)
+                        .before(bevy::post_process::bloom::bloom)
+                        .before(crate::post::bright_pass_hdr),
+                    late_spatial_pass
+                        .after(Core3dSystems::PostProcess)
+                        .before(nvf_play::save::SaveShotSystems)
+                        .before(crate::hdr::hdr_expand)
+                        .before(crate::frame_gen::capture_hudless)
+                        .before(bevy::ui_render::ui_pass)
+                        .before(bevy::core_pipeline::upscaling::upscaling),
+                ),
             );
     }
 
@@ -370,6 +379,8 @@ pub(crate) fn sgsr2_pass(
         Option<&PreparedSgsr2>,
         Option<&ViewPrepassTextures>,
         &TemporalJitter,
+        Option<&bevy::core_pipeline::PlatinumLateSpatial>,
+        Option<&crate::imagespace::ImageSpaceGrade>,
     )>,
     pipelines: Res<Sgsr2Pipelines>,
     spatial: Option<Res<SpatialScaling>>,
@@ -378,7 +389,7 @@ pub(crate) fn sgsr2_pass(
     queue: Res<RenderQueue>,
     mut ctx: RenderContext,
 ) {
-    let (target, view, prepared, sgsr, prepass, jitter) = view.into_inner();
+    let (target, view, prepared, sgsr, prepass, jitter, late, grade) = view.into_inner();
     let UpscaleSettings::Sgsr2(quality) = prepared.camera.settings else {
         return;
     };
@@ -388,6 +399,16 @@ pub(crate) fn sgsr2_pass(
         // No temporal jitter, compute reconstruction, history allocation or
         // corrected-depth pass. Retain the expanded depth for later effects.
         prepared.history_valid.store(false, Ordering::Relaxed);
+        if let Some(late)=late.filter(|late|late.eligible
+            && prepared.render_size != prepared.output_size
+            && prepared.render_size.cmple(prepared.output_size).all()
+            && grade.is_some_and(|grade|grade.platinum_pointwise_frame())) {
+            // Tone mapping and the pointwise image-space grade run only in
+            // this rectangle. The final spatial pass restores a complete
+            // frame before the HUD, thumbnails, HDR expansion and blit.
+            late.arm(prepared.render_size.x,prepared.render_size.y);
+            return;
+        }
         let diagnostics = ctx.diagnostic_recorder();
         let encoder = ctx.command_encoder();
         let diagnostics = diagnostics.as_deref();
@@ -530,4 +551,28 @@ mod tests {
         }
         assert!(policy(UpscaleQuality::NativeAa, UVec2::ZERO, &limits).is_none());
     }
+}
+
+
+// Count completed late-spatial passes rather than inferred eligibility.
+// Cumulative counter is reported with the existing iOS diagnostics.
+static LATE_SPATIAL_FRAMES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub(crate) fn late_spatial_frames() -> u64 { LATE_SPATIAL_FRAMES.load(Ordering::Relaxed) }
+
+fn late_spatial_pass(
+    view: ViewQuery<(&ViewTarget,&PreparedUpscale,&bevy::core_pipeline::PlatinumLateSpatial)>,
+    shared: Res<UpscaleRenderer>,
+    device: Res<RenderDevice>,
+    mut ctx: RenderContext,
+) {
+    let (target,prepared,late)=view.into_inner();
+    if late.rect().is_none() { return; }
+    let Some(common)=&shared.0 else { return; };
+    let diagnostics=ctx.diagnostic_recorder();
+    let encoder=ctx.command_encoder();
+    let diagnostics=diagnostics.as_deref();
+    let span=diagnostics.time_span(encoder,"platinum_late_spatial");
+    common.spatial(device.wgpu_device(),encoder,prepared,target);
+    span.end(encoder);
+    LATE_SPATIAL_FRAMES.fetch_add(1,Ordering::Relaxed);
 }

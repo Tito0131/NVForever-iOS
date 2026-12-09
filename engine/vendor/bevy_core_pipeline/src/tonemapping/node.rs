@@ -34,6 +34,7 @@ pub fn tonemapping(
         &ViewTarget,
         &ViewTonemappingPipeline,
         &Tonemapping,
+        Option<&crate::PlatinumLateSpatial>,
     )>,
     pipeline_cache: Res<PipelineCache>,
     tonemapping_pipeline: Res<TonemappingPipeline>,
@@ -44,7 +45,7 @@ pub fn tonemapping(
     mut cache: Local<TonemappingBindGroupCache>,
     mut ctx: RenderContext,
 ) {
-    let (camera, view_uniform_offset, target, view_tonemapping_pipeline, tonemapping) =
+    let (camera, view_uniform_offset, target, view_tonemapping_pipeline, tonemapping, late_spatial) =
         view.into_inner();
 
     if !tonemapping.is_enabled() {
@@ -146,6 +147,11 @@ pub fn tonemapping(
     {
         let mut render_pass = ctx.command_encoder().begin_render_pass(&pass_descriptor);
 
+        // Keep the full viewport so interpolated UVs still address the same
+        // source texels. Only shade the valid reduced-resolution rectangle.
+        if let Some((width,height))=late_spatial.and_then(|late|late.rect()) {
+            render_pass.set_scissor_rect(0,0,width,height);
+        }
         render_pass.set_pipeline(pipeline);
         render_pass.set_bind_group(0, bind_group, &[view_uniform_offset.offset]);
         render_pass.draw(0..3, 0..1);

@@ -83,6 +83,9 @@ pub trait FullscreenMaterial:
     /// The shader that will run on the entire screen using a fullscreen triangle.
     fn fragment_shader() -> ShaderRef;
 
+    /// Explicit opt-in for a pointwise material compatible with late spatial scaling.
+    fn platinum_pointwise() -> bool { false }
+
     /// The schedule this effect runs in.
     ///
     /// Defaults to [`Core3d`] for 3D post-processing effects.
@@ -335,12 +338,13 @@ pub fn fullscreen_material_system<T: FullscreenMaterial>(
         &DynamicUniformIndex<T>,
         &FullscreenMaterialBindGroup<T>,
         &FullscreenMaterialPipelineId<T>,
+        Option<&crate::PlatinumLateSpatial>,
     )>,
     pipeline_cache: Res<PipelineCache>,
     mut ctx: RenderContext,
     mut pass_label: Local<String>,
 ) {
-    let (view_target, settings_index, bind_groups, pipeline_id) = view.into_inner();
+    let (view_target, settings_index, bind_groups, pipeline_id, late_spatial) = view.into_inner();
 
     let Some(pipeline) = pipeline_cache.get_render_pipeline(pipeline_id.0) else {
         return;
@@ -376,6 +380,11 @@ pub fn fullscreen_material_system<T: FullscreenMaterial>(
         let mut render_pass = ctx.command_encoder().begin_render_pass(&pass_descriptor);
         let pass_span = diagnostics.pass_span(&mut render_pass, pass_label.clone());
 
+        if T::platinum_pointwise() {
+            if let Some((width,height))=late_spatial.and_then(|late|late.rect()) {
+                render_pass.set_scissor_rect(0,0,width,height);
+            }
+        }
         render_pass.set_pipeline(pipeline);
         render_pass.set_bind_group(0, bind_group, &[settings_index.index()]);
         render_pass.draw(0..3, 0..1);

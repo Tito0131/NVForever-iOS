@@ -369,6 +369,7 @@ pub(crate) fn sample_performance(
     phases.sums=[0.0;6];phases.frames=0;
     if s.samples%6==0 {let _=writeln!(line,"Allocator activity (final ~1s every 30s; requested bytes, not resident memory): {} alloc/realloc calls, {} bytes, {} frees",allocs,bytes,frees);}
     let _=writeln!(line,"renderer requested={:?} effective={:?} render_world={:?}",graphics.as_deref().map(|g|g.upscaler),status.as_deref().map(|v|v.effective()),drawn.as_deref().and_then(|v|v.get()));
+    let _=writeln!(line,"late_spatial_completed_passes={}",crate::upscaler::sgsr2::late_spatial_frames());
     if let (Some(g),Some(v))=(graphics.as_deref(),status.as_deref()) {let _=writeln!(line,"upscaler_status={}",v.describe(g.upscaler));}
     let _=writeln!(line,"mobile_texture_detail_requested_skip={} applied_skip={} spatial_scaling_requested={} spatial_scaling_selected_with_sgsr2={}",
         nvf_assets::texture::mobile_texture_detail(),nvf_assets::texture::mobile_texture_applied_detail(),spatial.as_ref().is_some_and(|s|s.0),

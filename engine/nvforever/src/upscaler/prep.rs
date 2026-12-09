@@ -204,6 +204,7 @@ pub(crate) fn extract(
     loading: Extract<Option<Res<nvf_play::loading::Loading>>>,
     play_state: Extract<Option<Res<State<nvf_play::PlayState>>>>,
     pipboy_screen: Extract<Option<Res<nvf_play::pipboy::PipBoyScreen>>>,
+    graphics: Extract<Option<Res<crate::graphics::Graphics>>>,
 ) {
     let mut active = Vec::new();
     for (entity, camera, projection, transform, fsr, dlss, sgsr2) in &cameras {
@@ -212,6 +213,21 @@ pub(crate) fn extract(
             continue;
         }
         active.push(entity);
+        // Conservative whitelist: leave every existing spatial/depth-dependent
+        // post effect on the established early-upscale path. Only ordinary
+        // gameplay with spatial scaling and pointwise grade may arm the marker.
+        let late_candidate = cfg!(target_os="ios")
+            && matches!(settings,UpscaleSettings::Sgsr2(_))
+            && play_state.as_ref().is_some_and(|state| *state.get()==nvf_play::PlayState::Playing)
+            && !pipboy_screen.as_ref().is_some_and(|screen| screen.on_model)
+            && !crate::hdr::on()
+            && graphics.as_deref().is_some_and(|g| {
+                !g.glow && !g.bloom && !g.sharpen && !g.ambient_occlusion
+                    && !g.light_shafts && !g.heat_haze && !g.volumetric_clouds
+                    && !g.volumetric_light && !crate::ssgi::effective_enabled(g.ssgi)
+                    && !nvf_assets::authored::physical_pbr()
+            });
+        commands.entity(entity).insert(bevy::core_pipeline::PlatinumLateSpatial::new(late_candidate));
         commands.entity(entity).insert(UpscaleCamera {
             settings,
             translation: transform.translation(),
@@ -228,7 +244,7 @@ pub(crate) fn extract(
     for entity in &existing {
         if !active.contains(&entity) {
             // A backend's own prepared state goes in its prepare (`fsr::prepare`).
-            commands.entity(entity).remove::<(UpscaleCamera, PreparedUpscale, MainPassResolutionOverride, UnsuitableViewWarned)>();
+            commands.entity(entity).remove::<(UpscaleCamera, PreparedUpscale, MainPassResolutionOverride, UnsuitableViewWarned, bevy::core_pipeline::PlatinumLateSpatial)>();
         }
     }
 }

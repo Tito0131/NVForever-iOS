@@ -148,7 +148,19 @@ impl Default for ImageSpaceGrade {
     }
 }
 
+impl ImageSpaceGrade {
+    /// Only pointwise grading may operate on the reduced rectangle. Any
+    /// spatial, depth-dependent, VATS or photo effect retains the original path.
+    pub(crate) fn platinum_pointwise_frame(&self) -> bool {
+        self.radial.x == 0.0 && self.radial2.w == 0.0
+            && self.blur == 0.0 && self.dof.x == 0.0
+            && self.motion.x == 0.0 && self.bokeh.x == 0.0
+            && self.vats == Vec4::ZERO && self.photo == Vec4::ZERO
+    }
+}
+
 impl FullscreenMaterial for ImageSpaceGrade {
+    fn platinum_pointwise() -> bool { true }
     fn fragment_shader() -> ShaderRef {
         "embedded://nvforever/imagespace.wesl".into()
     }

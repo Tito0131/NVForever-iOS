@@ -19,6 +19,7 @@
 
 use bevy::prelude::*;
 use bevy::ui::IsDefaultUiCamera;
+use nvf_play::interface::OpaqueMobileMenu;
 
 /// The 2D camera that draws the interface while the main menu is open.
 #[derive(Component)]
@@ -53,8 +54,9 @@ fn hold(
     terminal_settings:Option<Res<nvf_play::terminal::touch::Settings>>,
     mut cameras: WorldCameras,
     ui: Query<(), With<MenuUiCamera>>,
+    opaque: Query<(), With<OpaqueMobileMenu>>,
 ) {
-    if !holds_view(menu.as_deref()) && !flat_hacking(terminal_settings.as_deref(),terminal.as_deref()) {
+    if !holds_view(menu.as_deref()) && !flat_hacking(terminal_settings.as_deref(),terminal.as_deref()) && opaque.is_empty() {
         return;
     }
     if ui.is_empty() {
@@ -87,8 +89,9 @@ fn release(
     terminal_settings:Option<Res<nvf_play::terminal::touch::Settings>>,
     mut cameras: HeldCameras,
     ui: Query<Entity, With<MenuUiCamera>>,
+    opaque: Query<(), With<OpaqueMobileMenu>>,
 ) {
-    if holds_view(menu.as_deref()) || flat_hacking(terminal_settings.as_deref(),terminal.as_deref()) || ui.is_empty() {
+    if holds_view(menu.as_deref()) || flat_hacking(terminal_settings.as_deref(),terminal.as_deref()) || !opaque.is_empty() || ui.is_empty() {
         return;
     }
     for e in &ui {
@@ -145,6 +148,26 @@ mod tests {
         assert!(app.world().get::<Camera>(world_cam).unwrap().is_active, "on again at the start of the next frame");
         assert!(!app.world().get::<Camera>(off_cam).unwrap().is_active, "a camera that was off stays off");
         assert_eq!(ui.iter(app.world()).count(), 0, "the interface camera is gone");
+    }
+
+    #[test]
+    fn opaque_mobile_surfaces_share_camera_hold_and_restore() {
+        let mut app=app(false);
+        let world=app.world_mut().spawn((Camera3d::default(),Camera::default())).id();
+        let inactive=app.world_mut().spawn((Camera3d::default(),Camera{is_active:false,..default()})).id();
+        let a=app.world_mut().spawn(OpaqueMobileMenu).id();
+        let b=app.world_mut().spawn(OpaqueMobileMenu).id();
+        app.update();
+        assert!(!app.world().get::<Camera>(world).unwrap().is_active);
+        app.world_mut().despawn(a);
+        app.update();
+        assert!(!app.world().get::<Camera>(world).unwrap().is_active);
+        app.world_mut().despawn(b);
+        app.update();
+        assert!(app.world().get::<Camera>(world).unwrap().is_active);
+        assert!(!app.world().get::<Camera>(inactive).unwrap().is_active);
+        let mut ui=app.world_mut().query_filtered::<Entity,With<MenuUiCamera>>();
+        assert_eq!(ui.iter(app.world()).count(),0);
     }
 
     #[test]

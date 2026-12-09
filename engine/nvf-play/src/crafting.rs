@@ -887,7 +887,7 @@ fn spawn(commands: &mut Commands, look: &RecipeLook, presentation:(&View,crate::
     let left = Node { position_type: PositionType::Absolute, left: Val::Percent(50.0), margin: UiRect::left(u(-MAIN.x / 2.0)), top: crate::interface::from_top((960.0 - MAIN.y) / 2.0, 0.5), width: u(MAIN.x), height: u(MAIN.y), ..default() };
     commands.spawn((RecipeRoot, crate::menu::normal_services::Rendered::new(guard,look.row.scale), Node { position_type: PositionType::Absolute, width: Val::Percent(100.0), height: Val::Percent(100.0), ..default() }, GlobalZIndex(crate::interface::TOP_MENU_Z), crate::interface::top_menu_backing())).with_children(|root| {
         if cfg!(target_os="ios") {
-            root.spawn((Node{position_type:PositionType::Absolute,width:Val::Percent(100.0),height:Val::Percent(100.0),..default()},BackgroundColor(Color::srgb(0.02,0.02,0.02)),Pickable::IGNORE));
+            root.spawn((crate::interface::OpaqueMobileMenu,Node{position_type:PositionType::Absolute,width:Val::Percent(100.0),height:Val::Percent(100.0),..default()},BackgroundColor(Color::srgb(0.02,0.02,0.02)),Pickable::IGNORE));
         }
         root.spawn(left).with_children(|m| {
             let bright = color(Shade::Bright);

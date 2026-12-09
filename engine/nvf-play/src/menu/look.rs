@@ -454,7 +454,7 @@ pub fn spawn(root: &mut ChildSpawnerCommands, m: &MenuModel, note: Option<&str>,
         ..default()
     };
     if cfg!(target_os="ios") {
-        root.spawn((Node{position_type:PositionType::Absolute,width:Val::Percent(100.0),height:Val::Percent(100.0),..default()},BackgroundColor(Color::srgb(0.02,0.02,0.02)),Pickable::IGNORE));
+        root.spawn((crate::interface::OpaqueMobileMenu,Node{position_type:PositionType::Absolute,width:Val::Percent(100.0),height:Val::Percent(100.0),..default()},BackgroundColor(Color::srgb(0.02,0.02,0.02)),Pickable::IGNORE));
     }
     root.spawn(main).with_children(|p| {
         // [documented] The dark picture behind, 40 left of and 105 above the menu.

@@ -710,7 +710,7 @@ fn spawn(commands: &mut Commands, look: &mut RepairLook, presentation:(&View,cra
         .collect();
     commands.spawn((RepairRoot, crate::menu::normal_services::Rendered::new(guard,look.row.scale), Node { position_type: PositionType::Absolute, width: Val::Percent(100.0), height: Val::Percent(100.0), ..default() }, GlobalZIndex(crate::interface::TOP_MENU_Z), crate::interface::top_menu_backing())).with_children(|root| {
         if cfg!(target_os="ios") {
-            root.spawn((Node{position_type:PositionType::Absolute,width:Val::Percent(100.0),height:Val::Percent(100.0),..default()},BackgroundColor(Color::srgb(0.02,0.02,0.02)),Pickable::IGNORE));
+            root.spawn((crate::interface::OpaqueMobileMenu,Node{position_type:PositionType::Absolute,width:Val::Percent(100.0),height:Val::Percent(100.0),..default()},BackgroundColor(Color::srgb(0.02,0.02,0.02)),Pickable::IGNORE));
         }
         root.spawn(node).with_children(|m| {
             // The headline: the title, the vendor's skill and the player's caps, each part

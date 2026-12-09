@@ -35,6 +35,11 @@ pub const MENU_BACKING: f32 = 0.75;
 /// item 2, "on top level with nothing in front"].
 pub const TOP_MENU_Z: i32 = 107;
 
+/// A fully opaque hand-built mobile menu covers the window. Only the actual
+/// opaque presentation marks its entity; never infer this from game state.
+#[derive(Component)]
+pub struct OpaqueMobileMenu;
+
 /// How dark the sheet behind those menus makes the world: the container and barter
 /// menus' 0.93 (`crate::menu::look`) [design: list 7 item 2, "the backgrounds need to be
 /// darker", the 0.75 of [`MENU_BACKING`] and the files' 32 of 255 let the world show

@@ -2386,7 +2386,7 @@ fn mobile_button(p:&mut ChildSpawnerCommands, action:PauseButton, text:impl Into
 }
 fn spawn_mobile_settings(commands:&mut Commands,d:&Drawn,list:&[Setting]) {
     let Page::Settings{selected}=d.page else{return;};
-    commands.spawn((PauseRoot,full(),GlobalZIndex(110),BackgroundColor(Color::srgb(0.02,0.02,0.02)))).with_children(|root|{
+    commands.spawn((PauseRoot,crate::interface::OpaqueMobileMenu,full(),GlobalZIndex(110),BackgroundColor(Color::srgb(0.02,0.02,0.02)))).with_children(|root|{
         root.spawn(Node{position_type:PositionType::Absolute,left:Val::Percent(6.0),right:Val::Percent(6.0),top:Val::Percent(3.0),height:Val::Percent(12.0),align_items:AlignItems::Center,justify_content:JustifyContent::SpaceBetween,..default()}).with_children(|r|{
             mobile_text(r,"MOJAVE / SETTINGS",20.0,255.0);
             mobile_button(r,PauseButton::Back,"Back",Val::Percent(16.0),Val::Percent(85.0),false);

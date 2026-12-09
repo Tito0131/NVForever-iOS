@@ -358,7 +358,12 @@ typedef struct {float base[4],emissive[4],parameters[4],uv_rows[2][4],emissive_r
 typedef struct {void *mesh,*diffuse,*normal;const PG4LiveRigid *rigid;size_t instances,indexOffset,indexCount;
     uint32_t wide,xy;PG4LiveMaterial material;uint32_t diffuseSampler,normalSampler;} PG4LiveGroup;
 _Static_assert(sizeof(PG4LiveView)==96&&sizeof(PG4LiveRigid)==112&&sizeof(PG4LiveMaterial)==112&&sizeof(PG4LiveGroup)==184&&offsetof(PG4LiveGroup,material)==64&&offsetof(PG4LiveGroup,diffuseSampler)==176,"Phase4 live ABI");
-static id<MTLRenderPipelineState> PG4Color,PG4Normal;
+typedef struct {float ambientExposure[4];uint32_t counts[4];} PG4LightHeader;
+typedef struct {float positionRange[4],directionKind[4],color[4],cone[4];uint32_t flags[4];} PG4Light;
+typedef struct {PG4LightHeader header;PG4Light lights[36];} PG4LightPacket;
+typedef struct {uint32_t flags[4];float dfg[4];} PG4Detail;
+_Static_assert(sizeof(PG4LightHeader)==32&&sizeof(PG4Light)==80&&sizeof(PG4LightPacket)==2912&&offsetof(PG4LightPacket,lights)==32&&sizeof(PG4Detail)==32,"Phase4 light ABI");
+static id<MTLRenderPipelineState> PG4Color,PG4Normal,PG4Lit;
 static id<MTLDepthStencilState> PG4Depth;
 static id<MTLSamplerState> PG4Sampler;
 static id<MTLTexture> PG4White;
@@ -421,19 +426,34 @@ int platinum_game_phase4_prepare(const uint8_t *bytes,size_t len){
             if(!whiteTexture){NSLog(@"Platinum phase4 init failed stage=white_texture");return;}
             uint8_t white[4]={255,255,255,255};
             [whiteTexture replaceRegion:MTLRegionMake2D(0,0,1,1) mipmapLevel:0 withBytes:white bytesPerRow:4];
-            // Publish the complete set only after all resources succeeded.
+            // Optional lighting pipeline. A failure must not disable the existing
+            // source albedo/normal diagnostics. No runtime shader compilation.
+            id<MTLRenderPipelineState> lit=nil;
+            id<MTLFunction> litFragment=[library newFunctionWithName:@"pg4_material_display_detail"];
+            if(litFragment){
+                MTLRenderPipelineDescriptor *p=[MTLRenderPipelineDescriptor new];p.label=@"pg4_material_display_detail";
+                p.vertexFunction=vertex;p.fragmentFunction=litFragment;p.colorAttachments[0].pixelFormat=MTLPixelFormatRGBA8Unorm;p.depthAttachmentPixelFormat=MTLPixelFormatDepth32Float;
+                error=nil;lit=[device newRenderPipelineStateWithDescriptor:p error:&error];
+                if(!lit)NSLog(@"Platinum phase4 optional lighting pipeline failed error=%@",error);
+            }else{NSLog(@"Platinum phase4 optional lighting function missing");}
+            // Publish the complete required set only after all resources succeeded.
             // ARC releases every local resource on a failed initialization.
-            PG4Color=color;PG4Normal=normal;PG4Depth=depth;PG4Sampler=sampler;PG4White=whiteTexture;
+            PG4Color=color;PG4Normal=normal;PG4Lit=lit;PG4Depth=depth;PG4Sampler=sampler;PG4White=whiteTexture;
             NSLog(@"Platinum phase4 init ready embedded_bytes=%zu",len);
         });
         return PG4Color&&PG4Normal&&PG4Depth&&PG4Sampler&&PG4White?1:0;
     }
 }
-void *platinum_game_phase4_draw(void *targetHandle,const PG4LiveView *view,const PG4LiveGroup *groups,size_t count){
+int platinum_game_phase4_lighting_ready(void){return PG4Lit?1:0;}
+void *platinum_game_phase4_draw(void *targetHandle,const PG4LiveView *view,const PG4LiveGroup *groups,size_t count,const PG4LightPacket *lighting){
     @autoreleasepool{
         PGTarget *target=(__bridge PGTarget *)targetHandle;
         if(!target||!view||!groups||!count||count>DrawGroups||!PG4Color||!PG4Normal||!PG4Depth||!PG4Sampler||!PG4White||
             atomic_load_explicit(&target->busy,memory_order_acquire))return NULL;
+        if(lighting){
+            if(!PG4Lit||lighting->header.counts[0]>36||lighting->header.counts[1]||lighting->header.counts[2]||lighting->header.counts[3]||!isfinite(lighting->header.ambientExposure[3])||lighting->header.ambientExposure[3]<=0)return NULL;
+            for(uint32_t i=0;i<lighting->header.counts[0];i++)if(lighting->lights[i].flags[0]||lighting->lights[i].flags[1]||lighting->lights[i].flags[2]||lighting->lights[i].flags[3])return NULL;
+        }
         for(NSUInteger i=0;i<count;i++){
             PG4LiveGroup q=groups[i];PGUpload *g=(__bridge PGUpload *)q.mesh,*d=(__bridge PGUpload *)q.diffuse,*n=(__bridge PGUpload *)q.normal;
             if(!g||!g->destination||atomic_load_explicit(&g->status,memory_order_acquire)!=2||!q.rigid||!q.instances||q.instances>DrawInstances||
@@ -453,16 +473,29 @@ void *platinum_game_phase4_draw(void *targetHandle,const PG4LiveView *view,const
         id<MTLRenderCommandEncoder> e=[cmd renderCommandEncoderWithDescriptor:pass];if(!e)return NULL;
         [e setDepthStencilState:PG4Depth];[e setCullMode:MTLCullModeNone];
         [e setVertexBytes:view length:sizeof(*view) atIndex:1];
+        if(lighting){
+            [e setFragmentBytes:&lighting->header length:sizeof(lighting->header) atIndex:1];
+            // Metal setBytes copies immediately; at most 2880 bytes, with one
+            // zero record for the empty-light case to satisfy buffer binding.
+            [e setFragmentBytes:lighting->lights length:MAX(1u,lighting->header.counts[0])*sizeof(PG4Light) atIndex:2];
+        }
         id<MTLRenderPipelineState> last=nil;
         for(NSUInteger i=0;i<count;i++){
             PG4LiveGroup q=groups[i];PGUpload *g=(__bridge PGUpload *)q.mesh,*d=(__bridge PGUpload *)q.diffuse,*n=(__bridge PGUpload *)q.normal;
-            id<MTLRenderPipelineState> pipeline=n?PG4Normal:PG4Color;
+            id<MTLRenderPipelineState> pipeline=lighting?PG4Lit:(n?PG4Normal:PG4Color);
             if(last!=pipeline){[e setRenderPipelineState:pipeline];last=pipeline;}
             [e setVertexBuffer:g->destination offset:0 atIndex:0];[e setVertexBytes:q.rigid length:q.instances*sizeof(PG4LiveRigid) atIndex:2];
             [e setFragmentBytes:&q.material length:sizeof(q.material) atIndex:0];
             [e setFragmentTexture:d?d->texture:PG4White atIndex:0];
             [e setFragmentSamplerState:PG4SourceSampler(q.diffuseSampler) atIndex:0];
-            if(n){[e setFragmentTexture:n->texture atIndex:1];[e setFragmentSamplerState:PG4SourceSampler(q.normalSampler) atIndex:1];[e setFragmentBytes:&q.xy length:sizeof(q.xy) atIndex:1];}
+            if(lighting){
+                // Existing verified detail shader, diffuse-only. No invented DFG
+                // or specular contribution; absent normal binds unused white.
+                PG4Detail detail={.flags={n?(q.xy?2u:1u):0u,0,0,0},.dfg={0,0,0,0}};
+                [e setFragmentBytes:&detail length:sizeof(detail) atIndex:3];
+                [e setFragmentTexture:n?n->texture:PG4White atIndex:1];
+                [e setFragmentSamplerState:PG4SourceSampler(q.normalSampler) atIndex:1];
+            }else if(n){[e setFragmentTexture:n->texture atIndex:1];[e setFragmentSamplerState:PG4SourceSampler(q.normalSampler) atIndex:1];[e setFragmentBytes:&q.xy length:sizeof(q.xy) atIndex:1];}
             [e drawIndexedPrimitives:MTLPrimitiveTypeTriangle indexCount:q.indexCount indexType:q.wide?MTLIndexTypeUInt32:MTLIndexTypeUInt16 indexBuffer:g->destination indexBufferOffset:q.indexOffset instanceCount:q.instances];
         }
         [e endEncoding];

@@ -12,7 +12,7 @@ use platinum_runtime::{Runtime,Event,Phase,lifecycle_stamp::LifecycleStamp,memor
     scene::{Record,IdentityKind,VisualKind,Presence,index::Change,candidates::Candidates,sparse::{Sparse,Counts as SparseCounts},staging::{Staging,Transaction},asset_changes::{AssetChanges,Event as AssetChange},dependencies::{Dependencies,Role},
         integration::{Bridge,Capture,Mode},discovery::{IdentityRegistry,Owner},reconcile::{Reconciler,Counts as DiffCounts,Error as DiffError},legacy::{self,AssetIdentity,SourceCell,Perspective,Geometry,Visual}}};
 use std::time::Instant;
-use bevy::{camera::visibility::RenderLayers,light::{AmbientLight,GlobalAmbientLight,RectLight,VolumetricLight}};
+use bevy::{camera::{visibility::RenderLayers,Exposure},light::{AmbientLight,GlobalAmbientLight,RectLight,VolumetricLight}};
 use platinum_runtime::scene_lighting as sl;
 type LightQueries<'w,'s>=(
     Query<'w,'s,(&'static DirectionalLight,&'static GlobalTransform,&'static ViewVisibility,Option<&'static RenderLayers>,Has<VolumetricLight>),Without<SpotLight>>,
@@ -395,7 +395,7 @@ struct Counts{visited:usize,non_ref:usize,draw_only:usize,actor_or_created:usize
 fn capture(mut shadow:NonSendMut<Shadow>,
     state:Res<State<PlayState>>,loading:Res<Loading>,menu:Option<Res<MainMenu>>,
     sim:Res<SimState>,phys:Res<PhysState>,location:Res<Location>,epoch:Res<PlatinumWorldEpoch>,
-    cameras:Query<(&Camera,&GlobalTransform,&Projection,Option<&RenderLayers>,Option<&AmbientLight>),With<PlayerCamera>>,
+    cameras:Query<(&Camera,&GlobalTransform,&Projection,Option<&RenderLayers>,Option<&AmbientLight>,Option<&Exposure>),With<PlayerCamera>>,
     // Group immutable asset stores into one Bevy SystemParam tuple; the
     // capture system must remain within Bevy's function-parameter arity limit.
     visuals:MeshQuery,(meshes,materials,images):(Res<Assets<Mesh>>,Res<Assets<NifMaterial>>,Res<Assets<Image>>),cache:Option<Res<VisualRootCache>>,land:crate::platinum_land::LandQuery,folded:Option<Res<Assets<crate::terrain::TerrainMaterial>>>,boards:crate::platinum_billboards::BoardQuery,
@@ -415,8 +415,8 @@ fn capture(mut shadow:NonSendMut<Shadow>,
     if !active{return;}
     let Some(pending)=s.pending.take()else{
         if resident_enabled&&live_eligible&&s.frame%RESIDENT_STRIDE==0{
-            let mut cameras=cameras.iter().filter(|(c,_,_,_,_)|c.is_active);
-            if let Some((_,transform,Projection::Perspective(proj),_,_))=cameras.next(){
+            let mut cameras=cameras.iter().filter(|(c,_,_,_,_,_)|c.is_active);
+            if let Some((_,transform,Projection::Perspective(proj),_,_,_))=cameras.next(){
                 if cameras.next().is_none(){
                     let loc=location.interior.map_or(legacy::Location::Exterior{worldspace:location.world},|cell|legacy::Location::Interior{cell});
                     if let Ok(h)=legacy::header(0,loc,Perspective{world_columns:columns(transform),vertical_fov_rad:proj.fov,aspect:proj.aspect_ratio,near:proj.near,far:proj.far}){
@@ -439,8 +439,8 @@ fn capture(mut shadow:NonSendMut<Shadow>,
     let mut committed_camera=None;let mut committed_viewport=None;let mut committed_lights=None;
     let result=(||->Result<(),&'static str>{
         if !eligible(&state,&loading,menu.as_deref(),&sim,&phys,*location)||pending.location!=*location||pending.created_epoch!=sim.world.created_epoch()||epoch.serial()!=Some(pending.source_epoch){return Err("readiness_or_source_epoch_changed");}
-        let mut active=cameras.iter().filter(|(c,_,_,_,_)|c.is_active);
-        let Some((player_camera,transform,Projection::Perspective(proj),camera_layers,ambient_override))=active.next()else{return Err("no_perspective_player_camera");};
+        let mut active=cameras.iter().filter(|(c,_,_,_,_,_)|c.is_active);
+        let Some((player_camera,transform,Projection::Perspective(proj),camera_layers,ambient_override,exposure))=active.next()else{return Err("no_perspective_player_camera");};
         if active.next().is_some(){return Err("multiple_player_cameras");}
         let loc=location.interior.map_or(legacy::Location::Exterior{worldspace:location.world},|cell|legacy::Location::Interior{cell});
         // No authoritative monotonic simulation revision exposed at this
@@ -606,7 +606,10 @@ fn capture(mut shadow:NonSendMut<Shadow>,
         parity_us=t.elapsed().as_micros();
         if counts.visited!=counts.non_ref+counts.draw_only+counts.actor_or_created+counts.unresident+counts.unsupported+counts.unready+counts.converted{return Err("coverage_accounting");}
         committed_camera=Some(h.camera);
-        committed_lights=Some(source_lights(h.camera.position,camera_layers,ambient_override,ambient.as_deref(),&light_queries));
+        let mut lights=source_lights(h.camera.position,camera_layers,ambient_override,ambient.as_deref(),&light_queries);
+        // Match Bevy extract_cameras: same active camera and same default if absent.
+        lights.set_exposure(exposure.map(Exposure::exposure).unwrap_or_else(||Exposure::default().exposure()));
+        committed_lights=Some(lights);
         committed_viewport=player_camera.physical_viewport_size().map(|s|platinum_runtime::graphics_frame_reference::Size{width:s.x,height:s.y});
         Ok(())
     })();

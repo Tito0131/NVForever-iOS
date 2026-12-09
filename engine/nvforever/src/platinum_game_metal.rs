@@ -35,7 +35,8 @@ unsafe extern "C"{
     fn platinum_game_gpu_preview_current()->i32;
     fn platinum_game_gpu_preview_reveal(handle:*mut c_void)->i32;
     fn platinum_game_phase4_prepare(bytes:*const u8,len:usize)->i32;
-    fn platinum_game_phase4_draw(target:*mut c_void,view:*const ViewUniform,groups:*const NativePhase4Group,count:usize)->*mut c_void;
+    fn platinum_game_phase4_lighting_ready()->i32;
+    fn platinum_game_phase4_draw(target:*mut c_void,view:*const ViewUniform,groups:*const NativePhase4Group,count:usize,lighting:*const platinum_runtime::scene_lighting::DiffusePacket)->*mut c_void;
     fn platinum_game_draw_status(handle:*mut c_void,covered:*mut u32,gpu_us:*mut u64)->i32;
     fn platinum_game_draw_release(handle:*mut c_void);
     fn platinum_game_preview_show(target:*mut c_void,draw:*mut c_void,aspect:f32)->i32;
@@ -329,7 +330,7 @@ impl WorldGroup{
     }
 }
 struct WorldFlight{
-    raw:NonNull<c_void>,ticket:WorkTicket,aspect:f32,resident:bool,gpu_only:bool,phase4_view:Option<ViewUniform>,phase4_lights:Option<platinum_runtime::scene_lighting::LightSample>,phase4_revoked:bool,phase4_encoded:bool,phase4_normal_draws:usize,groups:[Option<WorldGroup>;WORLD_GROUPS],target:Option<Target>,revoked:bool,trim:bool,
+    raw:NonNull<c_void>,ticket:WorkTicket,aspect:f32,resident:bool,gpu_only:bool,phase4_view:Option<ViewUniform>,phase4_lights:Option<platinum_runtime::scene_lighting::LightSample>,phase4_revoked:bool,phase4_encoded:bool,phase4_lit:bool,phase4_normal_draws:usize,groups:[Option<WorldGroup>;WORLD_GROUPS],target:Option<Target>,revoked:bool,trim:bool,
 }
 impl Drop for WorldFlight{fn drop(&mut self){unsafe{platinum_game_draw_release(self.raw.as_ptr())}}}
 #[derive(Clone,Copy)]
@@ -349,7 +350,7 @@ const PRESENT_CEILING:usize=512*1024;
 struct GpuPresent{raw:NonNull<c_void>,target:Option<Target>,ticket:WorkTicket,trim:bool,charge:Option<Reservation>}
 impl Drop for GpuPresent{fn drop(&mut self){unsafe{platinum_game_gpu_preview_release(self.raw.as_ptr())}}}
 struct WorldPass{
-    aspect:f32,phase4_view:Option<ViewUniform>,phase4_lights:Option<platinum_runtime::scene_lighting::LightSample>,phase4_views:u64,phase4_instances:u64,phase4_rejected:u64,phase4_materials:u64,phase4_basic:u64,phase4_requirements:u32,phase4_normal_completed:u64,phase4_normal_revoked:u64,phase4_frame_metadata:u64,phase4_draw_submitted:u64,phase4_draw_completed:u64,phase4_draw_failed:u64,phase4_draw_revoked:u64,phase4_draw_pixels:u64,phase4_draw_normal_groups:u64,phase4_draw_skipped:u64,phase4_library_ready:Option<bool>,preview:[Option<PreviewKeys>;WORLD_GROUPS],preview_ticket:Option<WorkTicket>,preview_shown:u64,preview_hidden:u64,preview_failed:u64,
+    aspect:f32,phase4_view:Option<ViewUniform>,phase4_lights:Option<platinum_runtime::scene_lighting::LightSample>,phase4_views:u64,phase4_instances:u64,phase4_rejected:u64,phase4_materials:u64,phase4_basic:u64,phase4_requirements:u32,phase4_normal_completed:u64,phase4_normal_revoked:u64,phase4_frame_metadata:u64,phase4_draw_submitted:u64,phase4_draw_completed:u64,phase4_draw_failed:u64,phase4_draw_revoked:u64,phase4_draw_pixels:u64,phase4_draw_normal_groups:u64,phase4_draw_skipped:u64,phase4_lit_submitted:u64,phase4_lit_completed:u64,phase4_lit_unavailable:u64,phase4_library_ready:Option<bool>,preview:[Option<PreviewKeys>;WORLD_GROUPS],preview_ticket:Option<WorkTicket>,preview_shown:u64,preview_hidden:u64,preview_failed:u64,
     budget:Budget,target:Option<Target>,flight:Option<WorldFlight>,present:Option<GpuPresent>,preview_charge:Option<Reservation>,
     gpu_only_submitted:u64,gpu_only_accepted:u64,coverage_samples:u64,gpu_present_submitted:u64,gpu_present_completed:u64,gpu_present_failed:u64,gpu_present_revoked:u64,gpu_present_us:u64,
     pending:[Option<WorldGroup>;WORLD_GROUPS],collecting:bool,blocked:bool,ticket:Option<WorkTicket>,
@@ -361,7 +362,7 @@ impl WorldPass{
     fn new()->Option<Self>{
         let n=TARGET_CEILING+if crate::ios_platform::platinum_gpu_preview_enabled(){PRESENT_CEILING}else{0};
         let b=Budget::new(Limits{total:n,classes:[n;CLASS_COUNT]}).ok()?;
-        Some(Self{aspect:1.,phase4_view:None,phase4_lights:None,phase4_views:0,phase4_instances:0,phase4_rejected:0,phase4_materials:0,phase4_basic:0,phase4_requirements:0,phase4_normal_completed:0,phase4_normal_revoked:0,phase4_frame_metadata:0,phase4_draw_submitted:0,phase4_draw_completed:0,phase4_draw_failed:0,phase4_draw_revoked:0,phase4_draw_pixels:0,phase4_draw_normal_groups:0,phase4_draw_skipped:0,phase4_library_ready:None,preview:[None;WORLD_GROUPS],preview_ticket:None,preview_shown:0,preview_hidden:0,preview_failed:0,budget:b,target:None,flight:None,present:None,preview_charge:None,gpu_only_submitted:0,gpu_only_accepted:0,coverage_samples:0,gpu_present_submitted:0,gpu_present_completed:0,gpu_present_failed:0,gpu_present_revoked:0,gpu_present_us:0,pending:std::array::from_fn(|_|None),collecting:false,blocked:false,ticket:None,submitted:0,completed:0,revoked:0,failed:0,nonempty:0,pixels:0,gpu_us:0,timed:0,mixed:0,groups:0,overlap:0,skipped:0,allocations:0,reuses:0,trims:0,scope_submitted:[0;5],scope_accepted:[0;5],resident:false,resident_submitted:0,resident_accepted:0,resident_revoked:0})
+        Some(Self{aspect:1.,phase4_view:None,phase4_lights:None,phase4_views:0,phase4_instances:0,phase4_rejected:0,phase4_materials:0,phase4_basic:0,phase4_requirements:0,phase4_normal_completed:0,phase4_normal_revoked:0,phase4_frame_metadata:0,phase4_draw_submitted:0,phase4_draw_completed:0,phase4_draw_failed:0,phase4_draw_revoked:0,phase4_draw_pixels:0,phase4_draw_normal_groups:0,phase4_draw_skipped:0,phase4_lit_submitted:0,phase4_lit_completed:0,phase4_lit_unavailable:0,phase4_library_ready:None,preview:[None;WORLD_GROUPS],preview_ticket:None,preview_shown:0,preview_hidden:0,preview_failed:0,budget:b,target:None,flight:None,present:None,preview_charge:None,gpu_only_submitted:0,gpu_only_accepted:0,coverage_samples:0,gpu_present_submitted:0,gpu_present_completed:0,gpu_present_failed:0,gpu_present_revoked:0,gpu_present_us:0,pending:std::array::from_fn(|_|None),collecting:false,blocked:false,ticket:None,submitted:0,completed:0,revoked:0,failed:0,nonempty:0,pixels:0,gpu_us:0,timed:0,mixed:0,groups:0,overlap:0,skipped:0,allocations:0,reuses:0,trims:0,scope_submitted:[0;5],scope_accepted:[0;5],resident:false,resident_submitted:0,resident_accepted:0,resident_revoked:0})
     }
     fn clear_pending(&mut self){for p in &mut self.pending{*p=None;}}
     fn hide_preview(&mut self){if self.preview_ticket.take().is_some(){unsafe{platinum_game_preview_hide()};self.preview.fill(None);self.preview_charge=None;self.preview_hidden+=1;}}
@@ -370,6 +371,7 @@ impl WorldPass{
         let target=self.target.as_ref().or_else(||self.flight.as_ref().and_then(|f|f.target.as_ref())).or_else(||self.present.as_ref().and_then(|p|p.target.as_ref()));
         crate::ios_platform::append_diagnostics(format!("Platinum phase4 material metadata_groups={} basic_color_groups={} requirements_seen=0x{:x} meaning=source_metadata_not_full_shading_admission\n",self.phase4_materials,self.phase4_basic,self.phase4_requirements));
         crate::ios_platform::append_diagnostics(format!("Platinum phase4 live raster library={:?} embedded_bytes={} submitted={} completed={} failed={} revoked={} covered_pixels={} normal_groups={} skipped={} meaning=live_source_albedo_and_normal_visualization_not_lighting_parity\n",self.phase4_library_ready,PHASE4_LIBRARY.len(),self.phase4_draw_submitted,self.phase4_draw_completed,self.phase4_draw_failed,self.phase4_draw_revoked,self.phase4_draw_pixels,self.phase4_draw_normal_groups,self.phase4_draw_skipped));
+        crate::ios_platform::append_diagnostics(format!("Platinum phase4 lighting submitted={} completed={} unavailable={} meaning=unshadowed_exposure_scaled_diffuse_RGBA8_diagnostic_only\n",self.phase4_lit_submitted,self.phase4_lit_completed,self.phase4_lit_unavailable));
         crate::ios_platform::append_diagnostics(format!("Platinum phase4 flight metadata_frames={} normal_pin_groups_completed={} normal_pin_groups_revoked={} meaning=frame_matched_resource_leases_not_phase4_shader_execution\n",self.phase4_frame_metadata,self.phase4_normal_completed,self.phase4_normal_revoked));
         crate::ios_platform::append_diagnostics(format!("Platinum phase4 live_bridge views={} static_instances={} rejected={} meaning=source_packet_metadata_not_phase4_gpu_execution\n",self.phase4_views,self.phase4_instances,self.phase4_rejected));
         crate::ios_platform::append_diagnostics(format!("Platinum unified world submitted={} completed={} revoked={} failed={} nonempty={} pixels={} mixed={} groups={} overlap_removed={} skipped={} gpu_us={} timed={} target_allocations={} target_reuses={} target_trims={} target_actual_bytes={} target_charged_bytes={} pending={} preview_shown={} preview_hidden={} preview_failed={} preview_admitted={} scope_order=objects,terrain_lod,folded_terrain,distant_billboards,other scope_submitted={:?} scope_accepted={:?} resident_submitted={} resident_accepted={} resident_revoked={} gpu_only_submitted={} gpu_only_accepted={} coverage_samples={} gpu_present_submitted={} gpu_present_completed={} gpu_present_failed={} gpu_present_revoked={} gpu_present_us={} gpu_present_pending={} legacy_renderer=true\n",self.submitted,self.completed,self.revoked,self.failed,self.nonempty,self.pixels,self.mixed,self.groups,self.overlap,self.skipped,self.gpu_us,self.timed,self.allocations,self.reuses,self.trims,target.map_or(0,|t|t.actual),self.budget.snapshot().current,usize::from(self.flight.is_some()),self.preview_shown,self.preview_hidden,self.preview_failed,self.preview_ticket.is_some(),self.scope_submitted,self.scope_accepted,self.resident_submitted,self.resident_accepted,self.resident_revoked,self.gpu_only_submitted,self.gpu_only_accepted,self.coverage_samples,self.gpu_present_submitted,self.gpu_present_completed,self.gpu_present_failed,self.gpu_present_revoked,self.gpu_present_us,self.present.is_some()));
@@ -469,7 +471,7 @@ pub(crate) fn world_poll(r:&Runtime){
             if status==1{return;}
             w.completed+=1;
             if f.phase4_encoded{
-                if status!=2{w.phase4_draw_failed+=1;}else if f.revoked||f.phase4_revoked{w.phase4_draw_revoked+=1;}else{w.phase4_draw_completed+=1;w.phase4_draw_pixels+=u64::from(covered);w.phase4_draw_normal_groups+=f.phase4_normal_draws as u64;}
+                if status!=2{w.phase4_draw_failed+=1;}else if f.revoked||f.phase4_revoked{w.phase4_draw_revoked+=1;}else{w.phase4_draw_completed+=1;if f.phase4_lit{w.phase4_lit_completed+=1;}w.phase4_draw_pixels+=u64::from(covered);w.phase4_draw_normal_groups+=f.phase4_normal_draws as u64;}
                 if let Some(target)=f.target.take(){if status==2&&!f.trim&&r.accepts(f.ticket){w.target=Some(target);}else{w.trims+=1;}}
                 w.flight=None;w.report();return;
             }
@@ -552,7 +554,7 @@ pub(crate) fn world_finish(r:&Runtime){
         if !w.resident{
             let valid_view=w.phase4_view.as_ref().is_some_and(ViewUniform::valid);
             if valid_view{w.phase4_views+=1;}
-            if let Some(l)=w.phase4_lights.as_ref(){crate::ios_platform::append_diagnostics(format!("Platinum phase4 light source directional={} local={} shadow_required={} ambient_present={} display_model={} rejected={} overflow={} unsupported={} visits={} visit_limit={} complete_source={} exposure=unknown meaning=pre_exposure_source_metadata_not_cluster_or_shading_parity\n",l.directional_count,l.local_count,l.shadow_required(),l.ambient.is_some(),l.display_model,l.rejected,l.overflow,l.unsupported,l.visits,l.visit_limit,l.complete_source()));}
+            if let Some(l)=w.phase4_lights.as_ref(){crate::ios_platform::append_diagnostics(format!("Platinum phase4 light source directional={} local={} shadow_required={} ambient_present={} display_model={} rejected={} overflow={} unsupported={} visits={} visit_limit={} complete_source={} exposure={:?} meaning=source_metadata_not_cluster_or_shading_parity\n",l.directional_count,l.local_count,l.shadow_required(),l.ambient.is_some(),l.display_model,l.rejected,l.overflow,l.unsupported,l.visits,l.visit_limit,l.complete_source(),l.exposure));}
             for g in w.pending.iter().flatten().filter(|g|g.scope=="objects"){
                 if let Some(m)=g.phase4_material.filter(|m|m.valid()){w.phase4_materials+=1;w.phase4_requirements|=m.flags[1];if m.basic_color_supported(){w.phase4_basic+=1;}}
                 if let Some((n,_))=&g.pins.phase4_normal{crate::ios_platform::append_diagnostics(format!("Platinum phase4 normal pin key={} xy={} alpha_mask={} meaning=lease_only\n",n.key.key,n.xy,n.mask));}
@@ -562,7 +564,7 @@ pub(crate) fn world_finish(r:&Runtime){
             }
         }
         let groups=std::mem::replace(&mut w.pending,std::array::from_fn(|_|None));
-        w.flight=Some(WorldFlight{raw,ticket:t,aspect:w.aspect,resident:w.resident,gpu_only,phase4_view:w.phase4_view.take(),phase4_lights:w.phase4_lights.take(),phase4_revoked:false,phase4_encoded:false,phase4_normal_draws:0,groups,target:Some(target),revoked:false,trim:false});if !w.resident{w.report();}
+        w.flight=Some(WorldFlight{raw,ticket:t,aspect:w.aspect,resident:w.resident,gpu_only,phase4_view:w.phase4_view.take(),phase4_lights:w.phase4_lights.take(),phase4_revoked:false,phase4_encoded:false,phase4_lit:false,phase4_normal_draws:0,groups,target:Some(target),revoked:false,trim:false});if !w.resident{w.report();}
     });
 }
 
@@ -597,13 +599,16 @@ fn phase4_submit(w:&mut WorldPass,r:&Runtime,t:WorkTicket)->bool{
     let reused=w.target.is_some();
     let Some(target)=w.target.take().or_else(||Target::new(&w.budget))else{w.phase4_draw_failed+=1;return false;};
     if !reused{w.allocations+=1;}
-    let raw=unsafe{platinum_game_phase4_draw(target.raw.as_ptr(),&view,native.as_ptr(),count)};
+    let lighting=if unsafe{platinum_game_phase4_lighting_ready()}!=0{w.phase4_lights.as_ref().and_then(|l|l.diffuse_packet())}else{None};
+    let lighting_ptr=lighting.as_ref().map_or(std::ptr::null(),|p|p as *const _);
+    let raw=unsafe{platinum_game_phase4_draw(target.raw.as_ptr(),&view,native.as_ptr(),count,lighting_ptr)};
     let Some(raw)=NonNull::new(raw)else{w.phase4_draw_failed+=1;w.target=Some(target);return false;};
     if reused{w.reuses+=1;}
     // Only actual encoded groups retain pins and participate in revocation.
     for (g,keep) in w.pending.iter_mut().zip(selected){if !keep{*g=None;}}
     let groups=std::mem::replace(&mut w.pending,std::array::from_fn(|_|None));
     w.phase4_draw_submitted+=1;w.submitted+=1;
-    w.flight=Some(WorldFlight{raw,ticket:t,aspect:w.aspect,resident:false,gpu_only:false,phase4_view:Some(view),phase4_lights:w.phase4_lights.take(),phase4_revoked:false,phase4_encoded:true,phase4_normal_draws:normal_draws,groups,target:Some(target),revoked:false,trim:false});
+    if let Some(p)=&lighting{w.phase4_lit_submitted+=1;crate::ios_platform::append_diagnostics(format!("Platinum phase4 lighting mode=live_diffuse lights={} exposure={} specular=false shadows=false target=RGBA8\n",p.header.counts[0],p.header.ambient_exposure[3]));}else{w.phase4_lit_unavailable+=1;} 
+    w.flight=Some(WorldFlight{raw,ticket:t,aspect:w.aspect,resident:false,gpu_only:false,phase4_view:Some(view),phase4_lights:w.phase4_lights.take(),phase4_revoked:false,phase4_encoded:true,phase4_lit:lighting.is_some(),phase4_normal_draws:normal_draws,groups,target:Some(target),revoked:false,trim:false});
     w.phase4_view=None;w.report();true
 }

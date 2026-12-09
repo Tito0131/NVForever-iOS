@@ -1,6 +1,7 @@
-//! Fixed source sample before exposure, clustering and shadow evaluation.
+//! Fixed source sample with camera exposure; clustering and shadow evaluation remain separate.
 pub const DIRECTIONAL_CAP:usize=4;
 pub const LOCAL_CAP:usize=32;
+pub const LIGHT_CAP:usize=DIRECTIONAL_CAP+LOCAL_CAP;
 pub const SHADOW:u32=1;
 pub const CONTACT:u32=2;
 pub const FLASHLIGHT:u32=4;
@@ -44,14 +45,21 @@ impl LightUniform{
         Some(Self{position_range:[position[0],position[1],position[2],range],direction_kind:dir,color:light_color(rgb,lumens,4.*std::f64::consts::PI.powi(2))?,cone,flags:[flags,0,0,0]})
     }
 }
+#[repr(C)]
+#[derive(Clone,Copy)]
+pub struct DiffusePacket{
+    pub header:super::lit_raster_reference::LightHeader,
+    pub lights:[LightUniform;LIGHT_CAP],
+}
+const _:()=assert!(std::mem::size_of::<DiffusePacket>()==2912&&std::mem::offset_of!(DiffusePacket,lights)==32);
 #[derive(Clone,Copy)]
 pub struct LightSample{
-    pub ambient:Option<[f32;4]>,pub display_model:bool,pub directional:[LightUniform;DIRECTIONAL_CAP],
+    pub ambient:Option<[f32;4]>,pub exposure:Option<f32>,pub display_model:bool,pub directional:[LightUniform;DIRECTIONAL_CAP],
     pub local:[LightUniform;LOCAL_CAP],pub directional_count:usize,pub local_count:usize,
     pub rejected:u32,pub overflow:u32,pub unsupported:u32,pub visits:u32,pub visit_limit:bool,
 }
 impl LightSample{
-    pub fn new()->Self{Self{ambient:None,display_model:false,directional:[EMPTY;DIRECTIONAL_CAP],local:[EMPTY;LOCAL_CAP],directional_count:0,local_count:0,rejected:0,overflow:0,unsupported:0,visits:0,visit_limit:false}}
+    pub fn new()->Self{Self{ambient:None,exposure:None,display_model:false,directional:[EMPTY;DIRECTIONAL_CAP],local:[EMPTY;LOCAL_CAP],directional_count:0,local_count:0,rejected:0,overflow:0,unsupported:0,visits:0,visit_limit:false}}
     pub fn set_ambient(&mut self,rgba:[f32;4],brightness:f32,physical:bool){
         if !brightness.is_finite()||brightness<0.||!rgba.iter().all(|v|v.is_finite())||rgba[..3].iter().any(|&v|v<0.){self.rejected+=1;return;}
         let c=rgba.map(|x|x*brightness);
@@ -64,12 +72,40 @@ impl LightSample{
             if let Some(s)=self.directional.get_mut(self.directional_count){*s=l;self.directional_count+=1;}else{self.overflow=self.overflow.saturating_add(1);}
         }else if let Some(s)=self.local.get_mut(self.local_count){*s=l;self.local_count+=1;}else{self.overflow=self.overflow.saturating_add(1);}
     }
+    pub fn set_exposure(&mut self,exposure:f32){self.exposure=(exposure.is_finite()&&exposure>0.).then_some(exposure);}
+    /// A bounded unshadowed diffuse diagnostic only. Never assume visibility,
+    /// truncate lights, invent exposure or substitute another lighting model.
+    pub fn diffuse_packet(&self)->Option<DiffusePacket>{
+        if !self.complete_source()||self.directional_count>DIRECTIONAL_CAP||self.local_count>LOCAL_CAP{return None;}
+        let ambient=self.ambient?;let exposure=self.exposure?;
+        if !exposure.is_finite()||exposure<=0.||!ambient[..3].iter().all(|v|v.is_finite()&&*v>=0.){return None;}
+        let count=self.directional_count+self.local_count;
+        let mut lights=[EMPTY;LIGHT_CAP];
+        for (dst,src) in lights.iter_mut().zip(self.directional[..self.directional_count].iter().chain(&self.local[..self.local_count])){
+            if src.flags!=[0;4]{return None;}*dst=*src;
+        }
+        Some(DiffusePacket{header:super::lit_raster_reference::LightHeader{ambient_exposure:[ambient[0],ambient[1],ambient[2],exposure],counts:[count as u32,0,0,0]},lights})
+    }
     /// Source coverage only, never shading admission.
     pub fn complete_source(&self)->bool{self.ambient.is_some()&&self.display_model&&self.rejected==0&&self.overflow==0&&self.unsupported==0&&!self.visit_limit}
     pub fn shadow_required(&self)->usize{self.directional[..self.directional_count].iter().chain(&self.local[..self.local_count]).filter(|l|l.flags[0]&(SHADOW|CONTACT)!=0).count()}
 }
 #[cfg(test)]mod tests{
     use super::*;
+    #[test]fn diffuse_packet_requires_exact_supported_source(){
+        let mut s=LightSample::new();s.set_ambient([0.2,0.3,0.4,-1.],2.,false);
+        assert!(s.diffuse_packet().is_none());s.set_exposure(f32::NAN);assert!(s.diffuse_packet().is_none());
+        s.set_exposure(0.75);let empty=s.diffuse_packet().unwrap();assert_eq!(empty.header.counts,[0;4]);
+        let local=LightUniform::local([1.,2.,3.],16.,0.,[1.;3],1.,None,0).unwrap();
+        let sun=LightUniform::directional([0.,0.,1.],[1.;3],1.,0).unwrap();
+        s.push(Some(local));s.push(Some(sun));let p=s.diffuse_packet().unwrap();
+        assert_eq!(p.header.ambient_exposure,[0.4,0.6,0.8,0.75]);assert_eq!(p.header.counts,[2,0,0,0]);assert_eq!(p.lights[0],sun);assert_eq!(p.lights[1],local);
+        let mut shadow=s;shadow.push(LightUniform::directional([0.,0.,1.],[1.;3],1.,SHADOW));assert!(shadow.diffuse_packet().is_none());
+        let mut unsupported=s;unsupported.unsupported=1;assert!(unsupported.diffuse_packet().is_none());
+        let mut physical=s;physical.display_model=false;assert!(physical.diffuse_packet().is_none());
+        let mut overflow=s;overflow.overflow=1;assert!(overflow.diffuse_packet().is_none());
+        let mut invalid=s;invalid.directional_count=DIRECTIONAL_CAP+1;assert!(invalid.diffuse_packet().is_none());
+    }
     #[test]fn units_coordinates_and_cone(){
         let p=game_relative([1002.,30.,-2004.],[1000.,2000.,20.]).unwrap();assert_eq!(p,[2.,4.,10.]);
         let d=LightUniform::directional([0.,0.,2.],[1.,0.5,0.],std::f32::consts::PI,SHADOW).unwrap();

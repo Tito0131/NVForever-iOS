@@ -754,13 +754,17 @@ fn prepare_pass(
         fg.prepared.store(false, Ordering::Relaxed);
         return;
     };
+    let Some(depth) = fsr.existing_corrected_depth() else {
+        fg.prepared.store(false, Ordering::Relaxed);
+        return;
+    };
     let camera = &fsr.camera;
     let recording = crate::frame_pace::recording();
     interpolation.prepare(
         &mut fg.interpolation.lock().unwrap(),
         ctx.command_encoder(),
         &FrameInterpolationPrepareInfo {
-            depth: &fsr.depth,
+            depth,
             motion_vectors: &motion.texture.texture,
             render_size: fsr.render_size.to_array(),
             // Bevy's offset is minus FSR's (fsr.rs `prepare`).

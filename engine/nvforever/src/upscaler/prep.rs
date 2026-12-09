@@ -330,6 +330,12 @@ pub(crate) struct PreparedUpscale {
 }
 
 impl PreparedUpscale {
+    /// Read only an already initialized corrected depth target. Downstream
+    /// consumers must not allocate an unwritten depth texture on a fallback frame.
+    pub(crate) fn existing_corrected_depth(&self) -> Option<&wgpu::Texture> {
+        self.corrected_depth.get().map(|(texture, _)| texture)
+    }
+
     pub(crate) fn corrected_depth_target(&self, device: &wgpu::Device) -> &(wgpu::Texture, wgpu::TextureView) {
         self.corrected_depth.get_or_init(|| {
             let depth = common_textures(self.render_size,self.output_size)[0].create(device);

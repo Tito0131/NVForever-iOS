@@ -655,6 +655,13 @@ pub(crate) fn platinum_live_lighting(source:&str)->Option<String>{
     let old="    if (enable_diffuse) {\n        diffuse = diffuse_color * Fd_Burley(input, &derived_input);";
     if result.matches(old).count()!=2{return None;}
     result=result.replace(old,"    if (enable_diffuse && any(diffuse_color != vec3<f32>(0.0))) {\n        diffuse = diffuse_color * Fd_Burley(input, &derived_input);");
+    // The point diffuse lobe has a separate derived input from specular.
+    // Fold its NdotL into the result only when that lobe is actually used.
+    // Directional lights share their derived input with specular: leave intact.
+    let point_diffuse = "    var derived_input = derive_lighting_input(N, V, L);\n    var diffuse = vec3(0.0);\n    if (enable_diffuse && any(diffuse_color != vec3<f32>(0.0))) {\n        diffuse = diffuse_color * Fd_Burley(input, &derived_input);\n    }";
+    if result.matches(point_diffuse).count()!=1 || result.matches("diffuse * derived_input.NdotL").count()!=2 {return None;}
+    result=result.replace(point_diffuse,"    var diffuse_ndotl = vec3(0.0);\n    if (enable_diffuse && any(diffuse_color != vec3<f32>(0.0))) {\n        var derived_input = derive_lighting_input(N, V, L);\n        diffuse_ndotl = (diffuse_color * Fd_Burley(input, &derived_input)) * derived_input.NdotL;\n    }");
+    result=result.replace("diffuse * derived_input.NdotL","diffuse_ndotl");
     let point="    // reuse the point light calculations\n    let point_light = point_light(light_id, input, enable_diffuse, false);";
     let cone="    let spot_attenuation = attenuation * attenuation;";
     if result.matches(point).count()!=1||result.matches(cone).count()!=1{return None;}
@@ -695,6 +702,23 @@ pub(crate) fn platinum_live_functions(source:&str)->Option<String>{
         if result.matches(anchor).count()!=1{return None;}
         result=result.replace(anchor,&format!("        {gate}\n        if shadow == 0.0 {{ continue; }}\n{anchor}"));
     }
+    // Display local highlights use max(shadow,0), whereas the diffuse sum
+    // deliberately preserves negative weighted shadows. Skip only the
+    // discarded highlight evaluation; do NOT continue the light loop.
+    for (anchor,call,display) in [
+        ("        let light_contrib = lighting::point_light(light_id, &lighting_input, enable_diffuse, true);","lighting::point_light(light_id, &lighting_input, enable_diffuse, true)","nvf_point_display"),
+        ("        let light_contrib = lighting::spot_light(light_id, &lighting_input, enable_diffuse);","lighting::spot_light(light_id, &lighting_input, enable_diffuse)","nvf_spot_display"),
+    ] {
+        let signed_display=format!("if nvf_display {{ nvf_direct += {display}(light_id, in.world_position.xyz, in.N) * shadow; }}");
+        // Admit only the actual display patch, not a physical variant or
+        // a changed accumulator. Both first-person and normal sums clamp.
+        if result.matches(anchor).count()!=1||result.matches(&signed_display).count()!=1{return None;}
+        let tail=result.split_once(anchor)?.1;
+        let next_display=tail.split_once(&signed_display)?.0;
+        if !next_display.contains("direct_light += light_contrib * max(shadow, 0.0);")
+            || !next_display.contains("direct_light += light_contrib * (max(shadow, 0.0) * select(1.0, 0.10, nvf_is_flashlight(light_id)));"){return None;}
+        result=result.replace(anchor,&format!("        var light_contrib = vec3<f32>(0.0);\n        {gate}\n        let platinum_eval_local_highlight = !(shadow < 0.0);\n        @else\n        let platinum_eval_local_highlight = true;\n        if platinum_eval_local_highlight {{ light_contrib = {call}; }}"));
+    }
     Some(result)
 }
 #[cfg(test)]
@@ -706,9 +730,18 @@ mod platinum_live_tests{
         let lit=platinum_live_lighting(&lighting_patched(lighting,false).unwrap()).unwrap();
         assert_eq!(lit.matches("if spot_attenuation == 0.0").count(),1);
         assert_eq!(lit.matches("enable_diffuse && any(diffuse_color").count(),2);
+        assert_eq!(lit.matches("var diffuse_ndotl = vec3(0.0);").count(),1);
+        assert_eq!(lit.matches("diffuse_ndotl + specular_light").count(),2);
+        assert!(lit.contains("diffuse_ndotl = (diffuse_color * Fd_Burley(input, &derived_input)) * derived_input.NdotL;"));
+        assert!(lit.contains("color = (diffuse + specular_light) * derived_input.NdotL;"));
         let funcs=platinum_live_functions(&display_patched(functions).unwrap()).unwrap();
         assert_eq!(funcs.matches("if shadow == 0.0 { continue; }").count(),3);
         assert_eq!(funcs.matches("if platinum_cone==0.0 {continue;}").count(),1);
+        assert_eq!(funcs.matches("let platinum_eval_local_highlight = !(shadow < 0.0);").count(),2);
+        assert_eq!(funcs.matches("if platinum_eval_local_highlight { light_contrib =").count(),2);
+        for display in ["nvf_point_display","nvf_spot_display"] {
+            assert!(funcs.contains(&format!("if nvf_display {{ nvf_direct += {display}(light_id, in.world_position.xyz, in.N) * shadow; }}")));
+        }
         assert!(funcs.find("if platinum_cone==0.0").unwrap()<funcs.find("shadows::nvf_fetch_spot_shadow_weighed").unwrap());
         assert!(platinum_live_lighting("").is_none());
         assert!(platinum_live_functions("").is_none());

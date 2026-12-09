@@ -61,6 +61,8 @@ fn nvf_fetch_point_shadow_weighed(
     surface_normal: vec3<f32>,
     frag_coord_xy: vec2<f32>,
 ) -> f32 {
+    @if(PLATINUM_LIVE_MATERIAL)
+    if nvf_shadow_weight(light_id) == 0.0 {return 1.0;}
     let shadow = nvf_fetch_point_shadow_unfaded(light_id, frag_position, surface_normal, frag_coord_xy);
     return nvf_weigh_shadow(light_id, shadow);
 }
@@ -84,6 +86,8 @@ fn nvf_fetch_spot_shadow_weighed(
     near_z: f32,
     frag_coord_xy: vec2<f32>,
 ) -> f32 {
+    @if(PLATINUM_LIVE_MATERIAL)
+    if nvf_shadow_weight(light_id) == 0.0 {return 1.0;}
     let shadow = nvf_fetch_spot_shadow_unfaded(light_id, frag_position, surface_normal, near_z, frag_coord_xy);
     return nvf_weigh_shadow(light_id, shadow);
 }

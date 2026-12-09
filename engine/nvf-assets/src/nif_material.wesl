@@ -88,7 +88,7 @@ import bevy_pbr::{
     render::view_transformations::{position_ndc_to_world, depth_ndc_to_view_z},
 };
 @if(!PREPASS_PIPELINE && BLEND_MULTIPLY && DISTANCE_FOG && NVF_PHYSICAL_PBR) import bevy_pbr::render::pbr_functions::apply_fog;
-@if(!PREPASS_PIPELINE && PLATINUM_TRANSPARENT_ZERO && !TONEMAP_IN_SHADER && DISTANCE_FOG && BLEND_PREMULTIPLIED_ALPHA && !BLEND_MULTIPLY) import bevy_pbr::render::pbr_functions::nvf_fogged_additive_pair;
+@if(!PREPASS_PIPELINE && DISTANCE_FOG && ((PLATINUM_TRANSPARENT_ZERO && !TONEMAP_IN_SHADER && BLEND_PREMULTIPLIED_ALPHA && !BLEND_MULTIPLY) || (PLATINUM_LIVE_MATERIAL && BLEND_MULTIPLY && NVF_PHYSICAL_PBR))) import bevy_pbr::render::pbr_functions::nvf_fogged_additive_pair;
 @if(!PREPASS_PIPELINE && DEPTH_PREPASS) import bevy_pbr::prepass::utils as prepass_utils;
 @if(!PREPASS_PIPELINE) import bevy_pbr::render::mesh_functions::get_world_from_local;
 @if(!PREPASS_PIPELINE) import nvf_assets::first_person_depth;
@@ -1432,7 +1432,6 @@ fn nif_fragment(
             out.color = vec4(select(out.color.rgb, out.color.rgb * out.color.a, premultiplied), out.color.a);
         }
         @if(!NIF_SURFACE_BLEND) if surface.env.x > 0.0 && env_fade > 0.0 {
-            let dir = env_lookup(pbr_input.V, pbr_input.N, pbr_input.world_normal, surface.env_how.x, surface.env_how.w);
             var mask = 1.0;
             @if(VERTEX_UVS_A) if surface.env.y > 0.5 && surface.env.y < 1.5 {
                 mask = env_mask_texel(in.instance_index, (standard_material(in.instance_index).uv_transform * vec3(in.uv, 1.0)).xy);
@@ -1440,6 +1439,13 @@ fn nif_fragment(
             @if(VERTEX_UVS_A) if surface.env.y > 1.5 {
                 mask = env_mask_alpha(in.instance_index, (standard_material(in.instance_index).uv_transform * vec3(in.uv, 1.0)).xy);
             }
+            // Explicit LOD cube sampling has no derivative dependence.
+            // A zero mask cannot contribute a reflection; avoid the cube
+            // lookup and scene-light work, retaining all nonzero values.
+            @if(PLATINUM_LIVE_MATERIAL && !NVF_PBR_VIEW) let read_reflection = mask != 0.0;
+            @else let read_reflection = true;
+            if read_reflection {
+            let dir = env_lookup(pbr_input.V, pbr_input.N, pbr_input.world_normal, surface.env_how.x, surface.env_how.w);
             var reflection = env_cube_texel(in.instance_index, dir) * surface.env.x * mask * env_fade;
             // × the scene light (env_how.y 2, the default for shapes without the window
             // flag; env_scene_light above).
@@ -1467,6 +1473,7 @@ fn nif_fragment(
                 reflection *= 0.25;
             }
             out.color = vec4(out.color.rgb + reflection, out.color.a);
+            }
         }
     } else {
         out.color = pbr_input.material.base_color;
@@ -1509,8 +1516,13 @@ fn nif_fragment(
     // recede behind fog instead of showing through it.
     @if(!PREPASS_PIPELINE && BLEND_MULTIPLY) var factor = multiply_factor(out.color.rgb, multiply_emissive);
     @if(!PREPASS_PIPELINE && BLEND_MULTIPLY && DISTANCE_FOG && NVF_PHYSICAL_PBR) if (pbr_input.material.flags & STANDARD_MATERIAL_FLAGS_FOG_ENABLED_BIT) != 0u {
+        @if(PLATINUM_LIVE_MATERIAL)
+        let transmittance = saturate(nvf_fogged_additive_pair(fog, vec3(1.0), pbr_input.world_position.xyz, view.world_position.xyz, pbr_input.frag_coord.xy));
+        @if(!PLATINUM_LIVE_MATERIAL)
         let fog_black = apply_fog(fog, vec4(0.0, 0.0, 0.0, 1.0), pbr_input.world_position.xyz, view.world_position.xyz, pbr_input.frag_coord.xy).rgb;
+        @if(!PLATINUM_LIVE_MATERIAL)
         let fog_white = apply_fog(fog, vec4(1.0, 1.0, 1.0, 1.0), pbr_input.world_position.xyz, view.world_position.xyz, pbr_input.frag_coord.xy).rgb;
+        @if(!PLATINUM_LIVE_MATERIAL)
         let transmittance = saturate(fog_white - fog_black);
         factor = mix(vec3(1.0), factor, transmittance);
     }

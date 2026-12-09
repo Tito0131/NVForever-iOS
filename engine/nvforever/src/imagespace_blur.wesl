@@ -87,7 +87,22 @@ fn gauss(uv: vec2<f32>, dir: vec2<f32>, radius: f32, centre: vec4<f32>) -> vec4<
         // What is near is left out of the blur behind it.
         let wp = select(w, 0.0, near(uv + off));
         let wm = select(w, 0.0, near(uv - off));
-        acc += wp * textureSampleLevel(screen, screen_sampler, uv + off, 0.0).rgb + wm * textureSampleLevel(screen, screen_sampler, uv - off, 0.0).rgb;
+        @if(PLATINUM_LIVE_BLUR) {
+            // Explicit LOD reads are safe in divergent control flow.
+            // Preserve the original pair addition and accumulation order.
+            var plus = vec3(0.0);
+            var minus = vec3(0.0);
+            if wp != 0.0 {
+                plus = wp * textureSampleLevel(screen, screen_sampler, uv + off, 0.0).rgb;
+            }
+            if wm != 0.0 {
+                minus = wm * textureSampleLevel(screen, screen_sampler, uv - off, 0.0).rgb;
+            }
+            acc += plus + minus;
+        }
+        @else {
+            acc += wp * textureSampleLevel(screen, screen_sampler, uv + off, 0.0).rgb + wm * textureSampleLevel(screen, screen_sampler, uv - off, 0.0).rgb;
+        }
         total += wp + wm;
     }
     return vec4(acc / total, centre.a);
@@ -151,7 +166,15 @@ fn blur(uv: vec2<f32>, dir: vec2<f32>) -> vec4<f32> {
         return base;
     }
     // Not clamped: past 1 the mix goes beyond the blur (§8.5).
+    @if(PLATINUM_LIVE_BLUR)
+    var blurred = base;
+    @if(PLATINUM_LIVE_BLUR)
+    if !(grade.blur >= DOF_BLUR_RADIUS) {
+        blurred = gauss(uv, dir, max(DOF_BLUR_RADIUS, grade.blur), centre);
+    }
+    @if(!PLATINUM_LIVE_BLUR)
     let blurred = gauss(uv, dir, max(DOF_BLUR_RADIUS, grade.blur), centre);
+    // Retain the original mix even when the inputs match.
     return vec4(max(mix(base.rgb, blurred.rgb, w), vec3(0.0)), centre.a);
 }
 
@@ -205,6 +228,11 @@ fn motion_blur(in: FullscreenVertexOutput) -> @location(0) vec4<f32> {
     var total = 1.0;
     for (var i = 1; i < MOTION_TAPS; i++) {
         let at = clamp(uv - step * f32(i), vec2(0.0), vec2(1.0));
+        @if(PLATINUM_LIVE_BLUR)
+        if grade.motion.y > 0.0 && own_body(raw_depth(at)) {
+            continue;
+        }
+        @if(!PLATINUM_LIVE_BLUR)
         if own_body(raw_depth(at)) {
             continue;
         }
@@ -323,6 +351,8 @@ fn bokeh_prefilter(in: FullscreenVertexOutput) -> @location(0) vec4<f32> {
     let uv = in.uv;
     let centre = textureSampleLevel(screen, screen_sampler, uv, 0.0);
     let reach = bokeh_reach();
+    @if(PLATINUM_LIVE_BLUR)
+    if grade.bokeh.x <= 0.0 || tap_spacing(reach) < 1.0 {return centre;}
     let c0 = coc_px(view_distance(uv));
     if grade.bokeh.x <= 0.0 || tap_spacing(reach) < 1.0 || c0 < tap_spacing(reach) {
         return centre;

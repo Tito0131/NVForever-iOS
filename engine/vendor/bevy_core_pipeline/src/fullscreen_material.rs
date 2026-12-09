@@ -197,13 +197,15 @@ fn prepare_fullscreen_material_pipelines<T: FullscreenMaterial>(
     mut commands: Commands,
     pipeline_cache: Res<PipelineCache>,
     mut pipeline: ResMut<FullscreenMaterialPipeline<T>>,
-    views: Query<(Entity, &ExtractedView, Option<&T>), With<ExtractedCamera>>,
+    views: Query<(Entity, &ExtractedView, Option<&T>, Option<&FullscreenMaterialPipelineId<T>>), With<ExtractedCamera>>,
 ) -> Result<(), BevyError> {
-    for (entity, view, material) in &views {
+    for (entity, view, material, existing) in &views {
         if material.is_none() {
-            commands
-                .entity(entity)
-                .remove::<FullscreenMaterialPipelineId<T>>();
+            if existing.is_some() {
+                commands
+                    .entity(entity)
+                    .remove::<FullscreenMaterialPipelineId<T>>();
+            }
             continue;
         }
 
@@ -214,9 +216,13 @@ fn prepare_fullscreen_material_pipelines<T: FullscreenMaterial>(
             .variants
             .specialize(&pipeline_cache, pipeline_key)?;
 
-        commands
-            .entity(entity)
-            .insert(FullscreenMaterialPipelineId::<T>(pipeline_id, PhantomData));
+        // Same cached pipeline ID has the same specialization, including
+        // shader reloads handled by PipelineCache. Avoid redundant ECS writes.
+        if existing.is_none_or(|id| id.0 != pipeline_id) {
+            commands
+                .entity(entity)
+                .insert(FullscreenMaterialPipelineId::<T>(pipeline_id, PhantomData));
+        }
     }
 
     Ok(())

@@ -913,11 +913,17 @@ fn prepare_blur(
     mut commands: Commands,
     cache: Res<PipelineCache>,
     mut pipelines: ResMut<BlurPipelines>,
-    views: Query<(Entity, &ExtractedView, &Msaa), With<ImageSpaceGrade>>,
+    views: Query<(Entity, &ExtractedView, &Msaa, Option<&BlurPipelineIds>), With<ImageSpaceGrade>>,
 ) {
-    for (entity, view, msaa) in &views {
+    for (entity, view, msaa, existing) in &views {
         let format = view.target_format;
         let multi = msaa.samples() > 1;
+        #[cfg(target_os="ios")]
+        if crate::ios_platform::platinum_gameplay_renderer_enabled() &&
+            existing.is_some_and(|ids|ids.1==multi && ids.2==format &&
+                pipelines.by_format.get(&(format,multi))==Some(&ids.0)) {continue;}
+        #[cfg(not(target_os="ios"))]
+        let _=existing;
         let ids = match pipelines.by_format.get(&(format, multi)) {
             Some(ids) => *ids,
             None => {
@@ -929,6 +935,10 @@ fn prepare_blur(
                         f.targets = vec![Some(ColorTargetState { format, blend: None, write_mask: ColorWrites::ALL })];
                         if multi {
                             f.shader_defs.push("MULTISAMPLED".into());
+                        }
+                        #[cfg(target_os="ios")]
+                        if crate::ios_platform::platinum_gameplay_renderer_enabled() {
+                            f.shader_defs.push("PLATINUM_LIVE_BLUR".into());
                         }
                     }
                     cache.queue_render_pipeline(d)

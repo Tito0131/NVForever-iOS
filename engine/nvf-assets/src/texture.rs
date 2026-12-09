@@ -584,16 +584,24 @@ fn cube_key(path: String, cube: bool) -> String {
 
 // The setting changes real DDS allocation dimensions, not sampler bias.
 static MOBILE_DETAIL: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+static MOBILE_APPLIED_DETAIL: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 pub fn mobile_texture_detail() -> u32 { MOBILE_DETAIL.load(std::sync::atomic::Ordering::Relaxed) }
+pub fn mobile_texture_applied_detail() -> u32 { MOBILE_APPLIED_DETAIL.load(std::sync::atomic::Ordering::Relaxed) }
 pub fn set_mobile_texture_detail(skip: u32) { MOBILE_DETAIL.store(skip.min(2), std::sync::atomic::Ordering::Relaxed); }
+/// Called before workers start. All caches use this session's immutable detail.
+pub fn initialize_mobile_texture_detail(skip:u32) {
+    set_mobile_texture_detail(skip);
+    MOBILE_APPLIED_DETAIL.store(skip.min(2),std::sync::atomic::Ordering::Relaxed);
+}
+fn world_texture_eligible(path:&str)->bool {
+    let mut parts=path.split(|c| c=='\\'||c=='/');
+    if !parts.next().is_some_and(|p|p.eq_ignore_ascii_case("textures")) { return false; }
+    let folder=parts.next().unwrap_or("");
+    ["architecture","clutter","landscape","actors","armor","weapons","creatures","characters","dungeons","furniture","plants","rocks","vehicles"]
+        .iter().any(|p|folder.eq_ignore_ascii_case(p))
+}
 fn world_texture_skip(path: &str) -> u32 {
-    if !cfg!(target_os="ios") { return 0; }
-    // Keep UI, fonts, icons, Pip-Boy, generated targets and unclassified
-    // textures untouched. Only established world asset directories qualify.
-    let folder = path.split('\\').nth(1).unwrap_or("");
-    if matches!(folder,"architecture"|"clutter"|"landscape"|"actors"|"armor"|"weapons"|"creatures"|"characters"|"dungeons"|"furniture"|"plants"|"rocks"|"vehicles") {
-        mobile_texture_detail()
-    } else { 0 }
+    if cfg!(target_os="ios") && world_texture_eligible(path) { mobile_texture_applied_detail() } else {0}
 }
 
 /// The file's image for a cache key: a cube map ([`dds_cube_image`]) for a key that asks
@@ -1856,6 +1864,12 @@ mod tests {
 
     #[test]
     fn mobile_detail_omits_real_mip_bytes_without_changing_format_or_alpha() {
+        for path in ["textures\\architecture\\a.dds","Textures/Weapons/a.dds","textures\\LANDSCAPE\\a.dds"] {
+            assert!(super::world_texture_eligible(path),"{path}");
+        }
+        for path in ["textures\\interface\\a.dds","textures\\pipboy3000\\a.dds","textures\\fonts\\a.dds","other\\weapons\\a.dds","textures\\unknown\\a.dds"] {
+            assert!(!super::world_texture_eligible(path),"{path}");
+        }
         for fourcc in [b"DXT1",b"DXT3",b"DXT5"] {
             let mut payload=Vec::new();
             for (side,colour) in [(256u32,0xf800),(128,0x07e0),(64,0x001f),(32,0xffff)] {

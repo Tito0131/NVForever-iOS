@@ -2215,7 +2215,7 @@ fn spawn_page(commands: &mut Commands, d: &Drawn, look: &PauseLook, settings: &[
         });
         return;
     }
-    if cfg!(target_os="ios") && matches!(d.page,Page::Settings{..}) && d.keep.is_none() && d.confirm.is_none() {
+    if cfg!(target_os="ios") && matches!(d.page,Page::Settings{..}) && d.confirm.is_none() {
         spawn_mobile_settings(commands,d,settings);
         return;
     }
@@ -2445,6 +2445,19 @@ fn spawn_mobile_settings(commands:&mut Commands,d:&Drawn,list:&[Setting]) {
             mobile_button(r,PauseButton::ScrollStep(lines as i32),"Next",Val::Percent(28.0),Val::Percent(100.0),false);
             mobile_button(r,PauseButton::Defaults,"Reset",Val::Percent(22.0),Val::Percent(100.0),false);
         });
+        if let Some((label,left,selected))=d.keep {
+            root.spawn((full(),BackgroundColor(Color::BLACK.with_alpha(0.8)),Button,GlobalZIndex(112)));
+            root.spawn((Node{position_type:PositionType::Absolute,left:Val::Percent(24.0),right:Val::Percent(24.0),top:Val::Percent(28.0),height:Val::Percent(44.0),padding:UiRect::all(Val::Px(12.0)),flex_direction:FlexDirection::Column,align_items:AlignItems::Center,justify_content:JustifyContent::SpaceEvenly,border:UiRect::all(Val::Px(1.0)),..default()},BorderColor::all(crate::interface::amber(180.0)),BackgroundColor(Color::srgb(0.035,0.035,0.035)),GlobalZIndex(113))).with_children(|modal|{
+                let question=format!("Keep this {}?",label.to_lowercase());
+                mobile_text(modal,&question,18.0,255.0);
+                mobile_text(modal,format!("Reverting in {left} seconds"),14.0,180.0);
+                modal.spawn(Node{width:Val::Percent(100.0),height:Val::Percent(34.0),justify_content:JustifyContent::SpaceEvenly,..default()}).with_children(|buttons|{
+                    for (k,label) in KEEP_ANSWERS.iter().enumerate() {
+                        mobile_button(buttons,PauseButton::Keep(k),tr(label),Val::Percent(44.0),Val::Percent(100.0),k==selected);
+                    }
+                });
+            });
+        }
     });
 }
 

@@ -133,7 +133,7 @@ pub fn run() -> AppExit {
     let detail=nvf_play::settings::SettingsFile::for_run(false).0
         .and_then(|p|fs::read_to_string(p).ok())
         .and_then(|ini|fnv_install::ini_get(&ini,nvf_play::settings::SECTION,"mobile-texture-detail"));
-    nvf_assets::texture::set_mobile_texture_detail(match detail.as_deref().map(str::trim) {
+    nvf_assets::texture::initialize_mobile_texture_detail(match detail.as_deref().map(str::trim) {
         Some("Half")=>1,Some("Quarter")=>2,_=>0,
     });
     if let Ok(mut out)=fs::OpenOptions::new().append(true).open(&log) {
@@ -357,8 +357,8 @@ pub(crate) fn sample_performance(
     if s.samples%6==0 {let _=writeln!(line,"Allocator activity (final ~1s every 30s; requested bytes, not resident memory): {} alloc/realloc calls, {} bytes, {} frees",allocs,bytes,frees);}
     let _=writeln!(line,"renderer requested={:?} effective={:?} render_world={:?}",graphics.as_deref().map(|g|g.upscaler),status.as_deref().map(|v|v.effective()),drawn.as_deref().and_then(|v|v.get()));
     if let (Some(g),Some(v))=(graphics.as_deref(),status.as_deref()) {let _=writeln!(line,"upscaler_status={}",v.describe(g.upscaler));}
-    let _=writeln!(line,"mobile_texture_detail_skip={} spatial_scaling_requested={} spatial_scaling_selected_with_sgsr2={}",
-        nvf_assets::texture::mobile_texture_detail(),spatial.as_ref().is_some_and(|s|s.0),
+    let _=writeln!(line,"mobile_texture_detail_requested_skip={} applied_skip={} spatial_scaling_requested={} spatial_scaling_selected_with_sgsr2={}",
+        nvf_assets::texture::mobile_texture_detail(),nvf_assets::texture::mobile_texture_applied_detail(),spatial.as_ref().is_some_and(|s|s.0),
         spatial.as_ref().is_some_and(|s|s.0)&&status.as_ref().is_some_and(|s|s.effective().sgsr2().is_some()));
     if let Some(store)=store {
         let now=std::time::Instant::now();

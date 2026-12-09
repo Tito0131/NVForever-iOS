@@ -117,6 +117,10 @@ jobs:
         if: ${{ steps.integration-check.outcome == 'success' }}
         working-directory: engine
         run: cargo test --locked -p nvf-shader-tests --test sgsr2
+      - name: Validate actual reduced DDS texture allocations
+        if: ${{ steps.integration-check.outcome == 'success' }}
+        working-directory: engine
+        run: cargo test --locked -p nvf-assets --lib mobile_detail_omits_real_mip_bytes_without_changing_format_or_alpha
       - name: Record source timestamps for isolated cache
         id: check-mtimes
         if: ${{ !cancelled() && (steps.integration-check.outcome == 'success' || steps.integration-check.outcome == 'failure') }}

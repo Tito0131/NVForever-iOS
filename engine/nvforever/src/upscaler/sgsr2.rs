@@ -42,7 +42,7 @@ pub(crate) struct Support(pub(crate) bool);
 #[derive(Resource, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct SpatialScaling(pub(crate) bool);
 fn extract_spatial(source: Extract<Res<SpatialScaling>>, mut target: ResMut<SpatialScaling>) {
-    target.set_if_neq(*source);
+    target.set_if_neq(SpatialScaling(source.0));
 }
 pub(crate) struct Sgsr2Plugin;
 
@@ -134,7 +134,7 @@ pub(crate) fn policy(
         // Avoid an additional aggressive mip bias in this mode; full detail
         // keeps the original sharp reconstruction policy.
         mip_bias: (render_size.x as f32 / output.x as f32).log2()
-            - if cfg!(target_os="ios") && nvf_assets::texture::mobile_texture_detail()!=0 {0.0}else{1.0},
+            - if cfg!(target_os="ios") && nvf_assets::texture::mobile_texture_applied_detail()!=0 {0.0}else{1.0},
     })
 }
 
@@ -389,7 +389,15 @@ pub(crate) fn sgsr2_pass(
         span.end(encoder);
         return;
     }
-    let (Some((convert,upscale)),Some(sgsr))=(&pipelines.0,sgsr) else { return };
+    let (Some((convert,upscale)),Some(sgsr))=(&pipelines.0,sgsr) else {
+        // A transition must not leave the reduced render rectangle unscaled.
+        prepared.history_valid.store(false, Ordering::Relaxed);
+        common.fallback(device,ctx.command_encoder(),prepared,target);
+        if let Some(depth)=prepass.and_then(|p|p.depth.as_ref()) {
+            common.expand_depth(device,ctx.command_encoder(),prepared,&depth.texture.texture);
+        }
+        return;
+    };
     let inputs =
         prepass.and_then(|prepass| prepass.depth.as_ref().zip(prepass.motion_vectors.as_ref()));
     let Some((depth, motion)) = inputs else {

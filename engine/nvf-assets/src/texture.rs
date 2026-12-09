@@ -1855,6 +1855,33 @@ mod tests {
     }
 
     #[test]
+    fn mobile_detail_omits_real_mip_bytes_without_changing_format_or_alpha() {
+        for fourcc in [b"DXT1",b"DXT3",b"DXT5"] {
+            let mut payload=Vec::new();
+            for (side,colour) in [(256u32,0xf800),(128,0x07e0),(64,0x001f),(32,0xffff)] {
+                for _ in 0..side.div_ceil(4).pow(2) { payload.extend(colour_block(fourcc,colour)); }
+            }
+            let mut bytes=dds(fourcc,256,256,&payload);
+            bytes[8..12].copy_from_slice(&0x0002_1007u32.to_le_bytes());
+            bytes[28..32].copy_from_slice(&4u32.to_le_bytes());
+            bytes[108..112].copy_from_slice(&0x0040_1008u32.to_le_bytes());
+            for bc in [true,false] {
+                let full=super::dds_image_unguarded(&bytes,super::TextureUsage::Color,bc,false,0).unwrap();
+                let half=super::dds_image_unguarded(&bytes,super::TextureUsage::Color,bc,false,1).unwrap();
+                let quarter=super::dds_image_unguarded(&bytes,super::TextureUsage::Color,bc,false,2).unwrap();
+                assert_eq!((half.image.width(),half.image.height(),half.image.texture_descriptor.mip_level_count),(128,128,3));
+                assert_eq!((quarter.image.width(),quarter.image.height(),quarter.image.texture_descriptor.mip_level_count),(64,64,2));
+                for reduced in [&half,&quarter] {
+                    assert_eq!(reduced.image.texture_descriptor.format,full.image.texture_descriptor.format);
+                    assert_eq!(reduced.lacks_alpha,full.lacks_alpha);
+                    assert!(full.image.data.as_ref().unwrap().ends_with(reduced.image.data.as_ref().unwrap()));
+                }
+                let top=super::dds_image_unguarded(&bytes,super::TextureUsage::Color,bc,true,2).unwrap();
+                assert_eq!((top.image.width(),top.image.texture_descriptor.mip_level_count),(256,1));
+            }
+        }
+    }
+    #[test]
     fn aligned_bc_textures_without_bc_support_keep_colour_alpha_mips_and_colour_space() {
         for fourcc in [b"DXT1", b"DXT3", b"DXT5"] {
             let (bytes, expected, _) = mip_fixture(fourcc);

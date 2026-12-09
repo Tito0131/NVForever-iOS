@@ -14,7 +14,7 @@ const BUILD_ID: &str = match option_env!("MOJAVE_BUILD_ID") { Some(id)=>id, None
 #[serde(default,deny_unknown_fields)]
 struct Benchmark { drawable_latency:Option<u32>, fixed_resolution:bool, frame_cap:Option<u32>, late_drawable:Option<bool>, baseline_cpu_pools:bool, parallel_update:bool, full_render_diagnostics:bool, gpu_occlusion:Option<bool>, taa_resource_reuse:Option<bool>, indexed_first_person_culling:Option<bool>, blur_resource_reuse:Option<bool>, stream_scratch_reuse:Option<bool>, metal_attachment_diagnostics:Option<bool>, platinum_shadow:bool, platinum_asset_capture:bool, platinum_preview:bool, platinum_resident_draw:bool, platinum_gpu_preview:bool, platinum_phase4_live:bool, platinum_gameplay_renderer:Option<bool> }
 static BENCHMARK: std::sync::OnceLock<Benchmark> = std::sync::OnceLock::new();
-// fixed_resolution remains accepted for older benchmark files; resolution is now always manual.
+// fixed_resolution remains accepted for older benchmark files; benchmarks hold the selected resolution.
 pub(crate) fn benchmark_parallel_update()->bool { BENCHMARK.get().is_some_and(|b|b.parallel_update) }
 fn device_model() -> Option<String> {
     let mut name: libc::utsname=unsafe { std::mem::zeroed() };

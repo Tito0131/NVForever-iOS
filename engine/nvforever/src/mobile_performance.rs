@@ -28,21 +28,21 @@ enum Rendering {
     Quality,
     Balanced,
     Performance,
+    Ultra,
 }
 impl Rendering {
-    const ALL: [Self; 4] = [
-        Self::Native,
-        Self::Quality,
-        Self::Balanced,
-        Self::Performance,
-    ];
+    #[cfg(not(target_os="ios"))]
+    const ALL: [Self; 4] = [Self::Native, Self::Quality, Self::Balanced, Self::Performance];
+    #[cfg(target_os="ios")]
+    const ALL: [Self; 5] = [Self::Native, Self::Quality, Self::Balanced, Self::Performance, Self::Ultra];
     fn name(self) -> &'static str {
-        if cfg!(target_os = "ios") { return match self { Self::Native => "Native (100%)", Self::Quality => "67% (SGSR 2)", Self::Balanced => "60% (SGSR 2)", Self::Performance => "50% (SGSR 2)" }; }
+        if cfg!(target_os = "ios") { return match self { Self::Native => "Native (100%)", Self::Quality => "67% (SGSR 2)", Self::Balanced => "60% (SGSR 2)", Self::Performance => "50% (SGSR 2)", Self::Ultra => "33% (SGSR 2)" }; }
         match self {
             Self::Native => "Native (100%)",
             Self::Quality => "67% (FSR)",
             Self::Balanced => "59% (FSR)",
             Self::Performance => "50% (FSR)",
+            Self::Ultra => "33% (FSR)",
         }
     }
     fn named(name: &str) -> Option<Self> {
@@ -51,12 +51,13 @@ impl Rendering {
             .find(|r| r.name().eq_ignore_ascii_case(name.trim()))
     }
     fn request(self) -> UpscalerChoice {
-        if cfg!(target_os = "ios") { return match self { Self::Native => UpscalerChoice::Off, Self::Quality => UpscalerChoice::Sgsr2(UpscaleQuality::Quality), Self::Balanced => UpscalerChoice::Sgsr2(UpscaleQuality::Balanced), Self::Performance => UpscalerChoice::Sgsr2(UpscaleQuality::Performance) }; }
+        if cfg!(target_os = "ios") { return match self { Self::Native => UpscalerChoice::Off, Self::Quality => UpscalerChoice::Sgsr2(UpscaleQuality::Quality), Self::Balanced => UpscalerChoice::Sgsr2(UpscaleQuality::Balanced), Self::Performance => UpscalerChoice::Sgsr2(UpscaleQuality::Performance), Self::Ultra => UpscalerChoice::Sgsr2(UpscaleQuality::UltraPerformance) }; }
         match self {
             Self::Native => UpscalerChoice::Off,
             Self::Quality => UpscalerChoice::Fsr(UpscaleQuality::Quality),
             Self::Balanced => UpscalerChoice::Fsr(UpscaleQuality::Balanced),
             Self::Performance => UpscalerChoice::Fsr(UpscaleQuality::Performance),
+            Self::Ultra => UpscalerChoice::Fsr(UpscaleQuality::UltraPerformance),
         }
     }
     fn from_request(request: UpscalerChoice) -> Option<Self> {
@@ -287,7 +288,11 @@ pub fn register(app: &mut App) {
         ChoiceList {
             names: |_| vec!["Full".into(), "Half".into(), "Quarter".into()],
             chosen: |_| ["Full","Half","Quarter"][nvf_assets::texture::mobile_texture_detail() as usize].into(),
-            pick: |_, name| set_texture_detail(name),
+            pick: |_, name| {
+                if !set_texture_detail(name) { return false; }
+                crate::ios_platform::notice("Texture detail saved. Restart Platinum Engine to apply it to all loaded world textures.".into());
+                true
+            },
             save: |_| ["Full","Half","Quarter"][nvf_assets::texture::mobile_texture_detail() as usize].into(),
             load: |_, name| set_texture_detail(name),
             ask_keep: false,
@@ -328,7 +333,7 @@ pub fn register(app: &mut App) {
         app,
         setting(
             RESOLUTION_KEY,
-            "Mobile world resolution",
+            "World resolution",
             "World width and height as a percentage of the display. Smaller choices use the platform upscaler and need renderer support. Native uses full resolution. Menus keep the display's resolution.",
         ),
         ChoiceList {
@@ -354,15 +359,15 @@ pub fn register(app: &mut App) {
         app,
         setting(
             "mobile-fps",
-            "Mobile frame limit",
-            "30 FPS reduces power use; 60 FPS makes motion smoother. Actual frame rate depends on the scene and phone.",
+            "Frame rate limit",
+            if cfg!(target_os="ios") { "60 FPS is the sustained-performance target. Higher limits can increase heat; Off is uncapped. Actual FPS depends on workload and display cadence." } else { "30 FPS reduces power use; 60 FPS makes motion smoother. Actual frame rate depends on the scene and phone." },
         ),
         ChoiceList {
-            names: |w| names(vec!["30".into(), "60".into()], fps_chosen(w)),
+            names: |w| names(if cfg!(target_os="ios") { vec!["30".into(),"60".into(),"90".into(),"120".into(),"Off".into()] } else { vec!["30".into(), "60".into()] }, fps_chosen(w)),
             chosen: fps_chosen,
             pick: pick_fps,
             save: fps_chosen,
-            load: |_, value| matches!(value, "30" | "60" | CUSTOM),
+            load: |_, value| matches!(value, "30" | "60" | CUSTOM) || cfg!(target_os="ios") && matches!(value,"90"|"120"|"Off"),
             ask_keep: false,
         },
     );
@@ -372,7 +377,7 @@ pub fn register(app: &mut App) {
             key: "mobile-thermal-auto",
             group: "Display",
             label: "Automatic thermal adjustment",
-            note: if cfg!(target_os="ios") { "Reduce menu and Serious-state FPS; Critical protection is always on. Resolution stays selected." } else { "Reduce workload in menus and while hot, then recover when cool. Saved choices stay." },
+            note: if cfg!(target_os="ios") { "Reduce menu and Serious-state FPS; Critical protection is always on. Automatic resolution is a separate setting." } else { "Reduce workload in menus and while hot, then recover when cool. Saved choices stay." },
             switches: "",
             get: |w| w.resource::<ThermalSettings>().automatic,
             set: |w, automatic| w.resource_mut::<ThermalSettings>().automatic = automatic,
@@ -384,7 +389,7 @@ pub fn register(app: &mut App) {
         setting(
             "mobile-thermal-status",
             "Thermal adjustment status",
-            if cfg!(target_os="ios") { "Shows the temporary FPS limit. Fair does not trigger a new limit; selected resolution is preserved." } else { "Shows the temporary limit. Native rendering stays native; automatic resolution changes apply to supported upscalers. Phone thermal reports may be incomplete." },
+            if cfg!(target_os="ios") { "Shows the temporary FPS limit and optional automatic resolution. Fair never reduces the FPS limit." } else { "Shows the temporary limit. Native rendering stays native; automatic resolution changes apply to supported upscalers. Phone thermal reports may be incomplete." },
         ),
         ChoiceList {
             names: |w| vec![thermal_status(w)],
@@ -420,6 +425,8 @@ pub(crate) struct ThermalRuntime {
     ios_menu_saving: bool,
     #[cfg(target_os="ios")]
     resolution_auto: bool,
+    #[cfg(target_os="ios")]
+    resolution_policy: Policy,
     #[cfg(target_os = "ios")]
     ios_critical: bool,
     #[cfg(target_os = "ios")]
@@ -441,6 +448,8 @@ impl Default for ThermalRuntime {
             ios_menu_saving: false,
             #[cfg(target_os="ios")]
             resolution_auto: false,
+            #[cfg(target_os="ios")]
+            resolution_policy: Policy::default(),
             #[cfg(target_os = "ios")]
             ios_critical: false,
             #[cfg(target_os = "ios")]
@@ -468,17 +477,23 @@ impl ThermalRuntime {
     #[cfg(target_os="ios")]
     pub(crate) fn thermal_diagnostics(&self)->String {
         format!("thermal_policy level={:?} menu_power_saving={} critical_cap={} adaptive_rank={} resolution_policy={} observed_state_ms_nominal_fair_serious_critical={:?} observed_transitions={}",
-            self.policy.level,self.ios_menu_saving,self.ios_critical,self.policy.fsr_rank(0),if self.resolution_auto{"automatic"}else{"manual"},self.ios_thermal_ms,self.ios_thermal_transitions)
+            self.policy.level,self.ios_menu_saving,self.ios_critical,if self.resolution_auto { self.resolution_policy.fsr_rank(0) } else {0},if self.resolution_auto{"automatic"}else{"manual"},self.ios_thermal_ms,self.ios_thermal_transitions)
     }
     pub(crate) fn render_request(
         &self,
         requested: UpscalerChoice,
         supported: bool,
     ) -> UpscalerChoice {
-        // iOS never overrides the user-selected world resolution. Android retains
-        // its existing opt-in thermal upscaler policy.
+        // Independent opt-in: fixed mode preserves the selected resolution.
         #[cfg(target_os="ios")]
-        if !self.resolution_auto { return requested; }
+        let requested = {
+            if !self.resolution_auto || !supported { return requested; }
+            match requested {
+                UpscalerChoice::Off if self.resolution_policy.level != Level::Manual =>
+                    UpscalerChoice::Sgsr2(UpscaleQuality::NativeAa),
+                other => other,
+            }
+        };
         let quality = match requested { UpscalerChoice::Fsr(q) | UpscalerChoice::Sgsr2(q) => q, _ => return requested };
         if !supported {
             return requested;
@@ -490,7 +505,11 @@ impl ThermalRuntime {
             UpscaleQuality::Performance => 3,
             UpscaleQuality::UltraPerformance => 4,
         };
-        let quality = match self.policy.fsr_rank(rank) {
+        #[cfg(target_os="ios")]
+        let effective_rank = self.resolution_policy.fsr_rank(rank);
+        #[cfg(not(target_os="ios"))]
+        let effective_rank = self.policy.fsr_rank(rank);
+        let quality = match effective_rank {
             0 => UpscaleQuality::NativeAa,
             1 => UpscaleQuality::Quality,
             2 => UpscaleQuality::Balanced,
@@ -534,6 +553,8 @@ fn thermal_update(
     runtime.suspended = !runtime.running || !runtime.focused;
     if boundary {
         runtime.policy = Policy::default();
+        #[cfg(target_os="ios")]
+        { runtime.resolution_policy = Policy::default(); }
         runtime.sample = None;
         #[cfg(any(target_os = "android", target_os = "ios"))]
         {
@@ -588,6 +609,15 @@ fn thermal_update(
     } else {
         runtime.sample
     };
+    #[cfg(target_os="ios")]
+    {
+        let consent = runtime.resolution_auto;
+        runtime.resolution_policy.update(
+            elapsed.as_millis().try_into().unwrap_or(u64::MAX),
+            consent,
+            sample.map(policy::ios_resolution_sample),
+        );
+    }
     let previous = runtime.policy.level;
     runtime.policy.update(
         elapsed.as_millis().try_into().unwrap_or(u64::MAX),
@@ -603,6 +633,9 @@ fn fps_chosen(world: &World) -> String {
     match world.resource::<FramePace>().cap {
         30 => "30",
         60 => "60",
+        90 if cfg!(target_os="ios") => "90",
+        120 if cfg!(target_os="ios") => "120",
+        0 if cfg!(target_os="ios") => "Off",
         _ => CUSTOM,
     }
     .into()
@@ -611,6 +644,9 @@ fn pick_fps(world: &mut World, value: &str) -> bool {
     let cap = match value {
         "30" => 30,
         "60" => 60,
+        "90" if cfg!(target_os="ios") => 90,
+        "120" if cfg!(target_os="ios") => 120,
+        "Off" if cfg!(target_os="ios") => 0,
         _ => return false,
     };
     FrameLimit::for_cap(world, cap).is_some_and(|request| request.take(world))
@@ -620,8 +656,12 @@ fn thermal_status(world: &World) -> String {
     let settings = world.resource::<ThermalSettings>();
     #[cfg(target_os="ios")]
     if runtime.ios_critical { return format!("Critical - {} FPS", runtime_cap(world, world.resource::<FramePace>().cap)); }
-    if !settings.automatic {
+    if !settings.automatic && !settings.resolution_auto {
         return "Off - manual settings".into();
+    }
+    #[cfg(target_os="ios")]
+    if runtime.resolution_auto && runtime.resolution_policy.level != Level::Manual {
+        return format!("Adaptive resolution - {}; {} FPS", Rendering::from_request(crate::upscaler::effective(world)).map_or(CUSTOM,Rendering::name),runtime_cap(world,world.resource::<FramePace>().cap));
     }
     if runtime.suspended {
         return "Paused - manual settings".into();

@@ -67,6 +67,14 @@ pub(super) fn ios_status(state: usize) -> i32 {
     match state { 0=>0, 1=>1, 2=>3, _=>6 }
 }
 
+// Fair is not a frame-cap event. For opt-in resolution adaptation only,
+// sustained Fair is Warm; recovery requires a full Nominal minute.
+#[cfg(any(target_os="ios", test))]
+pub(super) fn ios_resolution_sample(mut sample: Sample) -> Sample {
+    if sample.status == 1 { sample.status = 2; }
+    sample
+}
+
 #[derive(Clone, Debug, Default)]
 pub(super) struct Policy {
     pub level: Level,
@@ -165,6 +173,30 @@ mod tests {
             headroom_milli: headroom,
             age_ms: 0,
         })
+    }
+    #[test]
+    fn ios_resolution_can_reduce_load_early_without_reducing_frame_cap() {
+        let mut resolution = Policy::default();
+        let mut fps = Policy::default();
+        let fair = reading(ios_status(1),-1);
+        for now in [0,2000,4000,6000] {
+            resolution.update(now,true,fair.map(ios_resolution_sample));
+            fps.update(now,true,fair);
+        }
+        assert_eq!(resolution.level,Level::Warm);
+        assert_eq!(resolution.fsr_rank(0),2);
+        assert_eq!(resolution.fsr_rank(4),4);
+        assert_eq!(fps.ios_cap(60),60);
+        for now in (8000..=80000).step_by(2000) {
+            resolution.update(now,true,fair.map(ios_resolution_sample));
+        }
+        assert_eq!(resolution.level,Level::Warm);
+        for now in (82000..=142000).step_by(2000) {
+            resolution.update(now,true,reading(ios_status(0),-1).map(ios_resolution_sample));
+        }
+        assert_eq!(resolution.level,Level::Manual);
+        resolution.update(144000,false,fair.map(ios_resolution_sample));
+        assert_eq!(resolution.fsr_rank(0),0);
     }
     #[test]
     fn ios_fair_monitoring_serious_ceiling_and_cool_recovery() {

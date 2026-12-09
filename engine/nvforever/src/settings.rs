@@ -286,6 +286,20 @@ pub fn register(app: &mut App) {
             },
         );
     }
+    #[cfg(target_os="ios")]
+    {
+        // Preserve canonical INI rows and setters; hide competing desktop controls.
+        for (key,parent) in [
+            ("frame-cap","mobile-fps"),
+            (UPSCALER_KEY,"mobile-resolution"),
+            (QUALITY_KEY,"mobile-resolution"),
+        ] {
+            nvf_play::settings::set_shown_when(app,key,parent,|_|false);
+        }
+        for key in ["display-sync","dlss-model","fsr-library","frame-generation","frame-generation-frames","latency-reduction","resolution","borderless","monitor"] {
+            nvf_play::settings::set_shown_when(app,key,key,|_|false);
+        }
+    }
     register_terrain_wireframe(app);
     if app.world().contains_resource::<FlashlightLook>() {
         register_flashlight(app);

@@ -550,7 +550,10 @@ pub(crate) fn events(runtime:&Runtime,messages:&Messages<AssetEvent<Mesh>>,image
                 else{let e=s.entries.swap_remove(i);if let Some((k,_))=e.bound{s.uploads.invalidate(k);}s.invalidated+=1;}
             }
         }
-        for event in s.image_cursor.read(images){
+        // Temporarily own the existing cursor so normal removal can borrow the
+        // full store. Preserve its exact progress without allocating an event list.
+        let mut image_cursor=std::mem::take(&mut s.image_cursor);
+        for event in image_cursor.read(images){
             let (id,added)=match *event{
                 AssetEvent::Added{id}=>(id,true),
                 AssetEvent::Modified{id}|AssetEvent::LoadedWithDependencies{id}|AssetEvent::Removed{id}|AssetEvent::Unused{id}=>(id,false),
@@ -570,6 +573,7 @@ pub(crate) fn events(runtime:&Runtime,messages:&Messages<AssetEvent<Mesh>>,image
                 else{let e=s.textures.swap_remove(i);s.uploads.invalidate(e.key);}
             }
         }
+        s.image_cursor=image_cursor;
         // Only source materials represented by the sampled packet can revoke
         // that packet. Images have their own exact independent event cursor.
         let mut dirty=false;

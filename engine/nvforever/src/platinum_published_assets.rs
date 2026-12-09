@@ -113,7 +113,38 @@ pub(crate) fn verified_cpu_mesh<'a>(cache:&'a ModelCache,id:AssetId<Mesh>)->Opti
 }
 const MATERIAL_LIMIT:usize=32;
 const RESIDENT_ROWS:usize=64;
-type Surface=(AssetKey,Option<AssetId<Image>>,[f32;4],f32);
+use platinum_runtime::material_reference as pm;
+type Surface=(AssetKey,Option<AssetId<Image>>,[f32;4],f32,Option<pm::MaterialUniform>);
+// Preserve source settings; unsupported requirements are not equivalent to
+// absent maps. No new draw is admitted by this metadata-only bridge.
+fn phase4_material(mat:&NifMaterial,base:[f32;4],cutoff:f32)->Option<pm::MaterialUniform>{
+    let b=&mat.base;let x=&mat.extension;
+    let mut flags=0u32;let mut needs=0u32;
+    if b.base_color_texture.is_some(){flags|=pm::DIFFUSE;}
+    if matches!(b.alpha_mode,AlphaMode::Mask(_)){flags|=pm::MASK;if !x.hard_edges{needs|=pm::SOFT_MASK;}}
+    if b.unlit{flags|=pm::UNLIT;}if b.fog_enabled{flags|=pm::FOG;}if b.double_sided{flags|=pm::DOUBLE_SIDED;}
+    if b.flip_normal_map_y{flags|=pm::FLIP_NORMAL_Y;}if x.hard_edges{flags|=pm::HARD_EDGES;}if x.shade_light{flags|=pm::SHADE_LIGHT;}
+    if b.normal_map_texture.is_some(){needs|=pm::NORMAL_MAP;}
+    if b.emissive_texture.is_some()||[b.emissive.red,b.emissive.green,b.emissive.blue].iter().any(|&v|v!=0.){needs|=pm::EMISSIVE;}
+    if b.metallic_roughness_texture.is_some()||b.occlusion_texture.is_some()||b.depth_map.is_some(){needs|=pm::PBR_MAPS;}
+    if b.base_color_texture.is_some()&&!matches!(b.base_color_channel,bevy::mesh::UvChannel::Uv0){needs|=pm::SECOND_UV;}
+    if x.emissive_rule.z!=0.{needs|=pm::VERTEX_DISPLAY;}
+    if b.diffuse_transmission!=0.||b.specular_transmission!=0.{needs|=pm::TRANSMISSION;}
+    if b.clearcoat!=0.||b.anisotropy_strength!=0.||b.metallic!=0.{needs|=pm::PBR_FEATURES;}
+    if x.refract||x.decal||x.first_person||x.pipboy_screen||x.holes_texture.is_some()||x.holes.x>=0.||x.facegen_offset.is_some()||
+        x.terrain_repeat!=0.||x.anti_tiling||x.env_cube.is_some()||x.env_mask.is_some()||x.env.x!=0.||x.skin||x.foliage||x.eye||x.hair||
+        x.outfit_kind!=0.||x.skin_body||x.height_overlay||x.emissive_rule.w!=0.||x.soft.x!=0.||x.falloff.z!=1.||x.falloff.w!=1.||
+        x.alpha_cut!=0.||b.depth_bias!=0.{needs|=pm::SPECIAL;}
+    let uv=b.uv_transform;
+    let cull=match b.cull_mode{None=>0,Some(bevy::render::render_resource::Face::Front)=>1,Some(bevy::render::render_resource::Face::Back)=>2};
+    let m=pm::MaterialUniform{
+        base,emissive:[b.emissive.red,b.emissive.green,b.emissive.blue,b.emissive.alpha],
+        parameters:[cutoff,b.perceptual_roughness,b.metallic,b.reflectance],
+        uv_rows:[[uv.matrix2.x_axis.x,uv.matrix2.y_axis.x,uv.translation.x,0.],[uv.matrix2.x_axis.y,uv.matrix2.y_axis.y,uv.translation.y,0.]],
+        emissive_rule:x.emissive_rule.to_array(),flags:[flags,needs,cull,0],
+    };
+    m.valid().then_some(m)
+}
 // Exact source bindings from the already audited scene, not global asset-store prefixes.
 #[derive(Clone,Copy)]
 pub(crate) struct SourceBinding{pub mesh:AssetId<Mesh>,pub mesh_key:AssetKey,pub material:AssetId<NifMaterial>,pub material_key:AssetKey}
@@ -594,7 +625,7 @@ pub(crate) fn match_scene(runtime:&Runtime,assets:&AssetChanges,rows:&[Record],s
         let mut wanted=[None;TEXTURE_SLOTS];let mut n=0usize;
         // Exact unlit albedo subset. Lighting, normal/height mapping, sampler
         // parity and special effects are not represented by this packet.
-        let mut surface:[Option<(AssetKey,Option<AssetId<Image>>,[f32;4],f32)>;MATERIAL_LIMIT]=[None;MATERIAL_LIMIT];let mut surface_count=0usize;
+        let mut surface:[Option<Surface>;MATERIAL_LIMIT]=[None;MATERIAL_LIMIT];let mut surface_count=0usize;
         if count!=0{
             for k in material_keys[..count].iter().flatten().copied(){
                 let Some(id)=sources.iter().find(|v|v.material_key==k).map(|v|v.material)else{continue;};
@@ -609,7 +640,7 @@ pub(crate) fn match_scene(runtime:&Runtime,assets:&AssetChanges,rows:&[Record],s
                 let base=[c.red,c.green,c.blue,c.alpha];
                 if !base.iter().all(|v|v.is_finite()&&*v>=0.)||base[3]>1.{continue;}
                 let diffuse=mat.base.base_color_texture.as_ref().map(|h|h.id());
-                if surface_count<MATERIAL_LIMIT{surface[surface_count]=Some((k,diffuse,base,cutoff));s.material_ids[surface_count]=Some(id);surface_count+=1;}
+                if surface_count<MATERIAL_LIMIT{surface[surface_count]=Some((k,diffuse,base,cutoff,phase4_material(mat,base,cutoff)));s.material_ids[surface_count]=Some(id);surface_count+=1;}
                 if let Some(id)=diffuse{if n<TEXTURE_SLOTS&&!wanted[..n].contains(&Some(id)){wanted[n]=Some(id);n+=1;}}
             }
         }
@@ -649,7 +680,7 @@ pub(crate) fn match_scene(runtime:&Runtime,assets:&AssetChanges,rows:&[Record],s
             for row in rows{
                 if !row.presence.logical_visible||row.kind!=platinum_runtime::scene::VisualKind::Static||!f.intersects(row.bounds){continue;}
                 let Some((i,_))=s.entries.iter().enumerate().find(|(_,e)|e.bound.is_some_and(|(k,_)|row.mesh==Some(k)))else{continue;};
-                let Some((_,diffuse,_,_))=surface[..surface_count].iter().flatten().find(|(m,_,_,_)|row.material==Some(*m))else{continue;};
+                let Some((_,diffuse,_,_,_))=surface[..surface_count].iter().flatten().find(|(m,_,_,_,_)|row.material==Some(*m))else{continue;};
                 let texture=if let Some(id)=diffuse{
                     let Some(x)=s.textures.iter().find(|e|e.matched&&e.id==*id&&e.payload.layout().desc.role==Role::Color)else{continue;};Some(x.key)
                 }else{None};
@@ -711,13 +742,13 @@ pub(crate) fn match_scene(runtime:&Runtime,assets:&AssetChanges,rows:&[Record],s
                     let Some(matrix)=view.clip_rows(row.transform)else{continue;};
                     let j=if let Some(j)=pairs[..groups.len()].iter().position(|p|*p==Some(pair)){j}else{
                         if groups.len()==8{group_overflow+=1;continue;}
-                        let Some((_,diffuse,base,cutoff))=surface[..surface_count].iter().flatten().find(|(m,_,_,_)|row.material==Some(*m))else{material_missing+=1;continue;};
+                        let Some((_,diffuse,base,cutoff,phase4))=surface[..surface_count].iter().flatten().find(|(m,_,_,_,_)|row.material==Some(*m))else{material_missing+=1;continue;};
                         let texture=if let Some(id)=diffuse{
                             let Some(x)=s.textures.iter().find(|x|x.matched&&x.id==*id&&x.payload.layout().desc.role==Role::Color&&s.uploads.ready(runtime,ticket,x.key))else{dependency_missing+=1;continue;};
                             Some(x.key)
                         }else{None};
                         let j=groups.len();pairs[j]=Some(pair);
-                        groups.push(DrawGroup{key:k,texture,material:Some((*base,*cutoff)),layers:[None;6],layer_count:0,billboard_camera:None,source_mesh:None,layout:e.payload.layout(),matrices:[[[0.;4];4];8],rigid:[None;8],count:0});j
+                        groups.push(DrawGroup{key:k,texture,material:Some((*base,*cutoff)),layers:[None;6],layer_count:0,billboard_camera:None,source_mesh:None,layout:e.payload.layout(),matrices:[[[0.;4];4];8],rigid:[None;8],phase4_material:*phase4,count:0});j
                     };
                     let g=&mut groups[j];if g.count==8{instance_overflow+=1;continue;}
                     g.matrices[g.count]=matrix;g.rigid[g.count]=view.rigid_uniform(row.transform);g.count+=1;
@@ -753,12 +784,12 @@ pub(crate) fn draw_resident(runtime:&Runtime,view:&platinum_runtime::world_draw:
             let pair=(k,row.material);
             let j=if let Some(j)=pairs[..groups.len()].iter().position(|p|*p==Some(pair)){j}else{
                 if groups.len()==8{continue;}
-                let Some((_,diffuse,base,cutoff))=s.resident_surface.iter().flatten().find(|(m,_,_,_)|row.material==Some(*m))else{continue;};
+                let Some((_,diffuse,base,cutoff,_))=s.resident_surface.iter().flatten().find(|(m,_,_,_,_)|row.material==Some(*m))else{continue;};
                 let texture=if let Some(id)=diffuse{
                     let Some(x)=s.textures.iter().find(|x|x.matched&&x.id==*id&&x.payload.layout().desc.role==Role::Color&&s.uploads.ready(runtime,ticket,x.key))else{continue;};Some(x.key)
                 }else{None};
                 let j=groups.len();pairs[j]=Some(pair);
-                groups.push(DrawGroup{key:k,texture,material:Some((*base,*cutoff)),layers:[None;6],layer_count:0,billboard_camera:None,source_mesh:None,layout:e.payload.layout(),matrices:[[[0.;4];4];8],rigid:[None;8],count:0});j
+                groups.push(DrawGroup{key:k,texture,material:Some((*base,*cutoff)),layers:[None;6],layer_count:0,billboard_camera:None,source_mesh:None,layout:e.payload.layout(),matrices:[[[0.;4];4];8],rigid:[None;8],phase4_material:None,count:0});j
             };
             let g=&mut groups[j];if g.count<8{g.matrices[g.count]=matrix;g.count+=1;}
         }

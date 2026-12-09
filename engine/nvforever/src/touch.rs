@@ -220,6 +220,7 @@ const ADS_FIRE_BUTTON: usize = 19;
 const POV_BUTTON: usize = 20;
 const LIGHT_BUTTON: usize = 21;
 const WAIT_BUTTON: usize = 22;
+const GRAB_BUTTON: usize = 23;
 fn ios_button_allowed(i:usize)->bool { !cfg!(target_os="ios") || BUTTONS[i].playing && i!=5 }
 fn ads_fire(i: usize) -> bool { cfg!(target_os = "ios") && i == ADS_FIRE_BUTTON }
 fn fire_drag_button(i: usize) -> bool { if cfg!(target_os = "ios") { ads_fire(i) || BUTTONS[i].control == Some(Control::Block) } else { BUTTONS[i].control == Some(Control::Use) } }
@@ -398,6 +399,8 @@ const BUTTONS: &[ButtonSpec] = &[
     ButtonSpec { text: "Light", x: 0.16, y: 0.42, control: None, key: None, playing: true },
     #[cfg(target_os = "ios")]
     ButtonSpec { text: "Wait", x: 0.033, y: 0.155, control: Some(Control::Rest), key: None, playing: true },
+    #[cfg(target_os = "ios")]
+    ButtonSpec { text: "Grab", x: 0.187, y: 0.819, control: Some(Control::Grab), key: None, playing: true },
 ];
 /// Record only real hardware events, before Bevy consumes them. Touch never injects
 /// fake release messages into this stream; raw typing and rebinding stay physical.
@@ -1352,13 +1355,14 @@ fn labels(mut commands: Commands, mut images: ResMut<Assets<Image>>) {
                 TouchVisual::Button(i),
             ))
             .with_children(|p| {
-                let semantic = if i == gyro::BUTTON { icons::semantic_index("gyro") } else if ads_fire(i) { icons::semantic_index("aim") } else if cfg!(target_os = "ios") && (i == POV_BUTTON || i == LIGHT_BUTTON || i == WAIT_BUTTON) { None } else { Some(i) };
+                let semantic = if i == gyro::BUTTON { icons::semantic_index("gyro") } else if ads_fire(i) { icons::semantic_index("aim") } else if cfg!(target_os = "ios") && (i == POV_BUTTON || i == LIGHT_BUTTON || i == WAIT_BUTTON || i == GRAB_BUTTON) { None } else { Some(i) };
                 let mobile_art = if cfg!(target_os = "ios") {
                     let kind = if ads_fire(i) {"ads-fire"} else if i == LIGHT_BUTTON {"light"} else if i == WAIT_BUTTON {"wait"} else {
                         match b.control {
                             Some(Control::Use) => "fire",
                             Some(Control::Jump) => "jump",
                             Some(Control::CrouchSneak) => "sneak",
+                            Some(Control::Grab) => "take",
                             _ => "",
                         }
                     };

@@ -98,6 +98,7 @@ impl Default for Config {
             config.buttons[super::ADS_FIRE_BUTTON].center = Vec2::new(0.910, 0.812);
             config.buttons[super::ADS_FIRE_BUTTON].scale = 1.5;
             config.buttons[super::POV_BUTTON].center = Vec2::new(0.320, 0.879);
+            config.buttons[super::GRAB_BUTTON].center = Vec2::new(0.242, 0.879);
             config.buttons[super::LIGHT_BUTTON].center=Vec2::new(0.172,0.375);
             config.buttons[super::WAIT_BUTTON].center=Vec2::new(0.088,0.215);
             ios_stock_spacing(&mut config.buttons,false,false);
@@ -425,6 +426,10 @@ impl Config {
         };
         for (i, b) in BUTTONS.iter().enumerate() {
             read(&v["buttons"][b.text], &mut c.buttons[i]);
+        }
+        if cfg!(target_os="ios") && v["buttons"].get("Grab").is_none() {
+            let pov = c.buttons[super::POV_BUTTON].center;
+            c.buttons[super::GRAB_BUTTON].center = Vec2::new((pov.x - 0.078).clamp(0.04, 0.96), pov.y);
         }
         read(&v["stick"], &mut c.stick);
         if let Some(tray)=v.get("tray") {

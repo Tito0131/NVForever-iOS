@@ -1195,13 +1195,23 @@ pub fn flat_screen(
     ui_scale: Option<Res<UiScale>>,
     screen: Option<Res<PipBoyScreen>>,
     flat: FlatPresentation<'_, '_>,
+    mut ready_canvas: Local<Option<(AssetId<Image>, u32)>>,
 ) {
-    let Some(screen) = screen else { return };
+    let Some(screen) = screen else { *ready_canvas = None; return };
     // Only once the arm is all the way up: the body takes the screen a frame or more after
     // the Pip-Boy starts up (later still from third person, the first-person body not yet
     // drawn), and the flat image flashed in the middle of the window until it did (the
     // owner's playtest list 5, item 2).
     let want = pip.phase == Phase::Up && (pip.frame == Frame::Screen || !screen.on_model);
+    // The iOS flat target may still contain the preceding page or a resized
+    // image on its first update. Give its camera a frame to populate it before
+    // exposing the canvas; never expose a temporary device fallback.
+    let want = if cfg!(target_os="ios") && !pip.live {
+        let stamp = want.then(|| (screen.image.id(), screen.scale.to_bits()));
+        let ready = stamp.is_some() && *ready_canvas == stamp;
+        *ready_canvas = stamp;
+        ready && pip.frame == Frame::Screen
+    } else { *ready_canvas = None; want };
     // A change of the image's scale needs the image node's crop made again.
     let zoom = sizing.as_deref().map_or(1.0, touch_presentation::PipBoySize::ratio);
     let safe = safe.as_deref().copied().unwrap_or_default();

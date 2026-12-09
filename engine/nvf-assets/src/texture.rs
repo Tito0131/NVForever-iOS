@@ -266,7 +266,7 @@ fn worker_texture_key(
     workers.load_once(key, images, |key_path| {
         let (path, cube) = split_cube(key_path);
         let bytes = data.read(path).ok_or_else(|| "not in any archive".to_string())?;
-        let mut decoded = decode(&bytes, cube, usage, bc_supported)?;
+        let mut decoded = decode(&bytes, cube, usage, bc_supported, path)?;
         decoded.image.texture_descriptor.label = Some(folder_label(path));
         crate::authored::srgb_warning(&workers.authored, path, usage, decoded.srgb_code);
         let size = decoded.image.texture_descriptor.size;
@@ -379,20 +379,29 @@ pub fn dds_image_top(bytes: &[u8], srgb: bool, bc_supported: bool) -> Result<Ima
 }
 
 fn dds_texture(bytes: &[u8], usage: TextureUsage, bc_supported: bool, top_only: bool) -> Result<DecodedTexture, String> {
-    crate::guard::guarded(|| dds_image_unguarded(bytes, usage, bc_supported, top_only))
+    crate::guard::guarded(|| dds_image_unguarded(bytes, usage, bc_supported, top_only, 0))
 }
 
-fn dds_image_unguarded(bytes: &[u8], usage: TextureUsage, bc_supported: bool, top_only: bool) -> Result<DecodedTexture, String> {
+fn dds_image_unguarded(bytes: &[u8], usage: TextureUsage, bc_supported: bool, top_only: bool, requested_skip: u32) -> Result<DecodedTexture, String> {
     let srgb = usage == TextureUsage::Color;
     let dds = Dds::parse(bytes).map_err(|e| e.to_string())?;
-    let levels = if top_only { &dds.levels[0][..1] } else { &dds.levels[0][..] };
-    colour_shape_ok(&dds, levels.len() as u32)?;
+    let full_levels = if top_only { &dds.levels[0][..1] } else { &dds.levels[0][..] };
+    colour_shape_ok(&dds, full_levels.len() as u32)?;
+    let mut skip = 0;
+    if !top_only {
+        for m in 1..=requested_skip.min((full_levels.len() as u32).saturating_sub(1)) {
+            let (w,h) = dds.header.level_dims(m);
+            if w.max(h) < 64 || w % 4 != 0 || h % 4 != 0 { break; }
+            skip = m;
+        }
+    }
+    let levels = &full_levels[skip as usize..];
     // The refusals by format and role: fnv-dds `loader_refusal`, shared with `fnvtool pbr
     // survey`. What follows decodes only what it lets through.
     if let Some(why) = fnv_dds::loader_refusal(&dds.header, dds.format, usage.loader_usage(), bc_supported) {
         return Err(why);
     }
-    let (w, h) = (dds.header.width, dds.header.height);
+    let (w, h) = dds.header.level_dims(skip);
     // The GPU takes block formats only when the top level's sides are multiples of 4.
     let aligned = w % 4 == 0 && h % 4 == 0;
     // The colour space follows the role, never a DX10 header's `_SRGB` code (#2981,
@@ -405,7 +414,7 @@ fn dds_image_unguarded(bytes: &[u8], usage: TextureUsage, bc_supported: bool, to
                 // parsed mip levels and the caller's diffuse/linear colour intent.
                 let mut out = Vec::new();
                 for (m, l) in levels.iter().enumerate() {
-                    let (lw, lh) = dds.header.level_dims(m as u32);
+                    let (lw, lh) = dds.header.level_dims(m as u32 + skip);
                     out.extend(fnv_dds::decode_blocks(dds.format, lw, lh, l).ok_or("block data too short")?);
                 }
                 (if srgb { TextureFormat::Rgba8UnormSrgb } else { TextureFormat::Rgba8Unorm }, out)
@@ -434,7 +443,7 @@ fn dds_image_unguarded(bytes: &[u8], usage: TextureUsage, bc_supported: bool, to
             } else {
                 let mut out = Vec::new();
                 for (m, level) in levels.iter().enumerate() {
-                    let (lw, lh) = dds.header.level_dims(m as u32);
+                    let (lw, lh) = dds.header.level_dims(m as u32 + skip);
                     let values = fnv_dds::decode_bc4(dds.format, lw, lh, level).ok_or("invalid BC4 block data")?;
                     if signed {
                         out.extend(values.into_iter().map(|v| (v * 127.0).round() as i8 as u8));
@@ -453,7 +462,7 @@ fn dds_image_unguarded(bytes: &[u8], usage: TextureUsage, bc_supported: bool, to
                 } else {
                     let mut out = Vec::new();
                     for (m, level) in levels.iter().enumerate() {
-                        let (lw, lh) = dds.header.level_dims(m as u32);
+                        let (lw, lh) = dds.header.level_dims(m as u32 + skip);
                         let pixels = fnv_dds::decode_bc5(dds.format, lw, lh, level).ok_or("invalid BC5 block data")?;
                         for [r, g] in pixels {
                             // Unsigned: the channels as stored; signed (-1..1): moved to 0..1.
@@ -468,7 +477,7 @@ fn dds_image_unguarded(bytes: &[u8], usage: TextureUsage, bc_supported: bool, to
             } else {
                 let mut out = Vec::new();
                 for (m, level) in levels.iter().enumerate() {
-                    let (lw, lh) = dds.header.level_dims(m as u32);
+                    let (lw, lh) = dds.header.level_dims(m as u32 + skip);
                     let pixels = fnv_dds::decode_bc5(dds.format, lw, lh, level).ok_or("invalid BC5 block data")?;
                     for [r, g] in pixels {
                         if usage == TextureUsage::Normal {
@@ -573,13 +582,27 @@ fn cube_key(path: String, cube: bool) -> String {
     }
 }
 
+// The setting changes real DDS allocation dimensions, not sampler bias.
+static MOBILE_DETAIL: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+pub fn mobile_texture_detail() -> u32 { MOBILE_DETAIL.load(std::sync::atomic::Ordering::Relaxed) }
+pub fn set_mobile_texture_detail(skip: u32) { MOBILE_DETAIL.store(skip.min(2), std::sync::atomic::Ordering::Relaxed); }
+fn world_texture_skip(path: &str) -> u32 {
+    if !cfg!(target_os="ios") { return 0; }
+    // Keep UI, fonts, icons, Pip-Boy, generated targets and unclassified
+    // textures untouched. Only established world asset directories qualify.
+    let folder = path.split('\\').nth(1).unwrap_or("");
+    if matches!(folder,"architecture"|"clutter"|"landscape"|"actors"|"armor"|"weapons"|"creatures"|"characters"|"dungeons"|"furniture"|"plants"|"rocks"|"vehicles") {
+        mobile_texture_detail()
+    } else { 0 }
+}
+
 /// The file's image for a cache key: a cube map ([`dds_cube_image`]) for a key that asks
 /// for one, else [`dds_texture`] for the usage.
-fn decode(bytes: &[u8], cube: bool, usage: TextureUsage, bc_supported: bool) -> Result<DecodedTexture, String> {
+fn decode(bytes: &[u8], cube: bool, usage: TextureUsage, bc_supported: bool, path: &str) -> Result<DecodedTexture, String> {
     if cube {
         dds_cube_image(bytes, usage == TextureUsage::Color, bc_supported).map(DecodedTexture::from)
     } else {
-        dds_texture(bytes, usage, bc_supported, false)
+        crate::guard::guarded(|| dds_image_unguarded(bytes, usage, bc_supported, false, world_texture_skip(path)))
     }
 }
 
@@ -1063,7 +1086,7 @@ impl TextureCache {
         let decode_span = bevy::log::info_span!("texture::decode").entered();
         let result = match read {
             None => Err("not in any archive".to_string()),
-            Some(bytes) => decode(&bytes, cube, usage, bc),
+            Some(bytes) => decode(&bytes, cube, usage, bc, file),
         };
         drop(decode_span);
         let handle = match result {

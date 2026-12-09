@@ -2215,7 +2215,7 @@ fn spawn_page(commands: &mut Commands, d: &Drawn, look: &PauseLook, settings: &[
         });
         return;
     }
-    if cfg!(target_os="ios") && matches!(d.page,Page::Settings{..}) && d.keep.is_none() && d.confirm.is_none() && d.search.is_none() {
+    if cfg!(target_os="ios") && matches!(d.page,Page::Settings{..}) && d.keep.is_none() && d.confirm.is_none() {
         spawn_mobile_settings(commands,d,settings);
         return;
     }
@@ -2396,9 +2396,17 @@ fn spawn_mobile_settings(commands:&mut Commands,d:&Drawn,list:&[Setting]) {
         root.spawn(Node{position_type:PositionType::Absolute,left:Val::Percent(6.0),top:Val::Percent(17.0),width:Val::Percent(23.0),height:Val::Percent(72.0),flex_direction:FlexDirection::Column,row_gap:Val::Px(2.0),..default()}).with_children(|r|{
             for item in rail {mobile_button(r,PauseButton::Rail(item),rail_label(item,d.device.1),Val::Percent(100.0),Val::Percent(94.0/count),RailItem::of(d.scope)==item);}
         });
+        if let Some((query, typing)) = &d.search {
+            let words = if query.is_empty() { "Search settings…".to_string() } else {
+                format!("Search: {}{}", query, if *typing { "|" } else { "" })
+            };
+            root.spawn(Node {position_type:PositionType::Absolute,left:Val::Percent(31.0),right:Val::Percent(6.0),top:Val::Percent(16.0),height:Val::Percent(8.0),..default()}).with_children(|r| {
+                mobile_button(r,PauseButton::SearchField,words,Val::Percent(100.0),Val::Percent(100.0),*typing);
+            });
+        }
         let lines=d.lines.max(1);let first=d.scroll.min(d.entries.len().saturating_sub(lines));
         let surface=if d.dropdown.is_some(){touch::Surface::Choices}else{touch::Surface::Rows};
-        root.spawn((surface,Node{position_type:PositionType::Absolute,left:Val::Percent(31.0),right:Val::Percent(6.0),top:Val::Percent(17.0),height:Val::Percent(65.0),flex_direction:FlexDirection::Column,row_gap:Val::Px(1.0),..default()})).with_children(|rows|{
+        root.spawn((surface,Node{position_type:PositionType::Absolute,left:Val::Percent(31.0),right:Val::Percent(6.0),top:Val::Percent(if d.search.is_some(){25.0}else{17.0}),height:Val::Percent(if d.search.is_some(){57.0}else{65.0}),flex_direction:FlexDirection::Column,row_gap:Val::Px(1.0),..default()})).with_children(|rows|{
             if let Some((o,names))=d.dropdown.and_then(|o|Some((o,d.list(o.row)?.0))){
                 for (k,name) in names.iter().enumerate().skip(o.first).take(DROP_ROWS){
                     mobile_button(rows,PauseButton::Choice(o.row,k),d.choice_words(o.row,k,name),Val::Percent(100.0),Val::Percent(94.0/(names.len().min(DROP_ROWS).max(1) as f32)),k==o.at);

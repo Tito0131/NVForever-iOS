@@ -280,6 +280,26 @@ pub fn register(app: &mut App) {
         set: |_, _| {},
         slider: None,
     };
+    #[cfg(target_os="ios")]
+    settings::add_choice_list(
+        app,
+        setting("mobile-texture-detail", "Texture detail", "Full uses original textures. Half and Quarter drop the highest available world DDS mip levels, reducing real texture memory. Restart for all already-loaded textures to change. UI and textures without suitable mips remain intact."),
+        ChoiceList {
+            names: |_| vec!["Full".into(), "Half".into(), "Quarter".into()],
+            chosen: |_| ["Full","Half","Quarter"][nvf_assets::texture::mobile_texture_detail() as usize].into(),
+            pick: |_, name| set_texture_detail(name),
+            save: |_| ["Full","Half","Quarter"][nvf_assets::texture::mobile_texture_detail() as usize].into(),
+            load: |_, name| set_texture_detail(name),
+            ask_keep: false,
+        },
+    );
+    #[cfg(target_os="ios")]
+    settings::add_setting(app, Setting {
+        key: "mobile-resolution-auto", group: "Display", label: "Automatic resolution scaling",
+        note: "When enabled, thermal pressure may lower world resolution and cooling restores the selected setting. Off keeps the selected resolution fixed.",
+        switches: "", get: |w| w.resource::<ThermalSettings>().resolution_auto,
+        set: |w,on| w.resource_mut::<ThermalSettings>().resolution_auto=on, slider: None,
+    });
     settings::add_choice_list(
         app,
         setting(
@@ -378,8 +398,14 @@ pub fn register(app: &mut App) {
 }
 
 #[derive(Resource)]
-struct ThermalSettings { automatic: bool }
-impl Default for ThermalSettings { fn default() -> Self { Self { automatic: cfg!(target_os = "ios") } } }
+struct ThermalSettings { automatic: bool, resolution_auto: bool }
+impl Default for ThermalSettings { fn default() -> Self { Self { automatic: cfg!(target_os = "ios"), resolution_auto: false } } }
+#[cfg(target_os="ios")]
+fn set_texture_detail(name:&str)->bool {
+    let skip=match name {"Full"=>0,"Half"=>1,"Quarter"=>2,_=>return false};
+    nvf_assets::texture::set_mobile_texture_detail(skip);
+    true
+}
 
 #[derive(Resource)]
 pub(crate) struct ThermalRuntime {
@@ -392,6 +418,8 @@ pub(crate) struct ThermalRuntime {
     focused: bool,
     #[cfg(target_os = "ios")]
     ios_menu_saving: bool,
+    #[cfg(target_os="ios")]
+    resolution_auto: bool,
     #[cfg(target_os = "ios")]
     ios_critical: bool,
     #[cfg(target_os = "ios")]
@@ -411,6 +439,8 @@ impl Default for ThermalRuntime {
             focused: true,
             #[cfg(target_os = "ios")]
             ios_menu_saving: false,
+            #[cfg(target_os="ios")]
+            resolution_auto: false,
             #[cfg(target_os = "ios")]
             ios_critical: false,
             #[cfg(target_os = "ios")]
@@ -437,8 +467,8 @@ impl ThermalRuntime {
     }
     #[cfg(target_os="ios")]
     pub(crate) fn thermal_diagnostics(&self)->String {
-        format!("thermal_policy level={:?} menu_power_saving={} critical_cap={} adaptive_rank={} resolution_policy=manual observed_state_ms_nominal_fair_serious_critical={:?} observed_transitions={}",
-            self.policy.level,self.ios_menu_saving,self.ios_critical,0,self.ios_thermal_ms,self.ios_thermal_transitions)
+        format!("thermal_policy level={:?} menu_power_saving={} critical_cap={} adaptive_rank={} resolution_policy={} observed_state_ms_nominal_fair_serious_critical={:?} observed_transitions={}",
+            self.policy.level,self.ios_menu_saving,self.ios_critical,self.policy.fsr_rank(0),if self.resolution_auto{"automatic"}else{"manual"},self.ios_thermal_ms,self.ios_thermal_transitions)
     }
     pub(crate) fn render_request(
         &self,
@@ -447,7 +477,8 @@ impl ThermalRuntime {
     ) -> UpscalerChoice {
         // iOS never overrides the user-selected world resolution. Android retains
         // its existing opt-in thermal upscaler policy.
-        if cfg!(target_os="ios") { return requested; }
+        #[cfg(target_os="ios")]
+        if !self.resolution_auto { return requested; }
         let quality = match requested { UpscalerChoice::Fsr(q) | UpscalerChoice::Sgsr2(q) => q, _ => return requested };
         if !supported {
             return requested;
@@ -543,6 +574,7 @@ fn thermal_update(
     {
         // Reduce drawing while menus are open; do not change gameplay/physics
         // or the persisted requested cap. Exclude ordinary A/B benchmarks.
+        runtime.resolution_auto=settings.resolution_auto && !crate::ios_platform::benchmark_active();
         runtime.ios_menu_saving=settings.automatic && !runtime.suspended
             && !crate::ios_platform::benchmark_active()
             && play.as_deref().is_some_and(|s| *s.get()==nvf_play::PlayState::Menu);

@@ -39,6 +39,10 @@ pub(super) struct PlatinumRasterState {
     fill: Option<objc2_metal::MTLTriangleFillMode>,
     clip: Option<objc2_metal::MTLDepthClipMode>,
     bias: Option<[u32;3]>,
+    viewport: Option<[u64;6]>,
+    scissor: Option<[usize;4]>,
+    stencil_reference: Option<u32>,
+    blend_constants: Option<[u32;4]>,
 }
 #[cfg(target_os = "ios")]
 fn changed<T: Copy + PartialEq>(old:&mut Option<T>, new:T)->bool{
@@ -1532,6 +1536,11 @@ impl crate::CommandEncoder for super::CommandEncoder {
         } else {
             depth_range.end
         };
+        #[cfg(target_os="ios")]
+        if platinum_submission_enabled() && !changed(&mut self.state.platinum_raster.viewport,[
+            (rect.x as f64).to_bits(),(rect.y as f64).to_bits(),(rect.w as f64).to_bits(),(rect.h as f64).to_bits(),
+            (depth_range.start as f64).to_bits(),(zfar as f64).to_bits()
+        ]) {return;}
         let encoder = self.state.render.as_ref().unwrap();
         encoder.setViewport(MTLViewport {
             originX: rect.x as _,
@@ -1550,14 +1559,20 @@ impl crate::CommandEncoder for super::CommandEncoder {
             width: rect.w as _,
             height: rect.h as _,
         };
+        #[cfg(target_os="ios")]
+        if platinum_submission_enabled() && !changed(&mut self.state.platinum_raster.scissor,[scissor.x,scissor.y,scissor.width,scissor.height]) {return;}
         let encoder = self.state.render.as_ref().unwrap();
         encoder.setScissorRect(scissor);
     }
     unsafe fn set_stencil_reference(&mut self, value: u32) {
+        #[cfg(target_os="ios")]
+        if platinum_submission_enabled() && !changed(&mut self.state.platinum_raster.stencil_reference,value) {return;}
         let encoder = self.state.render.as_ref().unwrap();
         encoder.setStencilFrontReferenceValue_backReferenceValue(value, value);
     }
     unsafe fn set_blend_constants(&mut self, color: &[f32; 4]) {
+        #[cfg(target_os="ios")]
+        if platinum_submission_enabled() && !changed(&mut self.state.platinum_raster.blend_constants,(*color).map(f32::to_bits)) {return;}
         let encoder = self.state.render.as_ref().unwrap();
         encoder.setBlendColorRed_green_blue_alpha(color[0], color[1], color[2], color[3]);
     }

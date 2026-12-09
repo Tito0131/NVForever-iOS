@@ -1004,9 +1004,30 @@ pub fn update_lod(
     // Only the few squares with drawn cells have nonzero fade inputs.
     let mut active_steps=Vec::new();
     if fast_path{
+        let lod=&mut *lod;
         active_steps.extend(masks.keys().map(|&sq|(sq,std::array::from_fn(|i|fade::step(drawn.block_level(chunk_cell(sq,i)))))));
         active_steps.sort_unstable_by_key(|(sq,_)|*sq);
-        if lod.settled_inputs.as_ref().is_some_and(|old|old.root==root&&old.choice==lod.choice&&old.full==full&&old.masks==masks&&old.steps==active_steps){return;}
+        // A settled frame with identical terrain cuts and object membership
+        // has no rebuild work even if the nearby fade steps change. Update
+        // only the affected blocks; neither traverse the terrain nor walk
+        // the whole distant object grid. All active keys come from masks.
+        if let Some(old)=lod.settled_inputs.as_mut().filter(|old|old.root==root&&old.choice==lod.choice&&old.full==full&&old.masks==masks){
+            if old.steps!=active_steps {
+                for ((sq,before),(_,after)) in old.steps.iter().zip(&active_steps) {
+                    if before==after {continue;}
+                    if let Some(block)=lod.block_entities.get_mut(sq) {
+                        for &(i,e) in &block.pieces {
+                            if block.steps[i]!=after[i] {
+                                commands.entity(e).insert(fade::complement(after[i]));
+                            }
+                        }
+                        block.steps=*after;
+                    }
+                }
+                old.steps=active_steps;
+            }
+            return;
+        }
     }
     lod.settled_inputs=None;
     let mut terrain_waiting=false;

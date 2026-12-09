@@ -248,9 +248,15 @@ fn trees_of(lo: &fnv_esm::LoadOrder, schema: &fnv_esm::Schema, index: &fnv_world
 /// to `origin`: per card four vertices at the foot, UV_1 = corner offset (x right, y
 /// up), UV_0 = the billboard picture (v = 1 at the bottom). Returns the mesh and its
 /// bounds in the same space.
-pub fn cards(trees: &[Placed], origin: Vec3, [w, h]: [f32; 2]) -> (Mesh, Aabb) {
+pub fn cards(trees: &[Placed], origin: Vec3, size: [f32; 2]) -> (Mesh, Aabb) {
+    cards_with_index_mode(trees, origin, size, false)
+}
+
+fn cards_with_index_mode(trees: &[Placed], origin: Vec3, [w, h]: [f32; 2], compact: bool) -> (Mesh, Aabb) {
     let n = trees.len();
-    let (mut pos, mut uv, mut corner, mut idx) = (Vec::with_capacity(4 * n), Vec::with_capacity(4 * n), Vec::with_capacity(4 * n), Vec::with_capacity(6 * n));
+    let compact = compact && n <= 16_384;
+    let (mut pos, mut uv, mut corner) = (Vec::with_capacity(4 * n), Vec::with_capacity(4 * n), Vec::with_capacity(4 * n));
+    let mut idx = if compact { Indices::U16(Vec::with_capacity(6 * n)) } else { Indices::U32(Vec::with_capacity(6 * n)) };
     let (mut lo, mut hi) = (Vec3::splat(f32::MAX), Vec3::splat(f32::MIN));
     for t in trees {
         let foot = Vec3::from_array(t.pos) - origin;
@@ -264,7 +270,10 @@ pub fn cards(trees: &[Placed], origin: Vec3, [w, h]: [f32; 2]) -> (Mesh, Aabb) {
             corner.push([cx, cy]);
             uv.push([u, v]);
         }
-        idx.extend([first, first + 1, first + 2, first, first + 2, first + 3]);
+        match &mut idx {
+            Indices::U16(v) => { let b=first as u16; v.extend([b,b+1,b+2,b,b+2,b+3]); }
+            Indices::U32(v) => v.extend([first,first+1,first+2,first,first+2,first+3]),
+        }
     }
     if lo.x > hi.x {
         (lo, hi) = (Vec3::ZERO, Vec3::ZERO);
@@ -275,7 +284,7 @@ pub fn cards(trees: &[Placed], origin: Vec3, [w, h]: [f32; 2]) -> (Mesh, Aabb) {
     mesh.insert_attribute(Mesh::ATTRIBUTE_NORMAL, vec![[0.0, 0.0, 1.0]; 4 * n]);
     mesh.insert_attribute(Mesh::ATTRIBUTE_UV_0, uv);
     mesh.insert_attribute(Mesh::ATTRIBUTE_UV_1, corner);
-    mesh.insert_indices(Indices::U32(idx));
+    mesh.insert_indices(idx);
     (mesh, Aabb::from_min_max(lo, hi))
 }
 
@@ -429,9 +438,7 @@ pub fn update_distant_trees(
             let board = trees.bases.entry(b).or_insert_with(|| board(&world, b, &mut models, &mut materials)).clone();
             let Some((mat, size)) = board else { continue };
             let list = &by_base[&b];
-            let (mesh, aabb) = cards(list, origin, size);
-            #[cfg(target_os="ios")]
-            let mesh={let mut mesh=mesh;if crate::ios_platform::platinum_gameplay_renderer_enabled(){crate::lod::compact_triangle_indices(&mut mesh);}mesh};
+            let (mesh, aabb) = cards_with_index_mode(list, origin, size, fast_path);
             let mesh_handle=models.meshes.add(mesh);
             #[cfg(target_os="ios")]
             crate::platinum_billboards::published(mesh_handle.id(),&models.meshes,mat.id(),&materials,&models.images);
@@ -548,6 +555,27 @@ mod tests {
                 changed_tree_fades(&old, &new, |g, k| actual[keys.iter().position(|&x| x == g).unwrap()].1 = k);
                 assert_eq!(actual, after);
             }
+        }
+    }
+
+    #[test]
+    fn direct_compact_cards_match_original_indices_and_attributes() {
+        let trees=vec![Placed{base:1,pos:[10.0,20.0,30.0],scale:1.0};16_385];
+        for n in [0,1,2,16_384,16_385] {
+            let (old, a)=cards(&trees[..n],Vec3::ZERO,[100.0,175.0]);
+            let (new, b)=cards_with_index_mode(&trees[..n],Vec3::ZERO,[100.0,175.0],true);
+            assert_eq!(a.min(),b.min()); assert_eq!(a.max(),b.max());
+            assert_eq!(old.count_vertices(),new.count_vertices());
+            for attr in [Mesh::ATTRIBUTE_POSITION,Mesh::ATTRIBUTE_NORMAL] {
+                assert_eq!(old.attribute(attr.id).unwrap().as_float3(),new.attribute(attr.id).unwrap().as_float3());
+            }
+            for attr in [Mesh::ATTRIBUTE_UV_0,Mesh::ATTRIBUTE_UV_1] {
+                let Some(VertexAttributeValues::Float32x2(a))=old.attribute(attr.id) else {panic!("UV layout")};
+                let Some(VertexAttributeValues::Float32x2(b))=new.attribute(attr.id) else {panic!("UV layout")};
+                assert_eq!(a,b);
+            }
+            assert!(old.indices().unwrap().iter().eq(new.indices().unwrap().iter()));
+            assert_eq!(matches!(new.indices(),Some(Indices::U16(_))),n<=16_384);
         }
     }
 

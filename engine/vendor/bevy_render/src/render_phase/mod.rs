@@ -163,6 +163,8 @@ where
     /// remove items from bins can quickly find the bin each entity was located
     /// in in order to remove it.
     cached_entity_bin_keys: MainEntityHashMap<CachedBinnedEntity<BPI>>,
+    #[cfg(target_os="ios")]
+    platinum_removed_scratch: Vec<MainEntity>,
 
     /// The gpu preprocessing mode configured for the view this phase is associated
     /// with.
@@ -1192,9 +1194,17 @@ where
             // locks.
         }
 
-        self.render_batchable_meshes(render_pass, world, view)?;
-        self.render_unbatchable_meshes(render_pass, world, view)?;
-        self.render_non_meshes(render_pass, world, view)?;
+        // Draw preparation above still runs even on an empty phase.
+        // Avoid taking the additional registry locks for empty categories.
+        if !self.batchable_meshes.is_empty() || !self.multidrawable_meshes.is_empty() {
+            self.render_batchable_meshes(render_pass, world, view)?;
+        }
+        if !self.unbatchable_meshes.is_empty() {
+            self.render_unbatchable_meshes(render_pass, world, view)?;
+        }
+        if !self.non_mesh_items.is_empty() {
+            self.render_non_meshes(render_pass, world, view)?;
+        }
 
         Ok(())
     }
@@ -1331,9 +1341,7 @@ where
         let draw_functions = world.resource::<DrawFunctions<BPI>>();
         let mut draw_functions = draw_functions.write();
 
-        for (batch_set_key, bin_key) in self.unbatchable_meshes.keys() {
-            let unbatchable_entities =
-                &self.unbatchable_meshes[&(batch_set_key.clone(), bin_key.clone())];
+        for ((batch_set_key, bin_key), unbatchable_entities) in &self.unbatchable_meshes {
             for (entity_index, entity) in unbatchable_entities.entities.iter().enumerate() {
                 let unbatchable_dynamic_offset = match &unbatchable_entities.buffer_indices {
                     UnbatchableBinnedEntityIndexSet::NoEntities => {
@@ -1450,6 +1458,19 @@ where
     /// the entity and the input uniform index it was binned with), as [`Self::remove`] does,
     /// and returns how many went.
     pub fn nvf_retain_binned(&mut self, mut keep: impl FnMut(MainEntity, InputUniformIndex) -> bool) -> usize {
+        #[cfg(target_os="ios")]
+        if std::env::var_os("NVF_PLATINUM_GAMEPLAY_RENDERER").as_deref()!=Some(std::ffi::OsStr::new("0")) {
+            // Preserve the exact removal order, including the effects of swap
+            // removal in the bins. Reuse scratch, never a previous keep result.
+            let mut gone=core::mem::take(&mut self.platinum_removed_scratch);
+            gone.extend(self.cached_entity_bin_keys.iter()
+                .filter(|(entity,cached)| !keep(**entity,cached.nvf_input_uniform_index))
+                .map(|(entity,_)|*entity));
+            let count=gone.len();
+            for entity in gone.drain(..) {self.remove(entity);}
+            if gone.capacity()<=4096 {self.platinum_removed_scratch=gone;}
+            return count;
+        }
         let gone: Vec<MainEntity> = self
             .cached_entity_bin_keys
             .iter()
@@ -1581,6 +1602,8 @@ where
                 GpuPreprocessingMode::None => BinnedRenderPhaseBatchSets::DynamicUniforms(vec![]),
             },
             cached_entity_bin_keys: MainEntityHashMap::default(),
+            #[cfg(target_os="ios")]
+            platinum_removed_scratch: Vec::new(),
             gpu_preprocessing_mode: gpu_preprocessing,
         }
     }

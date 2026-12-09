@@ -4179,7 +4179,7 @@ pub fn prepare_mesh_bind_groups(
             };
             let groups = gpu_preprocessing_mesh_bind_groups
                 .entry(*phase_type_id)
-                .or_insert(MeshPhaseBindGroups::new(&render_device));
+                .or_insert_with(|| MeshPhaseBindGroups::new(&render_device));
             groups.reset();
 
             prepare_mesh_bind_groups_for_phase(

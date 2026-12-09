@@ -1353,7 +1353,11 @@ fn draw(
     for live in p.systems.values_mut().flatten().flatten() {
         let Some([right, up, back]) = (if live.camera_local { Some([Vec3::X, Vec3::Z, -Vec3::Y]) } else { world_basis }) else { continue };
         let alive = !live.particles.is_empty();
-        let seen = alive && frame.may_see(particle_bounds(&live.def, &live.particles), live.entity, &views);
+        let seen = alive && if parallel {
+            frame.may_see_lazy(|| particle_bounds(&live.def, &live.particles), live.entity, &views)
+        } else {
+            frame.may_see(particle_bounds(&live.def, &live.particles), live.entity, &views)
+        };
         if let Ok(mut v) = visibility.get_mut(live.entity) {
             let want = if seen { Visibility::Inherited } else { Visibility::Hidden };
             if *v != want {
@@ -1480,14 +1484,29 @@ pub struct FrameViews {
 }
 
 impl FrameViews {
-    pub fn new(views: Vec<(Frustum, RenderLayers)>) -> FrameViews {
+    pub fn new(mut views: Vec<(Frustum, RenderLayers)>) -> FrameViews {
         // A side plane whose normal is not clearly unit length (zero, tiny or NaN) means the
         // frustum was never set: NaN compares as None, so it counts as unset too.
         let unset = |f: &Frustum| f.half_spaces[..4].iter().any(|h| h.normal().length_squared().partial_cmp(&0.25) != Some(std::cmp::Ordering::Greater));
         let unsure = views.is_empty();
-        let (unset_views, views): (Vec<_>, Vec<_>) = views.into_iter().partition(|(f, _)| unset(f));
-        let unset_layers = unset_views.iter().fold(RenderLayers::none(), |all, (_, l)| all.union(l));
+        // Partition in place. Retain the original order of valid views and
+        // merge unset layers without a second allocation or camera vector.
+        let mut unset_layers=RenderLayers::none();
+        views.retain(|(f,l)| {
+            if unset(f) {unset_layers=unset_layers.union(l);false} else {true}
+        });
         FrameViews { views, unsure, unset_layers, layer0: RenderLayers::default() }
+    }
+
+    fn may_see_lazy(&self, bounds: impl FnOnce()->Option<Aabb>, e:Entity, views:&ParticleViews)->bool {
+        if self.unsure {return true;}
+        let Ok((g,layers))=views.placed.get(e) else {return true};
+        let layers=layers.unwrap_or(&self.layer0);
+        if layers.intersects(&self.unset_layers) {return true;}
+        // A missing/nonfinite bound must still fail open, even when no
+        // valid view has matching layers.
+        let Some(b)=bounds() else {return true};
+        !outside_every_view(&b,&g.affine(),layers,&self.views)
     }
 
     /// Whether some camera may see `bounds` (game space) of render entity `e`, placed by

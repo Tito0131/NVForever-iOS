@@ -124,6 +124,22 @@ pub(crate) fn policy(
     })
 }
 
+// Per prepared camera, keep at most four exact binding combinations per pass.
+// The temporal history and main targets can independently ping-pong. Never key
+// by dimensions or history parity alone: resource recreation can keep both.
+struct CachedComputeGroup {
+    layout: wgpu::BindGroupLayout,
+    params: wgpu::Buffer,
+    sampler: wgpu::Sampler,
+    views: [wgpu::TextureView; 5],
+    group: wgpu::BindGroup,
+}
+#[derive(Default)]
+struct ComputeGroups {
+    slots: Vec<CachedComputeGroup>,
+    next: usize,
+}
+
 struct ComputePass {
     pipeline: wgpu::ComputePipeline,
     layout: wgpu::BindGroupLayout,
@@ -153,20 +169,64 @@ impl ComputePass {
         encoder: &mut wgpu::CommandEncoder,
         size: UVec2,
         label: &str,
-        bindings: [wgpu::BindingResource<'_>; 7],
+        params: &wgpu::Buffer,
+        views: [&wgpu::TextureView; 5],
+        sampler: &wgpu::Sampler,
+        cache: &mut ComputeGroups,
     ) {
-        let mut entries = bindings.map(|resource| wgpu::BindGroupEntry {
-            binding: 0,
-            resource,
-        });
-        for (binding, entry) in entries.iter_mut().enumerate() {
-            entry.binding = binding as u32;
-        }
-        let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some(label),
-            layout: &self.layout,
-            entries: &entries,
-        });
+        use wgpu::BindingResource::{Sampler, TextureView};
+        let make_group = || {
+            let bindings = [
+                params.as_entire_binding(),
+                TextureView(views[0]),
+                TextureView(views[1]),
+                TextureView(views[2]),
+                Sampler(sampler),
+                TextureView(views[3]),
+                TextureView(views[4]),
+            ];
+            let mut entries = bindings.map(|resource| wgpu::BindGroupEntry {
+                binding: 0,
+                resource,
+            });
+            for (binding, entry) in entries.iter_mut().enumerate() {
+                entry.binding = binding as u32;
+            }
+            device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some(label),
+                layout: &self.layout,
+                entries: &entries,
+            })
+        };
+        #[cfg(target_os = "ios")]
+        let reuse = crate::ios_platform::platinum_gameplay_renderer_enabled();
+        #[cfg(not(target_os = "ios"))]
+        let reuse = false;
+        let group = if !reuse {
+            make_group()
+        } else if let Some(entry) = cache.slots.iter().find(|entry| {
+            &entry.layout == &self.layout && &entry.params == params
+                && &entry.sampler == sampler
+                && entry.views.iter().zip(views).all(|(old, new)| old == new)
+        }) {
+            entry.group.clone()
+        } else {
+            let group = make_group();
+            let entry = CachedComputeGroup {
+                layout: self.layout.clone(),
+                params: params.clone(),
+                sampler: sampler.clone(),
+                views: views.map(|view| view.clone()),
+                group: group.clone(),
+            };
+            if cache.slots.len() < 4 {
+                cache.slots.push(entry);
+            } else {
+                cache.slots[cache.next] = entry;
+                cache.next = (cache.next + 1) % 4;
+            }
+            group
+        };
         let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
             label: Some(label),
             timestamp_writes: None,
@@ -184,6 +244,8 @@ pub(crate) struct Sgsr2Pipelines(Option<(ComputePass, ComputePass)>);
 struct History {
     index: usize,
     clip_from_world: Option<DMat4>,
+    convert_groups: ComputeGroups,
+    upscale_groups: ComputeGroups,
 }
 
 #[derive(Component)]
@@ -355,37 +417,29 @@ pub(crate) fn sgsr2_pass(
     let span = diagnostics.time_span(encoder, "nvf_sgsr_2");
     common.corrected_depth(device, encoder, prepared, &depth.texture.texture);
     let depth_view = &prepared.depth_view;
-    use wgpu::BindingResource::{Sampler, TextureView};
     convert.dispatch(
         device,
         encoder,
         render_size,
         "sgsr2_convert",
-        [
-            sgsr.params.as_entire_binding(),
-            TextureView(target.main_texture_view()),
-            TextureView(depth_view),
-            TextureView(&motion.texture.default_view),
-            Sampler(&common.sampler),
-            TextureView(&sgsr.guides),
-            TextureView(&sgsr.packed_color),
-        ],
+        &sgsr.params,
+        [target.main_texture_view(), depth_view, &motion.texture.default_view,
+            &sgsr.guides, &sgsr.packed_color],
+        &common.sampler,
+        &mut history.convert_groups,
     );
     let next = 1 - history.index;
+    let previous_index = history.index;
     upscale.dispatch(
         device,
         encoder,
         output_size,
         "sgsr2_upscale",
-        [
-            sgsr.params.as_entire_binding(),
-            TextureView(&sgsr.history[history.index]),
-            TextureView(&sgsr.guides),
-            TextureView(&sgsr.packed_color),
-            Sampler(&common.sampler),
-            TextureView(target.main_texture_other_view()),
-            TextureView(&sgsr.history[next]),
-        ],
+        &sgsr.params,
+        [&sgsr.history[previous_index], &sgsr.guides, &sgsr.packed_color,
+            target.main_texture_other_view(), &sgsr.history[next]],
+        &common.sampler,
+        &mut history.upscale_groups,
     );
     if prepared.camera.screen_mark {
         common.restore_alpha(device, encoder, prepared, target);

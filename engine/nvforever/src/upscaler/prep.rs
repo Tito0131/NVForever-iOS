@@ -292,6 +292,10 @@ pub(crate) struct PreparedUpscale {
     // default view instead of allocating a fresh handle each SGSR frame.
     pub(crate) depth_view: wgpu::TextureView,
     expanded_depth: wgpu::Texture,
+    expanded_depth_view: wgpu::TextureView,
+    // One source texture and layout per view. All contents are still refreshed
+    // by the existing depth passes; only binding/view objects are retained.
+    depth_binding: std::sync::Mutex<Option<(wgpu::Texture, wgpu::BindGroupLayout, wgpu::BindGroup)>>,
     resolution: wgpu::Buffer,
     /// The upscaler reconstructed this frame (not the spatial fallback).
     pub(crate) history_valid: AtomicBool,
@@ -305,7 +309,10 @@ impl PreparedUpscale {
         Self {
             render_size, output_size, camera, reset: true,
             depth_view: depth.create_view(&default()),
-            depth, expanded_depth,
+            depth,
+            expanded_depth_view: expanded_depth.create_view(&default()),
+            expanded_depth,
+            depth_binding: std::sync::Mutex::new(None),
             resolution: device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: Some("fsr_resolution"), contents: &resolution_bytes, usage: wgpu::BufferUsages::UNIFORM,
             }),
@@ -511,6 +518,22 @@ impl Pipelines {
         ] })
     }
 
+    fn source_depth_group(&self, device: &wgpu::Device, prepared: &PreparedUpscale, depth: &wgpu::Texture) -> wgpu::BindGroup {
+        #[cfg(target_os = "ios")]
+        if crate::ios_platform::platinum_gameplay_renderer_enabled() {
+            let mut cache = prepared.depth_binding.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some((texture, layout, group)) = cache.as_ref() {
+                if texture == depth && layout == &self.depth_layout {
+                    return group.clone();
+                }
+            }
+            let group = self.depth_group(device, prepared, &depth.create_view(&default()));
+            *cache = Some((depth.clone(), self.depth_layout.clone(), group.clone()));
+            return group;
+        }
+        self.depth_group(device, prepared, &depth.create_view(&default()))
+    }
+
     /// A bind group of the fallback layout: `source`, the resolution uniform and the sampler.
     pub(crate) fn fallback_group(&self, device: &wgpu::Device, label: &str, prepared: &PreparedUpscale, source: &wgpu::TextureView) -> wgpu::BindGroup {
         device.create_bind_group(&wgpu::BindGroupDescriptor { label: Some(label), layout: &self.fallback_layout, entries: &[
@@ -534,16 +557,15 @@ impl Pipelines {
     /// The depth prepass (render rectangle) into [`PreparedUpscale::depth`], first-person
     /// depth unsqueezed (`fsr_depth.wgsl` `prepare_depth`).
     pub(crate) fn corrected_depth(&self, device: &wgpu::Device, encoder: &mut wgpu::CommandEncoder, prepared: &PreparedUpscale, depth: &wgpu::Texture) {
-        let depth_view = depth.create_view(&default());
-        let group = self.depth_group(device, prepared, &depth_view);
-        Self::draw_depth(encoder, &prepared.depth.create_view(&default()), &self.prepare_depth, &group);
+        let group = self.source_depth_group(device, prepared, depth);
+        Self::draw_depth(encoder, &prepared.depth_view, &self.prepare_depth, &group);
     }
 
     /// [`PreparedUpscale::depth`] (drawn by [`Self::corrected_depth`]) again as an R32Float
     /// colour image, for an FSR given its images through a FidelityFX API library (fsr.rs,
     /// ffx_api.rs `Frame::depth`; `fsr_depth.wgsl` `depth_as_color`).
     pub(crate) fn depth_as_color(&self, device: &wgpu::Device, encoder: &mut wgpu::CommandEncoder, prepared: &PreparedUpscale, target: &wgpu::Texture) {
-        let group = self.depth_group(device, prepared, &prepared.depth.create_view(&default()));
+        let group = self.depth_group(device, prepared, &prepared.depth_view);
         let target = target.create_view(&default());
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("fsr_depth_as_color"), color_attachments: &[Some(wgpu::RenderPassColorAttachment { view: &target, depth_slice: None, resolve_target: None, ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::BLACK), store: wgpu::StoreOp::Store } })],
@@ -558,9 +580,8 @@ impl Pipelines {
     /// texels and copied back over it, for the screen-space effects after the upscaler.
     pub(crate) fn expand_depth(&self, device: &wgpu::Device, encoder: &mut wgpu::CommandEncoder, prepared: &PreparedUpscale, depth: &wgpu::Texture) {
         if prepared.render_size == prepared.output_size { return; }
-        let source = depth.create_view(&default());
-        let group = self.depth_group(device, prepared, &source);
-        Self::draw_depth(encoder, &prepared.expanded_depth.create_view(&default()), &self.expand_depth, &group);
+        let group = self.source_depth_group(device, prepared, depth);
+        Self::draw_depth(encoder, &prepared.expanded_depth_view, &self.expand_depth, &group);
         encoder.copy_texture_to_texture(prepared.expanded_depth.as_image_copy(), depth.as_image_copy(), prepared.expanded_depth.size());
     }
 

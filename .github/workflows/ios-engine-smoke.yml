@@ -241,6 +241,7 @@ jobs:
             <key>CFBundleSupportedPlatforms</key><array><string>iPhoneOS</string></array>
             <key>MinimumOSVersion</key><string>16.0</string>
             <key>LSRequiresIPhoneOS</key><true/>
+            <key>CADisableMinimumFrameDurationOnPhone</key><true/>
             <key>UIDeviceFamily</key><array><integer>1</integer></array>
             <key>UIRequiredDeviceCapabilities</key><array><string>arm64</string></array>
             <key>UILaunchScreen</key><dict/>
@@ -285,6 +286,7 @@ jobs:
               assert p['CFBundleShortVersionString'] == '0.0.38'
               assert p['CFBundleVersion'] == os.environ['GITHUB_RUN_NUMBER'] + '.' + os.environ['GITHUB_RUN_ATTEMPT']
               assert p['CFBundleIdentifier'] == 'com.illusionz131.mojave'
+              assert p['CADisableMinimumFrameDurationOnPhone'] is True
               assert p['CFBundleDisplayName'] == 'Platinum Engine'
               assert p['CFBundleIcons']['CFBundlePrimaryIcon']['CFBundleIconFiles'] == ['AppIcon60x60']
               import struct

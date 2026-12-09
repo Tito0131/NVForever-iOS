@@ -336,6 +336,12 @@ impl crate::Surface for super::Surface {
         if OsFeatures::display_sync() {
             render_layer.setDisplaySyncEnabled(display_sync);
         }
+        #[cfg(target_os = "ios")]
+        log::info!(
+            "Platinum Metal surface: actual_present_mode={:?} display_sync_toggle_supported={} maximum_drawable_count={} framebuffer_only={} drawable={}x{}",
+            config.present_mode, OsFeatures::display_sync(), render_layer.maximumDrawableCount(),
+            framebuffer_only, config.extent.width, config.extent.height
+        );
 
         Ok(())
     }

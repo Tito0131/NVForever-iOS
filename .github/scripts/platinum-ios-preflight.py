@@ -98,6 +98,8 @@ assert f"<string>{version}</string>" in workflow
 assert f"Platinum-Engine-{version}" in workflow
 assert f"p['CFBundleShortVersionString'] == '{version}'" in workflow
 assert "com.illusionz131.mojave" in workflow
+assert "<key>CADisableMinimumFrameDurationOnPhone</key><true/>" in workflow
+assert "p[\'CADisableMinimumFrameDurationOnPhone\'] is True" in workflow
 
 base = "engine/vendor/bevy_post_process/src/auto_exposure/"
 assert 'PLATINUM_IOS_SPARSE_HISTOGRAM' in read(base + "pipeline.rs")

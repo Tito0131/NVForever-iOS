@@ -363,6 +363,10 @@ fn patch_display_sum(mut state: ResMut<FunctionsShader>, mut shaders: ResMut<Ass
             None => (patched, false),
         }
     };
+    #[cfg(target_os="ios")]
+    let patched=if !physical&&crate::ios_platform::platinum_gameplay_renderer_enabled(){
+        match display_shader::platinum_live_functions(&patched){Some(next)=>{info!("Platinum gameplay: direct-light zero-contribution admission active");next},None=>{warn!("Platinum gameplay: light loop anchors changed, original complete shader retained");patched}}
+    }else{patched};
     let patched = crate::fog::with_source(shader, patched);
     // Nothing is published as installed unless the patched shader is in place: a gate
     // reported installed over Bevy's ungated text would hand the cube to every lit shader.
@@ -724,6 +728,10 @@ fn patch_attenuation(mut state: ResMut<LightingShader>, mut shaders: ResMut<Asse
         error!("{PBR_LIGHTING}: expected anchors not found (Bevy changed?); lights keep Bevy's defaults");
         return;
     };
+    #[cfg(target_os="ios")]
+    let patched=if !physical&&crate::ios_platform::platinum_gameplay_renderer_enabled(){
+        match display_shader::platinum_live_lighting(&patched){Some(next)=>{info!("Platinum gameplay: cone-first spotlight and zero-diffuse BRDF admission active");next},None=>{warn!("Platinum gameplay: BRDF anchors changed, original complete shader retained");patched}}
+    }else{patched};
     let patched = crate::fog::with_source(shader, patched);
     let _ = shaders.insert(&state.handle, patched);
     if physical {

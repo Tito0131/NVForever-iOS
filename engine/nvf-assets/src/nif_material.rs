@@ -1036,6 +1036,13 @@ impl MaterialExtension for NifSurface {
                 fragment.shader_defs.push("PIPBOY_SCREEN".into());
             }
         }
+        #[cfg(target_os="ios")]
+        if std::env::var_os("NVF_PLATINUM_GAMEPLAY_RENDERER").as_deref()!=Some(std::ffi::OsStr::new("0")) &&
+            !key.bind_group_data.first_person&&!key.bind_group_data.refract&&!key.bind_group_data.pipboy_screen&&
+            descriptor.depth_stencil.as_ref().is_some_and(|d|d.depth_write_enabled==Some(false))&&
+            !descriptor.vertex.shader_defs.contains(&ShaderDefVal::from("PREPASS_PIPELINE")){
+            if let Some(fragment)=descriptor.fragment.as_mut(){fragment.shader_defs.push("PLATINUM_TRANSPARENT_ZERO".into());}
+        }
         if key.bind_group_data.anti_tiling {
             crate::terrain_sampling::anti_tiling_defs(descriptor, true);
         }

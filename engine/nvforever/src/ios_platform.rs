@@ -12,7 +12,7 @@ const BUILD_ID: &str = match option_env!("MOJAVE_BUILD_ID") { Some(id)=>id, None
 // Never changes saved graphics settings or overrides the thermal safety cap.
 #[derive(serde::Deserialize,Default)]
 #[serde(default,deny_unknown_fields)]
-struct Benchmark { drawable_latency:Option<u32>, fixed_resolution:bool, frame_cap:Option<u32>, late_drawable:Option<bool>, baseline_cpu_pools:bool, parallel_update:bool, full_render_diagnostics:bool, gpu_occlusion:Option<bool>, taa_resource_reuse:Option<bool>, indexed_first_person_culling:Option<bool>, blur_resource_reuse:Option<bool>, stream_scratch_reuse:Option<bool>, metal_attachment_diagnostics:Option<bool>, platinum_shadow:bool, platinum_asset_capture:bool, platinum_preview:bool, platinum_resident_draw:bool, platinum_gpu_preview:bool, platinum_phase4_live:bool }
+struct Benchmark { drawable_latency:Option<u32>, fixed_resolution:bool, frame_cap:Option<u32>, late_drawable:Option<bool>, baseline_cpu_pools:bool, parallel_update:bool, full_render_diagnostics:bool, gpu_occlusion:Option<bool>, taa_resource_reuse:Option<bool>, indexed_first_person_culling:Option<bool>, blur_resource_reuse:Option<bool>, stream_scratch_reuse:Option<bool>, metal_attachment_diagnostics:Option<bool>, platinum_shadow:bool, platinum_asset_capture:bool, platinum_preview:bool, platinum_resident_draw:bool, platinum_gpu_preview:bool, platinum_phase4_live:bool, platinum_gameplay_renderer:Option<bool> }
 static BENCHMARK: std::sync::OnceLock<Benchmark> = std::sync::OnceLock::new();
 // fixed_resolution remains accepted for older benchmark files; resolution is now always manual.
 pub(crate) fn benchmark_parallel_update()->bool { BENCHMARK.get().is_some_and(|b|b.parallel_update) }
@@ -30,6 +30,7 @@ static A19_PROFILE:std::sync::OnceLock<bool>=std::sync::OnceLock::new();
 pub(crate) fn a19_profile()->bool { *A19_PROFILE.get_or_init(||select_a19_profile(&device_model().unwrap_or_default(),std::thread::available_parallelism().ok().map(|n|n.get()),BENCHMARK.get().is_some_and(|b|b.baseline_cpu_pools))) }
 pub(crate) fn benchmark_cap(requested:u32)->u32 { BENCHMARK.get().and_then(|b|b.frame_cap).unwrap_or(requested) }
 pub(crate) fn benchmark_active()->bool { BENCHMARK.get().is_some() }
+pub(crate) fn platinum_gameplay_renderer_enabled()->bool { BENCHMARK.get().and_then(|b|b.platinum_gameplay_renderer).unwrap_or(true) }
 pub(crate) fn platinum_shadow_enabled()->bool { BENCHMARK.get().is_some_and(|b|b.platinum_shadow) }
 pub(crate) fn platinum_asset_capture_enabled()->bool { BENCHMARK.get().is_some_and(|b|b.platinum_asset_capture) }
 pub(crate) fn platinum_preview_enabled()->bool { BENCHMARK.get().is_some_and(|b|b.platinum_shadow&&b.platinum_asset_capture&&b.platinum_preview&&!b.platinum_gpu_preview) }
@@ -51,6 +52,7 @@ fn benchmark_setup(doc:&Path)->String {
     std::env::set_var("NVF_IOS_LATE_DRAWABLE",if default_late {"1"} else {"0"});
     std::env::set_var("NVF_IOS_CPU_DIAGNOSTIC_STRIDE","4");
     std::env::set_var("NVF_IOS_METAL_ATTACHMENT_DIAGNOSTICS","1");
+    std::env::set_var("NVF_PLATINUM_GAMEPLAY_RENDERER","1");
     let path=doc.join("Mojave-Benchmark.json");
     if !path.exists(){return format!("benchmark=off drawable_latency=2 late_drawable_requested={default_late} gpu_occlusion_override=None taa_resource_reuse=true indexed_first_person_culling=true blur_resource_reuse=true stream_scratch_reuse=true metal_attachment_diagnostics=true cpu_only_render_publish_stride=4");}
     let value=fs::metadata(&path).ok().filter(|m|m.len()<=4096).and_then(|_|fs::read(&path).ok())
@@ -69,8 +71,10 @@ fn benchmark_setup(doc:&Path)->String {
     let preview=b.platinum_shadow&&b.platinum_asset_capture&&b.platinum_preview&&!gpu_preview;
     let resident=b.platinum_shadow&&b.platinum_asset_capture&&b.platinum_resident_draw&&!b.platinum_preview&&!gpu_preview;
     let phase4_live=b.platinum_shadow&&b.platinum_asset_capture&&b.platinum_phase4_live&&!b.platinum_preview&&!b.platinum_gpu_preview&&!b.platinum_resident_draw;
+    let gameplay=b.platinum_gameplay_renderer.unwrap_or(true);
+    std::env::set_var("NVF_PLATINUM_GAMEPLAY_RENDERER",if gameplay{"1"}else{"0"});
     let _=BENCHMARK.set(b);
-    format!("{report} platinum_preview={preview} platinum_resident_draw={resident} platinum_gpu_preview={gpu_preview} platinum_phase4_live={phase4_live}")
+    format!("{report} platinum_preview={preview} platinum_resident_draw={resident} platinum_gpu_preview={gpu_preview} platinum_phase4_live={phase4_live} platinum_gameplay_renderer={gameplay}")
 }
 static RESTART_NOTICE: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
 pub(crate) fn notice(message: String) { if let Ok(mut n) = RESTART_NOTICE.lock() { *n = Some(message); } }

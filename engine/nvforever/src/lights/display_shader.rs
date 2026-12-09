@@ -644,3 +644,53 @@ fn nvf_first_person_physical(light_id: u32, light_contrib: vec3<f32>, specular: 
 pub fn unix_lines(source: &str) -> String {
     source.replace("\r\n", "\n")
 }
+
+ 
+/// Platinum live gameplay display-lighting path. These edits operate on the
+/// complete production shader, not a shadow/probe render. Keep all ordinary
+/// source shadow filtering, material extensions and output processing.
+/// Only skip work whose contribution is already zero. All anchors must match.
+pub(crate) fn platinum_live_lighting(source:&str)->Option<String>{
+    let mut result=source.to_owned();
+    let old="    if (enable_diffuse) {\n        diffuse = diffuse_color * Fd_Burley(input, &derived_input);";
+    if result.matches(old).count()!=2{return None;}
+    result=result.replace(old,"    if (enable_diffuse && any(diffuse_color != vec3<f32>(0.0))) {\n        diffuse = diffuse_color * Fd_Burley(input, &derived_input);");
+    let point="    // reuse the point light calculations\n    let point_light = point_light(light_id, input, enable_diffuse, false);";
+    let cone="    let spot_attenuation = attenuation * attenuation;";
+    if result.matches(point).count()!=1||result.matches(cone).count()!=1{return None;}
+    result=result.replace(point,"    // Platinum: test the cone before evaluating the point BRDF.");
+    result=result.replace(cone,"    let spot_attenuation = attenuation * attenuation;\n    if spot_attenuation == 0.0 { return vec3<f32>(0.0); }\n    let point_light = point_light(light_id, input, enable_diffuse, false);");
+    Some(result)
+}
+
+/// Apply after the sun, AO, SSS, RTGI and reflection hooks. Do not skip
+/// transmitted, foliage, skin, hair or outfit contributions. A zero signed
+/// shadow weight is neutral to both sums; a negative weight is NOT zero.
+pub(crate) fn platinum_live_functions(source:&str)->Option<String>{
+    let mut result=source.to_owned();
+    let gate="@if(!STANDARD_MATERIAL_DIFFUSE_TRANSMISSION && !NVF_SKIN_SSS && !NVF_HAIR && !NVF_FOLIAGE_SSS && !NVF_OUTFIT && !DIRECTIONAL_LIGHT_SHADOW_MAP_DEBUG_CASCADES)";
+    for anchor in [
+        "        let light_contrib = lighting::point_light(light_id, &lighting_input, enable_diffuse, true);",
+        "        let light_contrib = lighting::spot_light(light_id, &lighting_input, enable_diffuse);",
+        "        var light_contrib = lighting::directional_light(i, &lighting_input, enable_diffuse);",
+    ]{
+        if result.matches(anchor).count()!=1{return None;}
+        result=result.replace(anchor,&format!("        {gate}\n        if shadow == 0.0 {{ continue; }}\n{anchor}"));
+    }
+    Some(result)
+}
+#[cfg(test)]
+mod platinum_live_tests{
+    use super::*;
+    #[test]fn production_source_anchors(){
+        let lighting=include_str!("../../../vendor/bevy_pbr/src/render/pbr_lighting.wesl");
+        let functions=include_str!("../../../vendor/bevy_pbr/src/render/pbr_functions.wesl");
+        let lit=platinum_live_lighting(&lighting_patched(lighting,false).unwrap()).unwrap();
+        assert_eq!(lit.matches("if spot_attenuation == 0.0").count(),1);
+        assert_eq!(lit.matches("enable_diffuse && any(diffuse_color").count(),2);
+        let funcs=platinum_live_functions(&display_patched(functions).unwrap()).unwrap();
+        assert_eq!(funcs.matches("if shadow == 0.0 { continue; }").count(),3);
+        assert!(platinum_live_lighting("").is_none());
+        assert!(platinum_live_functions("").is_none());
+    }
+}

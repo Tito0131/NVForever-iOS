@@ -387,6 +387,8 @@ pub fn update_distant_trees(
             let Some((mat, size)) = board else { continue };
             let list = &by_base[&b];
             let (mesh, aabb) = cards(list, origin, size);
+            #[cfg(target_os="ios")]
+            let mesh={let mut mesh=mesh;if crate::ios_platform::platinum_gameplay_renderer_enabled(){crate::lod::compact_triangle_indices(&mut mesh);}mesh};
             let mesh_handle=models.meshes.add(mesh);
             #[cfg(target_os="ios")]
             crate::platinum_billboards::published(mesh_handle.id(),&models.meshes,mat.id(),&materials,&models.images);

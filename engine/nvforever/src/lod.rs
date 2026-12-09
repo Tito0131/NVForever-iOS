@@ -1179,7 +1179,23 @@ pub fn update_lod(
     }
 }
 
+/// Compact newly owned triangle-list meshes before GPU publication. Preserve
+/// indices exactly; never truncate, change triangle order, or duplicate an
+/// already uploaded source mesh. Non-triangle and large-index meshes stay as-is.
+#[cfg(any(target_os="ios",test))]
+pub(crate) fn compact_triangle_indices(mesh:&mut Mesh)->bool{
+    if mesh.primitive_topology()!=PrimitiveTopology::TriangleList{return false;}
+    let Some(Indices::U32(indices))=mesh.indices()else{return false;};
+    if indices.is_empty()||indices.len()%3!=0||indices.iter().any(|&i|i>u16::MAX as u32){return false;}
+    let mut compact=Vec::new();
+    if compact.try_reserve_exact(indices.len()).is_err(){return false;}
+    compact.extend(indices.iter().map(|&i|i as u16));
+    mesh.insert_indices(Indices::U16(compact));
+    true
+}
 fn add_lod_mesh(meshes:&mut Assets<Mesh>,mesh:Mesh,_terrain:bool)->Handle<Mesh>{
+    #[cfg(target_os="ios")]
+    let mesh={let mut mesh=mesh;if crate::ios_platform::platinum_gameplay_renderer_enabled(){compact_triangle_indices(&mut mesh);}mesh};
     let h=meshes.add(mesh);
     #[cfg(target_os = "ios")]
     crate::platinum_land::published(meshes,h.id(),if _terrain{crate::platinum_land::Source::DistantTerrain}else{crate::platinum_land::Source::DistantObject});
@@ -2022,5 +2038,22 @@ mod tests {
             assert!(n.truncate().dot((mid - centre).truncate()) > 0.0, "outwards {t:?}");
         }
         assert_eq!(skirt_depth(4), 512.0);
+    }
+}
+
+#[cfg(test)]
+mod platinum_index_tests{
+    use super::*;
+    #[test]
+    fn compact_indices_preserve_values_and_triangle_order(){
+        let mut m=Mesh::new(PrimitiveTopology::TriangleList,RenderAssetUsages::RENDER_WORLD);
+        m.insert_indices(Indices::U32(vec![65535,1,0,2,3,65534]));
+        assert!(compact_triangle_indices(&mut m));
+        assert!(matches!(m.indices(),Some(Indices::U16(v)) if v==&[65535,1,0,2,3,65534]));
+        assert!(!compact_triangle_indices(&mut m));
+        m.insert_indices(Indices::U32(vec![65536,1,0]));
+        assert!(!compact_triangle_indices(&mut m));
+        assert!(matches!(m.indices(),Some(Indices::U32(v)) if v==&[65536,1,0]));
+        m.insert_indices(Indices::U32(vec![0,1]));assert!(!compact_triangle_indices(&mut m));
     }
 }

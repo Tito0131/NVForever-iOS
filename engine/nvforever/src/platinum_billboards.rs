@@ -35,7 +35,12 @@ fn capture(b:&Budget,id:AssetId<Mesh>,mesh:&Mesh,mid:AssetId<BillboardMaterial>,
     if mesh.primitive_topology()!=PrimitiveTopology::TriangleList||mesh.try_attributes().is_err(){return None;}
     let (Some(VertexAttributeValues::Float32x3(pos)),Some(VertexAttributeValues::Float32x2(uv)),Some(VertexAttributeValues::Float32x2(corner)))=(
         mesh.try_attribute_option(Mesh::ATTRIBUTE_POSITION).ok().flatten(),mesh.try_attribute_option(Mesh::ATTRIBUTE_UV_0).ok().flatten(),mesh.try_attribute_option(Mesh::ATTRIBUTE_UV_1).ok().flatten())else{return None;};
-    let Indices::U32(idx)=mesh.try_indices_option().ok().flatten()?else{return None;};
+    let raw=mesh.try_indices_option().ok().flatten()?;
+    let widened;
+    let idx:&[u32]=match raw{
+        Indices::U32(v)=>v,
+        Indices::U16(v)=>{let mut scratch=platinum_runtime::memory::typed::Scratch::new(b,platinum_runtime::memory::Class::Streaming,v.len(),0u32).ok()?;for(d,&i)in scratch.write().iter_mut().zip(v){*d=u32::from(i);}widened=scratch;widened.read()}
+    };
     if mat.base.alpha_mode!=AlphaMode::Mask(0.5)||mat.base.cull_mode.is_some()||mat.base.base_color!=Color::WHITE{return None;}
     let image=mat.base.base_color_texture.as_ref()?.id();
     let key=AssetKey{key:serial,revision:1};let texture=AssetKey{key:TEXTURE_DOMAIN|serial,revision:1};

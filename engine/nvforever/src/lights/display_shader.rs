@@ -669,6 +669,24 @@ pub(crate) fn platinum_live_lighting(source:&str)->Option<String>{
 pub(crate) fn platinum_live_functions(source:&str)->Option<String>{
     let mut result=source.to_owned();
     let gate="@if(!STANDARD_MATERIAL_DIFFUSE_TRANSMISSION && !NVF_SKIN_SSS && !NVF_HAIR && !NVF_FOLIAGE_SSS && !NVF_OUTFIT && !DIRECTIONAL_LIGHT_SHADOW_MAP_DEBUG_CASCADES)";
+    // The diffuse and specular source cone equations are identical. Reject
+    // an exactly zero cone before any shadow fetch/contact march/BRDF, not
+    // just inside spot_light. No cutoff or approximation at the cone edge.
+    let spot_entry="    // Spot lights (direct)\n    for (var i: u32 = clusterable_object_index_ranges.first_spot_light_index_offset;\n            i < clusterable_object_index_ranges.first_rect_light_index_offset;\n            i = i + 1u) {\n        let light_id = clustering::get_clusterable_object_id(i);";
+    if result.matches(spot_entry).count()!=1{return None;}
+    result=result.replace(spot_entry,&format!(r#"{spot_entry}
+        {gate} {{
+            let platinum_light=&view_bindings::clustered_lights.data[light_id];
+            let platinum_to=(*platinum_light).position_radius.xyz-in.world_position.xyz;
+            if dot(platinum_to,platinum_to)>0.0 {{
+                var platinum_dir=vec3<f32>((*platinum_light).light_custom_data.x,0.0,(*platinum_light).light_custom_data.y);
+                platinum_dir.y=sqrt(max(0.0,1.0-platinum_dir.x*platinum_dir.x-platinum_dir.z*platinum_dir.z));
+                if ((*platinum_light).flags & mesh_view_types::POINT_LIGHT_FLAGS_SPOT_LIGHT_Y_NEGATIVE)!=0u {{platinum_dir.y=-platinum_dir.y;}}
+                let platinum_cd=dot(-platinum_dir,normalize(platinum_to));
+                let platinum_cone=saturate(platinum_cd*(*platinum_light).light_custom_data.z+(*platinum_light).light_custom_data.w);
+                if platinum_cone==0.0 {{continue;}}
+            }}
+        }}"#));
     for anchor in [
         "        let light_contrib = lighting::point_light(light_id, &lighting_input, enable_diffuse, true);",
         "        let light_contrib = lighting::spot_light(light_id, &lighting_input, enable_diffuse);",
@@ -690,6 +708,8 @@ mod platinum_live_tests{
         assert_eq!(lit.matches("enable_diffuse && any(diffuse_color").count(),2);
         let funcs=platinum_live_functions(&display_patched(functions).unwrap()).unwrap();
         assert_eq!(funcs.matches("if shadow == 0.0 { continue; }").count(),3);
+        assert_eq!(funcs.matches("if platinum_cone==0.0 {continue;}").count(),1);
+        assert!(funcs.find("if platinum_cone==0.0").unwrap()<funcs.find("shadows::nvf_fetch_spot_shadow_weighed").unwrap());
         assert!(platinum_live_lighting("").is_none());
         assert!(platinum_live_functions("").is_none());
     }

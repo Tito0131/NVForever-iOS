@@ -15,6 +15,7 @@ pub mod terrain_paint;
 pub mod lifecycle_stamp;
 pub mod streaming;
 pub mod display_light_reference;
+pub mod scene_lighting;
 pub mod shadow_map_reference;
 pub mod particle_instance_reference;
 pub mod skinning_reference;

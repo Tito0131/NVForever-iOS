@@ -333,7 +333,7 @@ const PRESENT_CEILING:usize=512*1024;
 struct GpuPresent{raw:NonNull<c_void>,target:Option<Target>,ticket:WorkTicket,trim:bool,charge:Option<Reservation>}
 impl Drop for GpuPresent{fn drop(&mut self){unsafe{platinum_game_gpu_preview_release(self.raw.as_ptr())}}}
 struct WorldPass{
-    aspect:f32,phase4_view:Option<ViewUniform>,phase4_views:u64,phase4_instances:u64,phase4_rejected:u64,phase4_materials:u64,phase4_basic:u64,phase4_requirements:u32,preview:[Option<PreviewKeys>;WORLD_GROUPS],preview_ticket:Option<WorkTicket>,preview_shown:u64,preview_hidden:u64,preview_failed:u64,
+    aspect:f32,phase4_view:Option<ViewUniform>,phase4_lights:Option<platinum_runtime::scene_lighting::LightSample>,phase4_views:u64,phase4_instances:u64,phase4_rejected:u64,phase4_materials:u64,phase4_basic:u64,phase4_requirements:u32,preview:[Option<PreviewKeys>;WORLD_GROUPS],preview_ticket:Option<WorkTicket>,preview_shown:u64,preview_hidden:u64,preview_failed:u64,
     budget:Budget,target:Option<Target>,flight:Option<WorldFlight>,present:Option<GpuPresent>,preview_charge:Option<Reservation>,
     gpu_only_submitted:u64,gpu_only_accepted:u64,coverage_samples:u64,gpu_present_submitted:u64,gpu_present_completed:u64,gpu_present_failed:u64,gpu_present_revoked:u64,gpu_present_us:u64,
     pending:[Option<WorldGroup>;WORLD_GROUPS],collecting:bool,blocked:bool,ticket:Option<WorkTicket>,
@@ -345,7 +345,7 @@ impl WorldPass{
     fn new()->Option<Self>{
         let n=TARGET_CEILING+if crate::ios_platform::platinum_gpu_preview_enabled(){PRESENT_CEILING}else{0};
         let b=Budget::new(Limits{total:n,classes:[n;CLASS_COUNT]}).ok()?;
-        Some(Self{aspect:1.,phase4_view:None,phase4_views:0,phase4_instances:0,phase4_rejected:0,phase4_materials:0,phase4_basic:0,phase4_requirements:0,preview:[None;WORLD_GROUPS],preview_ticket:None,preview_shown:0,preview_hidden:0,preview_failed:0,budget:b,target:None,flight:None,present:None,preview_charge:None,gpu_only_submitted:0,gpu_only_accepted:0,coverage_samples:0,gpu_present_submitted:0,gpu_present_completed:0,gpu_present_failed:0,gpu_present_revoked:0,gpu_present_us:0,pending:std::array::from_fn(|_|None),collecting:false,blocked:false,ticket:None,submitted:0,completed:0,revoked:0,failed:0,nonempty:0,pixels:0,gpu_us:0,timed:0,mixed:0,groups:0,overlap:0,skipped:0,allocations:0,reuses:0,trims:0,scope_submitted:[0;5],scope_accepted:[0;5],resident:false,resident_submitted:0,resident_accepted:0,resident_revoked:0})
+        Some(Self{aspect:1.,phase4_view:None,phase4_lights:None,phase4_views:0,phase4_instances:0,phase4_rejected:0,phase4_materials:0,phase4_basic:0,phase4_requirements:0,preview:[None;WORLD_GROUPS],preview_ticket:None,preview_shown:0,preview_hidden:0,preview_failed:0,budget:b,target:None,flight:None,present:None,preview_charge:None,gpu_only_submitted:0,gpu_only_accepted:0,coverage_samples:0,gpu_present_submitted:0,gpu_present_completed:0,gpu_present_failed:0,gpu_present_revoked:0,gpu_present_us:0,pending:std::array::from_fn(|_|None),collecting:false,blocked:false,ticket:None,submitted:0,completed:0,revoked:0,failed:0,nonempty:0,pixels:0,gpu_us:0,timed:0,mixed:0,groups:0,overlap:0,skipped:0,allocations:0,reuses:0,trims:0,scope_submitted:[0;5],scope_accepted:[0;5],resident:false,resident_submitted:0,resident_accepted:0,resident_revoked:0})
     }
     fn clear_pending(&mut self){for p in &mut self.pending{*p=None;}}
     fn hide_preview(&mut self){if self.preview_ticket.take().is_some(){unsafe{platinum_game_preview_hide()};self.preview.fill(None);self.preview_charge=None;self.preview_hidden+=1;}}
@@ -358,11 +358,11 @@ impl WorldPass{
     }
 }
 thread_local!{static WORLD:RefCell<Option<WorldPass>>=const{RefCell::new(None)};}
-pub(crate) fn world_begin(r:&Runtime,aspect:f32,phase4_view:Option<ViewUniform>){
+pub(crate) fn world_begin(r:&Runtime,aspect:f32,phase4_view:Option<ViewUniform>,phase4_lights:Option<platinum_runtime::scene_lighting::LightSample>){
     WORLD.with(|slot|{
         let mut slot=slot.borrow_mut();
         if slot.is_none(){*slot=WorldPass::new();}
-        let Some(w)=slot.as_mut()else{return;};w.hide_preview();w.aspect=aspect;w.phase4_view=phase4_view;w.resident=false;w.clear_pending();w.collecting=true;w.ticket=r.admit_work();w.blocked=w.ticket.is_none()||w.flight.is_some()||w.present.is_some()||w.failed>=3;
+        let Some(w)=slot.as_mut()else{return;};w.hide_preview();w.aspect=aspect;w.phase4_view=phase4_view;w.phase4_lights=phase4_lights;w.resident=false;w.clear_pending();w.collecting=true;w.ticket=r.admit_work();w.blocked=w.ticket.is_none()||w.flight.is_some()||w.present.is_some()||w.failed>=3;
     });
 }
 // Only reuse the existing sampled coordinator. Never allocate a second target
@@ -374,7 +374,7 @@ pub(crate) fn world_begin_resident(r:&Runtime,aspect:f32)->bool{
         if !safe{w.trim();return false;}
         if w.collecting||w.flight.is_some()||w.present.is_some()||w.target.is_none()||w.failed>=3{return false;}
         let Some(ticket)=r.admit_work()else{return false;};
-        w.clear_pending();w.aspect=aspect;w.phase4_view=None;w.resident=true;w.collecting=true;w.ticket=Some(ticket);w.blocked=false;true
+        w.clear_pending();w.aspect=aspect;w.phase4_view=None;w.phase4_lights=None;w.resident=true;w.collecting=true;w.ticket=Some(ticket);w.blocked=false;true
     })
 }
 pub(crate) fn world_revoke_resident(live_eligible:bool){WORLD.with(|slot|{if let Some(w)=slot.borrow_mut().as_mut(){if let Some(f)=&mut w.flight{if f.resident&&(!live_eligible||f.groups.iter().flatten().any(|g|g.scope=="objects")){f.revoked=true;}}}});}
@@ -515,6 +515,7 @@ pub(crate) fn world_finish(r:&Runtime){
         if !w.resident{
             let valid_view=w.phase4_view.as_ref().is_some_and(ViewUniform::valid);
             if valid_view{w.phase4_views+=1;}
+            if let Some(l)=w.phase4_lights.take(){crate::ios_platform::append_diagnostics(format!("Platinum phase4 light source directional={} local={} shadow_required={} ambient_present={} display_model={} rejected={} overflow={} unsupported={} visits={} visit_limit={} complete_source={} exposure=unknown meaning=pre_exposure_source_metadata_not_cluster_or_shading_parity\n",l.directional_count,l.local_count,l.shadow_required(),l.ambient.is_some(),l.display_model,l.rejected,l.overflow,l.unsupported,l.visits,l.visit_limit,l.complete_source()));}
             for g in w.pending.iter().flatten().filter(|g|g.scope=="objects"){
                 if let Some(m)=g.phase4_material.filter(|m|m.valid()){w.phase4_materials+=1;w.phase4_requirements|=m.flags[1];if m.basic_color_supported(){w.phase4_basic+=1;}}
                 for instance in &g.rigid[..g.native.instances]{

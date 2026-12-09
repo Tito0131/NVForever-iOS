@@ -12,6 +12,40 @@ use platinum_runtime::{Runtime,Event,Phase,lifecycle_stamp::LifecycleStamp,memor
     scene::{Record,IdentityKind,VisualKind,Presence,index::Change,candidates::Candidates,sparse::{Sparse,Counts as SparseCounts},staging::{Staging,Transaction},asset_changes::{AssetChanges,Event as AssetChange},dependencies::{Dependencies,Role},
         integration::{Bridge,Capture,Mode},discovery::{IdentityRegistry,Owner},reconcile::{Reconciler,Counts as DiffCounts,Error as DiffError},legacy::{self,AssetIdentity,SourceCell,Perspective,Geometry,Visual}}};
 use std::time::Instant;
+use bevy::{camera::visibility::RenderLayers,light::{AmbientLight,GlobalAmbientLight,RectLight,VolumetricLight}};
+use platinum_runtime::scene_lighting as sl;
+type LightQueries<'w,'s>=(
+    Query<'w,'s,(&'static DirectionalLight,&'static GlobalTransform,&'static ViewVisibility,Option<&'static RenderLayers>,Has<VolumetricLight>),Without<SpotLight>>,
+    Query<'w,'s,(&'static PointLight,&'static GlobalTransform,&'static ViewVisibility,Option<&'static RenderLayers>,Has<VolumetricLight>)>,
+    Query<'w,'s,(&'static SpotLight,&'static GlobalTransform,&'static ViewVisibility,Option<&'static RenderLayers>,Has<VolumetricLight>)>,
+    Query<'w,'s,(&'static ViewVisibility,Option<&'static RenderLayers>),With<RectLight>>,
+);
+fn light_flags(shadow:bool,contact:bool,flashlight:bool,volumetric:bool)->u32{
+    (if shadow{sl::SHADOW}else{0})|(if contact{sl::CONTACT}else{0})|(if flashlight{sl::FLASHLIGHT}else{0})|(if volumetric{sl::VOLUMETRIC}else{0})
+}
+fn source_lights(camera:[f32;3],camera_layers:Option<&RenderLayers>,ambient_override:Option<&AmbientLight>,global:Option<&GlobalAmbientLight>,q:&LightQueries)->sl::LightSample{
+    let mut out=sl::LightSample::new();let default=RenderLayers::default();let layers=camera_layers.unwrap_or(&default);
+    let ambient=ambient_override.map(|a|(a.color,a.brightness)).or_else(||global.map(|a|(a.color,a.brightness)));
+    if let Some((c,b))=ambient{let c=c.to_linear();out.set_ambient([c.red,c.green,c.blue,c.alpha],b,nvf_assets::authored::physical_pbr());}
+    let included=|v:&ViewVisibility,l:Option<&RenderLayers>|v.get()&&layers.intersects(l.unwrap_or(&default));
+    macro_rules! visit {()=>{out.visits+=1;if out.visits>4096{out.visit_limit=true;return out;}}}
+    let rgb=|c:Color|{let c=c.to_linear();[c.red,c.green,c.blue]};
+    let axis=|v:Vec3|[v.x,-v.z,v.y];
+    for (l,t,v,ly,vol) in &q.0{
+        visit!();if !included(v,ly){continue;}
+        out.push(sl::LightUniform::directional(axis(*t.back()),rgb(l.color),l.illuminance,light_flags(l.shadow_maps_enabled,l.contact_shadows_enabled,false,vol)));
+    }
+    for (l,t,v,ly,vol) in &q.1{
+        visit!();if !included(v,ly){continue;}
+        out.push(sl::game_relative(t.translation().to_array(),camera).and_then(|p|sl::LightUniform::local(p,l.range,l.radius,rgb(l.color),l.intensity,None,light_flags(l.shadow_maps_enabled,l.contact_shadows_enabled,!l.affects_lightmapped_mesh_diffuse,vol))));
+    }
+    for (l,t,v,ly,vol) in &q.2{
+        visit!();if !included(v,ly){continue;}
+        out.push(sl::game_relative(t.translation().to_array(),camera).and_then(|p|sl::LightUniform::local(p,l.range,l.radius,rgb(l.color),l.intensity,Some((axis(*t.forward()),l.inner_angle,l.outer_angle)),light_flags(l.shadow_maps_enabled,l.contact_shadows_enabled,!l.affects_lightmapped_mesh_diffuse,vol))));
+    }
+    for (v,ly) in &q.3{visit!();if included(v,ly){out.unsupported+=1;}}
+    out
+}
 const CAP:usize=8192;
 const MAX_VISITS:usize=131072;
 const STRIDE:u64=120;
@@ -361,11 +395,11 @@ struct Counts{visited:usize,non_ref:usize,draw_only:usize,actor_or_created:usize
 fn capture(mut shadow:NonSendMut<Shadow>,
     state:Res<State<PlayState>>,loading:Res<Loading>,menu:Option<Res<MainMenu>>,
     sim:Res<SimState>,phys:Res<PhysState>,location:Res<Location>,epoch:Res<PlatinumWorldEpoch>,
-    cameras:Query<(&Camera,&GlobalTransform,&Projection),With<PlayerCamera>>,
+    cameras:Query<(&Camera,&GlobalTransform,&Projection,Option<&RenderLayers>,Option<&AmbientLight>),With<PlayerCamera>>,
     // Group immutable asset stores into one Bevy SystemParam tuple; the
     // capture system must remain within Bevy's function-parameter arity limit.
     visuals:MeshQuery,(meshes,materials,images):(Res<Assets<Mesh>>,Res<Assets<NifMaterial>>,Res<Assets<Image>>),cache:Option<Res<VisualRootCache>>,land:crate::platinum_land::LandQuery,folded:Option<Res<Assets<crate::terrain::TerrainMaterial>>>,boards:crate::platinum_billboards::BoardQuery,
-    (texture_cache,game_data,model_cache):(Option<Res<nvf_assets::texture::TextureCache>>,Option<Res<nvf_assets::GameData>>,Option<Res<nvf_assets::model::ModelCache>>)){
+    (texture_cache,game_data,model_cache,ambient,light_queries):(Option<Res<nvf_assets::texture::TextureCache>>,Option<Res<nvf_assets::GameData>>,Option<Res<nvf_assets::model::ModelCache>>,Option<Res<GlobalAmbientLight>>,LightQueries)){
     let s=&mut *shadow;
     let active=s.sync_lifecycle();
     let resident_enabled=crate::ios_platform::platinum_resident_draw_enabled();
@@ -381,8 +415,8 @@ fn capture(mut shadow:NonSendMut<Shadow>,
     if !active{return;}
     let Some(pending)=s.pending.take()else{
         if resident_enabled&&live_eligible&&s.frame%RESIDENT_STRIDE==0{
-            let mut cameras=cameras.iter().filter(|(c,_,_)|c.is_active);
-            if let Some((_,transform,Projection::Perspective(proj)))=cameras.next(){
+            let mut cameras=cameras.iter().filter(|(c,_,_,_,_)|c.is_active);
+            if let Some((_,transform,Projection::Perspective(proj),_,_))=cameras.next(){
                 if cameras.next().is_none(){
                     let loc=location.interior.map_or(legacy::Location::Exterior{worldspace:location.world},|cell|legacy::Location::Interior{cell});
                     if let Ok(h)=legacy::header(0,loc,Perspective{world_columns:columns(transform),vertical_fov_rad:proj.fov,aspect:proj.aspect_ratio,near:proj.near,far:proj.far}){
@@ -402,11 +436,11 @@ fn capture(mut shadow:NonSendMut<Shadow>,
     };s.attempt=s.attempt.saturating_add(1);
     let start=Instant::now();let mut counts=Counts::default();let mut convert_us=0u128;let mut diff_us=0u128;let mut parity_us=0u128;let mut mode="none";let mut delta_counts=DiffCounts::default();let mut routed_keys=0;let mut routed_edges=0;let mut route_us=0u128;let mut candidate_covered=0usize;let mut candidate_missed=0usize;let mut candidate_audited=0usize;
     let mut sparse_status="not_attempted";let mut sparse_counts=SparseCounts::default();let mut sparse_lookups=0usize;let mut sparse_changes=0usize;let mut sparse_us=0u128;let mut sparse_new_ids=0usize;let mut sparse_new_assets=0usize;let mut full_scan_us=0u128;let mut coordinated_us=0u128;let mut sparse_first_missing=None;let mut sparse_first_extra=None;let mut sparse_first_different=None;let mut pruned_ids=0usize;let mut pruned_assets=0usize;
-    let mut committed_camera=None;let mut committed_viewport=None;
+    let mut committed_camera=None;let mut committed_viewport=None;let mut committed_lights=None;
     let result=(||->Result<(),&'static str>{
         if !eligible(&state,&loading,menu.as_deref(),&sim,&phys,*location)||pending.location!=*location||pending.created_epoch!=sim.world.created_epoch()||epoch.serial()!=Some(pending.source_epoch){return Err("readiness_or_source_epoch_changed");}
-        let mut active=cameras.iter().filter(|(c,_,_)|c.is_active);
-        let Some((player_camera,transform,Projection::Perspective(proj)))=active.next()else{return Err("no_perspective_player_camera");};
+        let mut active=cameras.iter().filter(|(c,_,_,_,_)|c.is_active);
+        let Some((player_camera,transform,Projection::Perspective(proj),camera_layers,ambient_override))=active.next()else{return Err("no_perspective_player_camera");};
         if active.next().is_some(){return Err("multiple_player_cameras");}
         let loc=location.interior.map_or(legacy::Location::Exterior{worldspace:location.world},|cell|legacy::Location::Interior{cell});
         // No authoritative monotonic simulation revision exposed at this
@@ -572,6 +606,7 @@ fn capture(mut shadow:NonSendMut<Shadow>,
         parity_us=t.elapsed().as_micros();
         if counts.visited!=counts.non_ref+counts.draw_only+counts.actor_or_created+counts.unresident+counts.unsupported+counts.unready+counts.converted{return Err("coverage_accounting");}
         committed_camera=Some(h.camera);
+        committed_lights=Some(source_lights(h.camera.position,camera_layers,ambient_override,ambient.as_deref(),&light_queries));
         committed_viewport=player_camera.physical_viewport_size().map(|s|platinum_runtime::graphics_frame_reference::Size{width:s.x,height:s.y});
         Ok(())
     })();
@@ -579,7 +614,7 @@ fn capture(mut shadow:NonSendMut<Shadow>,
     let candidate_count=s.candidates.len();let candidate_incomplete=s.candidates.incomplete();let object_collect_us=s.object_collect_us;let residency_changed=s.residency_changed;
     if result.is_ok(){
         if let Some(view)=committed_camera.and_then(platinum_runtime::world_draw::FrameView::new){
-            let t=Instant::now();crate::platinum_game_metal::world_begin(&s.runtime,view.camera().aspect,committed_viewport.and_then(|size|view.reverse_z_uniform(size)));
+            let t=Instant::now();crate::platinum_game_metal::world_begin(&s.runtime,view.camera().aspect,committed_viewport.and_then(|size|view.reverse_z_uniform(size)),committed_lights);
             let begin_us=t.elapsed().as_micros();let t=Instant::now();
             crate::platinum_published_assets::match_scene(&s.runtime,&s.assets,&s.rows,&s.sources,&meshes,&materials,&images,&view,texture_cache.as_deref().zip(game_data.as_deref()),model_cache.as_deref());
             let objects_us=t.elapsed().as_micros();let t=Instant::now();

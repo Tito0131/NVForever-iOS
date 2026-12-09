@@ -350,6 +350,99 @@ static void *DrawWorld(void *targetHandle,const PGGroup *groups,size_t count,BOO
         [cmd commit];return (__bridge_retained void *)d;
     }
 }
+// Separate reverse-Z live-source diagnostic. Never mix these groups with
+// the old forward-Z pass and never reveal a partial scene as gameplay.
+typedef struct {float clip_rows[4][4],camera_origin[4],viewport[4];} PG4LiveView;
+typedef struct {float world_rows[3][4],normal_rows[3][4],orientation[4];} PG4LiveRigid;
+typedef struct {float base[4],emissive[4],parameters[4],uv_rows[2][4],emissive_rule[4];uint32_t flags[4];} PG4LiveMaterial;
+typedef struct {void *mesh,*diffuse,*normal;const PG4LiveRigid *rigid;size_t instances,indexOffset,indexCount;
+    uint32_t wide,xy;PG4LiveMaterial material;} PG4LiveGroup;
+_Static_assert(sizeof(PG4LiveView)==96&&sizeof(PG4LiveRigid)==112&&sizeof(PG4LiveMaterial)==112&&sizeof(PG4LiveGroup)==176&&offsetof(PG4LiveGroup,material)==64,"Phase4 live ABI");
+static id<MTLRenderPipelineState> PG4Color,PG4Normal;
+static id<MTLDepthStencilState> PG4Depth;
+static id<MTLSamplerState> PG4Sampler;
+static id<MTLTexture> PG4White;
+int platinum_game_phase4_prepare(const uint8_t *bytes,size_t len){
+    @autoreleasepool{
+        if(!bytes||!len)return 0;
+        static dispatch_once_t once;
+        dispatch_once(&once,^{
+            id<MTLDevice> device=Device();if(!device)return;
+            // Bytes are immutable static Rust executable data for process life.
+            dispatch_data_t data=dispatch_data_create(bytes,len,dispatch_get_global_queue(QOS_CLASS_UTILITY,0),DISPATCH_DATA_DESTRUCTOR_NONE);
+            NSError *error=nil;id<MTLLibrary> library=[device newLibraryWithData:data error:&error];if(!library)return;
+            id<MTLFunction> vertex=[library newFunctionWithName:@"pg4_rigid_vertex"];
+            if(!vertex)return;
+            for(NSUInteger mode=0;mode<2;mode++){
+                MTLRenderPipelineDescriptor *p=[MTLRenderPipelineDescriptor new];
+                p.vertexFunction=vertex;p.fragmentFunction=[library newFunctionWithName:mode?@"pg4_live_normal_diagnostic":@"pg4_material_prelight"];
+                if(!p.fragmentFunction)return;
+                p.colorAttachments[0].pixelFormat=MTLPixelFormatRGBA8Unorm;p.depthAttachmentPixelFormat=MTLPixelFormatDepth32Float;
+                id<MTLRenderPipelineState> state=[device newRenderPipelineStateWithDescriptor:p error:&error];
+                if(mode)PG4Normal=state;else PG4Color=state;
+            }
+            MTLDepthStencilDescriptor *ds=[MTLDepthStencilDescriptor new];ds.depthCompareFunction=MTLCompareFunctionGreaterEqual;ds.depthWriteEnabled=YES;
+            PG4Depth=[device newDepthStencilStateWithDescriptor:ds];
+            // Controlled sampler for source diagnostic, not sampler parity.
+            MTLSamplerDescriptor *sd=[MTLSamplerDescriptor new];sd.minFilter=MTLSamplerMinMagFilterLinear;sd.magFilter=MTLSamplerMinMagFilterLinear;sd.mipFilter=MTLSamplerMipFilterLinear;
+            sd.sAddressMode=MTLSamplerAddressModeRepeat;sd.tAddressMode=MTLSamplerAddressModeRepeat;
+            PG4Sampler=[device newSamplerStateWithDescriptor:sd];
+            MTLTextureDescriptor *td=[MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm_sRGB width:1 height:1 mipmapped:NO];
+            td.storageMode=MTLStorageModeShared;td.usage=MTLTextureUsageShaderRead;
+            PG4White=[device newTextureWithDescriptor:td];uint8_t white[4]={255,255,255,255};
+            if(PG4White)[PG4White replaceRegion:MTLRegionMake2D(0,0,1,1) mipmapLevel:0 withBytes:white bytesPerRow:4];
+        });
+        return PG4Color&&PG4Normal&&PG4Depth&&PG4Sampler&&PG4White?1:0;
+    }
+}
+void *platinum_game_phase4_draw(void *targetHandle,const PG4LiveView *view,const PG4LiveGroup *groups,size_t count){
+    @autoreleasepool{
+        PGTarget *target=(__bridge PGTarget *)targetHandle;
+        if(!target||!view||!groups||!count||count>DrawGroups||!PG4Color||!PG4Normal||!PG4Depth||!PG4Sampler||!PG4White||
+            atomic_load_explicit(&target->busy,memory_order_acquire))return NULL;
+        for(NSUInteger i=0;i<count;i++){
+            PG4LiveGroup q=groups[i];PGUpload *g=(__bridge PGUpload *)q.mesh,*d=(__bridge PGUpload *)q.diffuse,*n=(__bridge PGUpload *)q.normal;
+            if(!g||!g->destination||atomic_load_explicit(&g->status,memory_order_acquire)!=2||!q.rigid||!q.instances||q.instances>DrawInstances||
+                !q.indexCount||q.indexCount%3||q.indexOffset%64||q.wide>1||q.xy>1)return NULL;
+            if(q.indexOffset>=g->destination.length||q.indexCount>(g->destination.length-q.indexOffset)/(q.wide?4:2))return NULL;
+            if(((q.material.flags[0]&1u)!=0)!=(d!=nil)||q.material.flags[1]!=(n?1u:0u)||(!n&&q.xy))return NULL;
+            if(d&&(!d->texture||atomic_load_explicit(&d->status,memory_order_acquire)!=2))return NULL;
+            if(n&&(!n->texture||atomic_load_explicit(&n->status,memory_order_acquire)!=2))return NULL;
+        }
+        id<MTLCommandBuffer> cmd=[Queue() commandBuffer];if(!cmd)return NULL;
+        MTLRenderPassDescriptor *pass=[MTLRenderPassDescriptor renderPassDescriptor];
+        pass.colorAttachments[0].texture=target->color;pass.colorAttachments[0].loadAction=MTLLoadActionClear;pass.colorAttachments[0].storeAction=MTLStoreActionStore;
+        pass.colorAttachments[0].clearColor=MTLClearColorMake(0,0,0,0);
+        pass.depthAttachment.texture=target->depth;pass.depthAttachment.loadAction=MTLLoadActionClear;pass.depthAttachment.storeAction=MTLStoreActionDontCare;pass.depthAttachment.clearDepth=0;
+        id<MTLRenderCommandEncoder> e=[cmd renderCommandEncoderWithDescriptor:pass];if(!e)return NULL;
+        [e setDepthStencilState:PG4Depth];[e setCullMode:MTLCullModeNone];
+        [e setVertexBytes:view length:sizeof(*view) atIndex:1];[e setFragmentSamplerState:PG4Sampler atIndex:0];
+        id<MTLRenderPipelineState> last=nil;
+        for(NSUInteger i=0;i<count;i++){
+            PG4LiveGroup q=groups[i];PGUpload *g=(__bridge PGUpload *)q.mesh,*d=(__bridge PGUpload *)q.diffuse,*n=(__bridge PGUpload *)q.normal;
+            id<MTLRenderPipelineState> pipeline=n?PG4Normal:PG4Color;
+            if(last!=pipeline){[e setRenderPipelineState:pipeline];last=pipeline;}
+            [e setVertexBuffer:g->destination offset:0 atIndex:0];[e setVertexBytes:q.rigid length:q.instances*sizeof(PG4LiveRigid) atIndex:2];
+            [e setFragmentBytes:&q.material length:sizeof(q.material) atIndex:0];
+            [e setFragmentTexture:d?d->texture:PG4White atIndex:0];
+            if(n){[e setFragmentTexture:n->texture atIndex:1];[e setFragmentBytes:&q.xy length:sizeof(q.xy) atIndex:1];}
+            [e drawIndexedPrimitives:MTLPrimitiveTypeTriangle indexCount:q.indexCount indexType:q.wide?MTLIndexTypeUInt32:MTLIndexTypeUInt16 indexBuffer:g->destination indexBufferOffset:q.indexOffset instanceCount:q.instances];
+        }
+        [e endEncoding];
+        id<MTLBuffer> readback=target->readback;
+        id<MTLBlitCommandEncoder> blit=[cmd blitCommandEncoder];if(!blit)return NULL;
+        [blit copyFromTexture:target->color sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0,0,0) sourceSize:MTLSizeMake(DrawSide,DrawSide,1) toBuffer:readback destinationOffset:0 destinationBytesPerRow:DrawRow destinationBytesPerImage:DrawRow*DrawSide];[blit endEncoding];
+        PGDraw *d=[PGDraw new];if(!d)return NULL;atomic_init(&d->status,1);atomic_init(&d->covered,0);
+        atomic_store_explicit(&target->busy,1,memory_order_release);
+        [cmd addCompletedHandler:^(id<MTLCommandBuffer> done){
+            BOOL ok=done.status==MTLCommandBufferStatusCompleted;unsigned covered=0;
+            if(ok){const uint8_t *b=readback.contents;for(NSUInteger i=0;i<DrawSide*DrawSide;i++)covered+=b[i*4+3]!=0;}
+            d->gpuUS=GPUTimeUS(done);atomic_store(&d->covered,covered);
+            atomic_store_explicit(&target->busy,0,memory_order_release);atomic_store_explicit(&d->status,ok?2:-1,memory_order_release);
+        }];
+        [cmd commit];return (__bridge_retained void *)d;
+    }
+}
 void *platinum_game_draw(void *targetHandle,const PGGroup *groups,size_t count){return DrawWorld(targetHandle,groups,count,YES);}
 void *platinum_game_draw_gpu_only(void *targetHandle,const PGGroup *groups,size_t count){return DrawWorld(targetHandle,groups,count,NO);}
 int platinum_game_draw_status(void *handle,uint32_t *covered,uint64_t *gpuUS){

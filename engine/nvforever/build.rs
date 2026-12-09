@@ -20,6 +20,7 @@ const MANIFEST: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?
 fn main() {
     println!("cargo:rerun-if-changed=assets/nvforever.ico");
     println!("cargo:rerun-if-changed=src/platinum_game_metal.m");
+    println!("cargo:rerun-if-changed=../platinum-runtime/ios/graphics_reference.metal");
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref()==Ok("ios"){
         let target=std::env::var("TARGET").unwrap();
         let (sdk,triple)=match target.as_str(){
@@ -29,6 +30,21 @@ fn main() {
             _=>panic!("unsupported Platinum iOS target {target}"),
         };
         let out=std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
+        // Embed the exact device-tested shader library into the game binary.
+        // No shader source compilation during gameplay. An SDK without the
+        // optional Metal compiler keeps the old renderer and disables this gate.
+        let library=out.join("platinum_phase4.metallib");
+        let source="../platinum-runtime/ios/graphics_reference.metal";
+        let has_metal=std::process::Command::new("xcrun").args(["--sdk",sdk,"metal","--version"]).output().is_ok_and(|v|v.status.success());
+        if has_metal {
+            let air=out.join("platinum_phase4.air");
+            let minimum=if sdk=="iphoneos"{"-mios-version-min=16.0"}else{"-mios-simulator-version-min=16.0"};
+            assert!(std::process::Command::new("xcrun").args(["--sdk",sdk,"metal","-c","-fno-fast-math",minimum,source,"-o"]).arg(&air).status().unwrap().success(),"Phase4 Metal compile failed");
+            assert!(std::process::Command::new("xcrun").args(["--sdk",sdk,"metallib"]).arg(&air).arg("-o").arg(&library).status().unwrap().success(),"Phase4 Metal link failed");
+        } else {
+            std::fs::write(&library,[]).expect("empty unavailable Phase4 library marker");
+            println!("cargo:warning=Optional offline Metal compiler unavailable; Phase4 live shader diagnostic disabled");
+        }
         let obj=out.join("platinum_game_metal.o");
         let archive=out.join("libplatinum_game_metal.a");
         let path=std::process::Command::new("xcrun").args(["--sdk",sdk,"--show-sdk-path"]).output().unwrap();

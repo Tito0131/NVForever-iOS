@@ -248,6 +248,18 @@ fragment float4 pg4_material_display_detail(PG4RigidVarying v [[stage_in]],
     }
     return float4(color,1.0);
 }
+// Live source diagnostic only: actual texture binding and tangent frame.
+ // No assumed light exposure, DFG or shadow visibility.
+fragment float4 pg4_live_normal_diagnostic(PG4RigidVarying v [[stage_in]],constant PG4Material& m [[buffer(0)]],
+    constant uint& xy [[buffer(1)]],texture2d<float> diffuse [[texture(0)]],
+    texture2d<float> normal_map [[texture(1)]],sampler source_sampler [[sampler(0)]]){
+    float4 c=pg4_material_color_allowed(v,m,diffuse,source_sampler,1u);
+    if(xy>1u||dot(v.normal,v.normal)<1e-8||dot(v.tangent.xyz,v.tangent.xyz)<1e-8||abs(v.tangent.w)<0.5)discard_fragment();
+    float3 texel=normal_map.sample(source_sampler,pg4_material_uv(m,v.uv)).rgb;
+    float3 n=pg4_mikk_normal(v.normal,v.tangent,texel,uint3(xy,(m.flags.x&32u)!=0u,0u));
+    if(dot(n,n)<1e-8)discard_fragment();
+    return float4(n*0.5+0.5,c.a);
+}
 inline float pg4_fog_share(float distance,float near_value,float far_value,float power,float strength) {
     float t=saturate((distance-near_value)/max(far_value-near_value,1.0));
     return (t>0.0?pow(t,power>0.0?power:1.0):0.0)*strength;

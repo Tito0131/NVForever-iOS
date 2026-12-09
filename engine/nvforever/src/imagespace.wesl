@@ -112,6 +112,16 @@ fn radial_amount(uv: vec2<f32>, centre: vec2<f32>) -> f32 {
 @fragment
 fn fragment(in: FullscreenVertexOutput) -> @location(0) vec4<f32> {
     let src = textureSample(screen, screen_sampler, in.uv);
+    // Exact neutral color grade does not need a linear -> sRGB -> linear
+    // round trip. Keep the screen alpha marker conversion and HDR excess.
+    // Negative values were clipped by the original neutral path.
+    if grade.saturation == 1.0 && grade.contrast == 1.0
+        && grade.brightness == 1.0 && grade.tint.a == 0.0
+        && grade.fade.a == 0.0 && grade.radial.x <= 0.0 && grade.radial2.w <= 0.0
+        && grade.vats.y == 0.0 && grade.vats.z == 0.0 && grade.vats.w == 0.0
+        && all(grade.photo == vec4(0.0)) {
+        return vec4(max(src.rgb, vec3(0.0)), select(src.a, 1.0, abs(src.a - SCREEN_MARK) < 0.02));
+    }
     var lin = src.rgb;
     let double_vision = grade.radial2.w;
     if double_vision > 0.0 || grade.radial.x > 0.0 {

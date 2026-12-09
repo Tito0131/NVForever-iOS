@@ -590,8 +590,15 @@ impl<'w, 's> RenderContext<'w, 's> {
     /// (early finish, above), so a system that records much can split what it records and
     /// not have the submission wait for one long encoder.
     pub fn nvf_split_encoder(&mut self) {
-        self.end_encoder_span();
-        self.state.flush_encoder();
+        // This API is an optional parallel-finish hint, not a synchronization
+        // boundary. On iOS keep the system's work in a single encoder to avoid
+        // additional Metal command buffers. Explicit add_command_buffer and
+        // actual graph/system ordering boundaries are unchanged.
+        #[cfg(not(target_os = "ios"))]
+        {
+            self.end_encoder_span();
+            self.state.flush_encoder();
+        }
     }
 
     /// Adds a finished command buffer to be submitted later.

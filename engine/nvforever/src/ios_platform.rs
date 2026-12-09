@@ -128,6 +128,19 @@ pub fn run() -> AppExit {
     std::env::set_var("NVFOREVER_HOME",&home);
     std::env::set_var("NVF_REPORTS","0");
     std::env::set_var("WGPU_BACKEND","metal");
+    // Apply output scale to the actual UIKit view before Winit/Metal creation.
+    // Existing benchmark configs keep native backing resolution for comparisons.
+    let output=nvf_play::settings::SettingsFile::for_run(false).0
+        .and_then(|p|fs::read_to_string(p).ok())
+        .and_then(|ini|fnv_install::ini_get(&ini,nvf_play::settings::SECTION,"mobile-output-resolution"))
+        .and_then(|name|crate::mobile_performance::OutputResolution::from_name(&name))
+        .unwrap_or_default();
+    let output_scale=if benchmark_active(){None}else{output.content_scale()};
+    if let Some(scale)=output_scale {std::env::set_var("NVF_IOS_OUTPUT_CONTENT_SCALE",scale);}
+    else {std::env::remove_var("NVF_IOS_OUTPUT_CONTENT_SCALE");}
+    if let Ok(mut out)=fs::OpenOptions::new().append(true).open(&log) {
+        let _=writeln!(out,"output_resolution_startup={} content_scale={:?} benchmark_native_override={}",output.name(),output_scale,benchmark_active());
+    }
     // Apply saved texture detail before any image loader or worker can run.
     // The ordinary settings loader reads the same canonical key later.
     let detail=nvf_play::settings::SettingsFile::for_run(false).0

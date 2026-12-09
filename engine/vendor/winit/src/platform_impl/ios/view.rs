@@ -72,7 +72,7 @@ declare_class!(
             let screen = window.screen();
             let screen_space = screen.coordinateSpace();
             let screen_frame = self.convertRect_toCoordinateSpace(window_bounds, &screen_space);
-            let scale_factor = screen.scale();
+            let scale_factor = self.contentScaleFactor();
             let size = crate::dpi::LogicalSize {
                 width: screen_frame.size.width as f64,
                 height: screen_frame.size.height as f64,
@@ -373,7 +373,12 @@ impl WinitView {
 
         this.setMultipleTouchEnabled(true);
 
-        if let Some(scale_factor) = window_attributes.platform_specific.scale_factor {
+        // Application-owned, validated backing scale. Logical UIKit points and
+        // touch conversion remain unchanged; the Metal drawable has fewer pixels.
+        let output_scale = std::env::var("NVF_IOS_OUTPUT_CONTENT_SCALE").ok()
+            .and_then(|value| value.parse::<f64>().ok())
+            .filter(|value| matches!(*value, 1.5 | 2.0));
+        if let Some(scale_factor) = output_scale.or(window_attributes.platform_specific.scale_factor) {
             this.setContentScaleFactor(scale_factor as _);
         }
 

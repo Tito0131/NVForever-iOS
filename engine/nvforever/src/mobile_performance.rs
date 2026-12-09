@@ -258,7 +258,48 @@ fn preset_label(world: &World, name: &str) -> String {
     }
 }
 
+// A separate output drawable scale; world resolution is relative to this
+// target. Changes are applied only at launch, avoiding resize races mid-game.
+#[cfg(target_os="ios")]
+#[derive(Resource, Clone, Copy, Default)]
+pub(crate) enum OutputResolution {
+    Native,
+    #[default]
+    Balanced,
+    Low,
+}
+#[cfg(target_os="ios")]
+impl OutputResolution {
+    pub(crate) fn from_name(value: &str) -> Option<Self> {
+        match value.trim() { "Native" => Some(Self::Native), "Balanced" => Some(Self::Balanced), "Low" => Some(Self::Low), _ => None }
+    }
+    pub(crate) fn name(self) -> &'static str {
+        match self { Self::Native=>"Native", Self::Balanced=>"Balanced", Self::Low=>"Low" }
+    }
+    pub(crate) fn content_scale(self) -> Option<&'static str> {
+        match self { Self::Native=>None, Self::Balanced=>Some("2.0"), Self::Low=>Some("1.5") }
+    }
+}
+// Upgrade older saved settings once: preserve other graphics/gameplay rows.
+// This migration is virtual until settings are saved, and never changes a
+// profile that already contains the new output-resolution row.
+#[cfg(target_os="ios")]
+fn sustained_defaults(text:&str)->String {
+    let section=settings::SECTION;
+    if crate::ios_platform::benchmark_active() || fnv_install::ini_get(text,section,"mobile-output-resolution").is_some() {
+        return text.to_string();
+    }
+    [("mobile-output-resolution","Balanced"),("frame-cap","60"),
+      ("mobile-spatial-scaling","1"),("mobile-thermal-auto","1"),
+      ("mobile-resolution-auto","1")].into_iter().fold(text.to_string(), |t,(k,v)| fnv_install::ini_set(&t,section,k,v))
+}
+
 pub fn register(app: &mut App) {
+    #[cfg(target_os="ios")]
+    {
+        app.init_resource::<OutputResolution>();
+        settings::add_ini_migration(app,"mobile-output-resolution",sustained_defaults);
+    }
     app.init_resource::<ThermalSettings>()
         .init_resource::<ThermalRuntime>()
         .init_resource::<Time<Real>>()
@@ -281,6 +322,28 @@ pub fn register(app: &mut App) {
         set: |_, _| {},
         slider: None,
     };
+    #[cfg(target_os="ios")]
+    settings::add_choice_list(
+        app,
+        setting("mobile-output-resolution","Output resolution","Balanced uses a 2x iOS backing scale, Low uses 1.5x, Native uses the device scale. Reduces the actual drawable, post-processing and UI pixel count. Restart to apply. World resolution is relative to this output."),
+        ChoiceList {
+            names: |_| vec!["Native".into(),"Balanced".into(),"Low".into()],
+            chosen: |w| w.resource::<OutputResolution>().name().into(),
+            pick: |w,name| {
+                let Some(value)=OutputResolution::from_name(name) else {return false;};
+                *w.resource_mut::<OutputResolution>()=value;
+                crate::ios_platform::notice("Output resolution saved. Restart Platinum Engine to apply it.".into());
+                true
+            },
+            save: |w| w.resource::<OutputResolution>().name().into(),
+            load: |w,name| {
+                let Some(value)=OutputResolution::from_name(name) else {return false;};
+                *w.resource_mut::<OutputResolution>()=value;
+                true
+            },
+            ask_keep:false,
+        },
+    );
     #[cfg(target_os="ios")]
     settings::add_choice_list(
         app,
@@ -320,7 +383,7 @@ pub fn register(app: &mut App) {
         setting(
             PRESET_KEY,
             "Mobile preset",
-            if cfg!(target_os = "ios") { "Battery: 30 FPS/50%; Balanced: 60 FPS/60%; Quality: 60 FPS/native. Menus stay sharp." } else { "Battery: 30 FPS/50% world; Balanced: 60 FPS/67%; Quality: 60 FPS/native. Reduced resolutions need a supported upscaler; menus stay sharp and other graphics choices stay unchanged." },
+            if cfg!(target_os = "ios") { "Battery: 30 FPS/50%; Balanced: 60 FPS/60%; Quality: 60 FPS/native. Output resolution is separate." } else { "Battery: 30 FPS/50% world; Balanced: 60 FPS/67%; Quality: 60 FPS/native. Reduced resolutions need a supported upscaler; menus stay sharp and other graphics choices stay unchanged." },
         ),
         ChoiceList {
             names: |w| {
@@ -344,7 +407,7 @@ pub fn register(app: &mut App) {
         setting(
             RESOLUTION_KEY,
             "World resolution",
-            "World width and height as a percentage of the display. Smaller choices use the platform upscaler and need renderer support. Native uses full resolution. Menus keep the display's resolution.",
+            "World width and height as a percentage of the current output target. Smaller choices use the platform upscaler and need renderer support. Native uses the full output target. Menus use the output target.",
         ),
         ChoiceList {
             names: |w| {
@@ -414,7 +477,7 @@ pub fn register(app: &mut App) {
 
 #[derive(Resource)]
 struct ThermalSettings { automatic: bool, resolution_auto: bool }
-impl Default for ThermalSettings { fn default() -> Self { Self { automatic: cfg!(target_os = "ios"), resolution_auto: false } } }
+impl Default for ThermalSettings { fn default() -> Self { Self { automatic: cfg!(target_os = "ios"), resolution_auto: cfg!(target_os = "ios") } } }
 #[cfg(target_os="ios")]
 fn set_texture_detail(name:&str)->bool {
     let skip=match name {"Full"=>0,"Half"=>1,"Quarter"=>2,_=>return false};

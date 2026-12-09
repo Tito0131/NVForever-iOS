@@ -39,8 +39,17 @@ pub(crate) struct Support(pub(crate) bool);
 
 // Optional iOS low-bandwidth path. Extract one consistent choice for the
 // entire render frame; do not read mutable settings mid-command encoding.
-#[derive(Resource, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Resource, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct SpatialScaling(pub(crate) bool);
+impl Default for SpatialScaling {
+    fn default() -> Self { Self(cfg!(target_os="ios") && ios_spatial_default()) }
+}
+fn ios_spatial_default() -> bool {
+    #[cfg(target_os="ios")]
+    { !crate::ios_platform::benchmark_active() }
+    #[cfg(not(target_os="ios"))]
+    { false }
+}
 fn extract_spatial(source: Extract<Res<SpatialScaling>>, mut target: ResMut<SpatialScaling>) {
     target.set_if_neq(SpatialScaling(source.0));
 }

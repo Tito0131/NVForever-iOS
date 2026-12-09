@@ -331,7 +331,10 @@ impl crate::Surface for super::Surface {
         render_layer.setDrawableSize(drawable_size);
         // https://developer.apple.com/documentation/quartzcore/cametallayer/allowsnextdrawabletimeout
         if available!(macos = 10.13, ios = 11.0, tvos = 11.0, visionos = 1.0) {
-            render_layer.setAllowsNextDrawableTimeout(false);
+            // On iOS an interrupted or exhausted drawable pool must not block
+            // the render thread indefinitely. Let CAMetalLayer return nil on
+            // its own timeout; do not pretend this is a per-frame deadline.
+            render_layer.setAllowsNextDrawableTimeout(cfg!(target_os = "ios"));
         }
         if OsFeatures::display_sync() {
             render_layer.setDisplaySyncEnabled(display_sync);

@@ -300,6 +300,17 @@ fn late_drawable_requested() -> bool {
     *ENABLE.get_or_init(|| std::env::var("NVF_IOS_LATE_DRAWABLE").is_ok_and(|v| v == "1"))
 }
 #[cfg(target_os = "ios")]
+static PLATINUM_DIRECT_TIMEOUTS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+#[cfg(target_os = "ios")]
+static PLATINUM_DEFERRED_RECONFIGURES: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+#[cfg(target_os = "ios")]
+pub fn platinum_direct_recovery_totals() -> (u64, u64) {
+    use core::sync::atomic::Ordering::Relaxed;
+    (PLATINUM_DIRECT_TIMEOUTS.load(Relaxed), PLATINUM_DEFERRED_RECONFIGURES.load(Relaxed))
+}
+
+#[cfg(target_os = "ios")]
 static LATE_COPIES: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 #[cfg(target_os = "ios")]
 static LATE_MISSES: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
@@ -697,6 +708,18 @@ pub fn prepare_windows(
             wgpu::CurrentSurfaceTexture::Outdated if hold.as_ref().is_some_and(|h| h.0) => {
                 surface_data.hold_back();
             }
+            #[cfg(target_os = "ios")]
+            wgpu::CurrentSurfaceTexture::Timeout => {
+                // Temporary drawable exhaustion isn't a surface-format change.
+                // Do not reconfigure, wait on the GPU, or immediately retry.
+                PLATINUM_DIRECT_TIMEOUTS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+            }
+            #[cfg(target_os = "ios")]
+            wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Lost => {
+                PLATINUM_DEFERRED_RECONFIGURES.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+                surface_data.hold_back();
+            }
+            #[cfg(not(target_os = "ios"))]
             wgpu::CurrentSurfaceTexture::Outdated => {
                 render_device.configure_surface(surface, &surface_data.configuration);
                 let frame = match timed_get_current_texture(surface) {
@@ -713,8 +736,6 @@ pub fn prepare_windows(
                 };
                 window.set_swapchain_texture(frame);
             }
-            #[cfg(target_os = "ios")]
-            wgpu::CurrentSurfaceTexture::Lost => { surface_data.hold_back(); }
             wgpu::CurrentSurfaceTexture::Occluded => {}
             other => {
                 bevy_log::error!("Couldn't get swap chain texture: {other:?}");

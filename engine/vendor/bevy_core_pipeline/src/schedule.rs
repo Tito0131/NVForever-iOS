@@ -233,6 +233,21 @@ pub fn camera_driver(
                     } else {
                         run_schedule = false;
                     }
+                    // prepare_view_targets already removes a ViewTarget when
+                    // there is no output attachment and the camera clears it.
+                    // Avoid running even mesh preparation for such a view.
+                    // Preserve cameras with actual targets, including screenshot
+                    // overrides, deferred output, and intermediate cameras.
+                    #[cfg(target_os = "ios")]
+                    if run_schedule
+                        && world.get::<bevy_render::view::ViewTarget>(camera_entity).is_none()
+                        && state.get(world).is_ok_and(|windows| windows.iter()
+                            .find(|(e, _)| *e == window_entity)
+                            .is_some_and(|(_, w)| w.swap_chain_texture_view.is_none()))
+                    {
+                        run_schedule = false;
+                        PLATINUM_MISSING_TARGET_SKIPS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+                    }
                 }
 
                 view_entity = camera_entity;
@@ -265,6 +280,14 @@ pub fn camera_driver(
     world.remove_resource::<CurrentView>();
 
     world.insert_resource(CameraWindows(camera_windows));
+}
+
+#[cfg(target_os = "ios")]
+static PLATINUM_MISSING_TARGET_SKIPS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+#[cfg(target_os = "ios")]
+pub fn platinum_missing_target_skips() -> u64 {
+    PLATINUM_MISSING_TARGET_SKIPS.load(core::sync::atomic::Ordering::Relaxed)
 }
 
 /// A view not associated with any other camera.

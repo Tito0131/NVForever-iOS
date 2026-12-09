@@ -808,10 +808,11 @@ impl MeshAllocator {
                 .collect();
             #[cfg(target_os="ios")]
             let mut seen=bevy_platform::collections::HashSet::new();
+            #[cfg(target_os="ios")]
+            let dedup=std::env::var_os("NVF_PLATINUM_GAMEPLAY_RENDERER").as_deref()!=Some(std::ffi::OsStr::new("0"));
             for mesh_id in displaced {
                 #[cfg(target_os="ios")]
-                if std::env::var_os("NVF_PLATINUM_GAMEPLAY_RENDERER").as_deref()!=Some(std::ffi::OsStr::new("0")) &&
-                    (extracted_meshes.added.contains(&mesh_id)||!seen.insert(mesh_id)) {continue;}
+                if dedup && (extracted_meshes.added.contains(&mesh_id)||!seen.insert(mesh_id)) {continue;}
                 self.refresh_dense_mesh(&mesh_id);
             }
         }

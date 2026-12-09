@@ -102,6 +102,7 @@ use fnv_world::{cell_of, CELL_SIZE};
 use nvf_assets::model::ModelCtx;
 use nvf_assets::texture::dds_image;
 use nvf_assets::{nif_material, NifMaterial, PreparedModel, PreparedShape};
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
@@ -1405,15 +1406,16 @@ fn split_by_segment(mesh: &Mesh, segments: &[std::ops::Range<usize>]) -> Option<
     if segments.is_empty() || segments.len() > CELLS {
         return None;
     }
-    let idx: Vec<u32> = match mesh.indices()? {
-        Indices::U32(i) => i.clone(),
-        Indices::U16(i) => i.iter().map(|&v| v as u32).collect(),
+    let idx: Cow<'_,[u32]> = match mesh.indices()? {
+        Indices::U32(i) => Cow::Borrowed(i),
+        Indices::U16(i) => Cow::Owned(i.iter().map(|&v| v as u32).collect()),
     };
+    let mut remap=lod_remap_scratch(mesh.count_vertices(),idx.len());
     let mut out: Vec<Option<Mesh>> = vec![None; CELLS];
     for (i, r) in segments.iter().enumerate() {
         let tris = idx.get(3 * r.start..3 * r.end)?;
         if !tris.is_empty() {
-            out[segment_cell(i)] = Some(submesh(mesh, tris));
+            out[segment_cell(i)] = Some(submesh(mesh, tris, remap.as_deref_mut()));
         }
     }
     Some(out)
@@ -1424,10 +1426,10 @@ fn split_by_segment(mesh: &Mesh, segments: &[std::ops::Range<usize>]) -> Option<
 fn split_by_cell(mesh: &Mesh, to_world: &Affine3A, (cx, cy): Grid) -> Vec<Option<Mesh>> {
     let mut tris: Vec<Vec<u32>> = vec![Vec::new(); CELLS];
     if let Some(VertexAttributeValues::Float32x3(pos)) = mesh.attribute(Mesh::ATTRIBUTE_POSITION) {
-        let idx: Vec<u32> = match mesh.indices() {
-            Some(Indices::U32(i)) => i.clone(),
-            Some(Indices::U16(i)) => i.iter().map(|&v| v as u32).collect(),
-            None => (0..pos.len() as u32).collect(),
+        let idx: Cow<'_,[u32]> = match mesh.indices() {
+            Some(Indices::U32(i)) => Cow::Borrowed(i),
+            Some(Indices::U16(i)) => Cow::Owned(i.iter().map(|&v| v as u32).collect()),
+            None => Cow::Owned((0..pos.len() as u32).collect()),
         };
         for t in idx.as_chunks::<3>().0 {
             let c = t.iter().map(|&v| to_world.transform_point3(Vec3::from_array(pos[v as usize]))).sum::<Vec3>() / 3.0;
@@ -1436,22 +1438,56 @@ fn split_by_cell(mesh: &Mesh, to_world: &Affine3A, (cx, cy): Grid) -> Vec<Option
             tris[(y * LEVEL + x) as usize].extend_from_slice(t);
         }
     }
-    tris.into_iter().map(|t| (!t.is_empty()).then(|| submesh(mesh, &t))).collect()
+    let mut remap=lod_remap_scratch(mesh.count_vertices(),tris.iter().map(Vec::len).sum());
+    tris.into_iter().map(|t| (!t.is_empty()).then(|| submesh(mesh, &t, remap.as_deref_mut()))).collect()
+}
+
+/// A single bounded dense table reused across all cell parts of a source
+/// mesh. Sparse or unusually large sources retain the hash-map path.
+fn lod_remap_scratch(vertices:usize,index_count:usize)->Option<Vec<u32>> {
+    #[cfg(target_os="ios")]
+    if crate::ios_platform::platinum_gameplay_renderer_enabled() &&
+        vertices<=262_144 && vertices<=index_count.saturating_mul(2) {
+        let mut scratch=Vec::new();
+        if scratch.try_reserve_exact(vertices).is_ok() {
+            scratch.resize(vertices,u32::MAX);
+            return Some(scratch);
+        }
+    }
+    let _=(vertices,index_count);
+    None
+}
+
+fn remap_lod_indices(tris:&[u32], scratch:Option<&mut [u32]>)->(Vec<u32>,Vec<usize>) {
+    let mut used=Vec::new();
+    if let Some(table)=scratch {
+        // Do not introduce a new bounds panic for malformed inputs. Retain
+        // the original path if a source index cannot address this table.
+        if tris.iter().all(|&v|(v as usize)<table.len()) {
+            let idx=tris.iter().map(|&v|{
+                let slot=&mut table[v as usize];
+                if *slot==u32::MAX {
+                    *slot=used.len() as u32;
+                    used.push(v as usize);
+                }
+                *slot
+            }).collect();
+            // Reset only touched entries, not the source-sized table.
+            for &v in &used {table[v]=u32::MAX;}
+            return (idx,used);
+        }
+    }
+    let mut remap:HashMap<u32,u32>=HashMap::new();
+    let idx=tris.iter().map(|&v|*remap.entry(v).or_insert_with(||{
+        used.push(v as usize);
+        used.len() as u32-1
+    })).collect();
+    (idx,used)
 }
 
 /// The part of `mesh` drawn by the triangles `tris`, with only the vertices they use.
-fn submesh(mesh: &Mesh, tris: &[u32]) -> Mesh {
-    let mut remap: HashMap<u32, u32> = HashMap::new();
-    let mut used: Vec<usize> = Vec::new();
-    let idx: Vec<u32> = tris
-        .iter()
-        .map(|&v| {
-            *remap.entry(v).or_insert_with(|| {
-                used.push(v as usize);
-                used.len() as u32 - 1
-            })
-        })
-        .collect();
+fn submesh(mesh: &Mesh, tris: &[u32], scratch:Option<&mut [u32]>) -> Mesh {
+    let (idx,used)=remap_lod_indices(tris,scratch);
     let mut out = Mesh::new(PrimitiveTopology::TriangleList, RenderAssetUsages::RENDER_WORLD);
     for (id, values) in mesh.attributes() {
         out.insert_attribute(*id, gather(values, &used));
@@ -1765,6 +1801,15 @@ mod tests {
         assert!(chosen.contains(&(4, -2, -4)), "the camera's own square, freesideworld.level4.x-2.y-4");
         assert_eq!((align(-3, -10, 4), align(-6, -8, 4)), (-6, -8));
         assert_eq!((align(-11, -10, 4), align(0, 0, 32)), (-14, 0));
+    }
+
+    #[test]
+    fn dense_lod_remap_preserves_first_use_order_and_clears_touched_slots() {
+        let mut table=vec![u32::MAX; 16];
+        for indices in [vec![5,2,5,1,2,9],vec![9,5,0,9,0,1],vec![],vec![15,0,15],vec![17,2,17]] {
+            assert_eq!(remap_lod_indices(&indices,Some(&mut table)),remap_lod_indices(&indices,None));
+            assert!(table.iter().all(|&v|v==u32::MAX));
+        }
     }
 
     #[test]

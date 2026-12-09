@@ -83,21 +83,25 @@ fn upscale(@builtin(global_invocation_id) id: vec3<u32>) {
         let weight = lanczos(clamp(distance_sq * kernel * kernel, 0.0, 1.0));
         sample_sum += tap * weight;
         sample_weight += weight;
-        let moment_weight = exp(distance_sq * curve_bias);
-        let moment = tap * moment_weight;
-        box_center += moment;
-        box_variance += tap * moment;
-        box_weight += moment_weight;
+        // On a history reset the current reconstruction still needs every
+        // Lanczos tap and its min/max clamp, but no temporal box moments.
+        if !reset {
+            let moment_weight = exp(distance_sq * curve_bias);
+            let moment = tap * moment_weight;
+            box_center += moment;
+            box_variance += tap * moment;
+            box_weight += moment_weight;
+        }
         box_min = min(box_min, tap);
         box_max = max(box_max, tap);
     }
 
-    box_center /= box_weight;
-    let deviation = sqrt(abs(box_variance / box_weight - box_center * box_center));
     let current = clamp(sample_sum / max(sample_weight, 1.192e-7), box_min - 0.05, box_max + 0.05);
-    sample_weight /= 3.0;
     var upscaled = current;
     if !reset {
+        box_center /= box_weight;
+        let deviation = sqrt(abs(box_variance / box_weight - box_center * box_center));
+        sample_weight /= 3.0;
         var history_weight = (1.0 - certainty) * (1.0 - depth_clip);
         history_weight = min(history_weight, mix(history_weight, sample_weight * 10.0, clamp(motion_length * 10.0, 0.0, 1.0)));
         history_weight = min(history_weight, mix(history_weight, sample_weight, clamp(motion_length * 0.05, 0.0, 1.0)));

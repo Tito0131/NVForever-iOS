@@ -113,6 +113,10 @@ jobs:
           set -e
           printf 'elapsed_seconds=%s\nexit_code=%s\n' "$(( $(date +%s) - start ))" "$status" | tee ../ios-check-result.txt
           exit "$status"
+      - name: Compile production SGSR2 shaders on host
+        if: ${{ steps.integration-check.outcome == 'success' }}
+        working-directory: engine
+        run: cargo test --locked -p nvf-shader-tests --test sgsr2
       - name: Record source timestamps for isolated cache
         id: check-mtimes
         if: ${{ !cancelled() && (steps.integration-check.outcome == 'success' || steps.integration-check.outcome == 'failure') }}

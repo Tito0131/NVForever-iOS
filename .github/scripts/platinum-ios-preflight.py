@@ -171,7 +171,10 @@ metal_command = read("engine/vendor/wgpu-hal/src/metal/command.rs")
 assert "record_attachment(at.ops, at.resolve_target.is_some())" in metal_command
 assert "record_attachment(at.depth_ops, false)" in metal_command
 assert "record_attachment(at.stencil_ops, false)" in metal_command
-assert "platinum_gpu::attachments(actions)" in metal_command
+assert "self.platinum_attachment_actions.iter_mut().zip(actions)" in metal_command
+assert metal_command.count("platinum_gpu::attachments(core::mem::take(&mut self.platinum_attachment_actions))") == 2
+assert "platinum_attachment_actions: [u64; 7]" in metal
+assert "platinum_attachment_actions: [0; 7]" in read("engine/vendor/wgpu-hal/src/metal/device.rs")
 stream = read("engine/nvforever/src/world.rs")
 assert "want.refresh(centre,r,reuse)" in stream
 assert "far_scratch.drain(..)" in stream and "done.drain(..)" in stream
@@ -186,7 +189,7 @@ taa_rust = read("engine/nvforever/src/taa.rs")
 assert "read_id != previous_write || old.format != format" in taa_rust
 assert "if !same_pair || old.format != format" in taa_rust
 assert "if !marked && neutral_grade" in grade
-assert "if count_attachments { super::platinum_gpu::attachments(actions); }" in metal_command
+assert "if count_attachments {\n                for (total, count) in self.platinum_attachment_actions.iter_mut().zip(actions)" in metal_command
 assert "metal_attachment_diagnostics:Option<bool>" in ios_source
 assert "NVF_IOS_METAL_ATTACHMENT_DIAGNOSTICS" in metal
 

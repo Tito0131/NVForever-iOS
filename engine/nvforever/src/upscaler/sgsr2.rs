@@ -381,7 +381,8 @@ pub(crate) fn sgsr2_pass(
         prepared.history_valid.store(false, Ordering::Relaxed);
         let diagnostics = ctx.diagnostic_recorder();
         let encoder = ctx.command_encoder();
-        let span = diagnostics.as_deref().time_span(encoder,"platinum_spatial_scaling");
+        let diagnostics = diagnostics.as_deref();
+        let span = diagnostics.time_span(encoder,"platinum_spatial_scaling");
         common.spatial(device,encoder,prepared,target);
         if let Some(depth)=prepass.and_then(|p|p.depth.as_ref()) {
             common.expand_depth(device,encoder,prepared,&depth.texture.texture);

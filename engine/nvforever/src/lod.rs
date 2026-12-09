@@ -298,6 +298,17 @@ fn despawn_all(commands: &mut Commands, entities: impl IntoIterator<Item = Entit
     }
 }
 
+// Exact input identity for a settled distant scene. No time-based reuse:
+ // cell membership, terrain cuts, object masks and quantized fade changes
+ // invalidate on the very frame that the source changes.
+#[derive(PartialEq,Eq)]
+struct SettledLod {
+    root:Entity,
+    choice:u64,
+    full:HashSet<Grid>,
+    masks:HashMap<Grid,(u16,u16)>,
+    steps:Vec<(Grid,[u8;CELLS])>,
+}
 #[derive(Resource)]
 pub struct LodState {
     pub settings: LodSettings,
@@ -307,6 +318,7 @@ pub struct LodState {
     origin: Grid,
     /// The camera's cell the drawn chunks were chosen for.
     centre: Option<Grid>,
+    settled_inputs:Option<SettledLod>,
     /// Terrain chunks and object-block squares chosen for `centre`.
     chosen: Vec<Chunk>,
     squares: Vec<Grid>,
@@ -581,6 +593,7 @@ impl LodState {
             world_name: name,
             origin: (0, 0),
             centre: None,
+            settled_inputs:None,
             chosen: Vec::new(),
             squares: Vec::new(),
             choice: 0,
@@ -619,6 +632,7 @@ impl LodState {
     pub fn set_enabled(&mut self, commands: &mut Commands, enabled: bool) {
         self.enabled = enabled;
         self.centre = None;
+        self.settled_inputs=None;
         self.chosen.clear();
         self.choice += 1;
         for (_, t) in self.terrain.drain().chain(self.outgoing.drain()) {
@@ -983,6 +997,19 @@ pub fn update_lod(
     // drawn, per level-4 square.
     let full: HashSet<Grid> = drawn.full();
     let masks = block_masks(&drawn.cells(true), o);
+    #[cfg(target_os="ios")]
+    let fast_path=crate::ios_platform::platinum_gameplay_renderer_enabled()&&lod.gen.is_none();
+    #[cfg(not(target_os="ios"))]
+    let fast_path=false;
+    // Only the few squares with drawn cells have nonzero fade inputs.
+    let mut active_steps=Vec::new();
+    if fast_path{
+        active_steps.extend(masks.keys().map(|&sq|(sq,std::array::from_fn(|i|fade::step(drawn.block_level(chunk_cell(sq,i)))))));
+        active_steps.sort_unstable_by_key(|(sq,_)|*sq);
+        if lod.settled_inputs.as_ref().is_some_and(|old|old.root==root&&old.choice==lod.choice&&old.full==full&&old.masks==masks&&old.steps==active_steps){return;}
+    }
+    lod.settled_inputs=None;
+    let mut terrain_waiting=false;
     let mut changed = false;
     let started = std::time::Instant::now();
     let mut rebuilt = 0usize;
@@ -1009,6 +1036,7 @@ pub fn update_lod(
             if models.data.vfs.exists(&tp) {
                 let Some(model) = models.model_with_cpu_ready(&tp) else {
                     lod.block_stats.terrain_waited += 1;
+                    terrain_waiting=true;
                     continue;
                 };
                 // A model that did not load draws nothing, as before.
@@ -1016,11 +1044,13 @@ pub fn update_lod(
                 let surface = model.as_deref().map_or(Surface::Empty, |m| chunk_surface(m, &models.materials, &models.images, trim));
                 if !admit(&surface) {
                     lod.surfaces.texture_waits += 1;
+                    terrain_waiting=true;
                     continue;
                 }
             }
         }
         if over_budget(rebuilt) {
+            terrain_waiting=true;
             break;
         }
         rebuilt += 1;
@@ -1126,6 +1156,9 @@ pub fn update_lod(
         }
     }
     lod.squares = squares;
+    if fast_path&&!terrain_waiting&&waiting==0&&lod.outgoing.is_empty(){
+        lod.settled_inputs=Some(SettledLod{root,choice:lod.choice,full,masks,steps:active_steps});
+    }
     if rebuilt > 0 {
         pace.spent(started.elapsed());
     }

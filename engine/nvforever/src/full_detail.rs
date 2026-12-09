@@ -1119,6 +1119,15 @@ impl DrawnCells<'_> {
     pub fn tree_level(&self, c: Grid) -> f32 {
         tree_level(self.streamer.cell_level(c), self.ring(), c)
     }
+    /// Exact nonzero tree crossfade inputs, including fades outside loaded
+    /// cells and the ring. Reuse caller storage; no distant-cell traversal.
+    pub(crate) fn tree_fade_signature(&self,out:&mut Vec<(Grid,u8)>){
+        out.clear();
+        out.extend(self.streamer.loaded.keys().chain(self.streamer.fades.keys())
+            .chain(self.ring().into_iter().flat_map(|r|r.keys()))
+            .map(|&c|(c,fade::step(self.tree_level(c)))).filter(|(_,step)|*step!=0));
+        out.sort_unstable();out.dedup();
+    }
 }
 
 /// [`DrawnCells::tree_level`] from the loaded cell's level.

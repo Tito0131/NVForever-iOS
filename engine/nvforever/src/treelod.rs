@@ -74,6 +74,8 @@ pub struct DistantTrees {
     reading: HashMap<Grid, Task<Vec<Placed>>>,
     bases: HashMap<u32, Board>,
     drawn: HashMap<Grid, DrawnCell>,
+    fade_inputs:Vec<(Grid,u8)>,
+    fade_scratch:Vec<(Grid,u8)>,
     /// Trees drawn as distant billboards.
     pub count: usize,
 }
@@ -96,6 +98,7 @@ impl DistantTrees {
         self.centre = None;
         self.want.clear();
         self.reading.clear();
+        self.fade_inputs.clear();self.fade_scratch.clear();
         self.count = 0;
     }
 
@@ -311,7 +314,14 @@ pub fn update_distant_trees(
         trees.cells.retain(|g, _| (g.0 - c.0).abs() <= r && (g.1 - c.1).abs() <= r);
         trees.reading.retain(|g, _| (g.0 - c.0).abs() <= r && (g.1 - c.1).abs() <= r);
     }
-    // Fade steps of the drawn cells follow their cells (culled when fully drawn).
+    // The only tree fade inputs are nearby loaded/fading/ring cells. When
+    // unchanged, thousands of distant billboards need no CPU fade walk.
+    #[cfg(target_os="ios")]
+    let fast_path=crate::ios_platform::platinum_gameplay_renderer_enabled();
+    #[cfg(not(target_os="ios"))]
+    let fast_path=false;
+    if fast_path{drawn.tree_fade_signature(&mut trees.fade_scratch);}
+    if !fast_path||trees.fade_inputs!=trees.fade_scratch{
     for (g, d) in trees.drawn.iter_mut() {
         let k = fade::step(drawn.tree_level(*g));
         if k != d.step {
@@ -321,6 +331,9 @@ pub fn update_distant_trees(
             }
         }
     }
+    if fast_path{std::mem::swap(&mut trees.fade_inputs,&mut trees.fade_scratch);}
+    }
+    if fast_path&&trees.reading.is_empty()&&trees.drawn.len()==trees.want.len(){return;}
     // The cells' TREE references are read on the read pool, nearest first; a cell's cards
     // are built once its list is in.
     let mut read = Vec::new();

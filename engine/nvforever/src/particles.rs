@@ -1300,6 +1300,11 @@ fn draw(
     // camera-local overlay systems use the camera's local game-space basis directly.
     let world_basis = p.basis.take();
     let frame = views.frame();
+    #[cfg(target_os="ios")]
+    let parallel=crate::ios_platform::platinum_gameplay_renderer_enabled()&&crate::ios_platform::a19_profile();
+    #[cfg(not(target_os="ios"))]
+    let parallel=false;
+    let mut jobs=Vec::new();
     for live in p.systems.values_mut().flatten().flatten() {
         let Some([right, up, back]) = (if live.camera_local { Some([Vec3::X, Vec3::Z, -Vec3::Y]) } else { world_basis }) else { continue };
         let alive = !live.particles.is_empty();
@@ -1324,10 +1329,34 @@ fn draw(
             // Its mesh keeps its last geometry, hidden, until a camera may see it again.
             continue;
         }
+        if parallel{
+            // No asset/world access on workers. Each job has exclusive scratch
+            // storage and immutable simulation inputs. Preserve upload order.
+            if meshes.get(&live.mesh).is_some(){jobs.push((live,[right,up,back]));}
+            continue;
+        }
         let Some(mut mesh) = meshes.get_mut(&live.mesh) else { continue };
         live.geometry.rebuild(&live.def, &live.particles, right, up, back);
         let matched = live.geometry.swap_into_mesh(&mut mesh);
         debug_assert!(matched, "particles: {}: mesh layout differs from particle_mesh's; geometry inserted", live.def.name);
+    }
+    if parallel{
+        let build=|(live,basis):&mut (&mut Live,[Vec3;3])|{
+            let [right,up,back]=*basis;
+            live.geometry.rebuild(&live.def,&live.particles,right,up,back);
+        };
+        // Use the existing configured Rayon pool, not another thread pool.
+        // Avoid waking workers for small or single-emitter effects.
+        if jobs.len()>=3&&jobs.iter().map(|(l,_)|l.particles.len()).sum::<usize>()>=384{
+            use rayon::prelude::*;
+            jobs.par_iter_mut().for_each(build);
+        }else{jobs.iter_mut().for_each(build);}
+        for (live,_) in jobs{
+            if let Some(mut mesh)=meshes.get_mut(&live.mesh){
+                let matched=live.geometry.swap_into_mesh(&mut mesh);
+                debug_assert!(matched,"particles: {}: mesh layout differs from particle_mesh's; geometry inserted",live.def.name);
+            }
+        }
     }
 }
 

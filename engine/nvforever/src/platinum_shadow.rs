@@ -160,11 +160,11 @@ fn collect_asset_events(mut shadow:NonSendMut<Shadow>,
     mesh_events:Res<Messages<AssetEvent<Mesh>>>,mat_events:Res<Messages<AssetEvent<NifMaterial>>>,
     mut mesh_cursor:Local<MessageCursor<AssetEvent<Mesh>>>,mut mat_cursor:Local<MessageCursor<AssetEvent<NifMaterial>>>,
     image_events:Res<Messages<AssetEvent<Image>>>,mut upload_mat_cursor:Local<MessageCursor<AssetEvent<NifMaterial>>>,folded_events:Option<Res<Messages<AssetEvent<crate::terrain::TerrainMaterial>>>>,board_events:Option<Res<Messages<AssetEvent<crate::tree::BillboardMaterial>>>>,
-    (live_meshes,live_images):(Res<Assets<Mesh>>,Res<Assets<Image>>)){
+    (live_meshes,live_images,live_folded,live_boards):(Res<Assets<Mesh>>,Res<Assets<Image>>,Option<Res<Assets<crate::terrain::TerrainMaterial>>>,Option<Res<Assets<crate::tree::BillboardMaterial>>>)){
     let s=&mut *shadow;
     crate::platinum_published_assets::events(&s.runtime,&mesh_events,&image_events,&mat_events,&mut upload_mat_cursor,&live_meshes,&live_images);
-    crate::platinum_land::events(&s.runtime,&mesh_events,&image_events,folded_events.as_deref());
-    crate::platinum_billboards::events(&s.runtime,&mesh_events,&image_events,board_events.as_deref());
+    crate::platinum_land::events(&s.runtime,&mesh_events,&image_events,folded_events.as_deref(),&live_meshes,&live_images,live_folded.as_deref());
+    crate::platinum_billboards::events(&s.runtime,&mesh_events,&image_events,board_events.as_deref(),&live_meshes,&live_images,live_boards.as_deref());
     // Drain/advance every frame, including non-sample frames. No event
     // history needed without an admitted segment or pending capture.
     let missed=mesh_cursor.missed_messages(&mesh_events).saturating_add(mat_cursor.missed_messages(&mat_events));

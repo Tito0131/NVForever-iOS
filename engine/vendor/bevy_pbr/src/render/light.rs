@@ -1035,6 +1035,9 @@ pub struct PointAndSpotLightViewEntities(Vec<Entity>);
 pub struct ShadowView {
     pub depth_attachment: DepthStencilViewAttachment,
     pub pass_name: String,
+    // Exact sampled destination established when the layer attachment is made.
+    platinum_texture:TextureId,
+    platinum_layer:u32,
 }
 
 #[derive(Component)]
@@ -1155,6 +1158,23 @@ impl PlatinumLocalShadowSource {
         self.prior_owner_faces&!faces==0&&self.requested_hold_faces&!faces==0
     }
 }
+/// Sampled command-encoding evidence. A receipt is not GPU completion;
+/// the downstream same-queue status must complete before it is accepted.
+#[derive(Clone,Copy,Debug,Default,PartialEq,Eq)]
+pub struct PlatinumShadowPassReceipt{
+    pub early:u8,
+    pub late:u8,
+    pub written:u8,
+    pub static_copy:u8,
+    pub quiet:u8,
+    pub failed:u8,
+    pub mismatch:u8,
+}
+impl PlatinumShadowPassReceipt{
+    pub fn complete(&self,faces:u8)->bool{
+        faces!=0&&self.written&faces==faces&&(self.failed|self.mismatch|self.quiet)&faces==0
+    }
+}
 #[derive(Resource,Default)]
 pub struct PlatinumShadowSourceCapture{
     pub frame:u64,
@@ -1164,13 +1184,41 @@ pub struct PlatinumShadowSourceCapture{
     pub locals:[Option<PlatinumLocalShadowSource>;PLATINUM_LOCAL_SHADOW_CAP],
     pub local_overflow:bool,
     pub local_seen:usize,
+    local_passes:std::sync::Mutex<[PlatinumShadowPassReceipt;PLATINUM_LOCAL_SHADOW_CAP]>,
 }
 impl PlatinumShadowSourceCapture{
     fn begin(&mut self){
         self.frame=self.frame.saturating_add(1);
         self.views.fill(None);self.overflow=false;
         self.locals.fill(None);self.local_overflow=false;self.local_seen=0;
+        self.local_passes.get_mut().unwrap_or_else(|e|e.into_inner()).fill(PlatinumShadowPassReceipt::default());
         self.sampled=self.frame%120==1;
+    }
+    pub fn local_receipt(&self,light:&PlatinumLocalShadowSource)->Option<PlatinumShadowPassReceipt>{
+        if !self.sampled||self.local_overflow||light.frame!=self.frame{return None;}
+        let i=self.locals.iter().position(|x|x.is_some_and(|l|l.gpu_index==light.gpu_index&&l.light==light.light&&l.texture==light.texture&&l.slot==light.slot))?;
+        self.local_passes.lock().ok().map(|r|r[i])
+    }
+    // Called after the actual shadow render phase and any final static copy
+    // are encoded. The retained light key AND physical destination must match.
+    fn note_local_pass(&self,key:RetainedViewEntity,view:&ShadowView,late:bool,final_pass:bool,ok:bool,static_face:Option<&NvfStaticShadowFace>){
+        if !self.sampled||self.local_overflow||key.auxiliary_entity.is_some(){return;}
+        let Some((i,source))=self.locals.iter().enumerate().find_map(|(i,x)|x.filter(|l|l.light==key.main_entity).map(|l|(i,l)))else{return;};
+        let face=key.subview_index;
+        if face>=6||source.expected_faces()&(1u8<<face)==0{return;}
+        let bit=1u8<<face;
+        let expected_layer=if source.kind==PlatinumLocalShadowKind::Spot{source.slot}else{source.slot*6+face};
+        let Ok(mut passes)=self.local_passes.lock()else{return;};
+        let r=&mut passes[i];
+        if late{r.late|=bit;}else{r.early|=bit;}
+        if !ok{r.failed|=bit;}
+        if view.platinum_texture!=source.texture||view.platinum_layer!=expected_layer||
+            static_face.is_some_and(|f|f.copy.sampled.id()!=source.texture||f.copy.layer!=expected_layer||f.copy.size!=source.side){
+            r.mismatch|=bit;return;
+        }
+        if static_face.is_some_and(|f|f.after&&f.quiet){r.quiet|=bit;return;}
+        if static_face.is_some_and(|f|(!f.after&&!late)||(f.after&&final_pass)){r.static_copy|=bit;}
+        if final_pass&&ok{r.written|=bit;}
     }
     fn push_local(&mut self,source:PlatinumLocalShadowSource){
         if !self.sampled{return;}
@@ -2902,6 +2950,8 @@ pub fn prepare_lights(
                 commands.entity(view_light_entity).insert((
                     ShadowView {
                         depth_attachment,
+                        platinum_texture:directional_light_depth_texture.texture.id(),
+                        platinum_layer:directional_depth_texture_array_index-1,
                         pass_name: format!(
                             "shadow_directional_light_{light_index}_cascade_{cascade_index}"
                         ),
@@ -3156,6 +3206,8 @@ fn create_point_shadow_maps(
         commands.entity(view_light_entity).insert((
             ShadowView {
                 depth_attachment,
+                platinum_texture:point_light_depth_texture.texture.id(),
+                platinum_layer:base_array_layer,
                 pass_name: format!(
                     "shadow_point_light_{}_{}",
                     light_index,
@@ -3256,6 +3308,8 @@ fn create_spot_shadow_map(
     commands.entity(view_light_entity).insert((
         ShadowView {
             depth_attachment,
+            platinum_texture:directional_light_depth_texture.texture.id(),
+            platinum_layer:base_array_layer,
             pass_name: format!("shadow_spot_light_{light_index}"),
         },
         ExtractedView {
@@ -5075,9 +5129,10 @@ fn view_shadow_pass<const IS_LATE: bool>(
         multiview_mask: None,
     });
 
-    if let Err(err) = shadow_phase.render(&mut render_pass, world, view_light_entity) {
-        error!("Error encountered while rendering the shadow phase {err:?}");
-    }
+    let platinum_pass_ok=match shadow_phase.render(&mut render_pass, world, view_light_entity){
+        Ok(())=>true,
+        Err(err)=>{error!("Error encountered while rendering the shadow phase {err:?}");false}
+    };
 
     // NVForever static shadow cache: a face drawn into the cache has its layer copied into
     // the sampled texture once drawn, after its last pass (the late one only with occlusion
@@ -5085,6 +5140,9 @@ fn view_shadow_pass<const IS_LATE: bool>(
     if let Some(face) = nvf_static_face.filter(|f| f.after && !f.quiet && (IS_LATE || !occlusion_culling)) {
         drop(render_pass);
         face.copy.record(ctx.command_encoder());
+    }
+    if let Some(source)=world.get_resource::<PlatinumShadowSourceCapture>(){
+        source.note_local_pass(extracted_light_view.retained_view_entity,view_light,IS_LATE,IS_LATE||!occlusion_culling,platinum_pass_ok,nvf_static_face);
     }
 }
 

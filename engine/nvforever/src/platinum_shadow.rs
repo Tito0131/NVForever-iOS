@@ -309,7 +309,7 @@ fn prove_shadow_access(
         let frame=*frame;let mode=*mode;
         p.pending=None;
         if status==1{p.completed+=1;}else{p.failed+=1;}
-        crate::ios_platform::append_diagnostics(format!("Platinum phase4 same_queue_shadow completion_frame={frame} mode={mode} valid={status} submitted={} completed={} failed={} meaning=GPU_cascade_projection_and_PCF_status_not_gameplay_visibility_parity\n",p.submitted,p.completed,p.failed));
+        crate::ios_platform::append_diagnostics(format!("Platinum phase4 same_queue_shadow completion_frame={frame} mode={mode} valid={status} submitted={} completed={} failed={} meaning=ordered_GPU_probe_completion_not_gameplay_visibility_parity\n",p.submitted,p.completed,p.failed));
     }
     if !source.sampled||source.frame==p.last_frame||p.failed>=3{return;}
     p.last_frame=source.frame;
@@ -327,6 +327,17 @@ fn prove_shadow_access(
     // Fair rotation between supported modes; missing or inadmissible modes do
     // not starve the others. Only one sample uses the shared status buffers.
     let mut selected=None;
+    // Receipts are checked only at the post-submit boundary, not during preparation.
+    let mut receipt_complete=0usize;let mut receipt_missing=0usize;let mut receipt_quiet=0usize;let mut receipt_failed=0usize;let mut receipt_copy=0usize;
+    for l in source.locals.iter().flatten(){
+        if let Some(r)=source.local_receipt(l){
+            receipt_complete+=usize::from(r.complete(l.expected_faces()));
+            receipt_missing+=(l.expected_faces()&!r.written).count_ones()as usize;
+            receipt_quiet+=r.quiet.count_ones()as usize;receipt_copy+=r.static_copy.count_ones()as usize;
+            receipt_failed+=(r.failed|r.mismatch).count_ones()as usize;
+        }
+    }
+    crate::ios_platform::append_diagnostics(format!("Platinum phase4 local shadow receipts frame={} encoded_complete_lights={} missing_faces={} quiet_faces={} static_copies={} failed_or_mismatched_faces={} meaning=encoded_not_GPU_completed\n",source.frame,receipt_complete,receipt_missing,receipt_quiet,receipt_copy,receipt_failed));
     for offset in 0..4{
         let kind=(p.next_kind+offset)%4;
         if kind==0{
@@ -339,6 +350,7 @@ fn prove_shadow_access(
         let expected=match kind{1=>Kind::PointNear,2=>Kind::PointFar,_=>Kind::Spot};
         for l in source.locals.iter().flatten(){
             if l.frame!=source.frame||l.kind!=expected||!l.source_draw_enabled||l.requested_hold_faces!=0||
+                !source.local_receipt(l).is_some_and(|r|r.complete(l.expected_faces()))||
                 (l.static_write_faces|l.static_composite_faces|l.static_quiet_faces)!=0||
                 source.locals.iter().flatten().any(|o|o.gpu_index!=l.gpu_index&&o.kind==l.kind&&o.slot==l.slot&&o.texture==l.texture){continue;}
             let matches=match expected{Kind::PointNear=>l.texture==s.point_texture,Kind::PointFar=>s.far_texture==Some(l.texture),Kind::Spot=>l.texture==s.directional_texture};

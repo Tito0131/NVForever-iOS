@@ -53,7 +53,8 @@ vertex PG4RigidVarying pg4_rigid_vertex(const device PG4RigidVertex* vertices [[
     o.position=float4(dot(float4(view.clip_rows[0]),rel),dot(float4(view.clip_rows[1]),rel),dot(float4(view.clip_rows[2]),rel),dot(float4(view.clip_rows[3]),rel));
     o.normal=pg4_safe_unit(float3(dot(float4(m.normal_rows[0]),n),dot(float4(m.normal_rows[1]),n),dot(float4(m.normal_rows[2]),n)));
     float3 tangent=float3(dot(float4(m.world_rows[0]),t),dot(float4(m.world_rows[1]),t),dot(float4(m.world_rows[2]),t));
-    o.tangent=float4(pg4_safe_unit(tangent-o.normal*dot(o.normal,tangent)),v.tangent.w*m.orientation.x);
+    // Match source MikkTSpace vertex normalization, not a Gram-Schmidt rewrite.
+    o.tangent=float4(pg4_safe_unit(tangent),v.tangent.w*m.orientation.x);
     o.uv=float2(v.uv);o.color=float4(v.color);return o;
 }
 // Isolate vertex ABI and transform math before introducing gameplay materials.
@@ -166,6 +167,41 @@ fragment float4 pg4_material_display_diffuse(PG4RigidVarying v [[stage_in]],
     }
     float exposure=header.ambient_exposure.w;
     return float4(pg4_diffuse(c.rgb,float3(header.ambient_exposure.xyz)*exposure,direct*exposure,float2(1.0)),1.0);
+}
+// Original MikkTSpace reconstruction: preserve the interpolated basis,
+ // decode BC5 XY with a clamped radicand; flip DirectX green exactly once.
+inline float3 pg4_mikk_normal(float3 n,float4 t,float3 texel,uint3 flags){
+    float3 nt=texel*2.0-1.0;
+    if(flags.x!=0u)nt.z=sqrt(max(1.0-dot(nt.xy,nt.xy),0.0));
+    if(flags.y!=0u)nt.y=-nt.y;
+    if(flags.z!=0u)nt=-nt;
+    return pg4_safe_unit(nt.x*t.xyz+nt.y*t.w*cross(n,t.xyz)+nt.z*n);
+}
+struct PG4SurfaceDetail{packed_float4 normal,tangent,texel,view,light,params,dfg;packed_uint4 flags;};
+static_assert(sizeof(PG4SurfaceDetail)==128,"surface detail ABI");
+inline float4 pg4_display_specular(float3 n,float3 v,float3 l,float4 params,float4 dfg,float mask,bool masked){
+    float3 h=pg4_safe_unit(v+l);
+    float nv=max(dot(n,v),0.0001),nl=saturate(dot(n,l)),nh=saturate(dot(n,h));
+    float rough=clamp(params.x,0.089,1.0);rough*=rough;
+    float a2=rough*rough;
+    float r=params.y*(masked?mask*0.5:1.0),f0=0.16*r*r;
+    float k=rough/(1.0-nh*nh+nh*nh*a2);
+    float d=k*k/M_PI_F;
+    float vis=0.5/(nl*sqrt((nv-a2*nv)*nv+a2)+nv*sqrt((nl-a2*nl)*nl+a2));
+    // The game's display branch fixes Fresnel at F0. DFG values are
+    // explicitly supplied by the caller, not fabricated from a default.
+    float fr=params.z*d*vis*f0*(1.0+f0*(1.0/(dfg.x+dfg.y)-1.0));
+    return float4(d,vis,fr,fr*nl*pow(max(params.w*dfg.z,0.0),2.2));
+}
+kernel void pg4_surface_detail_fixture(const device PG4SurfaceDetail* inputs [[buffer(0)]],
+    device float4* out [[buffer(1)]],constant uint& count [[buffer(2)]],uint id [[thread_position_in_grid]]){
+    if(id>=count)return;
+    PG4SurfaceDetail i=inputs[id];
+    float3 n=pg4_mikk_normal(float3(i.normal.xyz),float4(i.tangent),float3(i.texel.xyz),uint3(i.flags.xyz));
+    float r=i.params.y*(i.flags.w!=0u?i.texel.w*0.5:1.0);
+    out[id*2]=float4(n,0.16*r*r);
+    out[id*2+1]=pg4_display_specular(n,pg4_safe_unit(float3(i.view.xyz)),pg4_safe_unit(float3(i.light.xyz)),
+        float4(i.params),float4(i.dfg),i.texel.w,i.flags.w!=0u);
 }
 inline float pg4_fog_share(float distance,float near_value,float far_value,float power,float strength) {
     float t=saturate((distance-near_value)/max(far_value-near_value,1.0));

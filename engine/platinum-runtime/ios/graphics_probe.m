@@ -40,6 +40,31 @@ static NSDictionary *compare(id<MTLBuffer> output,const float *expected,NSUInteg
     return @{@"passed":@(failed==0),@"scalars":@(count),@"failed_scalars":@(failed),@"max_finite_abs_error":@(worst),@"first_mismatches":errors};
 }
 
+typedef struct {float normal[4],tangent[4],texel[4],view[4],light[4],params[4],dfg[4];uint32_t flags[4];} PGSurfaceDetail;
+typedef struct {int32_t status;PGSurfaceDetail inputs[8];float expected[16][4];} PGSurfaceDetailFixture;
+_Static_assert(sizeof(PGSurfaceDetail)==128 && sizeof(PGSurfaceDetailFixture)==1284 && offsetof(PGSurfaceDetailFixture,expected)==1028,"surface detail fixture ABI");
+extern PGSurfaceDetailFixture platinum_surface_detail_fixture(void);
+static NSDictionary *surfaceDetail(id<MTLDevice> device,id<MTLCommandQueue> queue,id<MTLLibrary> library){
+    PGSurfaceDetailFixture f=platinum_surface_detail_fixture();
+    if(f.status!=0)return failure(@"surface_detail_cpu",@"Reference failed");
+    id<MTLFunction> fn=[library newFunctionWithName:@"pg4_surface_detail_fixture"];NSError *error=nil;
+    if(!fn)return failure(@"surface_detail_function",@"Missing shader");
+    id<MTLComputePipelineState> pipeline=[device newComputePipelineStateWithFunction:fn error:&error];
+    id<MTLBuffer> inbuf=[device newBufferWithBytes:f.inputs length:sizeof(f.inputs) options:MTLResourceStorageModeShared];
+    id<MTLBuffer> outbuf=[device newBufferWithLength:sizeof(f.expected) options:MTLResourceStorageModeShared];
+    id<MTLCommandBuffer> command=[queue commandBuffer];
+    if(!pipeline||!inbuf||!outbuf||!command)return failure(@"surface_detail_resources",error.localizedDescription);
+    memset(outbuf.contents,0xFF,outbuf.length);
+    id<MTLComputeCommandEncoder> enc=[command computeCommandEncoder];if(!enc)return failure(@"surface_detail_encoder",@"Encoder unavailable");
+    const uint32_t count=8;
+    [enc setComputePipelineState:pipeline];[enc setBuffer:inbuf offset:0 atIndex:0];[enc setBuffer:outbuf offset:0 atIndex:1];[enc setBytes:&count length:sizeof(count) atIndex:2];
+    [enc dispatchThreads:MTLSizeMake(count,1,1) threadsPerThreadgroup:MTLSizeMake(MIN(count,pipeline.maxTotalThreadsPerThreadgroup),1,1)];[enc endEncoding];
+    [command commit];[command waitUntilCompleted];if(command.status!=MTLCommandBufferStatusCompleted)return failure(@"surface_detail_gpu",command.error.localizedDescription);
+    NSMutableDictionary *result=[compare(outbuf,&f.expected[0][0],64) mutableCopy];
+    result[@"cases"]=@8;result[@"scope"]=@"MikkTSpace sampled normal decode and dielectric display specular subexpressions with explicit DFG inputs; not texture binding or gameplay shading";
+    return result;
+}
+
 typedef struct {
     int32_t status;PGParticle particles[3];uint8_t atlas[16];float clear[4];
     uint8_t expected[3][32*32*4];
@@ -1263,12 +1288,13 @@ NSDictionary *PlatinumGraphicsFixtureRun(void){
         NSDictionary *rigidImage=rigidRaster(device,queue,library);
         NSDictionary *materialImage=materialRaster(device,queue,library);
         NSDictionary *litImage=litRaster(device,queue,library);
+        NSDictionary *surface=surfaceDetail(device,queue,library);
         NSDictionary *lightImage=lightRaster(device,queue,library);
         NSDictionary *waterImage=waterRaster(device,queue,library);
         NSDictionary *postImage=postRaster(device,queue,library);
         NSDictionary *unified=unifiedFrame(device,queue,library,NO);
         NSDictionary *unifiedHDR=unifiedFrame(device,queue,library,YES);
-        BOOL passed=[particles[@"passed"] boolValue]&&[skin[@"passed"] boolValue]&&[math[@"passed"] boolValue]&&[raster[@"passed"] boolValue]&&[skinImage[@"passed"] boolValue]&&[rigidImage[@"passed"] boolValue]&&[materialImage[@"passed"] boolValue]&&[litImage[@"passed"] boolValue]&&[lightImage[@"passed"] boolValue]&&[waterImage[@"passed"] boolValue]&&[postImage[@"passed"] boolValue]&&[unified[@"passed"] boolValue]&&[unifiedHDR[@"passed"] boolValue];
-        return @{@"passed":@(passed),@"shader_library":mode,@"device":device.name?:@"unknown",@"gpu_seconds":@(isfinite(gpu)&&gpu>0?gpu:0),@"particle":particles,@"skinning":skin,@"lighting_environment_view":math,@"particle_raster":raster,@"skin_raster":skinImage,@"rigid_raster":rigidImage,@"material_raster":materialImage,@"lit_raster":litImage,@"light_raster":lightImage,@"water_raster":waterImage,@"post_raster":postImage,@"unified_frame":unified,@"unified_hdr_frame":unifiedHDR,@"scope":@"isolated compute and raster fixtures, not gameplay graphics parity"};
+        BOOL passed=[particles[@"passed"] boolValue]&&[skin[@"passed"] boolValue]&&[math[@"passed"] boolValue]&&[raster[@"passed"] boolValue]&&[skinImage[@"passed"] boolValue]&&[rigidImage[@"passed"] boolValue]&&[materialImage[@"passed"] boolValue]&&[litImage[@"passed"] boolValue]&&[surface[@"passed"] boolValue]&&[lightImage[@"passed"] boolValue]&&[waterImage[@"passed"] boolValue]&&[postImage[@"passed"] boolValue]&&[unified[@"passed"] boolValue]&&[unifiedHDR[@"passed"] boolValue];
+        return @{@"passed":@(passed),@"shader_library":mode,@"device":device.name?:@"unknown",@"gpu_seconds":@(isfinite(gpu)&&gpu>0?gpu:0),@"particle":particles,@"skinning":skin,@"lighting_environment_view":math,@"particle_raster":raster,@"skin_raster":skinImage,@"rigid_raster":rigidImage,@"material_raster":materialImage,@"lit_raster":litImage,@"surface_detail":surface,@"light_raster":lightImage,@"water_raster":waterImage,@"post_raster":postImage,@"unified_frame":unified,@"unified_hdr_frame":unifiedHDR,@"scope":@"isolated compute and raster fixtures, not gameplay graphics parity"};
     }
 }

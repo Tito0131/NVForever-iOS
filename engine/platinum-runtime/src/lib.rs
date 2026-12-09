@@ -29,6 +29,7 @@ pub mod rigid_raster_reference;
 pub mod material_reference;
 pub mod material_raster_reference;
 pub mod lit_raster_reference;
+pub mod surface_detail_reference;
 pub mod light_raster_reference;
 pub mod water_raster_reference;
 pub mod post_raster_reference;

@@ -12,6 +12,15 @@
     return textureSampleLevel(source, linear_sampler, at / vec2<f32>(textureDimensions(source)), 0.0);
 }
 
+// Fast mobile scaling: filter RGB but preserve the nearest alpha marker.
+// The first-person Pip-Boy and image-space grade depend on exact markers.
+@fragment fn spatial(@builtin(position) p: vec4<f32>) -> @location(0) vec4<f32> {
+    let at = clamp(p.xy * vec2<f32>(resolution.xy) / vec2<f32>(resolution.zw), vec2<f32>(0.5), vec2<f32>(resolution.xy) - vec2<f32>(0.5));
+    let rgb = textureSampleLevel(source, linear_sampler, at / vec2<f32>(textureDimensions(source)), 0.0).rgb;
+    let nearest = min(vec2<u32>(p.xy * vec2<f32>(resolution.xy) / vec2<f32>(resolution.zw)), resolution.xy - 1u);
+    return vec4<f32>(rgb,textureLoad(source,nearest,0).a);
+}
+
 // The alpha of the nearest render-resolution texel, written alone over FSR's output.
 @fragment fn alpha(@builtin(position) p: vec4<f32>) -> @location(0) vec4<f32> {
     let at = min(vec2<u32>(p.xy * vec2<f32>(resolution.xy) / vec2<f32>(resolution.zw)), resolution.xy - 1u);

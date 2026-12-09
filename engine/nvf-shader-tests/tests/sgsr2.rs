@@ -32,3 +32,15 @@ fn sgsr2_passes_validate_and_compile_to_spirv() {
         naga::back::spv::write_vec(&module, &info, &Default::default(), Some(&options)).unwrap();
     }
 }
+
+#[test]
+fn fast_spatial_scaling_shader_validates_and_compiles() {
+    let source=include_str!("../../nvforever/src/fsr_fallback.wgsl");
+    let module=naga::front::wgsl::parse_str(source).unwrap_or_else(|e|panic!("{}",e.emit_to_string(source)));
+    let info=naga::valid::Validator::new(naga::valid::ValidationFlags::all(),naga::valid::Capabilities::default()).validate(&module).unwrap_or_else(|e|panic!("{}",e.emit_to_string(source)));
+    for (entry,stage) in [("vertex",naga::ShaderStage::Vertex),("spatial",naga::ShaderStage::Fragment)] {
+        let options=naga::back::spv::PipelineOptions{shader_stage:stage,entry_point:entry.into()};
+        naga::back::spv::write_vec(&module,&info,&Default::default(),Some(&options)).unwrap();
+    }
+    assert!(source.contains("textureLoad(source,nearest,0).a"));
+}

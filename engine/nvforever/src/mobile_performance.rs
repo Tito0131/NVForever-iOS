@@ -299,6 +299,16 @@ pub fn register(app: &mut App) {
         },
     );
     #[cfg(target_os="ios")]
+    {
+        app.init_resource::<crate::upscaler::sgsr2::SpatialScaling>();
+        settings::add_setting(app,Setting {
+            key:"mobile-spatial-scaling",group:"Display",label:"Fast spatial scaling",
+            note:"Optional: use a lighter spatial filter at reduced world resolutions instead of temporal SGSR 2. Reduces GPU work and history memory; can look softer or shimmer. Native resolution is unaffected.",
+            switches:"",get:|w|w.resource::<crate::upscaler::sgsr2::SpatialScaling>().0,
+            set:|w,on|w.resource_mut::<crate::upscaler::sgsr2::SpatialScaling>().0=on,slider:None,
+        });
+    }
+    #[cfg(target_os="ios")]
     settings::add_setting(app, Setting {
         key: "mobile-resolution-auto", group: "Display", label: "Automatic resolution scaling",
         note: "When enabled, thermal pressure may lower world resolution and cooling restores the selected setting. Off keeps the selected resolution fixed.",

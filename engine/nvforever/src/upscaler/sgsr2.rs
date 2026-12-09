@@ -15,7 +15,7 @@ use bevy::render::{
     diagnostic::RecordDiagnostics,
     renderer::{RenderAdapter, RenderContext, RenderDevice, RenderQueue, ViewQuery},
     view::{ExtractedView, ViewTarget},
-    Render, RenderApp, RenderSystems,
+    Extract, ExtractSchedule, Render, RenderApp, RenderSystems,
 };
 
 use super::{
@@ -37,15 +37,25 @@ pub(crate) struct Sgsr2Upscaling(pub(crate) UpscaleQuality);
 #[derive(Resource)]
 pub(crate) struct Support(pub(crate) bool);
 
+// Optional iOS low-bandwidth path. Extract one consistent choice for the
+// entire render frame; do not read mutable settings mid-command encoding.
+#[derive(Resource, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct SpatialScaling(pub(crate) bool);
+fn extract_spatial(source: Extract<Res<SpatialScaling>>, mut target: ResMut<SpatialScaling>) {
+    target.set_if_neq(*source);
+}
 pub(crate) struct Sgsr2Plugin;
 
 impl Plugin for Sgsr2Plugin {
     fn build(&self, app: &mut App) {
+        app.init_resource::<SpatialScaling>();
         let Some(render) = app.get_sub_app_mut(RenderApp) else {
             return;
         };
         render
             .init_resource::<Sgsr2Pipelines>()
+            .init_resource::<SpatialScaling>()
+            .add_systems(ExtractSchedule,extract_spatial)
             .add_systems(
                 Render,
                 prepare
@@ -298,13 +308,15 @@ fn prepare(
     mut commands: Commands,
     device: Res<RenderDevice>,
     mut pipelines: ResMut<Sgsr2Pipelines>,
+    spatial: Option<Res<SpatialScaling>>,
     views: Query<
         (Entity, Option<&PreparedUpscale>, Option<&PreparedSgsr2>),
         Or<(With<PreparedUpscale>, With<PreparedSgsr2>)>,
     >,
 ) {
     for (entity, view, old) in &views {
-        let Some(view) = view.filter(|v| matches!(v.camera.settings, UpscaleSettings::Sgsr2(_)))
+        let Some(view) = view.filter(|v| matches!(v.camera.settings, UpscaleSettings::Sgsr2(_))
+            && !spatial.as_ref().is_some_and(|s|s.0))
         else {
             if old.is_some() {
                 commands.entity(entity).remove::<PreparedSgsr2>();
@@ -346,11 +358,12 @@ pub(crate) fn sgsr2_pass(
         &ViewTarget,
         &ExtractedView,
         &PreparedUpscale,
-        &PreparedSgsr2,
+        Option<&PreparedSgsr2>,
         Option<&ViewPrepassTextures>,
         &TemporalJitter,
     )>,
     pipelines: Res<Sgsr2Pipelines>,
+    spatial: Option<Res<SpatialScaling>>,
     shared: Res<UpscaleRenderer>,
     device: Res<RenderDevice>,
     queue: Res<RenderQueue>,
@@ -360,10 +373,23 @@ pub(crate) fn sgsr2_pass(
     let UpscaleSettings::Sgsr2(quality) = prepared.camera.settings else {
         return;
     };
-    let (Some((convert, upscale)), Some(common)) = (&pipelines.0, &shared.0) else {
-        return;
-    };
+    let Some(common) = &shared.0 else { return };
     let device = device.wgpu_device();
+    if spatial.as_ref().is_some_and(|s|s.0) {
+        // No temporal jitter, compute reconstruction, history allocation or
+        // corrected-depth pass. Retain the expanded depth for later effects.
+        prepared.history_valid.store(false, Ordering::Relaxed);
+        let diagnostics = ctx.diagnostic_recorder();
+        let encoder = ctx.command_encoder();
+        let span = diagnostics.as_deref().time_span(encoder,"platinum_spatial_scaling");
+        common.spatial(device,encoder,prepared,target);
+        if let Some(depth)=prepass.and_then(|p|p.depth.as_ref()) {
+            common.expand_depth(device,encoder,prepared,&depth.texture.texture);
+        }
+        span.end(encoder);
+        return;
+    }
+    let (Some((convert,upscale)),Some(sgsr))=(&pipelines.0,sgsr) else { return };
     let inputs =
         prepass.and_then(|prepass| prepass.depth.as_ref().zip(prepass.motion_vectors.as_ref()));
     let Some((depth, motion)) = inputs else {

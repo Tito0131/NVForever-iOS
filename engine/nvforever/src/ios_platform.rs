@@ -132,7 +132,7 @@ pub fn run() -> AppExit {
     // The ordinary settings loader reads the same canonical key later.
     let detail=nvf_play::settings::SettingsFile::for_run(false).0
         .and_then(|p|fs::read_to_string(p).ok())
-        .and_then(|ini|fnv_install::ini_get(&ini,nvf_play::settings::SECTION,"mobile-texture-detail").map(str::to_owned));
+        .and_then(|ini|fnv_install::ini_get(&ini,nvf_play::settings::SECTION,"mobile-texture-detail"));
     nvf_assets::texture::set_mobile_texture_detail(match detail.as_deref().map(str::trim) {
         Some("Half")=>1,Some("Quarter")=>2,_=>0,
     });
@@ -249,7 +249,7 @@ pub(crate) fn sample_performance(
     store: Option<Res<bevy::diagnostic::DiagnosticsStore>>,
     mut physics: Option<ResMut<nvf_play::phys_load::PhysLoad>>,
     refs: Query<&nvf_play::RefVisual>, mut phases:ResMut<PhaseMeter>,
-    thermal_runtime:Option<Res<crate::mobile_performance::ThermalRuntime>>,
+    (thermal_runtime,spatial): (Option<Res<crate::mobile_performance::ThermalRuntime>>, Option<Res<crate::upscaler::sgsr2::SpatialScaling>>),
     cameras:Query<(&Camera,Option<&GlobalTransform>,Has<crate::fly::FlyCam>,Has<bevy::render::occlusion_culling::OcclusionCulling>,Has<crate::taa::TemporalAa>,Has<bevy::post_process::auto_exposure::AutoExposure>,Has<bevy::render::camera::TemporalJitter>),With<Camera3d>>,
     skins:Query<Option<&bevy::camera::visibility::ViewVisibility>,With<bevy::mesh::skinning::SkinnedMesh>>,
     (streamer,meshes,refresh): (Option<Res<crate::world::Streamer>>, Query<(&Mesh3d,Option<&bevy::camera::visibility::ViewVisibility>,Option<&MeshMaterial3d<nvf_assets::NifMaterial>>,Has<bevy::render::batching::NoAutomaticBatching>,Has<bevy::mesh::skinning::SkinnedMesh>),With<Mesh3d>>, Option<Res<crate::frame_pace::Refresh>>),
@@ -357,6 +357,9 @@ pub(crate) fn sample_performance(
     if s.samples%6==0 {let _=writeln!(line,"Allocator activity (final ~1s every 30s; requested bytes, not resident memory): {} alloc/realloc calls, {} bytes, {} frees",allocs,bytes,frees);}
     let _=writeln!(line,"renderer requested={:?} effective={:?} render_world={:?}",graphics.as_deref().map(|g|g.upscaler),status.as_deref().map(|v|v.effective()),drawn.as_deref().and_then(|v|v.get()));
     if let (Some(g),Some(v))=(graphics.as_deref(),status.as_deref()) {let _=writeln!(line,"upscaler_status={}",v.describe(g.upscaler));}
+    let _=writeln!(line,"mobile_texture_detail_skip={} spatial_scaling_requested={} spatial_scaling_selected_with_sgsr2={}",
+        nvf_assets::texture::mobile_texture_detail(),spatial.as_ref().is_some_and(|s|s.0),
+        spatial.as_ref().is_some_and(|s|s.0)&&status.as_ref().is_some_and(|s|s.effective().sgsr2().is_some()));
     if let Some(store)=store {
         let now=std::time::Instant::now();
         let cutoff=now.checked_sub(std::time::Duration::from_secs_f32(s.elapsed)).unwrap_or(now);

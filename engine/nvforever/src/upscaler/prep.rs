@@ -360,6 +360,7 @@ pub(crate) fn prepare(
     shared: Res<UpscaleDrawn>,
     mut renderer: ResMut<UpscaleRenderer>,
     mut dlss_sizes: ResMut<crate::dlss::OptimalSizes>,
+    spatial: Option<Res<super::sgsr2::SpatialScaling>>,
     mut views: Query<(
         Entity, &ExtractedView, &UpscaleCamera, &Msaa, &mut CameraMainTextureUsages,
         &mut TemporalJitter, &mut MipBias, Option<&mut PreparedUpscale>, Option<&mut crate::ssao::AmbientOcclusion>,
@@ -406,20 +407,24 @@ pub(crate) fn prepare(
             continue;
         };
         let render_size = policy.render_size;
+        let spatial = matches!(camera.settings,UpscaleSettings::Sgsr2(_)) && spatial.as_ref().is_some_and(|s|s.0);
         renderer.0.get_or_insert_with(|| Pipelines::new(device.wgpu_device()));
         // DLSS's own usages on the cameras it draws (FSR adds its own in `fsr::prepare`).
         let extra_usage = match camera.settings {
             UpscaleSettings::Dlss(_) => crate::dlss::main_texture_usages(),
-            UpscaleSettings::Sgsr2(_) => wgpu::TextureUsages::STORAGE_BINDING,
+            UpscaleSettings::Sgsr2(_) if !spatial => wgpu::TextureUsages::STORAGE_BINDING,
+            UpscaleSettings::Sgsr2(_) => wgpu::TextureUsages::empty(),
             UpscaleSettings::Fsr(_) => wgpu::TextureUsages::empty(),
         };
         if !usages.0.contains(extra_usage) {
             usages.0 |= extra_usage;
         }
         // Bevy applies its projection jitter with the opposite displacement sign.
-        jitter.offset = -jitter_offset(camera.frame, policy.jitter_phases);
-        if bias.0.to_bits() != policy.mip_bias.to_bits() {
-            bias.0 = policy.mip_bias;
+        let offset=if spatial {Vec2::ZERO}else{-jitter_offset(camera.frame, policy.jitter_phases)};
+        if jitter.offset != offset { jitter.offset=offset; }
+        let mip_bias=if spatial {0.0}else{policy.mip_bias};
+        if bias.0.to_bits() != mip_bias.to_bits() {
+            bias.0 = mip_bias;
         }
         // The ambient occlusion: at the render size before the upscaler (ssao.rs
         // `ao_before_fsr`), or with `NVF_AO_BEFORE_FSR=0` after tonemapping, from the depth
@@ -487,6 +492,7 @@ pub(crate) struct Pipelines {
     expand_depth: wgpu::RenderPipeline,
     depth_as_color: wgpu::RenderPipeline,
     fallback: wgpu::RenderPipeline,
+    spatial: wgpu::RenderPipeline,
     alpha: wgpu::RenderPipeline,
     /// Linear filtering.
     pub(crate) sampler: wgpu::Sampler,
@@ -515,6 +521,7 @@ impl Pipelines {
             expand_depth: fullscreen_pipeline(device, "fsr_expand_depth", include_str!("../fsr_depth.wgsl"), &depth_layout, "expand_depth", &[]),
             depth_as_color: fullscreen_pipeline(device, "fsr_depth_as_color", include_str!("../fsr_depth.wgsl"), &depth_layout, "depth_as_color", &[(wgpu::TextureFormat::R32Float, wgpu::ColorWrites::ALL)]),
             fallback: fullscreen_pipeline(device, "fsr_spatial_fallback", include_str!("../fsr_fallback.wgsl"), &fallback_layout, "fragment", &rgba),
+            spatial: fullscreen_pipeline(device, "platinum_spatial_scaling", include_str!("../fsr_fallback.wgsl"), &fallback_layout, "spatial", &rgba),
             alpha: fullscreen_pipeline(device, "fsr_restore_alpha", include_str!("../fsr_fallback.wgsl"), &fallback_layout, "alpha", &alpha),
             sampler: device.create_sampler(&wgpu::SamplerDescriptor { mag_filter: wgpu::FilterMode::Linear, min_filter: wgpu::FilterMode::Linear, ..default() }),
             depth_layout, fallback_layout,
@@ -598,13 +605,19 @@ impl Pipelines {
     /// The render rectangle scaled up to the display size without history, when the upscaler
     /// cannot reconstruct (`fsr_fallback.wgsl` `fragment`).
     pub(crate) fn fallback(&self, device: &wgpu::Device, encoder: &mut wgpu::CommandEncoder, prepared: &PreparedUpscale, target: &ViewTarget) {
+        self.spatial_pass(device,encoder,prepared,target,false);
+    }
+    pub(crate) fn spatial(&self, device: &wgpu::Device, encoder: &mut wgpu::CommandEncoder, prepared: &PreparedUpscale, target: &ViewTarget) {
+        self.spatial_pass(device,encoder,prepared,target,true);
+    }
+    fn spatial_pass(&self, device: &wgpu::Device, encoder: &mut wgpu::CommandEncoder, prepared: &PreparedUpscale, target: &ViewTarget, fast:bool) {
         let post = target.post_process_write();
         let group = self.fallback_group(device, "fsr_fallback_group", prepared, post.source);
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-            label: Some("fsr_spatial_fallback"), color_attachments: &[Some(wgpu::RenderPassColorAttachment { view: post.destination, depth_slice: None, resolve_target: None, ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::BLACK), store: wgpu::StoreOp::Store } })],
+            label: Some(if fast {"platinum_spatial_scaling"}else{"fsr_spatial_fallback"}), color_attachments: &[Some(wgpu::RenderPassColorAttachment { view: post.destination, depth_slice: None, resolve_target: None, ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::BLACK), store: wgpu::StoreOp::Store } })],
             depth_stencil_attachment: None, timestamp_writes: None, occlusion_query_set: None, multiview_mask: None,
         });
-        pass.set_pipeline(&self.fallback);
+        pass.set_pipeline(if fast {&self.spatial}else{&self.fallback});
         pass.set_bind_group(0, &group, &[]);
         pass.draw(0..3, 0..1);
     }

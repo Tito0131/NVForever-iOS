@@ -44,6 +44,24 @@ impl ViewUniform{
         && self.viewport[2]>0.&&self.viewport[3]>0.
     }
 }
+/// Camera-relative affine plus inverse-transpose normal rows; all row-major.
+#[repr(C)]
+#[derive(Clone,Copy,Debug,PartialEq)]
+pub struct RigidUniform{
+    pub world_rows:[[f32;4];3],
+    pub normal_rows:[[f32;4];3],
+    pub orientation:[f32;4],
+}
+const _:()=assert!(std::mem::size_of::<RigidUniform>()==112);
+const _:()=assert!(std::mem::offset_of!(RigidUniform,normal_rows)==48);
+const _:()=assert!(std::mem::offset_of!(RigidUniform,orientation)==96);
+impl RigidUniform{
+    pub fn valid(&self)->bool{
+        self.world_rows.iter().flatten().chain(self.normal_rows.iter().flatten()).chain(self.orientation.iter()).all(|v|v.is_finite())&&
+        self.normal_rows.iter().all(|r|r[3]==0.&&r[..3].iter().any(|&x|x!=0.))&&
+        (self.orientation[0]==1.||self.orientation[0]==-1.)&&self.orientation[1..]==[0.;3]
+    }
+}
 #[derive(Clone,Copy,Debug,Eq,PartialEq)]
 pub struct Token{owner:u64,serial:u64}
 struct Held<R>{resource:R,key:Key,actual:usize,_charge:Reservation}

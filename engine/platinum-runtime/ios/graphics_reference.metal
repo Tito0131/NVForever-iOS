@@ -32,6 +32,30 @@ inline float4 pg4_clip(constant PG4View& view,float3 p) {
     return float4(dot(float4(view.clip_rows[0]),v),dot(float4(view.clip_rows[1]),v),
                   dot(float4(view.clip_rows[2]),v),dot(float4(view.clip_rows[3]),v));
 }
+// Static payload only: never interpret geometry-only, folded or card lanes here.
+struct PG4RigidInstance{packed_float4 world_rows[3];packed_float4 normal_rows[3];packed_float4 orientation;};
+struct PG4RigidVertex{packed_float3 position;packed_float3 normal;packed_float4 tangent;packed_float2 uv;packed_float4 color;};
+static_assert(sizeof(PG4RigidInstance)==112,"rigid instance ABI");
+static_assert(sizeof(PG4RigidVertex)==64,"static vertex ABI");
+struct PG4RigidVarying{float4 position [[position]];float3 relative_world;float3 normal;float4 tangent;float2 uv;float4 color;};
+inline float3 pg4_safe_unit(float3 x){
+    float s=max(abs(x.x),max(abs(x.y),abs(x.z)));
+    return s>0.0&&isfinite(s)?normalize(x/s):float3(0.0);
+}
+vertex PG4RigidVarying pg4_rigid_vertex(const device PG4RigidVertex* vertices [[buffer(0)]],
+    constant PG4View& view [[buffer(1)]],constant PG4RigidInstance* instances [[buffer(2)]],
+    uint vid [[vertex_id]],uint iid [[instance_id]]){
+    PG4RigidVertex v=vertices[vid];PG4RigidInstance m=instances[iid];
+    float4 p=float4(float3(v.position),1.0),n=float4(float3(v.normal),0.0),t=float4(float3(v.tangent.x,v.tangent.y,v.tangent.z),0.0);
+    PG4RigidVarying o;
+    o.relative_world=float3(dot(float4(m.world_rows[0]),p),dot(float4(m.world_rows[1]),p),dot(float4(m.world_rows[2]),p));
+    float4 rel=float4(o.relative_world,1.0);
+    o.position=float4(dot(float4(view.clip_rows[0]),rel),dot(float4(view.clip_rows[1]),rel),dot(float4(view.clip_rows[2]),rel),dot(float4(view.clip_rows[3]),rel));
+    o.normal=pg4_safe_unit(float3(dot(float4(m.normal_rows[0]),n),dot(float4(m.normal_rows[1]),n),dot(float4(m.normal_rows[2]),n)));
+    float3 tangent=float3(dot(float4(m.world_rows[0]),t),dot(float4(m.world_rows[1]),t),dot(float4(m.world_rows[2]),t));
+    o.tangent=float4(pg4_safe_unit(tangent-o.normal*dot(o.normal,tangent)),v.tangent.w*m.orientation.x);
+    o.uv=float2(v.uv);o.color=float4(v.color);return o;
+}
 inline PG4Matrix pg4_blend(const device PG4Matrix* palette,PG4Influence inf) {
     uint4 j=uint4(inf.joints);float4 w=float4(inf.weights);PG4Matrix m;
     for(uint i=0;i<4;i++) {

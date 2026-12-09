@@ -717,10 +717,10 @@ pub(crate) fn match_scene(runtime:&Runtime,assets:&AssetChanges,rows:&[Record],s
                             Some(x.key)
                         }else{None};
                         let j=groups.len();pairs[j]=Some(pair);
-                        groups.push(DrawGroup{key:k,texture,material:Some((*base,*cutoff)),layers:[None;6],layer_count:0,billboard_camera:None,source_mesh:None,layout:e.payload.layout(),matrices:[[[0.;4];4];8],count:0});j
+                        groups.push(DrawGroup{key:k,texture,material:Some((*base,*cutoff)),layers:[None;6],layer_count:0,billboard_camera:None,source_mesh:None,layout:e.payload.layout(),matrices:[[[0.;4];4];8],rigid:[None;8],count:0});j
                     };
                     let g=&mut groups[j];if g.count==8{instance_overflow+=1;continue;}
-                    g.matrices[g.count]=matrix;g.count+=1;
+                    g.matrices[g.count]=matrix;g.rigid[g.count]=view.rigid_uniform(row.transform);g.count+=1;
                 }
                 s.uploads.draw(runtime,ticket,&groups);
             }
@@ -758,7 +758,7 @@ pub(crate) fn draw_resident(runtime:&Runtime,view:&platinum_runtime::world_draw:
                     let Some(x)=s.textures.iter().find(|x|x.matched&&x.id==*id&&x.payload.layout().desc.role==Role::Color&&s.uploads.ready(runtime,ticket,x.key))else{continue;};Some(x.key)
                 }else{None};
                 let j=groups.len();pairs[j]=Some(pair);
-                groups.push(DrawGroup{key:k,texture,material:Some((*base,*cutoff)),layers:[None;6],layer_count:0,billboard_camera:None,source_mesh:None,layout:e.payload.layout(),matrices:[[[0.;4];4];8],count:0});j
+                groups.push(DrawGroup{key:k,texture,material:Some((*base,*cutoff)),layers:[None;6],layer_count:0,billboard_camera:None,source_mesh:None,layout:e.payload.layout(),matrices:[[[0.;4];4];8],rigid:[None;8],count:0});j
             };
             let g=&mut groups[j];if g.count<8{g.matrices[g.count]=matrix;g.count+=1;}
         }

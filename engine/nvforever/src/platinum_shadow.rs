@@ -402,11 +402,11 @@ fn capture(mut shadow:NonSendMut<Shadow>,
     };s.attempt=s.attempt.saturating_add(1);
     let start=Instant::now();let mut counts=Counts::default();let mut convert_us=0u128;let mut diff_us=0u128;let mut parity_us=0u128;let mut mode="none";let mut delta_counts=DiffCounts::default();let mut routed_keys=0;let mut routed_edges=0;let mut route_us=0u128;let mut candidate_covered=0usize;let mut candidate_missed=0usize;let mut candidate_audited=0usize;
     let mut sparse_status="not_attempted";let mut sparse_counts=SparseCounts::default();let mut sparse_lookups=0usize;let mut sparse_changes=0usize;let mut sparse_us=0u128;let mut sparse_new_ids=0usize;let mut sparse_new_assets=0usize;let mut full_scan_us=0u128;let mut coordinated_us=0u128;let mut sparse_first_missing=None;let mut sparse_first_extra=None;let mut sparse_first_different=None;let mut pruned_ids=0usize;let mut pruned_assets=0usize;
-    let mut committed_camera=None;
+    let mut committed_camera=None;let mut committed_viewport=None;
     let result=(||->Result<(),&'static str>{
         if !eligible(&state,&loading,menu.as_deref(),&sim,&phys,*location)||pending.location!=*location||pending.created_epoch!=sim.world.created_epoch()||epoch.serial()!=Some(pending.source_epoch){return Err("readiness_or_source_epoch_changed");}
         let mut active=cameras.iter().filter(|(c,_,_)|c.is_active);
-        let Some((_,transform,Projection::Perspective(proj)))=active.next()else{return Err("no_perspective_player_camera");};
+        let Some((player_camera,transform,Projection::Perspective(proj)))=active.next()else{return Err("no_perspective_player_camera");};
         if active.next().is_some(){return Err("multiple_player_cameras");}
         let loc=location.interior.map_or(legacy::Location::Exterior{worldspace:location.world},|cell|legacy::Location::Interior{cell});
         // No authoritative monotonic simulation revision exposed at this
@@ -572,13 +572,14 @@ fn capture(mut shadow:NonSendMut<Shadow>,
         parity_us=t.elapsed().as_micros();
         if counts.visited!=counts.non_ref+counts.draw_only+counts.actor_or_created+counts.unresident+counts.unsupported+counts.unready+counts.converted{return Err("coverage_accounting");}
         committed_camera=Some(h.camera);
+        committed_viewport=player_camera.physical_viewport_size().map(|s|platinum_runtime::graphics_frame_reference::Size{width:s.x,height:s.y});
         Ok(())
     })();
     let previous_count=s.previous.len();let asset_keys=s.assets.len();let dependency_edges=s.dependencies.len();
     let candidate_count=s.candidates.len();let candidate_incomplete=s.candidates.incomplete();let object_collect_us=s.object_collect_us;let residency_changed=s.residency_changed;
     if result.is_ok(){
         if let Some(view)=committed_camera.and_then(platinum_runtime::world_draw::FrameView::new){
-            let t=Instant::now();crate::platinum_game_metal::world_begin(&s.runtime,view.camera().aspect);
+            let t=Instant::now();crate::platinum_game_metal::world_begin(&s.runtime,view.camera().aspect,committed_viewport.and_then(|size|view.reverse_z_uniform(size)));
             let begin_us=t.elapsed().as_micros();let t=Instant::now();
             crate::platinum_published_assets::match_scene(&s.runtime,&s.assets,&s.rows,&s.sources,&meshes,&materials,&images,&view,texture_cache.as_deref().zip(game_data.as_deref()),model_cache.as_deref());
             let objects_us=t.elapsed().as_micros();let t=Instant::now();

@@ -45,6 +45,22 @@ impl FrameView{
         };
         result.valid().then_some(result)
     }
+    /// Preserve original affine independently of the projected Phase 3 rows.
+    pub fn rigid_uniform(&self,a:Affine)->Option<super::graphics_target_reference::RigidUniform>{
+        if !a.rows.iter().flatten().all(|v|v.is_finite()){return None;}
+        let cols:[[f64;3];3]=std::array::from_fn(|j|std::array::from_fn(|i|f64::from(a.rows[i][j])));
+        let scale=cols.iter().flatten().fold(0f64,|s,x|s.max(x.abs()));
+        if scale==0.||!scale.is_finite(){return None;}
+        let [x,y,z]=cols.map(|c|c.map(|v|v/scale));
+        let cof=[cross(y,z),cross(z,x),cross(x,y)];
+        let det=dot(x,cof[0]);
+        if !det.is_finite()||det.abs()<1e-12{return None;}
+        let normal_rows=std::array::from_fn(|i|std::array::from_fn(|j|if j==3{0.}else{(cof[j][i]/(det*scale))as f32}));
+        let mut world_rows=a.rows;
+        for i in 0..3{world_rows[i][3]=(f64::from(a.rows[i][3])-self.position[i])as f32;}
+        let uniform=super::graphics_target_reference::RigidUniform{world_rows,normal_rows,orientation:[if det<0.{-1.}else{1.},0.,0.,0.]};
+        uniform.valid().then_some(uniform)
+    }
     pub fn intersects(&self,b:Bounds)->bool{self.frustum.intersects(b)}
     pub fn clip_rows(&self,a:Affine)->Option<[[f32;4];4]>{
         let relative:[f64;3]=std::array::from_fn(|i|f64::from(a.rows[i][3])-self.position[i]);
@@ -128,6 +144,26 @@ mod tests{
             assert!(frame.reverse_z_uniform(Size{width:0,height:960}).is_none());
         }
         c.up=c.forward;assert!(FrameView::new(c).is_none());
+    }
+    #[test]fn rigid_uniform_preserves_relative_projection_and_inverse_transpose(){
+        use super::super::graphics_frame_reference::Size;
+        let mut c=camera();c.position=[100000.,-200000.,300000.];
+        let v=FrameView::new(c).unwrap();
+        let u=v.reverse_z_uniform(Size{width:128,height:64}).unwrap();
+        let a=Affine{rows:[[0.,-2.,0.,100002.],[1.,0.,0.,-199996.],[0.,0.,-3.,300001.]]};
+        let r=v.rigid_uniform(a).unwrap();
+        assert_eq!(r.world_rows,[[0.,-2.,0.,2.],[1.,0.,0.,4.],[0.,0.,-3.,1.]]);
+        assert_eq!(r.orientation,[-1.,0.,0.,0.]);
+        let p=[1.,0.,0.];
+        let relative=r.world_rows.map(|row|row[0]*p[0]+row[1]*p[1]+row[2]*p[2]+row[3]);
+        let rev=apply(u.clip_rows,relative);let fwd=apply(v.clip_rows(a).unwrap(),p);
+        for i in [0,1,3]{assert!((rev[i]-fwd[i]).abs()<1e-6);}
+        assert!((rev[2]+fwd[2]-fwd[3]).abs()<1e-6);
+        let n=r.normal_rows.map(|row|row[0]+row[1]);
+        assert_eq!(n,[-0.5,1.,0.]);assert!((n[0]*2.+n[1]).abs()<1e-6);
+        let mut singular=a;singular.rows[2][2]=0.;assert!(v.rigid_uniform(singular).is_none());
+        let mut nonfinite=a;nonfinite.rows[0][0]=f32::INFINITY;assert!(v.rigid_uniform(nonfinite).is_none());
+        assert_eq!(v.rigid_uniform(Affine::IDENTITY).unwrap().orientation[0],1.);
     }
     #[test]fn camera_projection_and_depth(){
         let c=camera();let m=clip_rows(c,at(c.position)).unwrap();

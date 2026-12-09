@@ -364,10 +364,11 @@ pub(crate) fn prepare(
         Entity, &ExtractedView, &UpscaleCamera, &Msaa, &mut CameraMainTextureUsages,
         &mut TemporalJitter, &mut MipBias, Option<&mut PreparedUpscale>, Option<&mut crate::ssao::AmbientOcclusion>,
         Has<UnsuitableViewWarned>, Has<bevy::pbr::NvfAmbientOcclusionBindings>,
+        Option<&MainPassResolutionOverride>,
     )>,
 ) {
     let mut first: Option<DrawnUpscale> = None;
-    for (entity, view, camera, msaa, mut usages, mut jitter, mut bias, old, ao, warned, ao_lighting) in &mut views {
+    for (entity, view, camera, msaa, mut usages, mut jitter, mut bias, old, ao, warned, ao_lighting, resolution_override) in &mut views {
         let choice = camera.settings.choice();
         if *msaa != Msaa::Off || view.target_format != wgpu::TextureFormat::Rgba16Float || view.viewport.xy() != UVec2::ZERO {
             first.get_or_insert(drawn(choice, None, view.viewport.zw(), false));
@@ -407,14 +408,19 @@ pub(crate) fn prepare(
         let render_size = policy.render_size;
         renderer.0.get_or_insert_with(|| Pipelines::new(device.wgpu_device()));
         // DLSS's own usages on the cameras it draws (FSR adds its own in `fsr::prepare`).
-        match camera.settings {
-            UpscaleSettings::Dlss(_) => usages.0 |= crate::dlss::main_texture_usages(),
-            UpscaleSettings::Sgsr2(_) => usages.0 |= wgpu::TextureUsages::STORAGE_BINDING,
-            UpscaleSettings::Fsr(_) => {}
+        let extra_usage = match camera.settings {
+            UpscaleSettings::Dlss(_) => crate::dlss::main_texture_usages(),
+            UpscaleSettings::Sgsr2(_) => wgpu::TextureUsages::STORAGE_BINDING,
+            UpscaleSettings::Fsr(_) => wgpu::TextureUsages::empty(),
+        };
+        if !usages.0.contains(extra_usage) {
+            usages.0 |= extra_usage;
         }
         // Bevy applies its projection jitter with the opposite displacement sign.
         jitter.offset = -jitter_offset(camera.frame, policy.jitter_phases);
-        bias.0 = policy.mip_bias;
+        if bias.0.to_bits() != policy.mip_bias.to_bits() {
+            bias.0 = policy.mip_bias;
+        }
         // The ambient occlusion: at the render size before the upscaler (ssao.rs
         // `ao_before_fsr`), or with `NVF_AO_BEFORE_FSR=0` after tonemapping, from the depth
         // prepass drawn at the render size and expanded by nearest texels
@@ -440,7 +446,11 @@ pub(crate) fn prepare(
                 commands.entity(entity).insert(PreparedUpscale::new(&device, *camera, render_size, output_size));
             }
         }
-        commands.entity(entity).insert(MainPassResolutionOverride(render_size));
+        // The current component, not the previous policy calculation, is
+        // authoritative. Repair an absent or externally changed override.
+        if resolution_override.is_none_or(|current| current.0 != render_size) {
+            commands.entity(entity).insert(MainPassResolutionOverride(render_size));
+        }
     }
     shared.set(first);
 }

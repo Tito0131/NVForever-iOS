@@ -16,7 +16,7 @@ pub struct UpscalingBindGroupCache {
     #[cfg(not(target_os = "ios"))]
     cached: Option<(TextureViewId, BindGroup)>,
     #[cfg(target_os = "ios")]
-    cached: crate::platinum_cache::Cache<(TextureViewId, bevy_render::render_resource::SamplerId, bevy_render::render_resource::BufferId), BindGroup, 4>,
+    cached: crate::platinum_cache::Cache<(TextureViewId, bevy_render::render_resource::SamplerId, bevy_render::render_resource::BufferId, bevy_render::render_resource::BindGroupLayoutId), BindGroup, 4>,
 }
 
 fn replaces_output(has_viewport: bool, blend: Option<BlendState>) -> bool {
@@ -90,9 +90,13 @@ pub fn upscaling(
     let main_texture_view = target.main_texture_view();
 
     #[cfg(target_os = "ios")]
-    let bind_group = cache.cached.get_or_insert((main_texture_view.id(), blit_pipeline.sampler.id(), blit_pipeline.nvf_hdr_scale.id()), || {
-        blit_pipeline.create_bind_group(ctx.render_device(), main_texture_view, &pipeline_cache)
-    });
+    let bind_group = {
+        let layout = pipeline_cache.get_bind_group_layout(&blit_pipeline.layout);
+        cache.cached.get_or_insert((main_texture_view.id(), blit_pipeline.sampler.id(), blit_pipeline.nvf_hdr_scale.id(), layout.id()), || {
+            ctx.render_device().create_bind_group(None, &layout,
+                &bevy_render::render_resource::BindGroupEntries::sequential((main_texture_view, &blit_pipeline.sampler, blit_pipeline.nvf_hdr_scale.as_entire_binding())))
+        })
+    };
     #[cfg(not(target_os = "ios"))]
     let bind_group = match &mut cache.cached {
         Some((id, bind_group)) if main_texture_view.id() == *id => bind_group,

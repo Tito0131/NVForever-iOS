@@ -239,6 +239,8 @@ pub struct FullscreenMaterialBindGroup<T: FullscreenMaterial> {
     uniform_buffer_id: bevy_render::render_resource::BufferId,
     #[cfg(target_os = "ios")]
     sampler_id: bevy_render::render_resource::SamplerId,
+    #[cfg(target_os = "ios")]
+    layout_id: bevy_render::render_resource::BindGroupLayoutId,
     // This is in case someone wants multiple `FullscreenMaterial` per camera
     _marker: PhantomData<T>,
 }
@@ -269,12 +271,17 @@ fn prepare_bind_groups<T: FullscreenMaterial>(
     };
     #[cfg(target_os = "ios")]
     let sampler_id = fullscreen_pipeline.sampler.id();
+    let layout = pipeline_cache.get_bind_group_layout(&fullscreen_pipeline.layout);
+    #[cfg(target_os = "ios")]
+    let layout_id = layout.id();
 
     for (entity, view_target, mut maybe_bind_groups, material) in &mut view {
         if material.is_none() {
-            commands
-                .entity(entity)
-                .remove::<FullscreenMaterialBindGroup<T>>();
+            if maybe_bind_groups.is_some() {
+                commands
+                    .entity(entity)
+                    .remove::<FullscreenMaterialBindGroup<T>>();
+            }
             continue;
         }
 
@@ -283,7 +290,7 @@ fn prepare_bind_groups<T: FullscreenMaterial>(
                 texture.id(),
                 render_device.create_bind_group(
                     "fullscreen_material_bind_group",
-                    &pipeline_cache.get_bind_group_layout(&fullscreen_pipeline.layout),
+                    &layout,
                     &BindGroupEntries::sequential((
                         texture,
                         &fullscreen_pipeline.sampler,
@@ -297,13 +304,14 @@ fn prepare_bind_groups<T: FullscreenMaterial>(
             let needs_update = bind_groups.cache.should_update(view_target);
             #[cfg(target_os = "ios")]
             let needs_update = needs_update || bind_groups.uniform_buffer_id != uniform_buffer_id
-                || bind_groups.sampler_id != sampler_id;
+                || bind_groups.sampler_id != sampler_id || bind_groups.layout_id != layout_id;
             if needs_update {
                 bind_groups.cache.update(view_target, builder);
                 #[cfg(target_os = "ios")]
                 {
                     bind_groups.uniform_buffer_id = uniform_buffer_id;
                     bind_groups.sampler_id = sampler_id;
+                    bind_groups.layout_id = layout_id;
                 }
             }
         } else {
@@ -313,6 +321,8 @@ fn prepare_bind_groups<T: FullscreenMaterial>(
                 uniform_buffer_id,
                 #[cfg(target_os = "ios")]
                 sampler_id,
+                #[cfg(target_os = "ios")]
+                layout_id,
                 _marker: PhantomData::<T>,
             });
         }

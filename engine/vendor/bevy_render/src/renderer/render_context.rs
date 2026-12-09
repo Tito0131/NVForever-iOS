@@ -317,7 +317,22 @@ fn finish_parallel(
             other => pending.push((index, other)),
         }
     }
-    if !pending.is_empty() {
+    if pending.len() == 1 {
+        // No parallel finish work to distribute. An early slot can be taken
+        // directly or waited for without creating a second task-pool job.
+        let (index, command) = pending.pop().unwrap();
+        let buffer = match command {
+            PendingCommandBuffer::Early(slot) => slot.wait(),
+            PendingCommandBuffer::Encoder { encoder, #[cfg(feature = "trace")] name } => {
+                #[cfg(feature = "trace")]
+                let _span = info_span!("finish_command_buffer", system = name.as_ref()).entered();
+                encoder.finish()
+            }
+            PendingCommandBuffer::Buffer(buffer) => buffer,
+        };
+        ready.push((index, buffer));
+        ready.sort_unstable_by_key(|(index, _)| *index);
+    } else if !pending.is_empty() {
         let mut completed = ComputeTaskPool::get().scope(|scope| {
             for (index, command) in pending {
                 match command {
@@ -382,13 +397,12 @@ impl RenderContextState {
     }
 
     fn command_encoder(&mut self, label: &str) -> &mut CommandEncoder {
-        let render_device = self
-            .0
-            .render_device
-            .clone()
+        // Most callers already have a live encoder for this system. Do not
+        // clone the device handle merely to obtain that encoder again.
+        let inner = &mut *self.0;
+        let render_device = inner.render_device.as_ref()
             .expect("RenderDevice must be set before accessing command_encoder");
-
-        self.0.command_encoder.get_or_insert_with(|| {
+        inner.command_encoder.get_or_insert_with(|| {
             render_device
                 .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some(label) })
         })

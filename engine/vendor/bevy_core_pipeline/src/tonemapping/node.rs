@@ -24,7 +24,7 @@ pub struct TonemappingBindGroupCache {
     #[cfg(not(target_os = "ios"))]
     last_tonemapping: Option<Tonemapping>,
     #[cfg(target_os = "ios")]
-    cached: crate::platinum_cache::Cache<(BufferId, TextureViewId, TextureViewId, bevy_render::render_resource::SamplerId, bevy_render::render_resource::SamplerId), BindGroup, 4>,
+    cached: crate::platinum_cache::Cache<(BufferId, TextureViewId, TextureViewId, bevy_render::render_resource::SamplerId, bevy_render::render_resource::SamplerId, bevy_render::render_resource::BindGroupLayoutId), BindGroup, 4>,
 }
 
 pub fn tonemapping(
@@ -71,10 +71,11 @@ pub fn tonemapping(
     #[cfg(target_os = "ios")]
     let bind_group = {
         let lut = get_lut_bindings(&gpu_images, &tonemapping_luts, tonemapping, &fallback_image);
-        let key = (view_uniforms_id, source.id(), lut.0.id(), lut.1.id(), tonemapping_pipeline.sampler.id());
+        let layout = pipeline_cache.get_bind_group_layout(&tonemapping_pipeline.texture_bind_group);
+        let key = (view_uniforms_id, source.id(), lut.0.id(), lut.1.id(), tonemapping_pipeline.sampler.id(), layout.id());
         cache.cached.get_or_insert(key, || ctx.render_device().create_bind_group(
             None,
-            &pipeline_cache.get_bind_group_layout(&tonemapping_pipeline.texture_bind_group),
+            &layout,
             &BindGroupEntries::sequential((view_uniforms_buffer, source, &tonemapping_pipeline.sampler, lut.0, lut.1)),
         ))
     };

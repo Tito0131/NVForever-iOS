@@ -151,6 +151,9 @@ pub extern "C" fn platinum_particle_raster_fixture()->runtime::particle_raster_r
 pub extern "C" fn platinum_skin_raster_fixture()->runtime::skin_raster_reference::SkinRasterFixture{runtime::skin_raster_reference::fixture()}
 
 #[no_mangle]
+pub extern "C" fn platinum_material_raster_fixture()->runtime::material_raster_reference::MaterialRasterFixture{runtime::material_raster_reference::fixture()}
+
+#[no_mangle]
 pub extern "C" fn platinum_rigid_raster_fixture()->runtime::rigid_raster_reference::RigidRasterFixture{runtime::rigid_raster_reference::fixture()}
 
 #[no_mangle]

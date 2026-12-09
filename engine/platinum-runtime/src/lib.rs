@@ -24,6 +24,7 @@ pub mod graphics_target_reference;
 pub mod graphics_fixture;
 pub mod particle_raster_reference;
 pub mod skin_raster_reference;
+pub mod rigid_raster_reference;
 pub mod light_raster_reference;
 pub mod water_raster_reference;
 pub mod post_raster_reference;

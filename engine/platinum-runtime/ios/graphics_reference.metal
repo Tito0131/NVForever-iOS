@@ -56,6 +56,13 @@ vertex PG4RigidVarying pg4_rigid_vertex(const device PG4RigidVertex* vertices [[
     o.tangent=float4(pg4_safe_unit(tangent-o.normal*dot(o.normal,tangent)),v.tangent.w*m.orientation.x);
     o.uv=float2(v.uv);o.color=float4(v.color);return o;
 }
+// Isolate vertex ABI and transform math before introducing gameplay materials.
+fragment float4 pg4_rigid_fixture_fragment(PG4RigidVarying v [[stage_in]],constant uint& mode [[buffer(0)]]){
+    if(mode==0)return float4(v.normal*0.5+0.5,v.tangent.w<0.0?0.25:0.75);
+    if(mode==1)return float4(v.tangent.xyz*0.5+0.5,v.tangent.w<0.0?0.25:0.75);
+    if(mode==2)return float4(v.uv,v.relative_world.z*0.125+0.5,1.0);
+    return v.color;
+}
 inline PG4Matrix pg4_blend(const device PG4Matrix* palette,PG4Influence inf) {
     uint4 j=uint4(inf.joints);float4 w=float4(inf.weights);PG4Matrix m;
     for(uint i=0;i<4;i++) {

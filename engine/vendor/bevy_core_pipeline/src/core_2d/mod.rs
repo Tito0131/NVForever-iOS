@@ -45,6 +45,33 @@ use bevy_render::{
 
 pub const CORE_2D_DEPTH_FORMAT: TextureFormat = TextureFormat::Depth32Float;
 
+// Opt in while the game-specific UI and auxiliary 2D consumers are audited.
+// The two main 2D phases must be recorded in one pass when this usage is set.
+#[cfg(target_os = "ios")]
+fn platinum_transient_2d_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("NVF_PLATINUM_TRANSIENT_2D")
+        .as_deref() == Some(std::ffi::OsStr::new("1")))
+}
+
+#[cfg(target_os = "ios")]
+fn platinum_transient_depth(depth: &ViewDepthStencilTexture) -> bool {
+    depth.texture().usage().contains(TextureUsages::TRANSIENT_ATTACHMENT)
+}
+
+#[cfg(target_os = "ios")]
+static PLATINUM_2D_FUSED: core::sync::atomic::AtomicU64 =
+    core::sync::atomic::AtomicU64::new(0);
+#[cfg(target_os = "ios")]
+static PLATINUM_2D_DEPTHLESS: core::sync::atomic::AtomicU64 =
+    core::sync::atomic::AtomicU64::new(0);
+#[cfg(target_os = "ios")]
+pub fn platinum_tile_2d_totals() -> (bool, u64, u64) {
+    use core::sync::atomic::Ordering::Relaxed;
+    (platinum_transient_2d_enabled(), PLATINUM_2D_FUSED.load(Relaxed),
+        PLATINUM_2D_DEPTHLESS.load(Relaxed))
+}
+
 pub struct Core2dPlugin;
 
 impl Plugin for Core2dPlugin {
@@ -426,6 +453,8 @@ pub fn prepare_core_2d_depth_textures(
     render_device: Res<RenderDevice>,
     transparent_2d_phases: Res<ViewSortedRenderPhases<Transparent2d>>,
     opaque_2d_phases: Res<ViewBinnedRenderPhases<Opaque2d>>,
+    #[cfg(target_os = "ios")]
+    alpha_mask_2d_phases: Res<ViewBinnedRenderPhases<AlphaMask2d>>,
     views_2d: Query<(Entity, &ExtractedCamera, &ExtractedView, &Msaa), (With<Camera2d>,)>,
 ) {
     let mut textures = <HashMap<_, _>>::default();
@@ -440,8 +469,23 @@ pub fn prepare_core_2d_depth_textures(
             continue;
         };
 
+        // Transient attachments cannot survive a separate pass. Allocate
+        // only when both main phases and the alpha-mask phase are available.
+        // Use a separate cache key so an ordinary view cannot inherit a
+        // transient texture from another camera sharing the same target.
+        #[cfg(target_os = "ios")]
+        let transient = platinum_transient_2d_enabled()
+            && msaa.samples() == 1
+            && alpha_mask_2d_phases.contains_key(&extracted_view.retained_view_entity);
+        #[cfg(not(target_os = "ios"))]
+        let transient = false;
+        let usage = TextureUsages::RENDER_ATTACHMENT;
+        #[cfg(target_os = "ios")]
+        let usage = if transient {
+            usage | TextureUsages::TRANSIENT_ATTACHMENT
+        } else { usage };
         let cached_texture = textures
-            .entry(camera.target.clone())
+            .entry((camera.target.clone(), msaa.samples(), transient))
             .or_insert_with(|| {
                 let descriptor = TextureDescriptor {
                     label: Some("view_depth_texture"),
@@ -451,7 +495,7 @@ pub fn prepare_core_2d_depth_textures(
                     sample_count: msaa.samples(),
                     dimension: TextureDimension::D2,
                     format: CORE_2D_DEPTH_FORMAT,
-                    usage: TextureUsages::RENDER_ATTACHMENT,
+                    usage,
                     view_formats: &[],
                 };
 

@@ -43,6 +43,28 @@ pub fn main_opaque_pass_2d(
     let diagnostics = diagnostics.as_deref();
 
     let color_attachments = [Some(target.get_color_attachment())];
+    #[cfg(target_os = "ios")]
+    let transient = super::platinum_transient_depth(depth);
+    #[cfg(target_os = "ios")]
+    let transparent_phase = if transient {
+        // Preparation only selects transient depth when all phases exist.
+        Some(world.resource::<bevy_render::render_phase::ViewSortedRenderPhases<super::Transparent2d>>()
+            .get(&extracted_view.retained_view_entity)
+            .expect("transient Core2d depth requires its transparent phase"))
+    } else { None };
+    #[cfg(target_os = "ios")]
+    let depthless = transient && opaque_phase.is_empty() && alpha_mask_phase.is_empty()
+        && transparent_phase.is_some_and(|phase| phase.items.is_empty());
+    #[cfg(target_os = "ios")]
+    let depth_stencil_attachment = if depthless {
+        // UI-only cameras still clear/preserve their color target as usual,
+        // but no 2D geometry reads or writes depth.
+        super::PLATINUM_2D_DEPTHLESS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        None
+    } else {
+        Some(depth.get_attachment(if transient { StoreOp::Discard } else { StoreOp::Store }))
+    };
+    #[cfg(not(target_os = "ios"))]
     let depth_stencil_attachment = Some(depth.get_attachment(StoreOp::Store));
 
     let mut render_pass = ctx.begin_tracked_render_pass(RenderPassDescriptor {
@@ -73,6 +95,26 @@ pub fn main_opaque_pass_2d(
         if let Err(err) = alpha_mask_phase.render(&mut render_pass, world, view_entity) {
             error!("Error encountered while rendering the 2d alpha mask phase {err:?}");
         }
+    }
+
+    #[cfg(target_os = "ios")]
+    if let Some(phase) = transparent_phase.filter(|phase| !phase.items.is_empty()) {
+        // Preserve the previous opaque -> alpha-mask -> transparent order.
+        // Reset state that a separate native render pass would initialize.
+        let raw = render_pass.wgpu_pass();
+        raw.set_scissor_rect(0, 0, depth.texture().width(), depth.texture().height());
+        raw.set_blend_constant(bevy_render::render_resource::WgpuColor::TRANSPARENT);
+        raw.set_stencil_reference(0);
+        if let Some(viewport) = camera.viewport.as_ref() {
+            render_pass.set_camera_viewport(viewport);
+        } else {
+            render_pass.wgpu_pass().set_viewport(
+                0.0, 0.0, depth.texture().width() as f32, depth.texture().height() as f32, 0.0, 1.0);
+        }
+        if let Err(err) = phase.render(&mut render_pass, world, view_entity) {
+            error!("Error rendering the fused 2D transparent phase {err:?}");
+        }
+        super::PLATINUM_2D_FUSED.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
     }
 
     pass_span.end(&mut render_pass);

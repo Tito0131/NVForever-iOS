@@ -26,6 +26,11 @@ pub fn main_transparent_pass_2d(
     let view_entity = view.entity();
     let (camera, extracted_view, target, depth) = view.into_inner();
 
+    // Transient depth is cleared and discarded by the combined main pass;
+    // opening another pass would load undefined contents.
+    #[cfg(target_os = "ios")]
+    if super::platinum_transient_depth(depth) { return; }
+
     let Some(transparent_phase) = transparent_phases.get(&extracted_view.retained_view_entity)
     else {
         return;

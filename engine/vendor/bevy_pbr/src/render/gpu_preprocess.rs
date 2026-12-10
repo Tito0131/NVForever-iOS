@@ -1561,6 +1561,7 @@ pub fn early_prepass_build_indirect_parameters(
         indirect_parameters_buffers.as_deref(),
         &build_indirect_parameters_uniform_indices,
         &preprocess_pipelines.early_phase,
+        true,
         "early_prepass_indirect_parameters_building",
     );
 }
@@ -1588,6 +1589,7 @@ pub fn late_prepass_build_indirect_parameters(
         indirect_parameters_buffers.as_deref(),
         &build_indirect_parameters_uniform_indices,
         &preprocess_pipelines.late_phase,
+        true,
         "late_prepass_indirect_parameters_building",
     );
 }
@@ -1612,6 +1614,7 @@ pub fn main_build_indirect_parameters(
         indirect_parameters_buffers.as_deref(),
         &build_indirect_parameters_uniform_indices,
         &preprocess_pipelines.main_phase,
+        false,
         "main_indirect_parameters_building",
     );
 }
@@ -1626,6 +1629,7 @@ pub(crate) fn run_build_indirect_parameters(
     indirect_parameters_buffers: Option<&IndirectParametersBuffers>,
     build_indirect_parameters_uniform_indices: &BuildIndirectParametersMetadata,
     preprocess_phase_pipelines: &PreprocessPhasePipelines,
+    prepass_only: bool,
     label: &'static str,
 ) {
     let Some(build_indirect_params_bind_groups) = build_indirect_params_bind_groups else {
@@ -1684,10 +1688,22 @@ pub(crate) fn run_build_indirect_parameters(
         || ctx.render_device().wgpu_device().features()
             .contains(WgpuFeatures::MULTI_DRAW_INDIRECT_COUNT);
 
+    // Core3d's main-only phase commands are rebuilt after late preprocessing,
+    // immediately before their consumers. The depth/shadow passes use distinct
+    // phase IDs. Never exclude a custom or unknown phase.
+    let phase_needed = |phase_id: &core::any::TypeId| {
+        use bevy_core_pipeline::core_3d::{Opaque3d, AlphaMask3d, Transparent3d};
+        !cfg!(target_os = "ios") || !prepass_only
+            || (*phase_id != core::any::TypeId::of::<Opaque3d>()
+                && *phase_id != core::any::TypeId::of::<AlphaMask3d>()
+                && *phase_id != core::any::TypeId::of::<Transparent3d>())
+    };
+
     // On iOS do not allocate a command buffer for a view with no actual
     // reset/build dispatch. Even a reset-only phase is real work and must run.
     #[cfg(target_os = "ios")]
     if !build_indirect_params_bind_groups.iter().any(|(phase_id, groups)| {
+        if !phase_needed(phase_id) { return false; }
         let Some(buffers) = indirect_parameters_buffers.get(phase_id) else { return false; };
         let Some(indices) = view_build_indirect_parameters_uniform_indices.get(phase_id) else { return false; };
         (groups.reset_indexed_indirect_batch_sets.is_some()
@@ -1709,6 +1725,9 @@ pub(crate) fn run_build_indirect_parameters(
     for (phase_type_id, phase_build_indirect_params_bind_groups) in
         build_indirect_params_bind_groups.iter()
     {
+        if !phase_needed(phase_type_id) {
+            continue;
+        }
         let Some(phase_indirect_parameters_buffers) =
             indirect_parameters_buffers.get(phase_type_id)
         else {
@@ -2432,6 +2451,9 @@ impl SpecializedComputePipeline for BuildIndirectParametersPipeline {
 
     fn specialize(&self, key: Self::Key) -> ComputePipelineDescriptor {
         let mut shader_defs = vec![];
+        if cfg!(target_os = "ios") {
+            shader_defs.push("PLATINUM_EMPTY_DRAW_FAST_PATH".into());
+        }
         if key.contains(BuildIndirectParametersPipelineKey::INDEXED) {
             shader_defs.push("INDEXED".into());
         }

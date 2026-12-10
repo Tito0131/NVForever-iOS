@@ -30,8 +30,18 @@ use tracing::info_span;
 pub fn begin_deferred_resolve(
     view: ViewQuery<(&ExtractedView, &ViewTarget, Has<MainPassResolutionOverride>)>,
     transparent_phases: Res<ViewSortedRenderPhases<Transparent3d>>,
+    transmissive_phases: Res<ViewSortedRenderPhases<Transmissive3d>>,
+    world: &World,
 ) {
+    let view_entity = view.entity();
     let (extracted_view, target, resolution_override) = view.into_inner();
+    // A transmissive pass may draw decals and sample a copy of opaque color.
+    // It MUST precede the transparent pass whenever its phase has any items.
+    if let Some(contract) = world.get::<bevy_core_pipeline::PlatinumLateSpatial>(view_entity) {
+        contract.permit_main_fusion(transmissive_phases
+            .get(&extracted_view.retained_view_entity)
+            .is_some_and(|phase| phase.items.is_empty()));
+    }
     let transparent_follows = transparent_phases
         .get(&extracted_view.retained_view_entity)
         .is_some_and(|phase| !phase.items.is_empty());

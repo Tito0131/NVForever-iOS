@@ -45,10 +45,35 @@ pub fn rebake(t: &Transform, origin: Vec3, have: Affine3A, want: Affine3A) -> Tr
     Transform::from_matrix(Mat4::from(m) * t.to_matrix())
 }
 
+// Share the existing lifecycle index with simulation-to-render updates.
+// Do not keep a second long-lived reference map on the indexed path.
+pub fn platinum_indexed_sync_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| cfg!(target_os = "ios")
+        && std::env::var_os("NVF_PLATINUM_INDEXED_GAME_SYNC").as_deref()
+            != Some(std::ffi::OsStr::new("0")))
+}
+#[cfg(target_os = "ios")]
+static INDEXED_REFS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+#[cfg(target_os = "ios")]
+static INDEXED_CANDIDATES: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+#[cfg(target_os = "ios")]
+static LEGACY_SCANS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+/// Counts reference lookups and candidate visits, not measured CPU time.
+#[cfg(target_os = "ios")]
+pub fn platinum_indexed_sync_totals() -> (bool, u64, u64, u64) {
+    use core::sync::atomic::Ordering::Relaxed;
+    (platinum_indexed_sync_enabled(), INDEXED_REFS.load(Relaxed),
+        INDEXED_CANDIDATES.load(Relaxed), LEGACY_SCANS.load(Relaxed))
+}
+
 pub struct MovedPlugin;
 
 impl Plugin for MovedPlugin {
     fn build(&self, app: &mut App) {
+        if platinum_indexed_sync_enabled() {
+            crate::visual_root_cache::install(app);
+        }
         app.add_systems(Update, follow.in_set(PlaySet::Sync));
     }
 }
@@ -96,36 +121,62 @@ fn follow(
     all: Query<(Entity, &RefVisual), With<ChildOf>>,
     cells: Query<&Transform, CellParents>,
     mut found: Local<Found>,
+    index: Option<Res<crate::visual_root_cache::VisualRootCache>>,
+    mut ids: Local<BTreeSet<u32>>,
 ) {
-    let mut ids: BTreeSet<u32> = phys.moved_now.iter().copied().collect();
+    ids.clear();
+    ids.extend(phys.moved_now.iter().copied());
     ids.extend(script.rt.iter().flat_map(|rt| rt.game.turned.iter().map(|r| r.0)));
     ids.extend(repose.read().map(|m| m.form_id));
     ids.extend(added.iter().map(|r| r.0).filter(|&id| sim.moved_pose(id).is_some() || sim.script_scale(id).is_some()));
     // Clutter drawn between physics steps, every frame while it moves and once after.
     ids.extend(phys.between.redraw.iter().copied());
-    for r in &added {
-        found.0.remove(&r.0);
-    }
-    if ids.is_empty() {
-        return;
-    }
-    let missing: BTreeSet<u32> = ids.iter().copied().filter(|id| !found.0.contains_key(id)).collect();
-    if !missing.is_empty() {
-        for &id in &missing {
-            found.0.insert(id, Vec::new());
+    let index = index.as_deref().filter(|_| platinum_indexed_sync_enabled());
+    if index.is_some() {
+        // RefVisual is immutable and the shared index is maintained by
+        // its insertion hooks. Live queries below reject stale removals,
+        // replaced identities and non-cell children.
+        if !found.0.is_empty() { found.0.clear(); }
+    } else {
+        for r in &added {
+            found.0.remove(&r.0);
         }
-        for (e, r) in &all {
-            if missing.contains(&r.0) {
-                found.0.entry(r.0).or_default().push(e);
+    }
+    if ids.is_empty() { return; }
+    if index.is_none() {
+        let missing: BTreeSet<u32> = ids.iter().copied().filter(|id| !found.0.contains_key(id)).collect();
+        if !missing.is_empty() {
+            #[cfg(target_os = "ios")]
+            LEGACY_SCANS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+            for &id in &missing {
+                found.0.insert(id, Vec::new());
+            }
+            for (e, r) in &all {
+                if missing.contains(&r.0) {
+                    found.0.entry(r.0).or_default().push(e);
+                }
             }
         }
     }
-    for id in ids {
+    #[cfg(target_os = "ios")]
+    let (mut indexed_refs, mut indexed_candidates) = (0u64, 0u64);
+    for &id in ids.iter() {
         let Some(p) = sim.refs.get(FormId(id)).filter(|p| &p.sig != b"ACHR" && &p.sig != b"ACRE") else { continue };
         let want = drawn_affine(&sim, &phys, id, p);
         let placed = ref_affine(p.pos, p.rot, p.scale.unwrap_or(1.0));
         let mut gone = false;
-        for &e in found.0.get(&id).into_iter().flatten() {
+        let entities = if let Some(index) = index {
+            let entities = index.entities(id);
+            #[cfg(target_os = "ios")]
+            {
+                indexed_refs += 1;
+                indexed_candidates += entities.len() as u64;
+            }
+            entities
+        } else {
+            found.0.get(&id).map_or(&[][..], Vec::as_slice)
+        };
+        for &e in entities {
             // Despawned, or now another reference's: looked for again next time.
             let Ok((r, mut t, baked, parent)) = drawn.get_mut(e) else {
                 gone = true;
@@ -148,9 +199,15 @@ fn follow(
                 }
             }
         }
-        if gone {
+        if gone && index.is_none() {
             found.0.remove(&id);
         }
+    }
+    #[cfg(target_os = "ios")]
+    if index.is_some() {
+        use core::sync::atomic::Ordering::Relaxed;
+        INDEXED_REFS.fetch_add(indexed_refs, Relaxed);
+        INDEXED_CANDIDATES.fetch_add(indexed_candidates, Relaxed);
     }
 }
 

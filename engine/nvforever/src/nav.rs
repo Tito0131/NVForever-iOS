@@ -568,8 +568,16 @@ pub(crate) fn show_actor(
     // smoke strip-fade-in-walk 2026-11-06].
     let found_now = found_now || t.is_added();
     let before = (t.translation, tr_heading(&t));
-    t.translation = Vec3::from_array(feet);
-    t.rotation = Quat::from_rotation_z(-heading);
+    let translation = Vec3::from_array(feet);
+    let rotation = Quat::from_rotation_z(-heading);
+    // Preserve exact poses and locomotion inputs. Do not mark stationary
+    // actors dirty simply because the simulation publishes their pose.
+    if !nvf_play::moved::platinum_indexed_sync_enabled()
+        || t.translation != translation || t.rotation != rotation
+    {
+        t.translation = translation;
+        t.rotation = rotation;
+    }
     // Locomotion takes the velocity in the actor's axes and own scale (y forward)
     // and the turn rate (positive = left, counter-clockwise; the compass heading
     // turns the other way).

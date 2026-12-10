@@ -4982,9 +4982,13 @@ pub fn per_view_shadow_pass<const IS_LATE: bool>(
         let has_work = |entity: Entity| {
             let Ok((_, extracted, occlusion, preprocess, skip, no_indirect, _)) =
                 view_light_query.get(entity) else { return false; };
+            // A non-occlusion shadow view has no late shadow draw.
+            // Its indirect parameters therefore have no late consumer.
+            if IS_LATE && !occlusion {
+                return false;
+            }
             (can_build && preprocess && !skip && !no_indirect)
-                || ((!IS_LATE || occlusion)
-                    && shadow_render_phases.get(&extracted.retained_view_entity).is_some())
+                || shadow_render_phases.get(&extracted.retained_view_entity).is_some()
         };
         let directional_work = view_lights.lights.iter().copied().any(|entity| {
             if let Ok(LightEntity::Directional { cascade_index, .. }) = light_entities.get(entity)
@@ -5024,6 +5028,14 @@ pub fn per_view_shadow_pass<const IS_LATE: bool>(
         else {
             continue;
         };
+
+        // On iOS avoid building late indirect commands for a shadow view
+        // whose late render pass would immediately return. Early maps and
+        // actual late occlusion draws still run in their original order.
+        #[cfg(target_os = "ios")]
+        if IS_LATE && !occlusion_culling {
+            continue;
+        }
 
         // Make sure to build indirect parameters here, as the normal
         // `*_prepass_build_indirect_parameters` functions only run for root

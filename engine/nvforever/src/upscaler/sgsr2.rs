@@ -282,6 +282,9 @@ struct History {
     clip_from_world: Option<DMat4>,
     convert_groups: ComputeGroups,
     upscale_groups: ComputeGroups,
+    // Cache the exact uploaded bytes per prepared camera, never across buffers.
+    #[cfg(target_os="ios")]
+    uploaded_params: Option<[u8; PARAM_BYTES as usize]>,
 }
 
 #[derive(Component)]
@@ -403,6 +406,17 @@ pub(crate) fn sgsr2_pass(
         // No temporal jitter, compute reconstruction, history allocation or
         // corrected-depth pass. Retain the expanded depth for later effects.
         prepared.history_valid.store(false, Ordering::Relaxed);
+        // Spatial mode has no jitter or temporal reconstruction. At 1:1
+        // the full-screen pass is an identity (including the nearest alpha
+        // marker). Keep the current ping-pong target rather than copy it.
+        #[cfg(target_os="ios")]
+        if prepared.render_size == prepared.output_size
+            && target.main_texture().width() == prepared.output_size.x
+            && target.main_texture().height() == prepared.output_size.y
+        {
+            NATIVE_SPATIAL_SKIPS.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
         if let Some(late)=late.filter(|late|late.eligible
             && prepared.render_size != prepared.output_size
             && prepared.render_size.cmple(prepared.output_size).all()
@@ -482,6 +496,16 @@ pub(crate) fn sgsr2_pass(
     for (bytes, word) in params.chunks_exact_mut(4).zip(words) {
         bytes.copy_from_slice(&word.to_le_bytes());
     }
+    #[cfg(target_os="ios")]
+    {
+        if history.uploaded_params.as_ref() != Some(&params) {
+            queue.write_buffer(&sgsr.params, 0, &params);
+            history.uploaded_params = Some(params);
+        } else {
+            PARAM_UPLOAD_SKIPS.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+    #[cfg(not(target_os="ios"))]
     queue.write_buffer(&sgsr.params, 0, &params);
 
     let diagnostics = ctx.diagnostic_recorder();
@@ -558,6 +582,14 @@ mod tests {
 }
 
 
+#[cfg(target_os="ios")]
+static NATIVE_SPATIAL_SKIPS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+#[cfg(target_os="ios")]
+static PARAM_UPLOAD_SKIPS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+#[cfg(target_os="ios")]
+pub(crate) fn efficiency_totals() -> (u64,u64) {
+    (NATIVE_SPATIAL_SKIPS.load(Ordering::Relaxed), PARAM_UPLOAD_SKIPS.load(Ordering::Relaxed))
+}
 // Count completed late-spatial passes rather than inferred eligibility.
 // Cumulative counter is reported with the existing iOS diagnostics.
 static LATE_SPATIAL_FRAMES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);

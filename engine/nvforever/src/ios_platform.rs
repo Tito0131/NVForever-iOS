@@ -302,7 +302,7 @@ pub(crate) fn sample_performance(
     (thermal_runtime,spatial): (Option<Res<crate::mobile_performance::ThermalRuntime>>, Option<Res<crate::upscaler::sgsr2::SpatialScaling>>),
     cameras:Query<(&Camera,Option<&GlobalTransform>,Has<crate::fly::FlyCam>,Has<bevy::render::occlusion_culling::OcclusionCulling>,Has<crate::taa::TemporalAa>,Has<bevy::post_process::auto_exposure::AutoExposure>,Has<bevy::render::camera::TemporalJitter>),With<Camera3d>>,
     skins:Query<Option<&bevy::camera::visibility::ViewVisibility>,With<bevy::mesh::skinning::SkinnedMesh>>,
-    (streamer,meshes,refresh): (Option<Res<crate::world::Streamer>>, Query<(&Mesh3d,Option<&bevy::camera::visibility::ViewVisibility>,Option<&MeshMaterial3d<nvf_assets::NifMaterial>>,Has<bevy::render::batching::NoAutomaticBatching>,Has<bevy::mesh::skinning::SkinnedMesh>),With<Mesh3d>>, Option<Res<crate::frame_pace::Refresh>>),
+    (streamer,meshes,refresh,stream_pace): (Option<Res<crate::world::Streamer>>, Query<(&Mesh3d,Option<&bevy::camera::visibility::ViewVisibility>,Option<&MeshMaterial3d<nvf_assets::NifMaterial>>,Has<bevy::render::batching::NoAutomaticBatching>,Has<bevy::mesh::skinning::SkinnedMesh>),With<Mesh3d>>, Option<Res<crate::frame_pace::Refresh>>, Option<Res<crate::stream_pace::StreamPace>>),
 ) {
     use std::fmt::Write as _;
     let Ok(w)=windows.single() else {return;};
@@ -397,6 +397,10 @@ pub(crate) fn sample_performance(
     let (taa_hits,taa_misses,taa_uncached)=crate::taa::ios_binding_totals();
     let _=writeln!(line,"taa_bindings cumulative_hits={taa_hits} cumulative_misses={taa_misses} cumulative_uncached={taa_uncached} reuse_enabled={}",taa_resource_reuse());
     let _=writeln!(line,"frame_budget_misses thresholds_ms=[8.33,11.11,16.67,25,33.33,50,100] counts={misses:?} sampled={n} state_changes={} writer_drops={} writer_errors={}",s.state_changes,REPORT_DROPS.load(std::sync::atomic::Ordering::Relaxed),WRITE_ERRORS.load(std::sync::atomic::Ordering::Relaxed));
+    if let Some(pace)=stream_pace {
+        let (enabled,held_back,frames)=pace.mobile_budget_diagnostics();
+        let _=writeln!(line,"stream_budget enabled={enabled} cumulative_shared_budget_frames={frames} cumulative_held_back_frames={held_back} meaning=cooperative_streaming_budget_not_hard_frame_limit");
+    }
     if let Some(st)=streamer {
         let _=writeln!(line,"stream_context loaded_cells={} spawning_cells={} fading_cells={} pending_actor_spawns={} pending_despawns={} interior={} settled={} cell_starts_total={} reference_attempts_total={} cells_waited_total={} cells_forced_total={} load_ms_total={:.2}",st.loaded.len(),st.spawning.len(),st.fades.len(),st.waiting.len(),st.dying.len(),st.interior.is_some(),st.settled,st.stats.cell_starts,st.stats.reference_attempts,st.stats.cells_waited,st.stats.cells_forced,st.stats.load_ms);
     }

@@ -168,6 +168,7 @@ struct CachedComputeGroup {
     params: wgpu::Buffer,
     sampler: wgpu::Sampler,
     views: [wgpu::TextureView; 5],
+    alpha_source: Option<wgpu::TextureView>,
     group: wgpu::BindGroup,
 }
 #[derive(Default)]
@@ -207,6 +208,7 @@ impl ComputePass {
         label: &str,
         params: &wgpu::Buffer,
         views: [&wgpu::TextureView; 5],
+        alpha_source: Option<&wgpu::TextureView>,
         sampler: &wgpu::Sampler,
         cache: &mut ComputeGroups,
     ) {
@@ -220,6 +222,7 @@ impl ComputePass {
                 Sampler(sampler),
                 TextureView(views[3]),
                 TextureView(views[4]),
+                TextureView(alpha_source.unwrap_or(views[0])),
             ];
             let mut entries = bindings.map(|resource| wgpu::BindGroupEntry {
                 binding: 0,
@@ -231,7 +234,7 @@ impl ComputePass {
             device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some(label),
                 layout: &self.layout,
-                entries: &entries,
+                entries: &entries[..if alpha_source.is_some() { 8 } else { 7 }],
             })
         };
         #[cfg(target_os = "ios")]
@@ -243,6 +246,7 @@ impl ComputePass {
         } else if let Some(entry) = cache.slots.iter().find(|entry| {
             &entry.layout == &self.layout && &entry.params == params
                 && &entry.sampler == sampler
+                && entry.alpha_source.as_ref() == alpha_source
                 && entry.views.iter().zip(views).all(|(old, new)| old == new)
         }) {
             entry.group.clone()
@@ -253,6 +257,7 @@ impl ComputePass {
                 params: params.clone(),
                 sampler: sampler.clone(),
                 views: views.map(|view| view.clone()),
+                alpha_source: alpha_source.cloned(),
                 group: group.clone(),
             };
             if cache.slots.len() < 4 {
@@ -274,7 +279,7 @@ impl ComputePass {
 }
 
 #[derive(Resource, Default)]
-pub(crate) struct Sgsr2Pipelines(Option<(ComputePass, ComputePass)>);
+pub(crate) struct Sgsr2Pipelines(Option<(ComputePass, ComputePass)>, Option<ComputePass>);
 
 #[derive(Default)]
 struct History {
@@ -282,6 +287,7 @@ struct History {
     clip_from_world: Option<DMat4>,
     convert_groups: ComputeGroups,
     upscale_groups: ComputeGroups,
+    marked_groups: ComputeGroups,
     // Cache the exact uploaded bytes per prepared camera, never across buffers.
     #[cfg(target_os="ios")]
     uploaded_params: Option<[u8; PARAM_BYTES as usize]>,
@@ -365,6 +371,17 @@ fn prepare(
                 ),
             )
         });
+        // Compile this extra entry only when the game needs the screen
+        // marker and the device supports its one additional sampled texture.
+        let limits = device.limits();
+        if view.camera.screen_mark && platinum_marked_upscale_enabled()
+            && limits.max_sampled_textures_per_shader_stage >= 4
+            && limits.max_bindings_per_bind_group >= 8
+        {
+            pipelines.1.get_or_insert_with(|| ComputePass::new(
+                device, "sgsr2_upscale_marked", "upscale_marked",
+                include_str!("../../../vendor/sgsr2/upscale.wgsl")));
+        }
         if old.is_none_or(|old| {
             old.render_size != view.render_size || old.output_size != view.output_size
         }) {
@@ -537,24 +554,32 @@ pub(crate) fn sgsr2_pass(
         &sgsr.params,
         [target.main_texture_view(), depth_view, &motion.texture.default_view,
             &sgsr.guides, &sgsr.packed_color],
+        None,
         &common.sampler,
         &mut history.convert_groups,
     );
     let next = 1 - history.index;
     let previous_index = history.index;
-    upscale.dispatch(
-        device,
-        encoder,
-        output_size,
-        "sgsr2_upscale",
-        &sgsr.params,
-        [&sgsr.history[previous_index], &sgsr.guides, &sgsr.packed_color,
-            target.main_texture_other_view(), &sgsr.history[next]],
-        &common.sampler,
-        &mut history.upscale_groups,
-    );
-    if prepared.camera.screen_mark {
-        common.restore_alpha(device, encoder, prepared, target);
+    let views = [&sgsr.history[previous_index], &sgsr.guides, &sgsr.packed_color,
+        target.main_texture_other_view(), &sgsr.history[next]];
+    let marked = pipelines.1.as_ref().filter(|_| prepared.camera.screen_mark
+        && platinum_marked_upscale_enabled()
+        && target.main_texture().width() >= render_size.x
+        && target.main_texture().height() >= render_size.y
+        && view.viewport.x == 0 && view.viewport.y == 0
+        && target.main_texture_view() != target.main_texture_other_view());
+    if let Some(marked) = marked {
+        marked.dispatch(device, encoder, output_size, "sgsr2_upscale_marked",
+            &sgsr.params, views, Some(target.main_texture_view()), &common.sampler,
+            &mut history.marked_groups);
+        #[cfg(target_os = "ios")]
+        MARKED_ALPHA_DRAWS_SKIPPED.fetch_add(1, Ordering::Relaxed);
+    } else {
+        upscale.dispatch(device, encoder, output_size, "sgsr2_upscale",
+            &sgsr.params, views, None, &common.sampler, &mut history.upscale_groups);
+        if prepared.camera.screen_mark {
+            common.restore_alpha(device, encoder, prepared, target);
+        }
     }
     target.post_process_write();
     // The same conservative effect whitelist used by late spatial scaling
@@ -628,6 +653,18 @@ mod tests {
 }
 
 
+pub(crate) fn platinum_marked_upscale_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| cfg!(target_os = "ios")
+        && std::env::var_os("NVF_PLATINUM_SGSR_MARKED_ALPHA").as_deref()
+            != Some(std::ffi::OsStr::new("0")))
+}
+#[cfg(target_os = "ios")]
+static MARKED_ALPHA_DRAWS_SKIPPED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+#[cfg(target_os = "ios")]
+pub(crate) fn marked_alpha_draws_skipped() -> u64 {
+    MARKED_ALPHA_DRAWS_SKIPPED.load(Ordering::Relaxed)
+}
 pub(crate) fn platinum_full_grade_enabled() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ENABLED.get_or_init(|| cfg!(target_os = "ios")

@@ -18,6 +18,9 @@ struct Params {
 @group(0) @binding(4) var linear_sampler: sampler;
 @group(0) @binding(5) var scene: texture_storage_2d<rgba16float, write>;
 @group(0) @binding(6) var history: texture_storage_2d<rgba16float, write>;
+// Only the marked-screen entry point uses this binding. The standard
+// temporal path retains its original seven-binding interface.
+@group(0) @binding(7) var original_scene: texture_2d<f32>;
 
 const TAP_OFFSETS = array(
     vec2(0, 1), vec2(1, 0), vec2(-1, 0), vec2(0, 0), vec2(0, -1),
@@ -35,11 +38,8 @@ fn decode(packed: u32) -> vec3<f32> {
     return vec3<f32>(channels) / vec3(2047.5, 2047.5, 1023.5) - vec3(0.0, 0.5, 0.5);
 }
 
-@compute @workgroup_size(8, 8)
-fn upscale(@builtin(global_invocation_id) id: vec3<u32>) {
-    if any(id.xy >= params.output_size) {
-        return;
-    }
+// Both entry points use the identical reconstruction and history update.
+fn reconstruct(id: vec3<u32>) -> vec3<f32> {
     let render_size = vec2<f32>(params.render_size);
     let output_size = vec2<f32>(params.output_size);
     let ratio = output_size / render_size;
@@ -123,5 +123,25 @@ fn upscale(@builtin(global_invocation_id) id: vec3<u32>) {
     let rgb = clamp(vec3(y_minus_cg + upscaled.y, upscaled.x + upscaled.z, y_minus_cg - upscaled.y), vec3(0.0), vec3(1.0));
     let peak = max(max(rgb.r, rgb.g), rgb.b);
     let scale = select(1.0 / (1.0 + 600.0 / 65504.0 - peak), guides.w, guides.w > 4000.0);
-    textureStore(scene, pixel, vec4(rgb * scale, 1.0));
+    return rgb * scale;
+}
+
+@compute @workgroup_size(8, 8)
+fn upscale(@builtin(global_invocation_id) id: vec3<u32>) {
+    if any(id.xy >= params.output_size) { return; }
+    let rgb = reconstruct(id);
+    textureStore(scene, vec2<i32>(id.xy), vec4(rgb, 1.0));
+}
+
+@compute @workgroup_size(8, 8)
+fn upscale_marked(@builtin(global_invocation_id) id: vec3<u32>) {
+    if any(id.xy >= params.output_size) { return; }
+    let rgb = reconstruct(id);
+    // Exactly the unjittered nearest-texel mapping of fsr_fallback.wgsl::alpha.
+    // Do not filter or blend this metadata into the temporal history.
+    let p = vec2<f32>(id.xy) + vec2(0.5);
+    let at = min(vec2<u32>(p * vec2<f32>(params.render_size) /
+        vec2<f32>(params.output_size)), params.render_size - 1u);
+    let alpha = textureLoad(original_scene, vec2<i32>(at), 0).a;
+    textureStore(scene, vec2<i32>(id.xy), vec4(rgb, alpha));
 }

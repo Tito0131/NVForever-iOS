@@ -8,7 +8,9 @@ fn reset_path_keeps_spatial_filter_and_output_stores() {
     assert!(source.contains("box_min = min(box_min, tap);\n        box_max = max(box_max, tap);"));
     assert!(source.contains("var upscaled = current;\n    if !reset {\n        box_center /= box_weight;"));
     assert!(source.contains("textureStore(history, pixel, vec4(upscaled, certainty));"));
-    assert!(source.contains("textureStore(scene, pixel, vec4(rgb * scale, 1.0));"));
+    assert!(source.contains("return rgb * scale;"));
+    assert!(source.contains("textureStore(scene, vec2<i32>(id.xy), vec4(rgb, 1.0));"));
+    assert!(source.contains("textureStore(scene, vec2<i32>(id.xy), vec4(rgb, alpha));"));
 }
 
 #[test]
@@ -16,6 +18,7 @@ fn sgsr2_passes_validate_and_compile_to_spirv() {
     for (entry, source) in [
         ("convert", include_str!("../../vendor/sgsr2/convert.wgsl")),
         ("upscale", include_str!("../../vendor/sgsr2/upscale.wgsl")),
+        ("upscale_marked", include_str!("../../vendor/sgsr2/upscale.wgsl")),
     ] {
         let module = naga::front::wgsl::parse_str(source)
             .unwrap_or_else(|error| panic!("{}", error.emit_to_string(source)));
@@ -93,4 +96,14 @@ fn fused_grade_preserves_intermediate_half_precision() {
     assert!(source.contains("unpack2x16float(pack2x16float(output_rgb.xy))"));
     assert!(source.contains("unpack2x16float(pack2x16float(vec2(output_rgb.z, hdr_color.a)))"));
     assert!(source.contains("return platinum_grade(intermediate);"));
+}
+
+#[test]
+fn marked_upscale_uses_original_nearest_alpha_and_shared_history() {
+    let source = include_str!("../../vendor/sgsr2/upscale.wgsl");
+    assert!(source.contains("let rgb = reconstruct(id);"));
+    assert_eq!(source.matches("textureStore(history,").count(), 1);
+    assert!(source.contains("textureLoad(original_scene, vec2<i32>(at), 0).a"));
+    assert!(source.contains("let p = vec2<f32>(id.xy) + vec2(0.5);"));
+    assert!(source.contains("vec2<f32>(params.output_size)), params.render_size - 1u)"));
 }

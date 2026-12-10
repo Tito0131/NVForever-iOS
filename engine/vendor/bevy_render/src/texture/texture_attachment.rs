@@ -179,7 +179,19 @@ impl DepthStencilViews {
                 stencil_view: stencil_view(),
             },
             wgpu_types::TextureChannel::DEPTH => DepthStencilViews::DepthOnly {
-                depth_view: depth_view(),
+                // The iOS world depth attachment uses Depth32Float. Its cached
+                // default view exposes precisely the same sole aspect and
+                // subresources as a freshly created DepthOnly view. Retain
+                // its identity across frames so downstream binding caches
+                // do not miss solely because a new view handle was allocated.
+                // Combined depth/stencil formats must keep separate views.
+                depth_view: if cfg!(target_os = "ios")
+                    && texture.texture.format() == TextureFormat::Depth32Float
+                {
+                    texture.default_view.clone()
+                } else {
+                    depth_view()
+                },
             },
             wgpu_types::TextureChannel::STENCIL => DepthStencilViews::StencilOnly {
                 stencil_view: stencil_view(),

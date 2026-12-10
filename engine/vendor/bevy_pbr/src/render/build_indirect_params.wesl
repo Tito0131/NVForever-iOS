@@ -68,11 +68,6 @@ fn main(@builtin(global_invocation_id) global_invocation_id: vec3<u32>) {
         return;
     }
 
-    // Unpack the metadata for this batch.
-    let base_output_index = indirect_parameters_metadata[instance_index].base_output_index;
-    let batch_set_index = indirect_parameters_metadata[instance_index].batch_set_index;
-    let mesh_index = indirect_parameters_metadata[instance_index].mesh_index;
-
     // If we aren't using `multi_draw_indirect_count`, we have a 1:1 fixed
     // assignment of batches to slots in the indirect parameters buffer, so we
     // can just use the instance index as the index of our indirect parameters.
@@ -90,6 +85,28 @@ fn main(@builtin(global_invocation_id) global_invocation_id: vec3<u32>) {
 @else   // LATE_PHASE
     let instance_count = early_instance_count + late_instance_count;
 
+    // A fixed-slot draw with zero instances cannot emit geometry. Clear the
+    // complete command before reading mesh indices or vertex/index ranges.
+    // Counted draws keep their original compaction and batch-counter path.
+@if(PLATINUM_EMPTY_DRAW_FAST_PATH && !MULTI_DRAW_INDIRECT_COUNT_SUPPORTED) {
+    if (instance_count == 0u) {
+        indirect_parameters[instance_index].instance_count = 0u;
+        indirect_parameters[instance_index].first_instance = 0u;
+        indirect_parameters[instance_index].base_vertex = 0u;
+@if(INDEXED)
+        indirect_parameters[instance_index].index_count = 0u;
+@if(INDEXED)
+        indirect_parameters[instance_index].first_index = 0u;
+@if(!INDEXED)
+        indirect_parameters[instance_index].vertex_count = 0u;
+        return;
+    }
+}
+
+    let base_output_index = indirect_parameters_metadata[instance_index].base_output_index;
+@if(MULTI_DRAW_INDIRECT_COUNT_SUPPORTED)
+    let batch_set_index = indirect_parameters_metadata[instance_index].batch_set_index;
+    let mesh_index = indirect_parameters_metadata[instance_index].mesh_index;
     var indirect_parameters_index = instance_index;
 
     // If the current hardware and driver support `multi_draw_indirect_count`,

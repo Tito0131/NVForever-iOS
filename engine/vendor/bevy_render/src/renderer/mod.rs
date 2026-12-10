@@ -80,6 +80,24 @@ pub enum RenderGraphSystems {
 static PLATINUM_EMPTY_FINALIZATIONS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 #[cfg(target_os = "ios")]
 static PLATINUM_FULL_FINALIZATIONS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+#[cfg(target_os = "ios")]
+static PLATINUM_MERGED_FINALIZATIONS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+#[cfg(target_os = "ios")]
+pub fn platinum_merged_finalizations() -> u64 {
+    PLATINUM_MERGED_FINALIZATIONS.load(core::sync::atomic::Ordering::Relaxed)
+}
+#[cfg(target_os = "ios")]
+fn flush_empty_finalization(queue: &RenderQueue) {
+    PLATINUM_EMPTY_FINALIZATIONS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+    wgpu::hal::metal::platinum_profile_submit(3, || {
+        queue.submit(core::iter::empty::<wgpu::CommandBuffer>());
+    });
+}
+#[cfg(target_os = "ios")]
+fn merge_late_flush_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("NVF_PLATINUM_MERGE_LATE_FLUSH").as_deref() == Some(std::ffi::OsStr::new("1")))
+}
 /// Tag the actual graph submit from bevy_core_pipeline without a new dependency.
 #[cfg(target_os = "ios")]
 pub fn platinum_profile_graph_submit<T>(f: impl FnOnce() -> T) -> T {
@@ -114,6 +132,13 @@ pub fn render_system(
     #[cfg(not(target_os = "ios"))]
     world.run_schedule(RenderGraph);
 
+    #[cfg(target_os = "ios")]
+    let mut pending_empty_flush = false;
+    #[cfg(target_os = "ios")]
+    let can_merge_late = merge_late_flush_enabled() && present_state.get_mut(world).is_ok_and(|(_, windows, _, _)| {
+        let mut windows = windows.iter();
+        windows.next().is_some_and(|(_, window, surface)| surface.is_some() && window.late_copy_ready()) && windows.next().is_none()
+    });
     {
         let render_device = world.resource::<RenderDevice>();
         let render_queue = world.resource::<RenderQueue>();
@@ -126,8 +151,11 @@ pub fn render_system(
             wgpu::hal::metal::platinum_profile_submit(3, || {
                 if !crate::view::screenshot::has_pending_screenshots(world)
                     && !crate::gpu_readback::has_pending_readbacks(world) {
-                    PLATINUM_EMPTY_FINALIZATIONS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-                    render_queue.submit(core::iter::empty::<wgpu::CommandBuffer>());
+                    if can_merge_late {
+                        pending_empty_flush = true;
+                    } else {
+                        flush_empty_finalization(render_queue);
+                    }
                 } else {
                     PLATINUM_FULL_FINALIZATIONS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
                     let mut encoder = render_device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
@@ -167,9 +195,17 @@ pub fn render_system(
                 if view_needs_present || window.needs_initial_present {
                     #[cfg(target_os = "ios")]
                     if let Some(surface) = _surface {
-                        if window.present_late(surface,&_render_device,&render_queue) {
+                        let was_pending = pending_empty_flush;
+                        if window.present_late(surface,&_render_device,&render_queue,&mut pending_empty_flush) {
+                            if was_pending && !pending_empty_flush {
+                                PLATINUM_MERGED_FINALIZATIONS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+                            }
                             continue;
                         }
+                    }
+                    #[cfg(target_os = "ios")]
+                    if core::mem::take(&mut pending_empty_flush) {
+                        flush_empty_finalization(&render_queue);
                     }
                     window.present(&render_queue);
                     window.needs_initial_present = false;
@@ -185,6 +221,12 @@ pub fn render_system(
         );
     }
 
+    // A skipped presentation, drawable miss, resize or missing surface cannot
+    // lose the queue flush. No readback or screenshot work is ever deferred.
+    #[cfg(target_os = "ios")]
+    if pending_empty_flush {
+        flush_empty_finalization(world.resource::<RenderQueue>());
+    }
     crate::view::screenshot::collect_screenshots(world);
 }
 

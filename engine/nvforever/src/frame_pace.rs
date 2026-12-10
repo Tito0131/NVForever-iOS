@@ -377,7 +377,9 @@ pub fn effective_cap(cap: u32, vrr: u32) -> u32 {
 ///   for real frames, as Reflex's limit does it for DLSS-G, and the lower of that and FSR's
 ///   own cap holds.
 pub fn own_cap(pace: &FramePace, refresh: &Refresh, fsr_fg_cap: u32) -> u32 {
+    #[cfg(not(target_os="ios"))]
     let refresh_hz = refresh.millihertz.map(|m| (m + 500) / 1000);
+    #[cfg(not(target_os="ios"))]
     let page = match (pace.sync, refresh_hz) {
         (DisplaySync::Vsync, Some(hz)) if pace.cap >= hz => 0,
         _ => pace.cap,

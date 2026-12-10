@@ -47,7 +47,7 @@ pub(crate) fn taa_resource_reuse()->bool { BENCHMARK.get().and_then(|b|b.taa_res
 pub(crate) fn indexed_first_person_culling()->bool { BENCHMARK.get().and_then(|b|b.indexed_first_person_culling).unwrap_or(true) }
 pub(crate) fn blur_resource_reuse()->bool { BENCHMARK.get().and_then(|b|b.blur_resource_reuse).unwrap_or(true) }
 pub(crate) fn stream_scratch_reuse()->bool { BENCHMARK.get().and_then(|b|b.stream_scratch_reuse).unwrap_or(true) }
-pub(crate) fn metal_attachment_diagnostics()->bool { BENCHMARK.get().and_then(|b|b.metal_attachment_diagnostics).unwrap_or(true) }
+pub(crate) fn metal_attachment_diagnostics()->bool { BENCHMARK.get().is_some_and(|b|b.metal_attachment_diagnostics.unwrap_or(b.full_render_diagnostics)) }
 fn benchmark_setup(doc:&Path)->String {
     // Config B: three drawables, direct output. Retain the previous path on other hardware.
     // Hardware selection is independent of the benchmark CPU-pool override.
@@ -57,14 +57,14 @@ fn benchmark_setup(doc:&Path)->String {
     std::env::set_var("NVF_IOS_LATE_DRAWABLE",if default_late {"1"} else {"0"});
     std::env::set_var("NVF_PLATINUM_GRAPH_BACKPRESSURE","0");
     std::env::set_var("NVF_IOS_CPU_DIAGNOSTIC_STRIDE","4");
-    std::env::set_var("NVF_IOS_METAL_ATTACHMENT_DIAGNOSTICS","1");
+    std::env::set_var("NVF_IOS_METAL_ATTACHMENT_DIAGNOSTICS","0");
     std::env::set_var("NVF_PLATINUM_GAMEPLAY_RENDERER","1");
     let path=doc.join("Mojave-Benchmark.json");
-    if !path.exists(){return format!("benchmark=off drawable_latency=2 late_drawable_requested={default_late} gpu_occlusion_override=None taa_resource_reuse=true indexed_first_person_culling=true blur_resource_reuse=true stream_scratch_reuse=true metal_attachment_diagnostics=true cpu_only_render_publish_stride=4");}
+    if !path.exists(){return format!("benchmark=off drawable_latency=2 late_drawable_requested={default_late} gpu_occlusion_override=None taa_resource_reuse=true indexed_first_person_culling=true blur_resource_reuse=true stream_scratch_reuse=true metal_attachment_diagnostics=false cpu_only_render_publish_stride=4");}
     let value=fs::metadata(&path).ok().filter(|m|m.len()<=4096).and_then(|_|fs::read(&path).ok())
         .and_then(|data|serde_json::from_slice::<Benchmark>(&data).ok())
         .filter(|b|b.drawable_latency.is_none_or(|n|matches!(n,1|2)) && b.frame_cap.is_none_or(|n|matches!(n,30|60|90|120)));
-    let Some(mut b)=value else {return format!("benchmark=invalid_config_ignored drawable_latency=2 late_drawable_requested={default_late} gpu_occlusion_override=None taa_resource_reuse=true indexed_first_person_culling=true blur_resource_reuse=true stream_scratch_reuse=true metal_attachment_diagnostics=true cpu_only_render_publish_stride=4");};
+    let Some(mut b)=value else {return format!("benchmark=invalid_config_ignored drawable_latency=2 late_drawable_requested={default_late} gpu_occlusion_override=None taa_resource_reuse=true indexed_first_person_culling=true blur_resource_reuse=true stream_scratch_reuse=true metal_attachment_diagnostics=false cpu_only_render_publish_stride=4");};
     // Keep other fields in older benchmark files; obsolete high caps become 60.
     b.frame_cap=b.frame_cap.map(crate::mobile_performance::ios_frame_cap);
     if let Some(n)=b.drawable_latency { std::env::set_var("NVF_SWAPCHAIN_LATENCY",n.to_string()); }
@@ -72,10 +72,10 @@ fn benchmark_setup(doc:&Path)->String {
     if let Some(on)=b.gpu_occlusion { std::env::set_var("NVF_OCCLUSION_CULLING",if on {"1"} else {"0"}); }
     std::env::set_var("NVF_IOS_LATE_DRAWABLE",if late {"1"} else {"0"});
     std::env::set_var("NVF_PLATINUM_GRAPH_BACKPRESSURE",if b.graph_backpressure.unwrap_or(false) {"1"} else {"0"});
-    std::env::set_var("NVF_IOS_METAL_ATTACHMENT_DIAGNOSTICS",if b.metal_attachment_diagnostics.unwrap_or(true) {"1"} else {"0"});
+    std::env::set_var("NVF_IOS_METAL_ATTACHMENT_DIAGNOSTICS",if b.metal_attachment_diagnostics.unwrap_or(b.full_render_diagnostics) {"1"} else {"0"});
     let stride=if b.full_render_diagnostics {1} else {4};
     std::env::set_var("NVF_IOS_CPU_DIAGNOSTIC_STRIDE",stride.to_string());
-    let report=format!("benchmark=on drawable_latency={:?} fixed_resolution={} requested_cap_override={:?} late_drawable_requested={} thermal_protection=active baseline_cpu_pools={} parallel_update={} cpu_only_render_publish_stride={stride} gpu_occlusion_override={:?} taa_resource_reuse={} indexed_first_person_culling={} blur_resource_reuse={} stream_scratch_reuse={} metal_attachment_diagnostics={}",b.drawable_latency.or(Some(2)),b.fixed_resolution,b.frame_cap,late,b.baseline_cpu_pools,b.parallel_update,b.gpu_occlusion,b.taa_resource_reuse.unwrap_or(true),b.indexed_first_person_culling.unwrap_or(true),b.blur_resource_reuse.unwrap_or(true),b.stream_scratch_reuse.unwrap_or(true),b.metal_attachment_diagnostics.unwrap_or(true));
+    let report=format!("benchmark=on drawable_latency={:?} fixed_resolution={} requested_cap_override={:?} late_drawable_requested={} thermal_protection=active baseline_cpu_pools={} parallel_update={} cpu_only_render_publish_stride={stride} gpu_occlusion_override={:?} taa_resource_reuse={} indexed_first_person_culling={} blur_resource_reuse={} stream_scratch_reuse={} metal_attachment_diagnostics={}",b.drawable_latency.or(Some(2)),b.fixed_resolution,b.frame_cap,late,b.baseline_cpu_pools,b.parallel_update,b.gpu_occlusion,b.taa_resource_reuse.unwrap_or(true),b.indexed_first_person_culling.unwrap_or(true),b.blur_resource_reuse.unwrap_or(true),b.stream_scratch_reuse.unwrap_or(true),b.metal_attachment_diagnostics.unwrap_or(b.full_render_diagnostics));
     let gpu_preview=b.platinum_shadow&&b.platinum_asset_capture&&b.platinum_gpu_preview;
     let preview=b.platinum_shadow&&b.platinum_asset_capture&&b.platinum_preview&&!gpu_preview;
     let resident=b.platinum_shadow&&b.platinum_asset_capture&&b.platinum_resident_draw&&!b.platinum_preview&&!gpu_preview;

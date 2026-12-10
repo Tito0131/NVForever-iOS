@@ -125,7 +125,7 @@ struct Immediates {
 @if(OCCLUSION_CULLING)
 var<immediate> immediates: Immediates;
 
-@if(FRUSTUM_CULLING)
+@if(FRUSTUM_CULLING && !LATE_PHASE)
 /// Returns true if the view frustum intersects an oriented bounding box (OBB).
 ///
 /// `aabb_center.w` should be 1.0.
@@ -196,7 +196,11 @@ fn main(@builtin(global_invocation_id) global_invocation_id: vec3<u32>) {
     let world_from_local_affine_transpose = current_input[input_index].world_from_local;
     let world_from_local = maths::affine3_to_square(world_from_local_affine_transpose);
 
-@if(FRUSTUM_CULLING) {
+// Late work items are appended only after the early pass has accepted
+    // the current-frame frustum and visibility range. Both passes use the
+    // same current_input, culling data, visibility ranges, and view uniform.
+    // Only the occlusion test changes from previous to current depth.
+@if(FRUSTUM_CULLING && !LATE_PHASE) {
     // Frustum cull if necessary.
     if ((current_input[input_index].flags & MESH_FLAGS_NO_FRUSTUM_CULLING_BIT) == 0u) {
         let aabb_center = mesh_culling_data[input_index].aabb_center.xyz;

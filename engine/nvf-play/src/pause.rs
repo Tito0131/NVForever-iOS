@@ -2401,7 +2401,10 @@ fn spawn_mobile_settings(commands:&mut Commands,d:&Drawn,list:&[Setting]) {
                 format!("Search: {}{}", query, if *typing { "|" } else { "" })
             };
             root.spawn(Node {position_type:PositionType::Absolute,left:Val::Percent(31.0),right:Val::Percent(6.0),top:Val::Percent(16.0),height:Val::Percent(8.0),..default()}).with_children(|r| {
-                mobile_button(r,PauseButton::SearchField,words,Val::Percent(100.0),Val::Percent(100.0),*typing);
+                mobile_button(r,PauseButton::SearchField,words,Val::Percent(82.0),Val::Percent(100.0),*typing);
+                // Reuse the existing search Back transaction: restores the previous
+                // scope/selection and releases the keyboard capture on close.
+                mobile_button(r,PauseButton::Back,"Close",Val::Percent(16.0),Val::Percent(100.0),false);
             });
         }
         let lines=d.lines.max(1);let first=d.scroll.min(d.entries.len().saturating_sub(lines));

@@ -29,6 +29,24 @@ static PLATINUM_EARLY_DEPTH_COPIES_SKIPPED: core::sync::atomic::AtomicU64 =
 pub fn platinum_early_depth_copies_skipped() -> u64 {
     PLATINUM_EARLY_DEPTH_COPIES_SKIPPED.load(core::sync::atomic::Ordering::Relaxed)
 }
+#[cfg(target_os = "ios")]
+static PLATINUM_EARLY_DEPTH_BYTES: core::sync::atomic::AtomicU64 =
+    core::sync::atomic::AtomicU64::new(0);
+#[cfg(target_os = "ios")]
+static PLATINUM_EARLY_BACKGROUND_SKIPPED: core::sync::atomic::AtomicU64 =
+    core::sync::atomic::AtomicU64::new(0);
+#[cfg(target_os = "ios")]
+pub fn platinum_prepass_elision_totals() -> (bool, u64, u64) {
+    use core::sync::atomic::Ordering::Relaxed;
+    (platinum_final_prepass_enabled(), PLATINUM_EARLY_DEPTH_BYTES.load(Relaxed),
+        PLATINUM_EARLY_BACKGROUND_SKIPPED.load(Relaxed))
+}
+fn platinum_final_prepass_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| cfg!(target_os = "ios") &&
+        std::env::var_os("NVF_PLATINUM_FINAL_PREPASS_ONLY").as_deref()
+            != Some(std::ffi::OsStr::new("0")))
+}
 
 /// Type alias for the prepass view query.
 type PrepassViewQueryData = (
@@ -73,19 +91,19 @@ pub fn early_prepass(
     // The two-phase occlusion path builds its early depth pyramid from the
     // LIVE depth attachment, not ViewPrepassTextures.depth. The late prepass
     // uses exactly the same phase resources and replaces that snapshot
-    // before MainPass and post effects. Only opt in on our known simple
-    // mobile gameplay path; retain every copy for other camera/effect paths.
-    let defer_depth_copy = cfg!(target_os = "ios")
+    // before MainPass and post effects. Normal and motion attachments are
+    // separate and remain stored across the two prepasses. Only the
+    // game-specific SGSR2 contract can defer the snapshot, and the final
+    // late snapshot is always published.
+    let defer_depth_copy = platinum_final_prepass_enabled()
         && occlusion_culling && !no_indirect_drawing
         && deferred_prepass.is_none()
         && view_prepass_textures.deferred.is_none()
-        && view_prepass_textures.normal.is_none()
-        && view_prepass_textures.motion_vectors.is_none()
         && view_depth_texture.texture().sample_count() == 1
         && view_prepass_textures.depth.as_ref().is_some_and(|depth|
             depth.previous_frame_texture.is_none())
         && world.get::<crate::PlatinumLateSpatial>(view_entity)
-            .is_some_and(|path| path.eligible);
+            .is_some_and(|path| path.final_prepass_only());
 
     run_prepass_system(
         world,
@@ -260,13 +278,22 @@ fn run_prepass_system(
     ) && let Some(pipeline) =
         pipeline_cache.get_render_pipeline(background_motion_vectors_pipeline.0)
     {
-        render_pass.set_render_pipeline(pipeline);
-        render_pass.set_bind_group(
-            0,
-            &background_motion_vectors_bind_group.0,
-            &[view_uniform_offset.offset, view_prev_uniform_offset.offset],
-        );
-        render_pass.draw(0..3, 0..1);
+        if defer_depth_copy {
+            // Background motion uses a depth-tested fullscreen triangle and
+            // writes no depth. The late prepass supplies the final background
+            // after newly visible geometry has written its own motion.
+            // Do not shade the same background during the early phase.
+            #[cfg(target_os = "ios")]
+            PLATINUM_EARLY_BACKGROUND_SKIPPED.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        } else {
+            render_pass.set_render_pipeline(pipeline);
+            render_pass.set_bind_group(
+                0,
+                &background_motion_vectors_bind_group.0,
+                &[view_uniform_offset.offset, view_prev_uniform_offset.offset],
+            );
+            render_pass.draw(0..3, 0..1);
+        }
     }
 
     pass_span.end(&mut render_pass);
@@ -277,7 +304,15 @@ fn run_prepass_system(
     {
         if defer_depth_copy {
             #[cfg(target_os = "ios")]
-            PLATINUM_EARLY_DEPTH_COPIES_SKIPPED.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+            {
+                use core::sync::atomic::Ordering::Relaxed;
+                PLATINUM_EARLY_DEPTH_COPIES_SKIPPED.fetch_add(1, Relaxed);
+                // Depth32Float logical copy payload, not physical DRAM traffic.
+                let size = view_prepass_textures.size;
+                PLATINUM_EARLY_DEPTH_BYTES.fetch_add(
+                    u64::from(size.width) * u64::from(size.height) * u64::from(size.depth_or_array_layers) * 4,
+                    Relaxed);
+            }
             return;
         }
         // TODO: Copy depth texture fails for WebGL2, https://github.com/bevyengine/bevy/issues/9710

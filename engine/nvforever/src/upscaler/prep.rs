@@ -232,7 +232,11 @@ pub(crate) fn extract(
                     && !g.volumetric_light && !crate::ssgi::effective_enabled(g.ssgi)
             });
         commands.entity(entity).insert(bevy::core_pipeline::PlatinumLateSpatial::new(late_candidate)
-            .with_main_fusion_candidate(main_fusion_candidate));
+            .with_main_fusion_candidate(main_fusion_candidate)
+            // The early depth pyramid reads the live attachment, and game
+            // screen-space effects run after the completed late prepass.
+            // Restrict to the audited non-physical-PBR SGSR2 gameplay view.
+            .with_final_prepass_only(main_fusion_candidate));
         if let Some(grade)=grade.filter(|g| late_candidate && g.platinum_pointwise_frame()) {
             commands.entity(entity).insert(bevy::core_pipeline::tonemapping::PlatinumPointGrade {
                 tint: grade.tint, fade: grade.fade,

@@ -524,6 +524,8 @@ pub(crate) struct ThermalRuntime {
     #[cfg(target_os = "ios")]
     ios_menu_saving: bool,
     #[cfg(target_os="ios")]
+    ios_quiet_transitions: u64,
+    #[cfg(target_os="ios")]
     resolution_auto: bool,
     #[cfg(target_os="ios")]
     resolution_policy: Policy,
@@ -551,6 +553,8 @@ impl Default for ThermalRuntime {
             #[cfg(target_os = "ios")]
             ios_menu_saving: false,
             #[cfg(target_os="ios")]
+            ios_quiet_transitions: 0,
+            #[cfg(target_os="ios")]
             resolution_auto: false,
             #[cfg(target_os="ios")]
             resolution_policy: Policy::default(),
@@ -567,7 +571,25 @@ impl Default for ThermalRuntime {
         }
     }
 }
+#[cfg(target_os = "ios")]
+pub(crate) fn quiet_menu_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("NVF_PLATINUM_QUIET_MENU")
+        .as_deref() != Some(std::ffi::OsStr::new("0")))
+}
+
 impl ThermalRuntime {
+    #[cfg(target_os = "ios")]
+    pub(crate) fn quiet_menu_allowed(&self) -> bool {
+        !self.suspended && !crate::ios_platform::benchmark_active()
+    }
+    #[cfg(target_os = "ios")]
+    pub(crate) fn set_quiet_menu(&mut self, idle: bool) {
+        if idle != self.ios_menu_saving {
+            self.ios_menu_saving = idle;
+            self.ios_quiet_transitions = self.ios_quiet_transitions.saturating_add(1);
+        }
+    }
     pub(crate) fn effective_cap(&self,requested:u32)->u32 {
         #[cfg(target_os="ios")]
         let requested=crate::ios_platform::benchmark_cap(requested);
@@ -584,8 +606,8 @@ impl ThermalRuntime {
     }
     #[cfg(target_os="ios")]
     pub(crate) fn thermal_diagnostics(&self)->String {
-        format!("sustained_workload rank={} measured_update_fps={:?} fair_ms={} automatic_cap={}\nthermal_policy level={:?} menu_power_saving={} critical_cap={} adaptive_rank={} resolution_policy={} observed_state_ms_nominal_fair_serious_critical={:?} observed_transitions={}",
-            self.sustained.rank,self.sustained.fps,self.sustained.fair_ms,self.automatic_cap,self.policy.level,self.ios_menu_saving,self.ios_critical,if self.resolution_auto { self.resolution_policy.fsr_rank(0).max(self.sustained.rank) } else {0},if self.resolution_auto{"automatic"}else{"manual"},self.ios_thermal_ms,self.ios_thermal_transitions)
+        format!("sustained_workload rank={} measured_update_fps={:?} fair_ms={} automatic_cap={}\nthermal_policy level={:?} menu_power_saving={} critical_cap={} adaptive_rank={} resolution_policy={} observed_state_ms_nominal_fair_serious_critical={:?} observed_transitions={} quiet_menu_enabled={} quiet_menu_transitions={}",
+            self.sustained.rank,self.sustained.fps,self.sustained.fair_ms,self.automatic_cap,self.policy.level,self.ios_menu_saving,self.ios_critical,if self.resolution_auto { self.resolution_policy.fsr_rank(0).max(self.sustained.rank) } else {0},if self.resolution_auto{"automatic"}else{"manual"},self.ios_thermal_ms,self.ios_thermal_transitions,quiet_menu_enabled(),self.ios_quiet_transitions)
     }
     pub(crate) fn render_request(
         &self,
@@ -714,11 +736,19 @@ fn thermal_update(
         // or the persisted requested cap. Exclude ordinary A/B benchmarks.
         runtime.resolution_auto=settings.resolution_auto && !crate::ios_platform::benchmark_active();
         runtime.automatic_cap=!crate::ios_platform::benchmark_active();
-        runtime.ios_menu_saving=settings.automatic && !runtime.suspended
-            && !crate::ios_platform::benchmark_active()
-            && play.as_deref().is_some_and(|s| *s.get()==nvf_play::PlayState::Menu)
-            // Pip-Boy scrolling and navigation must retain normal interactive cadence.
-            && !pipboy.as_ref().is_some_and(|p|p.opening());
+        if !quiet_menu_enabled() {
+            runtime.ios_menu_saving=settings.automatic && !runtime.suspended
+                && !crate::ios_platform::benchmark_active()
+                && play.as_deref().is_some_and(|s| *s.get()==nvf_play::PlayState::Menu)
+                && !pipboy.as_ref().is_some_and(|p|p.opening());
+        } else if boundary || !runtime.quiet_menu_allowed()
+            || !play.as_deref().is_some_and(|s| *s.get()==nvf_play::PlayState::Menu)
+        {
+            // Restore normal pacing before any gameplay system sees the cap.
+            runtime.set_quiet_menu(false);
+        }
+        // The actual opaque-menu admission decision is made in Last, after
+        // input and camera hold/restore have been resolved.
         // Critical OS feedback always enforces the emergency ceiling, even in
         // manual or benchmark mode. Serious uses hysteresis in ordinary gameplay.
         runtime.ios_critical=!runtime.suspended

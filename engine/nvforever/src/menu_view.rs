@@ -106,13 +106,94 @@ fn release(
     info!("main menu: 3D view on again ({n} cameras)");
 }
 
+// Frame-rate reduction is an explicit idle policy, not a claim that an
+// arbitrary UI tree is immutable. Continue rendering every admitted frame,
+// and restore the selected cap on any activity or presentation transition.
+#[derive(Default)]
+struct QuietMenu {
+    surface: Option<Entity>,
+    since: Option<std::time::Duration>,
+}
+impl QuietMenu {
+    fn update(&mut self, surface: Option<Entity>, now: std::time::Duration, activity: bool) -> bool {
+        if surface.is_none() {
+            self.surface = None;
+            self.since = None;
+            return false;
+        }
+        if activity || self.surface != surface || self.since.is_none_or(|since| now < since) {
+            self.surface = surface;
+            self.since = Some(now);
+            return false;
+        }
+        self.since.is_some_and(|since| now.saturating_sub(since) >= std::time::Duration::from_millis(750))
+    }
+}
+
+#[cfg(target_os = "ios")]
+fn quiet_menu_admission(
+    time: Res<Time<Real>>,
+    mut runtime: Option<ResMut<crate::mobile_performance::ThermalRuntime>>,
+    play: Option<Res<State<nvf_play::PlayState>>>,
+    opaque: Query<Entity, With<OpaqueMobileMenu>>,
+    ui: Query<&Camera, With<MenuUiCamera>>,
+    world_cameras: Query<&Camera, With<Camera3d>>,
+    loading: Option<Res<nvf_play::loading::Loading>>,
+    terminal: Option<Res<nvf_play::terminal::TerminalScreen>>,
+    form: Option<Res<nvf_play::pause::FormOver>>,
+    touches: Option<Res<bevy::input::touch::Touches>>,
+    keys: Option<Res<ButtonInput<KeyCode>>>,
+    buttons: Option<Res<ButtonInput<MouseButton>>>,
+    (mut touch_events, mut keyboard_events, mut mouse_events, mut cursor_events,
+        mut wheel_events, mut pad_events, mut resized): (
+        MessageReader<bevy::input::touch::TouchInput>,
+        MessageReader<bevy::input::keyboard::KeyboardInput>,
+        MessageReader<bevy::input::mouse::MouseButtonInput>,
+        MessageReader<bevy::window::CursorMoved>,
+        MessageReader<bevy::input::mouse::MouseWheel>,
+        MessageReader<bevy::input::gamepad::RawGamepadEvent>,
+        MessageReader<bevy::window::WindowResized>,
+    ),
+    mut quiet: Local<QuietMenu>,
+) {
+    // Drain every reader even if another already reported input.
+    let activity = (touch_events.read().count() != 0)
+        | (keyboard_events.read().count() != 0)
+        | (mouse_events.read().count() != 0)
+        | (cursor_events.read().count() != 0)
+        | (wheel_events.read().count() != 0)
+        | (pad_events.read().count() != 0)
+        | (resized.read().count() != 0)
+        | touches.as_ref().is_some_and(|t| t.iter().next().is_some())
+        | keys.as_ref().is_some_and(|k| k.get_pressed().next().is_some())
+        | buttons.as_ref().is_some_and(|b| b.get_pressed().next().is_some());
+    let Some(runtime) = runtime.as_deref_mut() else { return; };
+    if !crate::mobile_performance::quiet_menu_enabled() { return; }
+    // Never infer opacity from PlayState::Menu alone. Exclude loading,
+    // terminal puzzles, overlapping opaque roots and form overlays.
+    let eligible = runtime.quiet_menu_allowed()
+        && play.as_deref().is_some_and(|s| *s.get() == nvf_play::PlayState::Menu)
+        && !loading.as_ref().is_some_and(|l| l.active())
+        && !terminal.as_ref().is_some_and(|t| t.0.is_some())
+        && !form.as_ref().is_some_and(|f| f.0)
+        && ui.single().is_ok_and(|cam| cam.is_active)
+        && !world_cameras.iter().any(|cam| cam.is_active);
+    let surface = if eligible { opaque.single().ok() } else { None };
+    let idle = quiet.update(surface, time.elapsed(), activity);
+    runtime.set_quiet_menu(idle);
+}
+
 pub struct MenuViewPlugin;
 
 impl Plugin for MenuViewPlugin {
     fn build(&self, app: &mut App) {
         // Held in Last: after every system of the frame that switches a camera on (the
         // reflection's in PostUpdate), before the frame is drawn.
-        app.add_systems(First, release).add_systems(Last, hold);
+        app.add_systems(First, release);
+        #[cfg(target_os = "ios")]
+        app.add_systems(Last, (hold, quiet_menu_admission).chain());
+        #[cfg(not(target_os = "ios"))]
+        app.add_systems(Last, hold);
     }
 }
 
@@ -168,6 +249,25 @@ mod tests {
         assert!(!app.world().get::<Camera>(inactive).unwrap().is_active);
         let mut ui=app.world_mut().query_filtered::<Entity,With<MenuUiCamera>>();
         assert_eq!(ui.iter(app.world()).count(),0);
+    }
+
+    #[test]
+    fn quiet_menu_requires_dwell_and_resets_on_input_or_surface_change() {
+        use std::time::Duration;
+        let mut q = QuietMenu::default();
+        let a = Some(Entity::from_bits(1));
+        let b = Some(Entity::from_bits(2));
+        let ms = Duration::from_millis;
+        assert!(!q.update(a, ms(0), false));
+        assert!(!q.update(a, ms(749), false));
+        assert!(q.update(a, ms(750), false));
+        assert!(!q.update(a, ms(751), true));
+        assert!(!q.update(a, ms(1500), false));
+        assert!(q.update(a, ms(1501), false));
+        assert!(!q.update(b, ms(1502), false));
+        assert!(!q.update(None, ms(2500), false));
+        assert!(!q.update(b, ms(2501), false));
+        assert!(!q.update(b, ms(1), false));
     }
 
     #[test]

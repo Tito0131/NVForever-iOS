@@ -279,7 +279,11 @@ impl ComputePass {
 }
 
 #[derive(Resource, Default)]
-pub(crate) struct Sgsr2Pipelines(Option<(ComputePass, ComputePass)>, Option<ComputePass>);
+pub(crate) struct Sgsr2Pipelines(
+    Option<(ComputePass, ComputePass)>,
+    Option<ComputePass>, // marked output
+    Option<ComputePass>, // raw depth conversion, opt-in
+);
 
 #[derive(Default)]
 struct History {
@@ -371,6 +375,13 @@ fn prepare(
                 ),
             )
         });
+        // Only compile the raw-depth specialization when explicitly enabled.
+        // Normal temporal conversion retains its original binding interface.
+        if platinum_fused_depth_enabled() {
+            pipelines.2.get_or_insert_with(|| ComputePass::new(
+                device, "sgsr2_convert_raw_depth", "convert_raw_depth",
+                include_str!("../../../vendor/sgsr2/convert.wgsl")));
+        }
         // Compile this extra entry only when the game needs the screen
         // marker and the device supports its one additional sampled texture.
         let limits = device.limits();
@@ -419,6 +430,12 @@ pub(crate) fn sgsr2_pass(
     };
     let Some(common) = &shared.0 else { return };
     let device = device.wgpu_device();
+    // The extracted viewport and the actual backing attachment must both
+    // describe a complete output. Never infer full coverage from sizes alone.
+    let full_output = view.viewport.x == 0 && view.viewport.y == 0
+        && view.viewport.z == prepared.output_size.x && view.viewport.w == prepared.output_size.y
+        && target.main_texture().width() == prepared.output_size.x
+        && target.main_texture().height() == prepared.output_size.y;
     if spatial.as_ref().is_some_and(|s|s.0) {
         // No temporal jitter, compute reconstruction, history allocation or
         // corrected-depth pass. Retain the expanded depth for later effects.
@@ -427,14 +444,13 @@ pub(crate) fn sgsr2_pass(
         // the full-screen pass is an identity (including the nearest alpha
         // marker). Keep the current ping-pong target rather than copy it.
         #[cfg(target_os="ios")]
-        if prepared.render_size == prepared.output_size
-            && target.main_texture().width() == prepared.output_size.x
-            && target.main_texture().height() == prepared.output_size.y
+        if prepared.render_size == prepared.output_size && full_output
         {
             NATIVE_SPATIAL_SKIPS.fetch_add(1, Ordering::Relaxed);
             return;
         }
-        if let Some(late)=late.filter(|late|late.eligible
+        if let Some(late)=late.filter(|late|late.eligible && full_output
+            && !prepared.camera.screen_mark
             && prepared.render_size != prepared.output_size
             && prepared.render_size.cmple(prepared.output_size).all()
             && grade.is_some_and(|grade|grade.platinum_pointwise_frame())) {
@@ -499,13 +515,12 @@ pub(crate) fn sgsr2_pass(
     // FSR/DLSS and frame generation retain their own corrected-depth
     // contract. SGSR2 alone can consume the original depth directly.
     let raw_depth = &depth.texture.texture;
-    let fused_depth = platinum_fused_depth_enabled()
+    let fused_depth = platinum_fused_depth_enabled() && pipelines.2.is_some()
         && raw_depth.format() == wgpu::TextureFormat::Depth32Float
         && raw_depth.sample_count() == 1
         && raw_depth.width() >= render_size.x && raw_depth.height() >= render_size.y
         && view.viewport.x == 0 && view.viewport.y == 0;
-    let flags = u32::from(reset) | (u32::from(same_camera) << 1)
-        | (u32::from(fused_depth) << 2);
+    let flags = u32::from(reset) | (u32::from(same_camera) << 1);
     let words = [
         render_size.x,
         render_size.y,
@@ -546,11 +561,14 @@ pub(crate) fn sgsr2_pass(
         common.corrected_depth(device, encoder, prepared, &depth.texture.texture);
         &prepared.corrected_depth_target(device).1
     };
-    convert.dispatch(
+    let conversion = if fused_depth {
+        pipelines.2.as_ref().expect("raw depth pipeline admitted")
+    } else { convert };
+    conversion.dispatch(
         device,
         encoder,
         render_size,
-        "sgsr2_convert",
+        if fused_depth { "sgsr2_convert_raw_depth" } else { "sgsr2_convert" },
         &sgsr.params,
         [target.main_texture_view(), depth_view, &motion.texture.default_view,
             &sgsr.guides, &sgsr.packed_color],
@@ -560,10 +578,10 @@ pub(crate) fn sgsr2_pass(
     );
     let next = 1 - history.index;
     let previous_index = history.index;
-    let views = [&sgsr.history[previous_index], &sgsr.guides, &sgsr.packed_color,
+    let views: [&wgpu::TextureView; 5] = [&sgsr.history[previous_index], &sgsr.guides, &sgsr.packed_color,
         target.main_texture_other_view(), &sgsr.history[next]];
     let marked = pipelines.1.as_ref().filter(|_| prepared.camera.screen_mark
-        && platinum_marked_upscale_enabled()
+        && full_output && platinum_marked_upscale_enabled()
         && target.main_texture().width() >= render_size.x
         && target.main_texture().height() >= render_size.y
         && view.viewport.x == 0 && view.viewport.y == 0
@@ -586,6 +604,7 @@ pub(crate) fn sgsr2_pass(
     // proves that no later pass needs output-sized prepass depth. The
     // temporal path still writes full output color and history as usual.
     let skip_expansion = platinum_depth_expansion_elision_enabled()
+        && full_output && !prepared.camera.screen_mark
         && late.is_some_and(|path| path.eligible)
         && grade.is_some_and(|grade| grade.platinum_pointwise_frame())
         && render_size != output_size;
@@ -619,10 +638,7 @@ pub(crate) fn sgsr2_pass(
     // uniform isn't ready. This does not set the reduced-resolution rect.
     if platinum_full_grade_enabled()
         && target.main_texture().format() == wgpu::TextureFormat::Rgba16Float
-        && target.main_texture().width() == output_size.x
-        && target.main_texture().height() == output_size.y
-        && view.viewport.x == 0 && view.viewport.y == 0
-        && view.viewport.z == output_size.x && view.viewport.w == output_size.y
+        && full_output && !prepared.camera.screen_mark
         && grade.is_some_and(|g| g.platinum_pointwise_frame())
         && let Some(path) = late.filter(|path| path.eligible)
     {

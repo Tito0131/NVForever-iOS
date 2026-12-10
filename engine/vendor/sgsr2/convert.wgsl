@@ -45,8 +45,9 @@ fn raw_edge_quad(at: vec2<i32>) -> vec4<f32> {
         textureLoad(depth, p10, 0), textureLoad(depth, p00, 0));
 }
 
-@compute @workgroup_size(8, 8)
-fn convert(@builtin(global_invocation_id) id: vec3<u32>) {
+// Separate entry points supply a compile-time constant to the shared body.
+// The normal path need not retain the optional raw-depth correction branch.
+fn convert_impl(id: vec3<u32>, fused_depth: bool) {
     if any(id.xy >= params.render_size) {
         return;
     }
@@ -57,7 +58,7 @@ fn convert(@builtin(global_invocation_id) id: vec3<u32>) {
     var top_right: vec4<f32>;
     var bottom_left: vec4<f32>;
     var bottom_right: vec4<f32>;
-    if (params.flags & 4u) != 0u {
+    if fused_depth {
         // Keep hardware gathers for the interior. Only the outermost
         // pixels need explicit render-rectangle clamping.
         let at = pixel - vec2(1);
@@ -115,4 +116,14 @@ fn convert(@builtin(global_invocation_id) id: vec3<u32>) {
     let packed = (quantized.x << 21u) | (quantized.y << 10u) | quantized.z;
     textureStore(packed_color, pixel, vec4(packed, 0u, 0u, 0u));
     textureStore(motion_depth_scale, pixel, vec4(clamp(motion, vec2(-65504.0), vec2(65504.0)), depth_clip, min(color_max, 65504.0)));
+}
+
+@compute @workgroup_size(8, 8)
+fn convert(@builtin(global_invocation_id) id: vec3<u32>) {
+    convert_impl(id, false);
+}
+
+@compute @workgroup_size(8, 8)
+fn convert_raw_depth(@builtin(global_invocation_id) id: vec3<u32>) {
+    convert_impl(id, true);
 }

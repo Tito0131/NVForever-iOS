@@ -402,6 +402,8 @@ pub(crate) fn sample_performance(
         sky.as_deref().map(|s|s.shadows),performance_shadows.as_deref().map(|s|s.0),
         sky.as_deref().map(|s|s.shadow_layout),sky.as_deref().map(|s|s.shadow_distance),
         world_camera.map(|(_,_,_,_,_,exposure,_)|exposure),world_camera.map(|(_,_,_,_,_,_,jitter)|jitter));
+    let (native_spatial_skips,sgsr2_upload_skips)=crate::upscaler::sgsr2::efficiency_totals();
+    let _=writeln!(line,"gpu_work_avoidance cumulative_native_spatial_passes_skipped={native_spatial_skips} cumulative_sgsr2_parameter_uploads_skipped={sgsr2_upload_skips} cumulative_taa_uniform_uploads_skipped={}",crate::taa::ios_upload_skips());
     let (taa_hits,taa_misses,taa_uncached)=crate::taa::ios_binding_totals();
     let _=writeln!(line,"taa_bindings cumulative_hits={taa_hits} cumulative_misses={taa_misses} cumulative_uncached={taa_uncached} reuse_enabled={}",taa_resource_reuse());
     let _=writeln!(line,"frame_budget_misses thresholds_ms=[8.33,11.11,16.67,25,33.33,50,100] counts={misses:?} sampled={n} state_changes={} writer_drops={} writer_errors={}",s.state_changes,REPORT_DROPS.load(std::sync::atomic::Ordering::Relaxed),WRITE_ERRORS.load(std::sync::atomic::Ordering::Relaxed));

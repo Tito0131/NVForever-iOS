@@ -12,9 +12,10 @@
     return textureSampleLevel(source, linear_sampler, at / vec2<f32>(textureDimensions(source)), 0.0);
 }
 
-// Edge-adaptive spatial reconstruction. Operates inside the existing
-// upscale draw, not in a new fullscreen pass or a temporal history buffer.
-// Clamp every tap to the valid reduced rectangle, including at the edges.
+// Edge-adaptive reconstruction with subpixel coverage recovery.
+// Same five base taps and at most two directional taps as the original
+// spatial pass. No temporal resources, extra fullscreen pass or new bindings.
+// Clamp every tap to the valid reduced rectangle, not the backing texture.
 fn spatial_rgb(pixel: vec2<f32>) -> vec3<f32> {
     let at = clamp(pixel, vec2<f32>(0.5), vec2<f32>(resolution.xy) - vec2<f32>(0.5));
     return textureSampleLevel(source, linear_sampler, at / vec2<f32>(textureDimensions(source)), 0.0).rgb;
@@ -26,23 +27,47 @@ fn spatial_luma(rgb: vec3<f32>) -> f32 {
     let at = clamp(p.xy * vec2<f32>(resolution.xy) / vec2<f32>(resolution.zw), vec2<f32>(0.5), vec2<f32>(resolution.xy) - vec2<f32>(0.5));
     var rgb = spatial_rgb(at);
     if any(resolution.xy < resolution.zw) {
-        // Four diagonal taps measure source-pixel contrast. Smooth only
-        // detected edges along their tangent; flat regions stay bilinear.
-        let nw=spatial_luma(spatial_rgb(at+vec2<f32>(-0.75,-0.75)));
-        let ne=spatial_luma(spatial_rgb(at+vec2<f32>( 0.75,-0.75)));
-        let sw=spatial_luma(spatial_rgb(at+vec2<f32>(-0.75, 0.75)));
-        let se=spatial_luma(spatial_rgb(at+vec2<f32>( 0.75, 0.75)));
+        let nw_rgb = spatial_rgb(at + vec2<f32>(-0.75,-0.75));
+        let ne_rgb = spatial_rgb(at + vec2<f32>( 0.75,-0.75));
+        let sw_rgb = spatial_rgb(at + vec2<f32>(-0.75, 0.75));
+        let se_rgb = spatial_rgb(at + vec2<f32>( 0.75, 0.75));
+        let nw=spatial_luma(nw_rgb);
+        let ne=spatial_luma(ne_rgb);
+        let sw=spatial_luma(sw_rgb);
+        let se=spatial_luma(se_rgb);
         let mid=spatial_luma(rgb);
         let lo=min(mid,min(min(nw,ne),min(sw,se)));
         let hi=max(mid,max(max(nw,ne),max(sw,se)));
         let contrast=hi-lo;
-        if contrast > max(0.045,hi*0.13) {
-            var direction=vec2<f32>(-(nw+ne-sw-se),nw+sw-ne-se);
-            let reduce=max((nw+ne+sw+se)*0.03125,0.015625);
-            direction=clamp(direction/(min(abs(direction.x),abs(direction.y))+reduce),vec2<f32>(-2.0),vec2<f32>(2.0));
-            let filtered=0.5*(spatial_rgb(at-direction*0.33)+spatial_rgb(at+direction*0.33));
-            let blend=clamp((contrast-max(0.045,hi*0.13))/max(contrast,0.0001),0.0,0.85);
-            rgb=mix(rgb,filtered,blend);
+        let threshold=max(0.035,hi*0.10);
+        if contrast > threshold {
+            let contrast_strength=clamp((contrast-threshold)/max(contrast,0.0001),0.0,1.0);
+            // The diagonal gradient gives an edge tangent. Normalize by
+            // its largest component: the old min-component denominator
+            // could saturate axis-aligned gradients and lose direction.
+            let tangent=vec2<f32>(-(nw+ne-sw-se),nw+sw-ne-se);
+            let magnitude=max(abs(tangent.x),abs(tangent.y));
+            let confidence=clamp(magnitude/max(contrast*2.0,0.0001),0.0,1.0);
+            if magnitude > contrast*0.0625 {
+                let direction=tangent/max(magnitude,0.0001);
+                // Extend along the edge only, bounded in source pixels.
+                let filtered=0.5*(spatial_rgb(at-direction*0.95)+spatial_rgb(at+direction*0.95));
+                let filtered_luma=spatial_luma(filtered);
+                // Do not import an unrelated high-contrast neighboring edge.
+                if filtered_luma >= lo && filtered_luma <= hi {
+                    rgb=mix(rgb,filtered,contrast_strength*confidence*0.75);
+                }
+            }
+            // Thin lines and symmetric high-frequency features can have
+            // a zero gradient despite severe aliasing. Recover partial
+            // coverage from the same four taps, weighted by the departure
+            // from their average. A linear gradient has zero residual.
+            let average_luma=0.25*(nw+ne+sw+se);
+            let residual=clamp(abs(mid-average_luma)/max(contrast,0.0001),0.0,1.0);
+            let coverage=residual*residual*(3.0-2.0*residual);
+            let subpixel=coverage*contrast_strength*mix(0.55,0.20,confidence);
+            let neighborhood=0.25*(nw_rgb+ne_rgb+sw_rgb+se_rgb);
+            rgb=mix(rgb,neighborhood,subpixel);
         }
     }
     let nearest = min(vec2<u32>(p.xy * vec2<f32>(resolution.xy) / vec2<f32>(resolution.zw)), resolution.xy - 1u);

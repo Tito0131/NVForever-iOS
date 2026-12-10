@@ -29,6 +29,24 @@ pub fn platinum_transform_totals() -> (bool, u64, u64, u64) {
     (platinum_sparse_transforms_enabled(), PLATINUM_SPARSE_PASSES.load(Relaxed),
         PLATINUM_SPARSE_MARKS.load(Relaxed), PLATINUM_DENSE_PASSES.load(Relaxed))
 }
+// The original polling implementation remains available for A/B testing.
+#[cfg(all(target_os = "ios", feature = "multi_threaded"))]
+fn platinum_park_transform_workers() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("NVF_PLATINUM_TRANSFORM_WORKER_PARK")
+        .as_deref() != Some(std::ffi::OsStr::new("0")))
+}
+#[cfg(all(target_os = "ios", feature = "multi_threaded"))]
+static PLATINUM_TRANSFORM_PARKS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+/// Cumulative blocking waits by transform traversal workers.
+#[cfg(all(target_os = "ios", feature = "multi_threaded"))]
+pub fn platinum_transform_worker_totals() -> (bool, u64) {
+    (platinum_park_transform_workers(), PLATINUM_TRANSFORM_PARKS.load(core::sync::atomic::Ordering::Relaxed))
+}
+/// Worker parking is unavailable without parallel transforms.
+#[cfg(all(target_os = "ios", not(feature = "multi_threaded")))]
+pub fn platinum_transform_worker_totals() -> (bool, u64) { (false, 0) }
+
 /// Cumulative scheduling-path counts for builds without parallel transforms.
 #[cfg(all(target_os = "ios", not(feature = "multi_threaded")))]
 pub fn platinum_transform_totals() -> (bool, u64, u64, u64) { (false, 0, 0, 0) }
@@ -577,7 +595,7 @@ mod parallel {
     use core::sync::atomic::{AtomicI32, Ordering};
     use std::sync::{
         mpsc::{Receiver, Sender},
-        Mutex,
+        Condvar, Mutex,
     };
 
     /// Update [`GlobalTransform`] component of entities based on entity hierarchy and [`Transform`]
@@ -683,51 +701,11 @@ mod parallel {
         let _span = tracing::info_span!("transform propagation worker").entered();
 
         let mut outbox = queue.local_queue.borrow_local_mut();
-        let mut empty_spins = 0u32;
-        loop {
-            // Try to acquire a lock on the work queue in a tight loop. Profiling shows this is much
-            // more efficient than relying on `.lock()`, which causes gaps to form between tasks.
-            let Ok(rx) = queue.receiver.try_lock() else {
-                core::hint::spin_loop();
-                continue;
-            };
-            // If the queue is empty and no other threads are busy processing work, we can conclude
-            // there is no more work to do, and end the task by exiting the loop.
-            let Some(mut tasks) = rx.try_iter().next() else {
-                if queue.busy_threads.load(Ordering::Relaxed) == 0 {
-                    break; // All work is complete, kill the worker
-                }
-                drop(rx);
-                // NVForever (#4790) [design]: yield after brief spinning so idle workers do not burn CPU.
-                empty_spins += 1;
-                if empty_spins < 32 {
-                    core::hint::spin_loop();
-                } else {
-                    std::thread::yield_now();
-                }
-                continue; // No work to do now, but another thread is busy creating more work.
-            };
-            empty_spins = 0;
-            if tasks.is_empty() {
-                continue; // This shouldn't happen, but if it does, we might as well stop early.
-            }
-
-            // If the task queue is extremely short, it's worthwhile to gather a few more tasks to
-            // reduce the amount of thread synchronization needed once this very short task is
-            // complete.
-            while tasks.len() < WorkQueue::CHUNK_SIZE / 2 {
-                let Some(mut extra_task) = rx.try_iter().next() else {
-                    break;
-                };
-                tasks.append(&mut extra_task);
-            }
-
-            // At this point, we know there is work to do, so we increment the busy thread counter,
-            // and drop the mutex guard *after* we have incremented the counter. This ensures that
-            // if another thread is able to acquire a lock, the busy thread counter will already be
-            // incremented.
-            queue.busy_threads.fetch_add(1, Ordering::Relaxed);
-            drop(rx); // Important: drop after atomic and before work starts.
+        // A batch owns a busy-worker token until its descendants have been
+        // published. On iOS, wait for work or completion instead of spinning
+        // while another worker traverses a deep hierarchy.
+        while let Some(mut tasks) = queue.take_batch() {
+            let _busy = BusyBatch(queue);
 
             for parent in tasks.drain(..) {
                 // SAFETY: each task pushed to the worker queue represents an unprocessed subtree of
@@ -752,8 +730,8 @@ mod parallel {
                     );
                 }
             }
-            WorkQueue::send_batches_with(&queue.sender, &mut outbox);
-            queue.busy_threads.fetch_add(-1, Ordering::Relaxed);
+            queue.publish_batches(&mut outbox);
+            // BusyBatch drops after publication, even during unwinding.
         }
     }
 
@@ -842,7 +820,7 @@ mod parallel {
                 // Send chunks during traversal. This allows sharing tasks with other threads before
                 // fully completing the traversal.
                 if outbox.len() >= WorkQueue::CHUNK_SIZE {
-                    WorkQueue::send_batches_with(&queue.sender, outbox);
+                    queue.publish_batches(outbox);
                 }
             }
         }
@@ -872,6 +850,17 @@ mod parallel {
         sender: Sender<Vec<Entity>>,
         receiver: Arc<Mutex<Receiver<Vec<Entity>>>>,
         local_queue: Parallel<Vec<Entity>>,
+        // A single predicate mutex protects receiving, publishing, and
+        // the final busy-count transition in the parked path.
+        wake: Condvar,
+        park: bool,
+    }
+
+    struct BusyBatch<'a>(&'a WorkQueue);
+    impl Drop for BusyBatch<'_> {
+        fn drop(&mut self) {
+            self.0.finish_batch();
+        }
     }
     impl Default for WorkQueue {
         fn default() -> Self {
@@ -881,11 +870,96 @@ mod parallel {
                 sender: tx,
                 receiver: Arc::new(Mutex::new(rx)),
                 local_queue: Default::default(),
+                wake: Condvar::new(),
+                #[cfg(target_os = "ios")]
+                park: super::platinum_park_transform_workers(),
+                #[cfg(not(target_os = "ios"))]
+                park: false,
             }
         }
     }
     impl WorkQueue {
         const CHUNK_SIZE: usize = 512;
+
+        fn take_batch(&self) -> Option<Vec<Entity>> {
+            if self.park {
+                let mut rx = self.receiver.lock().unwrap_or_else(|e| e.into_inner());
+                loop {
+                    if let Some(tasks) = self.take_locked(&rx) {
+                        return Some(tasks);
+                    }
+                    if self.busy_threads.load(Ordering::Relaxed) == 0 {
+                        return None;
+                    }
+                    // The predicate and all notifications use this same
+                    // mutex. The wait atomically releases it, so new work
+                    // and the last completion cannot be missed.
+                    #[cfg(target_os = "ios")]
+                    super::PLATINUM_TRANSFORM_PARKS.fetch_add(1, Ordering::Relaxed);
+                    rx = self.wake.wait(rx).unwrap_or_else(|e| e.into_inner());
+                }
+            }
+
+            let mut empty_spins = 0u32;
+            loop {
+                let Ok(rx) = self.receiver.try_lock() else {
+                    core::hint::spin_loop();
+                    continue;
+                };
+                if let Some(tasks) = self.take_locked(&rx) {
+                    return Some(tasks);
+                }
+                if self.busy_threads.load(Ordering::Relaxed) == 0 {
+                    return None;
+                }
+                drop(rx);
+                empty_spins += 1;
+                if empty_spins < 32 {
+                    core::hint::spin_loop();
+                } else {
+                    std::thread::yield_now();
+                }
+            }
+        }
+
+        // Called only while holding the receiver mutex. Claim the batch
+        // before releasing the mutex, preserving termination semantics.
+        fn take_locked(&self, rx: &Receiver<Vec<Entity>>) -> Option<Vec<Entity>> {
+            let mut tasks = rx.try_iter().find(|batch| !batch.is_empty())?;
+            while tasks.len() < Self::CHUNK_SIZE / 2 {
+                let Some(mut extra) = rx.try_iter().next() else { break; };
+                tasks.append(&mut extra);
+            }
+            self.busy_threads.fetch_add(1, Ordering::Relaxed);
+            Some(tasks)
+        }
+
+        fn finish_batch(&self) {
+            if self.park {
+                let _rx = self.receiver.lock().unwrap_or_else(|e| e.into_inner());
+                if self.busy_threads.fetch_sub(1, Ordering::Relaxed) == 1 {
+                    self.wake.notify_all();
+                }
+            } else {
+                self.busy_threads.fetch_sub(1, Ordering::Relaxed);
+            }
+        }
+
+        fn publish_batches(&self, outbox: &mut Vec<Entity>) -> usize {
+            if outbox.is_empty() { return 0; }
+            if self.park {
+                let _rx = self.receiver.lock().unwrap_or_else(|e| e.into_inner());
+                let sent = Self::send_batches_with(&self.sender, outbox);
+                if sent == 1 {
+                    self.wake.notify_one();
+                } else if sent > 1 {
+                    self.wake.notify_all();
+                }
+                sent
+            } else {
+                Self::send_batches_with(&self.sender, outbox)
+            }
+        }
 
         #[inline]
         fn send_batches_with(sender: &Sender<Vec<Entity>>, outbox: &mut Vec<Entity>) -> usize {
@@ -916,6 +990,37 @@ mod parallel {
                 sent += Self::send_batches_with(sender, outbox);
             }
             sent
+        }
+    }
+
+    #[cfg(test)]
+    mod parking_tests {
+        use super::*;
+
+        #[test]
+        fn parked_queue_preserves_work_and_terminates_after_last_batch() {
+            let queue = WorkQueue { park: true, ..Default::default() };
+            let a = Entity::from_bits(1);
+            let b = Entity::from_bits(2);
+            let mut initial = alloc::vec![a];
+            assert_eq!(queue.publish_batches(&mut initial), 1);
+            assert_eq!(queue.take_batch(), Some(alloc::vec![a]));
+            let (started, ready) = std::sync::mpsc::channel();
+            std::thread::scope(|scope| {
+                let worker = scope.spawn(|| {
+                    started.send(()).unwrap();
+                    let batch = queue.take_batch().unwrap();
+                    queue.finish_batch();
+                    assert!(queue.take_batch().is_none());
+                    batch
+                });
+                ready.recv().unwrap();
+                let mut children = alloc::vec![b];
+                queue.publish_batches(&mut children);
+                queue.finish_batch();
+                assert_eq!(worker.join().unwrap(), alloc::vec![b]);
+            });
+            assert!(queue.take_batch().is_none());
         }
     }
 }

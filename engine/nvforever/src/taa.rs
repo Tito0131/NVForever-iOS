@@ -91,6 +91,21 @@ struct TaaUniform {
     blend: Vec4,
 }
 
+#[cfg(target_os="ios")]
+impl TaaUniform {
+    fn same_bits(&self, other: &Self) -> bool {
+        self.reproject.to_cols_array().map(f32::to_bits) == other.reproject.to_cols_array().map(f32::to_bits)
+            && self.params.to_array().map(f32::to_bits) == other.params.to_array().map(f32::to_bits)
+            && self.blend.to_array().map(f32::to_bits) == other.blend.to_array().map(f32::to_bits)
+    }
+}
+#[cfg(target_os="ios")]
+static TAA_UPLOAD_SKIPS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+#[cfg(target_os="ios")]
+pub(crate) fn ios_upload_skips() -> u64 {
+    TAA_UPLOAD_SKIPS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 pub struct TaaPlugin;
 
 impl Plugin for TaaPlugin {
@@ -354,8 +369,14 @@ fn prepare(
                 }
                 // Queue writes are ordered before the next submitted draws. Do not reuse
                 // a buffer across views; each view owns its uniform and cached bindings.
-                old.uniform.set(value);
-                old.uniform.write_buffer(&device, &queue);
+                // The per-view buffer has already been initialized. Only skip a
+                // write for bit-identical contents (including reset and blend flags).
+                if old.uniform.buffer().is_none() || !old.uniform.get().same_bits(&value) {
+                    old.uniform.set(value);
+                    old.uniform.write_buffer(&device, &queue);
+                } else {
+                    TAA_UPLOAD_SKIPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
                 old.pipeline = pipeline;
                 old.format = format;
                 old.read = read;

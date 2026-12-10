@@ -29,7 +29,7 @@ use hardware_policy::select_a19_profile;
 pub(crate) use hardware_policy::{A19_IO,A19_ASYNC,A19_COMPUTE,A19_RAYON,A19_BEVY_TOTAL};
 static A19_PROFILE:std::sync::OnceLock<bool>=std::sync::OnceLock::new();
 pub(crate) fn a19_profile()->bool { *A19_PROFILE.get_or_init(||select_a19_profile(&device_model().unwrap_or_default(),std::thread::available_parallelism().ok().map(|n|n.get()),BENCHMARK.get().is_some_and(|b|b.baseline_cpu_pools))) }
-pub(crate) fn benchmark_cap(requested:u32)->u32 { BENCHMARK.get().and_then(|b|b.frame_cap).unwrap_or(requested) }
+pub(crate) fn benchmark_cap(requested:u32)->u32 { crate::mobile_performance::ios_frame_cap(BENCHMARK.get().and_then(|b|b.frame_cap).unwrap_or(requested)) }
 pub(crate) fn benchmark_active()->bool { BENCHMARK.get().is_some() }
 pub(crate) fn handoff_pacing_enabled()->bool {
     a19_profile() && platinum_gameplay_renderer_enabled()
@@ -64,7 +64,9 @@ fn benchmark_setup(doc:&Path)->String {
     let value=fs::metadata(&path).ok().filter(|m|m.len()<=4096).and_then(|_|fs::read(&path).ok())
         .and_then(|data|serde_json::from_slice::<Benchmark>(&data).ok())
         .filter(|b|b.drawable_latency.is_none_or(|n|matches!(n,1|2)) && b.frame_cap.is_none_or(|n|matches!(n,30|60|90|120)));
-    let Some(b)=value else {return format!("benchmark=invalid_config_ignored drawable_latency=2 late_drawable_requested={default_late} gpu_occlusion_override=None taa_resource_reuse=true indexed_first_person_culling=true blur_resource_reuse=true stream_scratch_reuse=true metal_attachment_diagnostics=true cpu_only_render_publish_stride=4");};
+    let Some(mut b)=value else {return format!("benchmark=invalid_config_ignored drawable_latency=2 late_drawable_requested={default_late} gpu_occlusion_override=None taa_resource_reuse=true indexed_first_person_culling=true blur_resource_reuse=true stream_scratch_reuse=true metal_attachment_diagnostics=true cpu_only_render_publish_stride=4");};
+    // Keep other fields in older benchmark files; obsolete high caps become 60.
+    b.frame_cap=b.frame_cap.map(crate::mobile_performance::ios_frame_cap);
     if let Some(n)=b.drawable_latency { std::env::set_var("NVF_SWAPCHAIN_LATENCY",n.to_string()); }
     let late=b.late_drawable.unwrap_or(default_late);
     if let Some(on)=b.gpu_occlusion { std::env::set_var("NVF_OCCLUSION_CULLING",if on {"1"} else {"0"}); }

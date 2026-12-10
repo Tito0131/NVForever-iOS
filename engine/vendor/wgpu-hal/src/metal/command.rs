@@ -185,11 +185,17 @@ impl Encoder<'_> {
 }
 
 impl super::CommandEncoder {
+    // Raw access is an escape hatch for external native recording; never
+    // infer that a buffer exposed through it is empty.
     pub fn raw_command_buffer(&self) -> Option<&ProtocolObject<dyn MTLCommandBuffer>> {
+        #[cfg(target_os = "ios")]
+        self.platinum_has_native_work.store(true, atomic::Ordering::Relaxed);
         self.raw_cmd_buf.as_deref()
     }
 
     fn enter_blit(&mut self) -> Retained<ProtocolObject<dyn MTLBlitCommandEncoder>> {
+        #[cfg(target_os = "ios")]
+        self.platinum_has_native_work.store(true, atomic::Ordering::Relaxed);
         if self.state.blit.is_none() {
             self.leave_acceleration_structure_builder();
             debug_assert!(self.state.render.is_none() && self.state.compute.is_none());
@@ -296,6 +302,8 @@ impl super::CommandEncoder {
     fn enter_acceleration_structure_builder(
         &mut self,
     ) -> Retained<ProtocolObject<dyn MTLAccelerationStructureCommandEncoder>> {
+        #[cfg(target_os = "ios")]
+        self.platinum_has_native_work.store(true, atomic::Ordering::Relaxed);
         if self.state.acceleration_structure_builder.is_none() {
             self.leave_blit();
             debug_assert!(
@@ -333,6 +341,8 @@ impl super::CommandEncoder {
     }
 
     fn begin_pass(&mut self) {
+        #[cfg(target_os = "ios")]
+        self.platinum_has_native_work.store(true, atomic::Ordering::Relaxed);
         self.state.reset();
         self.leave_blit();
         self.leave_acceleration_structure_builder();
@@ -562,6 +572,8 @@ impl crate::CommandEncoder for super::CommandEncoder {
 
         #[cfg(target_os = "ios")]
         debug_assert_eq!(self.platinum_attachment_actions, [0; 7]);
+        #[cfg(target_os = "ios")]
+        self.platinum_has_native_work.store(false, atomic::Ordering::Relaxed);
         self.raw_cmd_buf = Some(raw);
 
         Ok(())
@@ -611,6 +623,8 @@ impl crate::CommandEncoder for super::CommandEncoder {
         Ok(super::CommandBuffer {
             raw: self.raw_cmd_buf.take().unwrap(),
             queue_shared: Arc::clone(&self.queue_shared),
+            #[cfg(target_os = "ios")]
+            platinum_has_native_work: self.platinum_has_native_work.load(atomic::Ordering::Relaxed),
         })
     }
 
@@ -836,6 +850,8 @@ impl crate::CommandEncoder for super::CommandEncoder {
         }
     }
     unsafe fn write_timestamp(&mut self, set: &super::QuerySet, index: u32) {
+        #[cfg(target_os = "ios")]
+        self.platinum_has_native_work.store(true, atomic::Ordering::Relaxed);
         let support = self.shared.private_caps.timestamp_query_support;
         debug_assert!(
             support.contains(TimestampQuerySupport::STAGE_BOUNDARIES),
@@ -1332,6 +1348,8 @@ impl crate::CommandEncoder for super::CommandEncoder {
         }
     }
     unsafe fn begin_debug_marker(&mut self, group_label: &str) {
+        #[cfg(target_os = "ios")]
+        self.platinum_has_native_work.store(true, atomic::Ordering::Relaxed);
         if let Some(encoder) = self.active_encoder() {
             encoder.pushDebugGroup(&NSString::from_str(group_label));
         } else if let Some(ref buf) = self.raw_cmd_buf {
@@ -1339,6 +1357,8 @@ impl crate::CommandEncoder for super::CommandEncoder {
         }
     }
     unsafe fn end_debug_marker(&mut self) {
+        #[cfg(target_os = "ios")]
+        self.platinum_has_native_work.store(true, atomic::Ordering::Relaxed);
         if let Some(encoder) = self.active_encoder() {
             encoder.popDebugGroup();
         } else if let Some(ref buf) = self.raw_cmd_buf {

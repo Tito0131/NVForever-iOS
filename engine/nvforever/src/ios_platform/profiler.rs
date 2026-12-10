@@ -240,6 +240,7 @@ pub(super) fn report(line:&mut String, previous_swap:&mut Option<(u64,u64,u64,u6
     let _=writeln!(line,"gpu_preprocessing_capability={} meaning=maximum_supported_mode_not_proof_occlusion_executed",match GPU_CULL_CAPABILITY.load(Relaxed){1=>"cpu_only",2=>"preprocessing_only",3=>"culling_supported",_=>"unavailable"});
     let _=writeln!(line,"gpu_bracket disabled=true reason=replaced_by_native_metal");
     let (commits,attachments)=wgpu::hal::metal::platinum_metal_operations();
+    let _=writeln!(line,"native_metal_empty_graph_elided cumulative={} meaning=proven_no_native_recording_not_committed",wgpu::hal::metal::platinum_empty_graph_elided());
     let _=writeln!(line,"native_metal_commits cumulative_user={} wait={} empty_signal={} present={} idle={} meaning=actual_commit_calls_in_queue_paths",commits[0],commits[1],commits[2],commits[3],commits[4]);
     let _=writeln!(line,"native_metal_attachments enabled={} cumulative_render_pass_begins={} load={} clear={} dontcare={} store={} discard={} resolve={} meaning=attachment_actions_not_measured_bandwidth",super::metal_attachment_diagnostics(),attachments[0],attachments[1],attachments[2],attachments[3],attachments[4],attachments[5],attachments[6]);
     let presented=wgpu::hal::metal::platinum_present_timing();

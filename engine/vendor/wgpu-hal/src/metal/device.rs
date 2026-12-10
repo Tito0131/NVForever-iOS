@@ -774,6 +774,8 @@ impl crate::Device for super::Device {
             queue_shared: Arc::clone(&desc.queue.shared),
             raw_cmd_buf: None,
             #[cfg(target_os = "ios")]
+            platinum_has_native_work: core::sync::atomic::AtomicBool::new(false),
+            #[cfg(target_os = "ios")]
             platinum_attachment_actions: [0; 7],
             state: super::CommandState::default(),
             temp: super::Temp::default(),

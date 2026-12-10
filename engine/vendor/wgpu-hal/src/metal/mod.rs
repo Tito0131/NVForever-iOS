@@ -822,6 +822,14 @@ mod platinum_gpu {
     static BUFFERS: [atomic::AtomicU64; 4] = [const { atomic::AtomicU64::new(0) }; 4];
     // [user commits, internal waits, empty-submit signals, present commits, idle waits].
     static COMMITS: [atomic::AtomicU64; 5] = [const { atomic::AtomicU64::new(0) }; 5];
+    static EMPTY_GRAPH_ELIDED: atomic::AtomicU64 = atomic::AtomicU64::new(0);
+    pub(super) fn empty_graph_elision_enabled() -> bool {
+        static ENABLED: OnceLock<bool> = OnceLock::new();
+        KIND.with(|k| k.get() == 1) && *ENABLED.get_or_init(||
+            std::env::var_os("NVF_PLATINUM_EMPTY_GRAPH_ELISION").as_deref() != Some(std::ffi::OsStr::new("0")))
+    }
+    pub(super) fn record_empty_elision(count: usize) { EMPTY_GRAPH_ELIDED.fetch_add(count as u64, Relaxed); }
+    pub(super) fn empty_elided() -> u64 { EMPTY_GRAPH_ELIDED.load(Relaxed) }
     // [render pass begins, attachment load, clear, dontcare, store, discard, resolve].
     static ATTACHMENTS: [atomic::AtomicU64; 7] = [const { atomic::AtomicU64::new(0) }; 7];
     pub(super) fn commit(kind: usize, count: u64) {
@@ -1061,6 +1069,9 @@ pub fn platinum_graph_spans() -> ([u64; 8], bool) {
 
 /// Cumulative actual commit calls and render attachment actions, not memory traffic.
 #[cfg(target_os = "ios")]
+pub fn platinum_empty_graph_elided() -> u64 { platinum_gpu::empty_elided() }
+
+#[cfg(target_os = "ios")]
 pub fn platinum_metal_operations() -> ([u64; 5], [u64; 7]) {
     platinum_gpu::operations()
 }
@@ -1081,6 +1092,32 @@ impl crate::Queue for Queue {
         (signal_fence, signal_value): (&Fence, crate::FenceValue),
     ) -> Result<(), crate::DeviceError> {
         autoreleasepool(|_| {
+            // Metal resource transitions are no-ops. wgpu can nonetheless
+            // produce a native command buffer for them. Remove only buffers
+            // proven to contain no native encoders, queries, debug groups or
+            // externally exposed recording. Keep the original order and a
+            // final native buffer even if the entire submit is empty, so the
+            // ordinary completion/fence contract remains intact. No elision
+            // on queues with external/relay synchronization staged.
+            #[cfg(target_os = "ios")]
+            let retained;
+            #[cfg(target_os = "ios")]
+            let command_buffers = if command_buffers.len() > 1
+                && platinum_gpu::empty_graph_elision_enabled()
+                && self.shared.relay.get().is_none()
+                && self.shared.pending_waits.lock().is_empty()
+                && self.shared.pending_signals.lock().is_empty()
+                && command_buffers.iter().any(|cb| !cb.platinum_has_native_work)
+            {
+                let mut kept: Vec<&CommandBuffer> = command_buffers.iter().copied()
+                    .filter(|cb| cb.platinum_has_native_work).collect();
+                if kept.is_empty() { kept.push(*command_buffers.last().unwrap()); }
+                platinum_gpu::record_empty_elision(command_buffers.len() - kept.len());
+                // Elided buffers remain owned by wgpu; their existing Drop
+                // path releases their outstanding native allocation count.
+                retained = kept;
+                retained.as_slice()
+            } else { command_buffers };
             // Drain caller-staged waits onto a dedicated command buffer
             // committed before the user CBs.
             //
@@ -1776,6 +1813,8 @@ pub struct CommandEncoder {
     shared: Arc<AdapterShared>,
     queue_shared: Arc<QueueShared>,
     raw_cmd_buf: Option<Retained<ProtocolObject<dyn MTLCommandBuffer>>>,
+    #[cfg(target_os = "ios")]
+    platinum_has_native_work: atomic::AtomicBool,
     // Per-encoder attachment telemetry. Publish once on finish or discard
     // rather than contending on shared atomics at every render pass.
     #[cfg(target_os = "ios")]
@@ -1800,6 +1839,8 @@ unsafe impl Sync for CommandEncoder {}
 pub struct CommandBuffer {
     raw: Retained<ProtocolObject<dyn MTLCommandBuffer>>,
     queue_shared: Arc<QueueShared>,
+    #[cfg(target_os = "ios")]
+    platinum_has_native_work: bool,
 }
 
 impl crate::DynCommandBuffer for CommandBuffer {}

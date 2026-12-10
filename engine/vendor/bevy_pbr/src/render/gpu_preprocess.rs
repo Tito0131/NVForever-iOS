@@ -1893,6 +1893,9 @@ impl SpecializedComputePipeline for PreprocessPipeline {
         }
         if key.contains(PreprocessPipelineKey::OCCLUSION_CULLING) {
             shader_defs.push("OCCLUSION_CULLING".into());
+            if cfg!(target_os = "ios") {
+                shader_defs.push("PLATINUM_SELECTIVE_OCCLUSION".into());
+            }
             if key.contains(PreprocessPipelineKey::EARLY_PHASE) {
                 shader_defs.push("EARLY_PHASE".into());
             } else {

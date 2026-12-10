@@ -22,6 +22,14 @@ use super::{
     ViewPrepassTextures,
 };
 
+#[cfg(target_os = "ios")]
+static PLATINUM_EARLY_DEPTH_COPIES_SKIPPED: core::sync::atomic::AtomicU64 =
+    core::sync::atomic::AtomicU64::new(0);
+#[cfg(target_os = "ios")]
+pub fn platinum_early_depth_copies_skipped() -> u64 {
+    PLATINUM_EARLY_DEPTH_COPIES_SKIPPED.load(core::sync::atomic::Ordering::Relaxed)
+}
+
 /// Type alias for the prepass view query.
 type PrepassViewQueryData = (
     (
@@ -59,8 +67,25 @@ pub fn early_prepass(
             view_prev_uniform_offset,
             resolution_override,
         ),
-        (_, _),
+        (occlusion_culling, no_indirect_drawing),
     ) = view.into_inner();
+
+    // The two-phase occlusion path builds its early depth pyramid from the
+    // LIVE depth attachment, not ViewPrepassTextures.depth. The late prepass
+    // uses exactly the same phase resources and replaces that snapshot
+    // before MainPass and post effects. Only opt in on our known simple
+    // mobile gameplay path; retain every copy for other camera/effect paths.
+    let defer_depth_copy = cfg!(target_os = "ios")
+        && occlusion_culling && !no_indirect_drawing
+        && deferred_prepass.is_none()
+        && view_prepass_textures.deferred.is_none()
+        && view_prepass_textures.normal.is_none()
+        && view_prepass_textures.motion_vectors.is_none()
+        && view_depth_texture.texture().sample_count() == 1
+        && view_prepass_textures.depth.as_ref().is_some_and(|depth|
+            depth.previous_frame_texture.is_none())
+        && world.get::<crate::PlatinumLateSpatial>(view_entity)
+            .is_some_and(|path| path.eligible);
 
     run_prepass_system(
         world,
@@ -80,6 +105,7 @@ pub fn early_prepass(
         &pipeline_cache,
         &mut ctx,
         "early prepass",
+        defer_depth_copy,
     );
 }
 
@@ -126,6 +152,7 @@ pub fn late_prepass(
         &pipeline_cache,
         &mut ctx,
         "late prepass",
+        false, // Always publish the completed depth snapshot.
     );
 }
 
@@ -152,6 +179,7 @@ fn run_prepass_system(
     pipeline_cache: &PipelineCache,
     ctx: &mut RenderContext,
     label: &'static str,
+    defer_depth_copy: bool,
 ) {
     let (Some(opaque_prepass_phase), Some(alpha_mask_prepass_phase)) = (
         opaque_prepass_phases.get(&extracted_view.retained_view_entity),
@@ -245,6 +273,11 @@ fn run_prepass_system(
     if deferred_prepass.is_none()
         && let Some(prepass_depth_texture) = &view_prepass_textures.depth
     {
+        if defer_depth_copy {
+            #[cfg(target_os = "ios")]
+            PLATINUM_EARLY_DEPTH_COPIES_SKIPPED.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+            return;
+        }
         // TODO: Copy depth texture fails for WebGL2, https://github.com/bevyengine/bevy/issues/9710
         ctx.command_encoder().copy_texture_to_texture(
             view_depth_texture.texture().as_image_copy(),

@@ -51,6 +51,10 @@ pub const LEAST_SCALE: f32 = 0.25;
 pub const FRAME_SHARE: f32 = 0.5;
 /// [design] The least a job gets of its own budget once the frame's allowance is used up.
 pub const LEAST_SLICE: f32 = 0.25;
+/// Mobile gameplay must retain time for the rest of the engine even below
+/// the desktop pacing threshold. This is a cooperative budget, not a hard
+/// wall-clock limit: individual indivisible jobs retain forward progress.
+const MOBILE_FRAME_ALLOWANCE: Duration = Duration::from_millis(5);
 /// [design] The budgets follow the frame rate only while the frames themselves (streaming
 /// work included) are shorter than this share of [`REFERENCE_FRAME`]: about 63 fps. A
 /// machine held to 60 fps by vsync has 16.7 ms frames whatever its streaming work, and its
@@ -102,6 +106,7 @@ impl Mode {
 #[derive(Resource)]
 pub struct StreamPace {
     mode: Mode,
+    mobile_budget: bool,
     scale: f32,
     /// What the jobs may take together this frame; `None`: no shared allowance.
     allowance: Option<Duration>,
@@ -127,6 +132,8 @@ pub struct StreamPace {
 impl Default for StreamPace {
     fn default() -> Self {
         let mut pace = Self::new(Mode::parse(std::env::var("NVF_STREAM_PACE").ok().as_deref()));
+        pace.mobile_budget = cfg!(target_os = "ios") && pace.mode == Mode::Shared
+            && std::env::var_os("NVF_PLATINUM_STREAM_BUDGET").as_deref() != Some(std::ffi::OsStr::new("0"));
         // `NVF_STREAM_FRAME_SHARE=<0.1 to 1>`: another share than [`FRAME_SHARE`], to compare.
         if let Some(share) = std::env::var("NVF_STREAM_FRAME_SHARE").ok().and_then(|v| v.trim().parse::<f32>().ok()).filter(|s| (0.1..=1.0).contains(s)) {
             pace.share = share;
@@ -137,7 +144,16 @@ impl Default for StreamPace {
 
 impl StreamPace {
     pub fn new(mode: Mode) -> Self {
-        Self { mode, scale: 1.0, share: FRAME_SHARE, allowance: None, held_back: AtomicBool::new(false), capped: 0, own: [0.0; WINDOW], raw: [0.0; WINDOW], next: 0, filled: 0, spent: AtomicU64::new(0), frames: 0, scaled: 0, scale_sum: 0.0, least: 1.0 }
+        Self { mode, mobile_budget: false, scale: 1.0, share: FRAME_SHARE, allowance: None, held_back: AtomicBool::new(false), capped: 0, own: [0.0; WINDOW], raw: [0.0; WINDOW], next: 0, filled: 0, spent: AtomicU64::new(0), frames: 0, scaled: 0, scale_sum: 0.0, least: 1.0 }
+    }
+
+    pub(crate) fn mobile_budget_enabled(&self) -> bool {
+        self.mobile_budget
+    }
+
+    #[cfg(target_os = "ios")]
+    pub(crate) fn mobile_budget_diagnostics(&self) -> (bool, u64, u64) {
+        (self.mobile_budget, self.capped, self.frames)
     }
 
     /// What is left of the frame's shared allowance (`None`: there is none).
@@ -197,6 +213,9 @@ impl StreamPace {
         }
         if !(frame > 0.0 && frame <= LONGEST_FRAME) {
             self.held_back.store(false, Ordering::Relaxed);
+            // A suspension or long hitch immediately following a loading
+            // screen must not leave foreground streaming unconstrained.
+            if self.mobile_budget { self.allowance = Some(MOBILE_FRAME_ALLOWANCE); }
             return;
         }
         self.own[self.next] = (frame - spent).max(0.0);
@@ -212,6 +231,10 @@ impl StreamPace {
         // Only while paced: at 60 fps half the frame (8.3 ms) is less than the budgets' sum
         // (13 ms) and would hold jobs back that were whole before.
         self.allowance = (self.mode == Mode::Shared && paced && self.scale < 1.0).then(|| Duration::from_secs_f32(own * self.share));
+        if self.mobile_budget {
+            self.allowance = Some(self.allowance.map_or(MOBILE_FRAME_ALLOWANCE,
+                |normal| normal.min(MOBILE_FRAME_ALLOWANCE)));
+        }
         self.frames += 1;
         self.scaled += u64::from(self.scale < 1.0);
         self.scale_sum += f64::from(self.scale);
@@ -417,6 +440,25 @@ mod tests {
         let mut pace = StreamPace::new(Mode::Shared);
         settled(&mut pace, 1.0 / 66.0);
         assert!(pace.scale() < 1.0);
+    }
+
+    #[test]
+    fn mobile_gameplay_shares_budget_even_below_sixty() {
+        for fps in [60.0,45.0,30.0,120.0] {
+            let mut pace = StreamPace::new(Mode::Shared);
+            pace.mobile_budget = true;
+            settled(&mut pace,1.0/fps);
+            assert!(pace.allowance.unwrap() <= MOBILE_FRAME_ALLOWANCE);
+            pace.spent(Duration::from_millis(12));
+            assert!(pace.time(Duration::from_millis(4)) <= Duration::from_millis(1));
+            assert!(pace.count(24) >= 1);
+            assert_eq!(pace.count(0),0);
+            pace.frame(0.02,true);
+            assert!(pace.allowance.is_none());
+            assert_eq!(pace.time(Duration::from_millis(4)),Duration::from_millis(4));
+            pace.frame(0.3,false);
+            assert_eq!(pace.allowance,Some(MOBILE_FRAME_ALLOWANCE));
+        }
     }
 
     #[test]

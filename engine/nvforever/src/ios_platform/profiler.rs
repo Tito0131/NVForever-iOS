@@ -242,6 +242,9 @@ pub(super) fn report(line:&mut String, previous_swap:&mut Option<(u64,u64,u64,u6
     let (commits,attachments)=wgpu::hal::metal::platinum_metal_operations();
     let _=writeln!(line,"native_metal_commits cumulative_user={} wait={} empty_signal={} present={} idle={} meaning=actual_commit_calls_in_queue_paths",commits[0],commits[1],commits[2],commits[3],commits[4]);
     let _=writeln!(line,"native_metal_attachments enabled={} cumulative_render_pass_begins={} load={} clear={} dontcare={} store={} discard={} resolve={} meaning=attachment_actions_not_measured_bandwidth",super::metal_attachment_diagnostics(),attachments[0],attachments[1],attachments[2],attachments[3],attachments[4],attachments[5],attachments[6]);
+    let presented=wgpu::hal::metal::platinum_present_timing();
+    let _=writeln!(line,"native_present_intervals completed_pairs={} valid={} invalid={} sum_us={} max_us={} over_25ms={} over_33_34ms={} abandoned={} meaning=adjacent_drawable_presentedTime_samples",
+        presented[0],presented[1],presented[2],presented[3],presented[4],presented[5],presented[6],presented[7]);
     let graph_admission=wgpu::hal::metal::platinum_graph_admission_totals();
     let _=writeln!(line,"native_graph_admission pending={} peak_pending={} submitted={} completed={} cumulative_waits={} cumulative_wait_us={} cumulative_deadline_exhausted={} meaning=graph_submission_fence_completion_not_displayed_frames",
         graph_admission[0],graph_admission[1],graph_admission[2],graph_admission[3],graph_admission[4],graph_admission[5],graph_admission[6]);

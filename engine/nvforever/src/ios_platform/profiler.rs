@@ -242,6 +242,9 @@ pub(super) fn report(line:&mut String, previous_swap:&mut Option<(u64,u64,u64,u6
     let (commits,attachments)=wgpu::hal::metal::platinum_metal_operations();
     let _=writeln!(line,"native_metal_commits cumulative_user={} wait={} empty_signal={} present={} idle={} meaning=actual_commit_calls_in_queue_paths",commits[0],commits[1],commits[2],commits[3],commits[4]);
     let _=writeln!(line,"native_metal_attachments enabled={} cumulative_render_pass_begins={} load={} clear={} dontcare={} store={} discard={} resolve={} meaning=attachment_actions_not_measured_bandwidth",super::metal_attachment_diagnostics(),attachments[0],attachments[1],attachments[2],attachments[3],attachments[4],attachments[5],attachments[6]);
+    let (graph_spans,graph_span_pending)=wgpu::hal::metal::platinum_graph_spans();
+    let _=writeln!(line,"native_graph_span samples={} valid={} rejected={} sum_span_us={} max_span_us={} sum_command_execution_us={} valid_cb={} invalid_cb={} pending={graph_span_pending} meaning=sampled_graph_submit_native_gpu_span_not_displayed_frame_time",
+        graph_spans[0],graph_spans[1],graph_spans[2],graph_spans[3],graph_spans[4],graph_spans[5],graph_spans[6],graph_spans[7]);
     let (submits,roles)=wgpu::hal::metal::platinum_gpu_totals();
     let _=writeln!(line,"native_metal_schema=2 sampling=per_submission_scope role=original_encoder_label");
     for (i,name) in ["untagged","render_graph","late_copy","finalization"].into_iter().enumerate() {

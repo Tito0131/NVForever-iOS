@@ -666,6 +666,10 @@ pub fn prepare_windows(
         if late_drawable_for_size(surface_data.configuration.width, surface_data.configuration.height)
             && surface_data.configuration.usage.contains(TextureUsages::COPY_DST)
             && !surface_data.outdated() && window.swap_chain_texture.is_none() {
+            // Direct acquisition already supplies native drawable-pool
+            // backpressure. Late acquisition needs its own admission before
+            // a new graph is recorded, outside all shared-surface locks.
+            wgpu::hal::metal::platinum_wait_for_graph_room();
             window.prepare_late(&render_device,&surface_data.configuration);
             continue;
         }

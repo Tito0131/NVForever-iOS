@@ -5058,6 +5058,7 @@ pub fn per_view_shadow_pass<const IS_LATE: bool>(
                 } else {
                     &preprocess_pipelines.early_phase
                 },
+                false, // Preserve all shadow-view phase preparation.
                 if IS_LATE {
                     "late_view_shadow_indirect_parameters_building"
                 } else {
@@ -5138,6 +5139,7 @@ pub fn per_view_shadow_pass<const IS_LATE: bool>(
                     indirect_parameters_buffers.as_deref(),
                     build_indirect_parameters_metadata,
                     &preprocess_pipelines.early_phase,
+                    false,
                     "early_hosted_shadow_indirect_parameters_building",
                 );
             }

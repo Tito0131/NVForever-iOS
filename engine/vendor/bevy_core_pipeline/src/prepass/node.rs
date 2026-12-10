@@ -194,7 +194,7 @@ fn run_prepass_system(
     let diagnostics = ctx.diagnostic_recorder();
     let diagnostics = diagnostics.as_deref();
 
-    let mut color_attachments = vec![
+    let color_attachments = [
         view_prepass_textures
             .normal
             .as_ref()
@@ -208,16 +208,18 @@ fn run_prepass_system(
         None,
     ];
 
-    // If all color attachments are none: clear the color attachment list so that no fragment shader is required
-    if color_attachments.iter().all(Option::is_none) {
-        color_attachments.clear();
-    }
+    // Depth-only passes do not allocate a heap-backed attachment list.
+    let color_attachments = if color_attachments.iter().all(Option::is_none) {
+        &color_attachments[..0]
+    } else {
+        &color_attachments[..]
+    };
 
     let depth_stencil_attachment = Some(view_depth_texture.get_attachment(StoreOp::Store));
 
     let mut render_pass = ctx.begin_tracked_render_pass(RenderPassDescriptor {
         label: Some(label),
-        color_attachments: &color_attachments,
+        color_attachments,
         depth_stencil_attachment,
         timestamp_writes: None,
         occlusion_query_set: None,

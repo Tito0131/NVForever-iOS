@@ -80,6 +80,15 @@ use crate::{
 
 use super::{ShadowView, ViewLightEntities};
 
+/// Stable dependency boundaries shared by the consolidated iOS mesh
+/// preparation and the original desktop systems. Shadows consume the output
+/// after these sets, never between preprocessing and indirect generation.
+#[derive(bevy_ecs::schedule::SystemSet, Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum MeshPreprocessStage {
+    Early,
+    Late,
+}
+
 /// The GPU workgroup size.
 const WORKGROUP_SIZE: usize = 64;
 
@@ -799,13 +808,30 @@ impl Plugin for GpuMeshPreprocessPlugin {
             return;
         }
 
-        // Keep the same compute-pass barriers, but record the three consecutive
-        // early mesh steps through one RenderContext on iOS. Desktop retains
-        // its original independent encoders and parallel finishing.
+        // The iOS path records each complete mesh-preparation phase in a
+        // single encoder. The depth draw and pyramid between the phases
+        // remain separate, as do every individual compute-pass boundary.
         #[cfg(target_os = "ios")]
         let early_mesh_steps = platinum_early_mesh_steps;
         #[cfg(not(target_os = "ios"))]
-        let early_mesh_steps = (allocate_uniforms, unpack_bins, early_gpu_preprocess).chain();
+        let early_mesh_steps = (
+            allocate_uniforms, unpack_bins, early_gpu_preprocess,
+            early_prepass_build_indirect_parameters.run_if(any_match_filter::<(
+                With<PreprocessBindGroups>, Without<SkipGpuPreprocess>,
+                Without<NoIndirectDrawing>, Or<(WithAnyPrepass, With<ShadowView>)>,
+            )>),
+        ).chain();
+        #[cfg(target_os = "ios")]
+        let late_mesh_steps = platinum_late_mesh_steps;
+        #[cfg(not(target_os = "ios"))]
+        let late_mesh_steps = (
+            late_gpu_preprocess,
+            late_prepass_build_indirect_parameters.run_if(any_match_filter::<(
+                With<PreprocessBindGroups>, Without<SkipGpuPreprocess>,
+                Without<NoIndirectDrawing>, Or<(WithAnyPrepass, With<ShadowView>)>,
+                With<OcclusionCulling>,
+            )>),
+        ).chain();
 
         render_app
             .init_gpu_resource::<BinUnpackingBindGroups>()
@@ -836,28 +862,11 @@ impl Plugin for GpuMeshPreprocessPlugin {
             .add_systems(
                 Core3d,
                 (
-                    (
-                        early_mesh_steps,
-                        early_prepass_build_indirect_parameters.run_if(any_match_filter::<(
-                            With<PreprocessBindGroups>,
-                            Without<SkipGpuPreprocess>,
-                            Without<NoIndirectDrawing>,
-                            Or<(WithAnyPrepass, With<ShadowView>)>,
-                        )>),
-                    )
-                        .chain()
+                    early_mesh_steps
+                        .in_set(MeshPreprocessStage::Early)
                         .before(early_prepass),
-                    (
-                        late_gpu_preprocess,
-                        late_prepass_build_indirect_parameters.run_if(any_match_filter::<(
-                            With<PreprocessBindGroups>,
-                            Without<SkipGpuPreprocess>,
-                            Without<NoIndirectDrawing>,
-                            Or<(WithAnyPrepass, With<ShadowView>)>,
-                            With<OcclusionCulling>,
-                        )>),
-                    )
-                        .chain()
+                    late_mesh_steps
+                        .in_set(MeshPreprocessStage::Late)
                         .after(early_downsample_depth)
                         .before(late_prepass),
                     main_build_indirect_parameters
@@ -866,7 +875,7 @@ impl Plugin for GpuMeshPreprocessPlugin {
                             Without<SkipGpuPreprocess>,
                             Without<NoIndirectDrawing>,
                         )>)
-                        .after(late_prepass_build_indirect_parameters)
+                        .after(MeshPreprocessStage::Late)
                         .after(late_deferred_prepass)
                         .before(Core3dSystems::MainPass),
                 ),
@@ -1332,12 +1341,19 @@ fn early_gpu_preprocess_record(
     pass_span.end(&mut compute_pass);
 }
 
-// The three original systems only read ECS resources and record GPU work.
-// Reuse the identical view list and retain every compute-pass boundary. The
-// indirect parameter build still executes afterward in its established system.
+// Record allocation, bin unpacking, early preprocessing and early indirect
+// generation together. Preserve the original global admission condition for
+// the indirect build and current-view filter for the preprocessing steps.
 #[cfg(target_os = "ios")]
 fn platinum_early_mesh_steps(
-    current_view: ViewQuery<Option<&ViewLightEntities>, Without<SkipGpuPreprocess>>,
+    current_view: ViewQuery<(Option<&ViewLightEntities>, Option<&ExtractedView>, Has<SkipGpuPreprocess>)>,
+    early_build_candidates: Query<(), (
+        With<PreprocessBindGroups>, Without<SkipGpuPreprocess>,
+        Without<NoIndirectDrawing>, Or<(WithAnyPrepass, With<ShadowView>)>,
+    )>,
+    build_indirect_params_bind_groups: Option<Res<BuildIndirectParametersBindGroups>>,
+    indirect_parameters_buffers: Option<Res<IndirectParametersBuffers>>,
+    build_indirect_parameters_uniform_indices: Res<BuildIndirectParametersMetadata>,
     view_query: Query<&ExtractedView, Without<SkipGpuPreprocess>>,
     preprocess_view_query: Query<
         (
@@ -1360,16 +1376,27 @@ fn platinum_early_mesh_steps(
     mut ctx: RenderContext,
 ) {
     let view_entity = current_view.entity();
-    let all_views = gather_shadow_cascades_for_view(
-        view_entity, current_view.into_inner(), &light_query,
-        hold_directional.as_deref(), nvf_shared.as_deref(),
-    );
-    allocate_uniforms_record(&all_views, &view_query, &batched_instance_buffers,
-        &pipeline_cache, &preprocess_pipelines, &uniform_allocation_bind_groups, &mut ctx);
-    unpack_bins_record(&all_views, &view_query, &batched_instance_buffers,
-        &pipeline_cache, &preprocess_pipelines, &bin_unpacking_bind_groups, &mut ctx);
-    early_gpu_preprocess_record(&all_views, &preprocess_view_query, &batched_instance_buffers,
-        &pipeline_cache, &preprocess_pipelines, &mut ctx);
+    let (shadow_views, view, skip_preprocess) = current_view.into_inner();
+    if !skip_preprocess {
+        let all_views = gather_shadow_cascades_for_view(
+            view_entity, shadow_views, &light_query,
+            hold_directional.as_deref(), nvf_shared.as_deref(),
+        );
+        allocate_uniforms_record(&all_views, &view_query, &batched_instance_buffers,
+            &pipeline_cache, &preprocess_pipelines, &uniform_allocation_bind_groups, &mut ctx);
+        unpack_bins_record(&all_views, &view_query, &batched_instance_buffers,
+            &pipeline_cache, &preprocess_pipelines, &bin_unpacking_bind_groups, &mut ctx);
+        early_gpu_preprocess_record(&all_views, &preprocess_view_query, &batched_instance_buffers,
+            &pipeline_cache, &preprocess_pipelines, &mut ctx);
+    }
+    // The old early indirect system used a global any-match condition, NOT
+    // the current view's skip flag. Keep that behavior for hosted views.
+    if let Some(view) = view.filter(|_| !early_build_candidates.is_empty()) {
+        run_build_indirect_parameters(&mut ctx, view.retained_view_entity,
+            build_indirect_params_bind_groups.as_deref(), &pipeline_cache,
+            indirect_parameters_buffers.as_deref(), &build_indirect_parameters_uniform_indices,
+            &preprocess_pipelines.early_phase, true, "early_prepass_indirect_parameters_building");
+    }
 }
 
 /// A helper function that returns all the shadow cascades that need to be
@@ -1421,7 +1448,19 @@ pub fn late_gpu_preprocess(
     mut ctx: RenderContext,
 ) {
     let (view, bind_groups, view_uniform_offset) = current_view.into_inner();
+    late_gpu_preprocess_record(view, bind_groups, view_uniform_offset,
+        &batched_instance_buffers, &pipeline_cache, &preprocess_pipelines, &mut ctx);
+}
 
+fn late_gpu_preprocess_record(
+    view: &ExtractedView,
+    bind_groups: &PreprocessBindGroups,
+    view_uniform_offset: &ViewUniformOffset,
+    batched_instance_buffers: &BatchedInstanceBuffers<MeshUniform, MeshInputUniform>,
+    pipeline_cache: &PipelineCache,
+    preprocess_pipelines: &PreprocessPipelines,
+    ctx: &mut RenderContext,
+) {
     // Fetch the pipeline BEFORE starting diagnostic spans to avoid panic on early return
     let maybe_pipeline_id = preprocess_pipelines
         .late_gpu_occlusion_culling_preprocess
@@ -1537,6 +1576,44 @@ pub fn late_gpu_preprocess(
     }
 
     pass_span.end(&mut compute_pass);
+}
+
+// A separate compute pass is retained for indirect generation: it consumes
+// the late preprocessing writes. Only the command-buffer boundary is removed.
+#[cfg(target_os = "ios")]
+fn platinum_late_mesh_steps(
+    current_view: ViewQuery<&ExtractedView>,
+    late_views: Query<(&ExtractedView, &PreprocessBindGroups, &ViewUniformOffset), (
+        Without<SkipGpuPreprocess>, Without<NoIndirectDrawing>,
+        With<OcclusionCulling>, With<DepthPrepass>,
+    )>,
+    late_build_candidates: Query<(), (
+        With<PreprocessBindGroups>, Without<SkipGpuPreprocess>,
+        Without<NoIndirectDrawing>, Or<(WithAnyPrepass, With<ShadowView>)>,
+        With<OcclusionCulling>,
+    )>,
+    batched_instance_buffers: Res<BatchedInstanceBuffers<MeshUniform, MeshInputUniform>>,
+    pipeline_cache: Res<PipelineCache>,
+    preprocess_pipelines: Res<PreprocessPipelines>,
+    build_indirect_params_bind_groups: Option<Res<BuildIndirectParametersBindGroups>>,
+    indirect_parameters_buffers: Option<Res<IndirectParametersBuffers>>,
+    build_indirect_parameters_uniform_indices: Res<BuildIndirectParametersMetadata>,
+    mut ctx: RenderContext,
+) {
+    let entity = current_view.entity();
+    let view = current_view.into_inner();
+    if let Ok((late_view, bind_groups, uniform_offset)) = late_views.get(entity) {
+        late_gpu_preprocess_record(late_view, bind_groups, uniform_offset,
+            &batched_instance_buffers, &pipeline_cache, &preprocess_pipelines, &mut ctx);
+    }
+    // Preserve the old independent global run condition even if the current
+    // view did not match the late preprocessing query.
+    if !late_build_candidates.is_empty() {
+        run_build_indirect_parameters(&mut ctx, view.retained_view_entity,
+            build_indirect_params_bind_groups.as_deref(), &pipeline_cache,
+            indirect_parameters_buffers.as_deref(), &build_indirect_parameters_uniform_indices,
+            &preprocess_pipelines.late_phase, true, "late_prepass_indirect_parameters_building");
+    }
 }
 
 /// A render graph system, run for each view, that builds the indirect

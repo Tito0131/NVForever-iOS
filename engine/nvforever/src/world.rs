@@ -515,7 +515,11 @@ pub fn stream(
     let tile = terrain.settings.tile;
     {
         let _span = info_span!("world::cell_read_ahead").entered();
-        read_ahead(&world, &mut streamer, centre, r + 1, tile, &mut models);
+        // Bound completion/admission work on visible gameplay frames; the
+        // existing per-cell readiness and forced-load behavior is unchanged.
+        let ahead_deadline = (paced && pace.mobile_budget_enabled()).then(||
+            std::time::Instant::now() + pace.time(std::time::Duration::from_millis(1)));
+        read_ahead(&world, &mut streamer, centre, r + 1, tile, &mut models, ahead_deadline);
     }
 
     // Before the start square is in (or behind a loading screen) cells are drawn whole in
@@ -945,9 +949,9 @@ fn loaded_models(_: &LoadOrder, _: &Placement, base: &BaseObject) -> bool {
 /// Start reading ahead the cells within `ring` steps of `centre` that are not drawn or
 /// read yet; take in the readings done and send their models to be prepared; forget
 /// cells far beyond the ring.
-fn read_ahead(world: &WorldData, streamer: &mut Streamer, centre: (i32, i32), ring: i32, tile: f32, models: &mut ModelCtx) {
+fn read_ahead(world: &WorldData, streamer: &mut Streamer, centre: (i32, i32), ring: i32, tile: f32, models: &mut ModelCtx, deadline: Option<std::time::Instant>) {
     let Streamer { ahead, loaded, spawning, hide, .. } = streamer;
-    let area = AheadArea { centre, inner: 0, ring, start: true, deadline: None };
+    let area = AheadArea { centre, inner: 0, ring, start: true, deadline };
     read_ahead_cells(world, ahead, area, |c| loaded.contains_key(c) || spawning.contains_key(c), hide, loaded_models, tile, models);
 }
 
@@ -1105,7 +1109,10 @@ const UPLOAD_BYTES_PER_FRAME: usize = 24 << 20;
 /// The upload limit while playing: [`UPLOAD_BYTES_PER_FRAME`], or the test aid
 /// `NVF_PLAY_TEST_UPLOAD_BYTES=<bytes>` (a small limit makes every model wait for its
 /// meshes as large mod textures do, [`respecialize_late_meshes`]).
-fn upload_bytes_per_frame() -> usize {
+fn upload_bytes_per_frame(mobile_budget: bool) -> usize {
+    // Halve the foreground burst ceiling on unified-memory mobile devices.
+    // The existing whole-asset forward-progress exception remains intact.
+    let default_bytes = if mobile_budget { 12 << 20 } else { UPLOAD_BYTES_PER_FRAME };
     static BYTES: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *BYTES.get_or_init(|| match std::env::var("NVF_PLAY_TEST_UPLOAD_BYTES").map(|v| v.trim().parse::<usize>()) {
         Ok(Ok(n)) => {
@@ -1114,9 +1121,9 @@ fn upload_bytes_per_frame() -> usize {
         }
         Ok(Err(e)) => {
             warn!("NVF_PLAY_TEST_UPLOAD_BYTES: {e}");
-            UPLOAD_BYTES_PER_FRAME
+            default_bytes
         }
-        Err(_) => UPLOAD_BYTES_PER_FRAME,
+        Err(_) => default_bytes,
     })
 }
 
@@ -1137,7 +1144,7 @@ pub fn take_cell_work(
     if !free {
         pace.spent(started.elapsed());
     }
-    let limit = (!free).then(upload_bytes_per_frame);
+    let limit = (!free).then(|| upload_bytes_per_frame(pace.mobile_budget_enabled()));
     if let Some(mut b) = bytes.filter(|b| b.max_bytes != limit) {
         b.max_bytes = limit;
     }
@@ -1274,7 +1281,7 @@ pub fn read_ahead_under_hold(
     let g = bevy_to_game(cam.translation());
     let centre = streamer.arrival.unwrap_or_else(|| cell_of(g.x, g.y));
     let ring = streamer.radius + 1;
-    read_ahead(&world, &mut streamer, centre, ring, terrain.tile, &mut models);
+    read_ahead(&world, &mut streamer, centre, ring, terrain.tile, &mut models, None);
     let ahead = &mut streamer.ahead;
     let cells = ahead.listing.len() + ahead.listed.len();
     if ahead.start.held == 0 && cells > 0 {
@@ -2522,6 +2529,8 @@ pub fn draw_waiting_actors(
     sim: Option<Res<nvf_play::sim::SimState>>,
     mut parts: ResMut<ActorParts>,
     mut models: ModelCtx,
+    pace: Res<crate::stream_pace::StreamPace>,
+    loading: Option<Res<nvf_play::loading::Loading>>,
 ) {
     #[cfg(target_os="ios")]
     let _profile=crate::ios_platform::profiler::span(crate::ios_platform::profiler::WAITING_ACTORS);
@@ -2532,7 +2541,23 @@ pub fn draw_waiting_actors(
     let s = &mut *streamer;
     let before = (s.stats.actors.equipment_spawns, s.stats.actors.record_spawns);
     let mut ctx = ActorCtx { cache: &mut parts, models: &mut models };
-    for w in std::mem::take(&mut s.waiting) {
+    let budgeted = pace.mobile_budget_enabled() && s.settled
+        && !loading.is_some_and(|l| l.unseen_frames());
+    let started = std::time::Instant::now();
+    let deadline = budgeted.then(|| started + pace.time(std::time::Duration::from_millis(2)));
+    let mut pending = std::mem::take(&mut s.waiting).into_iter();
+    let mut attempted = false;
+    while let Some(w) = pending.next() {
+        if attempted && deadline.is_some_and(|d| std::time::Instant::now() >= d) {
+            // Untouched actors go ahead of the not-ready actors just retried.
+            // A large backlog cannot permanently starve its tail.
+            let untouched = pending.len() + 1;
+            s.waiting.push(w);
+            s.waiting.extend(pending);
+            s.waiting.rotate_right(untouched);
+            break;
+        }
+        attempted = true;
         if !s.loaded.values().any(|&e| e == w.cell) {
             continue;
         }
@@ -2542,6 +2567,7 @@ pub fn draw_waiting_actors(
         }
         spawn_or_wait(&mut commands, w, aw, sim.as_deref().map(|s| &s.world), &mut ahead, &mut ctx, None, &mut s.stats.actors);
     }
+    if budgeted { pace.spent(started.elapsed()); }
     crate::profile::actor_spawns(s.stats.actors.equipment_spawns - before.0, s.stats.actors.record_spawns - before.1);
 }
 

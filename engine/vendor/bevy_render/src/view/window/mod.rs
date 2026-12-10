@@ -299,6 +299,15 @@ fn late_drawable_requested() -> bool {
     static ENABLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ENABLE.get_or_init(|| std::env::var("NVF_IOS_LATE_DRAWABLE").is_ok_and(|v| v == "1"))
 }
+// Automatic Low-output late presentation has a bounded copy budget.
+// Explicit benchmark requests are unrestricted by this automatic ceiling.
+#[cfg(target_os = "ios")]
+fn late_drawable_for_size(width: u32, height: u32) -> bool {
+    static MAX_PIXELS: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    let max = MAX_PIXELS.get_or_init(|| std::env::var("NVF_IOS_LATE_DRAWABLE_MAX_PIXELS")
+        .ok().and_then(|value| value.parse::<u64>().ok()).filter(|&value| value > 0));
+    late_drawable_requested() && max.is_none_or(|limit| u64::from(width) * u64::from(height) <= limit)
+}
 #[cfg(target_os = "ios")]
 static PLATINUM_DIRECT_TIMEOUTS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 #[cfg(target_os = "ios")]
@@ -654,7 +663,8 @@ pub fn prepare_windows(
         }
 
         #[cfg(target_os = "ios")]
-        if late_drawable_requested() && surface_data.configuration.usage.contains(TextureUsages::COPY_DST)
+        if late_drawable_for_size(surface_data.configuration.width, surface_data.configuration.height)
+            && surface_data.configuration.usage.contains(TextureUsages::COPY_DST)
             && !surface_data.outdated() && window.swap_chain_texture.is_none() {
             window.prepare_late(&render_device,&surface_data.configuration);
             continue;
@@ -805,7 +815,7 @@ pub fn create_surfaces(
             #[allow(unused_mut)]
             let mut surface_usage = TextureUsages::RENDER_ATTACHMENT;
             #[cfg(target_os = "ios")]
-            if late_drawable_requested() {
+            if late_drawable_for_size(window.physical_width, window.physical_height) {
                 if caps.usages.contains(TextureUsages::COPY_DST) {
                     surface_usage |= TextureUsages::COPY_DST;
                     info!("mojave late drawable: enabled native-resolution copy path");
@@ -917,7 +927,8 @@ pub fn create_surfaces(
             #[cfg(target_os = "ios")]
             {
                 data.configuration.usage = TextureUsages::RENDER_ATTACHMENT;
-                if late_drawable_requested() && caps.usages.contains(TextureUsages::COPY_DST) {
+                if late_drawable_for_size(data.configuration.width, data.configuration.height)
+                    && caps.usages.contains(TextureUsages::COPY_DST) {
                     data.configuration.usage |= TextureUsages::COPY_DST;
                 }
             }

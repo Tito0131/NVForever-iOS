@@ -73,3 +73,16 @@ fn fused_and_separate_tonemapping_variants_compile_production_wesl() {
         }
     }
 }
+
+#[test]
+fn fused_depth_mapping_preserves_sample_order_and_discontinuity() {
+    let source = include_str!("../../vendor/sgsr2/convert.wgsl");
+    let original = include_str!("../../nvforever/src/fsr_depth.wgsl");
+    assert!(original.contains("FIRST_PERSON_DEPTH_SHARE: f32 = 0.015625"));
+    assert!(source.contains("let share = 0.015625;"));
+    assert!(source.contains("textureLoad(depth, p01, 0), textureLoad(depth, p11, 0)"));
+    assert!(source.contains("textureLoad(depth, p10, 0), textureLoad(depth, p00, 0)"));
+    assert!(source.contains("top_left = correct_depth_samples(top_left);"));
+    assert!(source.contains("bottom_right = correct_depth_samples(bottom_right);"));
+    assert!(source.contains("if (params.flags & 4u) != 0u"));
+}

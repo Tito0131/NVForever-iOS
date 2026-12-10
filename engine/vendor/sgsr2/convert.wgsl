@@ -23,6 +23,28 @@ fn nearest_reverse_z(values: vec4<f32>) -> f32 {
     return max(max(values.x, values.y), max(values.z, values.w));
 }
 
+// Same Depth32Float mapping as fsr_depth.wgsl::prepare_depth.
+// Correct each sample before reduction: the squeezed first-person range
+// is discontinuous at its lower boundary, so correcting the max is wrong.
+fn correct_depth_samples(z: vec4<f32>) -> vec4<f32> {
+    let share = 0.015625;
+    return select(z, clamp(vec4(1.0) - (vec4(1.0) - z) / share,
+        vec4(0.0), vec4(1.0)), z > vec4(1.0 - share));
+}
+
+// The source may be an output-sized backing texture, with only its
+// top-left render rectangle populated. Match clamp-to-edge of the former
+// render-sized corrected texture, including the gather component order.
+fn raw_edge_quad(at: vec2<i32>) -> vec4<f32> {
+    let hi = vec2<i32>(params.render_size) - vec2(1);
+    let p00 = clamp(at, vec2(0), hi);
+    let p01 = clamp(at + vec2(0, 1), vec2(0), hi);
+    let p11 = clamp(at + vec2(1, 1), vec2(0), hi);
+    let p10 = clamp(at + vec2(1, 0), vec2(0), hi);
+    return vec4(textureLoad(depth, p01, 0), textureLoad(depth, p11, 0),
+        textureLoad(depth, p10, 0), textureLoad(depth, p00, 0));
+}
+
 @compute @workgroup_size(8, 8)
 fn convert(@builtin(global_invocation_id) id: vec3<u32>) {
     if any(id.xy >= params.render_size) {
@@ -31,10 +53,36 @@ fn convert(@builtin(global_invocation_id) id: vec3<u32>) {
     let pixel = vec2<i32>(id.xy);
     let size = vec2<f32>(params.render_size);
     let uv = vec2<f32>(pixel) / size;
-    let top_left = textureGather(depth, clamp_sampler, uv);
-    let top_right = textureGather(depth, clamp_sampler, uv, vec2(2, 0));
-    let bottom_left = textureGather(depth, clamp_sampler, uv, vec2(0, 2));
-    let bottom_right = textureGather(depth, clamp_sampler, uv, vec2(2, 2));
+    var top_left: vec4<f32>;
+    var top_right: vec4<f32>;
+    var bottom_left: vec4<f32>;
+    var bottom_right: vec4<f32>;
+    if (params.flags & 4u) != 0u {
+        // Keep hardware gathers for the interior. Only the outermost
+        // pixels need explicit render-rectangle clamping.
+        let at = pixel - vec2(1);
+        if all(at >= vec2(0)) && all(pixel + vec2(2) < vec2<i32>(params.render_size)) {
+            let raw_uv = vec2<f32>(pixel) / vec2<f32>(textureDimensions(depth));
+            top_left = textureGather(depth, clamp_sampler, raw_uv);
+            top_right = textureGather(depth, clamp_sampler, raw_uv, vec2(2, 0));
+            bottom_left = textureGather(depth, clamp_sampler, raw_uv, vec2(0, 2));
+            bottom_right = textureGather(depth, clamp_sampler, raw_uv, vec2(2, 2));
+        } else {
+            top_left = raw_edge_quad(at);
+            top_right = raw_edge_quad(at + vec2(2, 0));
+            bottom_left = raw_edge_quad(at + vec2(0, 2));
+            bottom_right = raw_edge_quad(at + vec2(2, 2));
+        }
+        top_left = correct_depth_samples(top_left);
+        top_right = correct_depth_samples(top_right);
+        bottom_left = correct_depth_samples(bottom_left);
+        bottom_right = correct_depth_samples(bottom_right);
+    } else {
+        top_left = textureGather(depth, clamp_sampler, uv);
+        top_right = textureGather(depth, clamp_sampler, uv, vec2(2, 0));
+        bottom_left = textureGather(depth, clamp_sampler, uv, vec2(0, 2));
+        bottom_right = textureGather(depth, clamp_sampler, uv, vec2(2, 2));
+    }
     // The reference compares forward-Z; take maxima in reverse-Z. Depth differences
     // have the same magnitude and 1 - forward_z is reverse_z itself.
     let nearest = max(max(top_left.y, top_right.x), max(bottom_left.z, bottom_right.w));

@@ -479,7 +479,16 @@ pub(crate) fn sgsr2_pass(
     let (render_size, output_size) = (prepared.render_size, prepared.output_size);
     let horizontal_fov = 2.0 * (1.0 / view.clip_from_view.x_axis.x).atan();
     let displacement = -jitter.offset;
-    let flags = u32::from(reset) | (u32::from(same_camera) << 1);
+    // FSR/DLSS and frame generation retain their own corrected-depth
+    // contract. SGSR2 alone can consume the original depth directly.
+    let raw_depth = &depth.texture.texture;
+    let fused_depth = platinum_fused_depth_enabled()
+        && raw_depth.format() == wgpu::TextureFormat::Depth32Float
+        && raw_depth.sample_count() == 1
+        && raw_depth.width() >= render_size.x && raw_depth.height() >= render_size.y
+        && view.viewport.x == 0 && view.viewport.y == 0;
+    let flags = u32::from(reset) | (u32::from(same_camera) << 1)
+        | (u32::from(fused_depth) << 2);
     let words = [
         render_size.x,
         render_size.y,
@@ -512,8 +521,14 @@ pub(crate) fn sgsr2_pass(
     let encoder = ctx.command_encoder();
     let diagnostics = diagnostics.as_deref();
     let span = diagnostics.time_span(encoder, "nvf_sgsr_2");
-    common.corrected_depth(device, encoder, prepared, &depth.texture.texture);
-    let depth_view = &prepared.corrected_depth_target(device).1;
+    let depth_view: &wgpu::TextureView = if fused_depth {
+        #[cfg(target_os = "ios")]
+        FUSED_DEPTH_FRAMES.fetch_add(1, Ordering::Relaxed);
+        &depth.texture.default_view
+    } else {
+        common.corrected_depth(device, encoder, prepared, &depth.texture.texture);
+        &prepared.corrected_depth_target(device).1
+    };
     convert.dispatch(
         device,
         encoder,
@@ -542,7 +557,23 @@ pub(crate) fn sgsr2_pass(
         common.restore_alpha(device, encoder, prepared, target);
     }
     target.post_process_write();
-    common.expand_depth(device, encoder, prepared, &depth.texture.texture);
+    // The same conservative effect whitelist used by late spatial scaling
+    // proves that no later pass needs output-sized prepass depth. The
+    // temporal path still writes full output color and history as usual.
+    let skip_expansion = platinum_depth_expansion_elision_enabled()
+        && late.is_some_and(|path| path.eligible)
+        && grade.is_some_and(|grade| grade.platinum_pointwise_frame())
+        && render_size != output_size;
+    if skip_expansion {
+        #[cfg(target_os = "ios")]
+        {
+            DEPTH_EXPANSIONS_SKIPPED.fetch_add(1, Ordering::Relaxed);
+            DEPTH_EXPANSION_BYTES_SKIPPED.fetch_add(
+                u64::from(output_size.x) * u64::from(output_size.y) * 4, Ordering::Relaxed);
+        }
+    } else {
+        common.expand_depth(device, encoder, prepared, &depth.texture.texture);
+    }
     span.end(encoder);
     if history.clip_from_world.is_none() {
         info!(
@@ -581,6 +612,31 @@ mod tests {
     }
 }
 
+
+fn platinum_fused_depth_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| cfg!(target_os = "ios")
+        && std::env::var_os("NVF_PLATINUM_SGSR_FUSED_DEPTH").as_deref()
+            == Some(std::ffi::OsStr::new("1")))
+}
+fn platinum_depth_expansion_elision_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| cfg!(target_os = "ios")
+        && std::env::var_os("NVF_PLATINUM_SGSR_SKIP_EXPANSION").as_deref()
+            != Some(std::ffi::OsStr::new("0")))
+}
+#[cfg(target_os = "ios")]
+static FUSED_DEPTH_FRAMES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+#[cfg(target_os = "ios")]
+static DEPTH_EXPANSIONS_SKIPPED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+#[cfg(target_os = "ios")]
+static DEPTH_EXPANSION_BYTES_SKIPPED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+#[cfg(target_os = "ios")]
+pub(crate) fn depth_pipeline_totals() -> (bool, bool, u64, u64, u64) {
+    (platinum_fused_depth_enabled(), platinum_depth_expansion_elision_enabled(),
+        FUSED_DEPTH_FRAMES.load(Ordering::Relaxed), DEPTH_EXPANSIONS_SKIPPED.load(Ordering::Relaxed),
+        DEPTH_EXPANSION_BYTES_SKIPPED.load(Ordering::Relaxed))
+}
 
 #[cfg(target_os="ios")]
 static NATIVE_SPATIAL_SKIPS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);

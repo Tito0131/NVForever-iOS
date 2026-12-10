@@ -12,7 +12,7 @@ const BUILD_ID: &str = match option_env!("MOJAVE_BUILD_ID") { Some(id)=>id, None
 // Never changes saved graphics settings or overrides the thermal safety cap.
 #[derive(serde::Deserialize,Default)]
 #[serde(default,deny_unknown_fields)]
-struct Benchmark { drawable_latency:Option<u32>, fixed_resolution:bool, preserve_output_resolution:bool, frame_cap:Option<u32>, late_drawable:Option<bool>, graph_backpressure:Option<bool>, handoff_pacing:Option<bool>, render_idle_park:Option<bool>, merge_late_flush:Option<bool>, baseline_cpu_pools:bool, parallel_update:bool, full_render_diagnostics:bool, gpu_occlusion:Option<bool>, taa_resource_reuse:Option<bool>, indexed_first_person_culling:Option<bool>, blur_resource_reuse:Option<bool>, stream_scratch_reuse:Option<bool>, metal_attachment_diagnostics:Option<bool>, platinum_shadow:bool, platinum_asset_capture:bool, platinum_preview:bool, platinum_resident_draw:bool, platinum_gpu_preview:bool, platinum_phase4_live:bool, platinum_gameplay_renderer:Option<bool>, shared_camera_encoder:Option<bool>, batch_encoder_finish:Option<bool>, empty_graph_elision:Option<bool>, fused_main_pass:Option<bool>, transient_2d_depth:Option<bool>, final_prepass_only:Option<bool>, indirect_consumer_scope:Option<bool>, persistent_hiz:Option<bool>, rigid_residency:Option<bool> }
+struct Benchmark { drawable_latency:Option<u32>, fixed_resolution:bool, preserve_output_resolution:bool, frame_cap:Option<u32>, late_drawable:Option<bool>, graph_backpressure:Option<bool>, handoff_pacing:Option<bool>, render_idle_park:Option<bool>, merge_late_flush:Option<bool>, baseline_cpu_pools:bool, parallel_update:bool, full_render_diagnostics:bool, gpu_occlusion:Option<bool>, taa_resource_reuse:Option<bool>, indexed_first_person_culling:Option<bool>, blur_resource_reuse:Option<bool>, stream_scratch_reuse:Option<bool>, metal_attachment_diagnostics:Option<bool>, platinum_shadow:bool, platinum_asset_capture:bool, platinum_preview:bool, platinum_resident_draw:bool, platinum_gpu_preview:bool, platinum_phase4_live:bool, platinum_gameplay_renderer:Option<bool>, shared_camera_encoder:Option<bool>, batch_encoder_finish:Option<bool>, empty_graph_elision:Option<bool>, fused_main_pass:Option<bool>, transient_2d_depth:Option<bool>, final_prepass_only:Option<bool>, indirect_consumer_scope:Option<bool>, persistent_hiz:Option<bool>, rigid_residency:Option<bool>, sgsr_fused_depth:Option<bool>, sgsr_skip_depth_expansion:Option<bool> }
 static BENCHMARK: std::sync::OnceLock<Benchmark> = std::sync::OnceLock::new();
 // fixed_resolution remains accepted for older benchmark files; benchmarks hold the selected resolution.
 pub(crate) fn benchmark_parallel_update()->bool { BENCHMARK.get().is_some_and(|b|b.parallel_update) }
@@ -70,6 +70,8 @@ fn benchmark_setup(doc:&Path)->String {
     std::env::set_var("NVF_PLATINUM_INDIRECT_SCOPE","1");
     std::env::set_var("NVF_PLATINUM_PERSISTENT_HIZ","1");
     std::env::set_var("NVF_PLATINUM_RIGID_RESIDENCY","1");
+    std::env::set_var("NVF_PLATINUM_SGSR_FUSED_DEPTH","0");
+    std::env::set_var("NVF_PLATINUM_SGSR_SKIP_EXPANSION","1");
     let path=doc.join("Mojave-Benchmark.json");
     if !path.exists(){return format!("benchmark=off drawable_latency=2 late_drawable_requested={default_late} gpu_occlusion_override=None taa_resource_reuse=true indexed_first_person_culling=true blur_resource_reuse=true stream_scratch_reuse=true metal_attachment_diagnostics=false cpu_only_render_publish_stride=4");}
     let value=fs::metadata(&path).ok().filter(|m|m.len()<=4096).and_then(|_|fs::read(&path).ok())
@@ -104,6 +106,8 @@ fn benchmark_setup(doc:&Path)->String {
     std::env::set_var("NVF_PLATINUM_INDIRECT_SCOPE",if b.indirect_consumer_scope.unwrap_or(true){"1"}else{"0"});
     std::env::set_var("NVF_PLATINUM_PERSISTENT_HIZ",if b.persistent_hiz.unwrap_or(true){"1"}else{"0"});
     std::env::set_var("NVF_PLATINUM_RIGID_RESIDENCY",if b.rigid_residency.unwrap_or(true){"1"}else{"0"});
+    std::env::set_var("NVF_PLATINUM_SGSR_FUSED_DEPTH",if b.sgsr_fused_depth.unwrap_or(false){"1"}else{"0"});
+    std::env::set_var("NVF_PLATINUM_SGSR_SKIP_EXPANSION",if b.sgsr_skip_depth_expansion.unwrap_or(true){"1"}else{"0"});
     let _=BENCHMARK.set(b);
     format!("{report} platinum_preview={preview} platinum_resident_draw={resident} platinum_gpu_preview={gpu_preview} platinum_phase4_live={phase4_live} platinum_gameplay_renderer={gameplay}")
 }
@@ -439,6 +443,8 @@ pub(crate) fn sample_performance(
     if full_diagnostics && s.samples%6==0 {let _=writeln!(line,"Allocator activity (final ~1s every 30s; requested bytes, not resident memory): {} alloc/realloc calls, {} bytes, {} frees",allocs,bytes,frees);}
     let _=writeln!(line,"renderer requested={:?} effective={:?} render_world={:?}",graphics.as_deref().map(|g|g.upscaler),status.as_deref().map(|v|v.effective()),drawn.as_deref().and_then(|v|v.get()));
     let _=writeln!(line,"late_spatial_completed_passes={} fused_grade_completed_passes={}",crate::upscaler::sgsr2::late_spatial_frames(),crate::upscaler::sgsr2::fused_grade_frames());
+    let (sgsr_fused, sgsr_skip_expand, sgsr_fused_frames, sgsr_expand_skips, sgsr_copy_bytes)=crate::upscaler::sgsr2::depth_pipeline_totals();
+    let _=writeln!(line,"image_sgsr_depth fused_enabled={sgsr_fused} expansion_elision_enabled={sgsr_skip_expand} cumulative_corrected_passes_skipped={sgsr_fused_frames} cumulative_expansions_skipped={sgsr_expand_skips} cumulative_logical_copy_bytes_skipped={sgsr_copy_bytes}");
     let (rigid_residency, rigid_inputs, rigid_bounds, empty_mesh_tasks)=bevy::pbr::platinum_rigid_residency_totals();
     let _=writeln!(line,"geometry_residency enabled={rigid_residency} cumulative_identical_rigid_inputs_retained={rigid_inputs} cumulative_identical_bounds_retained={rigid_bounds} cumulative_empty_worker_jobs_skipped={empty_mesh_tasks}");
     let (persistent_hiz, hiz_allocations, hiz_reuses, held_hiz_skips)=bevy::core_pipeline::mip_generation::experimental::depth::platinum_hiz_totals();

@@ -54,6 +54,22 @@ pub struct CasterGrid {
     cells: HashMap<IVec3, Vec<Entity>>,
     everywhere: EntityHashSet,
     at: EntityHashMap<Place>,
+    // Changes only when the conservative candidate membership changes.
+    revision: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct CandidateKey {
+    revision: u64,
+    lo: IVec3,
+    hi: IVec3,
+}
+
+impl CandidateKey {
+    fn new(grid: &CasterGrid, centre: Vec3, range: f32) -> Self {
+        let reach = range + MARGIN;
+        Self { revision: grid.revision, lo: cell_of(centre - reach), hi: cell_of(centre + reach) }
+    }
 }
 
 /// The cell a point lies in.
@@ -77,11 +93,14 @@ impl CasterGrid {
             }
         }
         self.at.insert(e, place);
+        self.revision = self.revision.wrapping_add(1);
     }
 
     /// Take a mesh out.
     pub fn remove(&mut self, e: Entity) {
-        match self.at.remove(&e) {
+        let old = self.at.remove(&e);
+        if old.is_some() { self.revision = self.revision.wrapping_add(1); }
+        match old {
             Some(Place::Cell(c)) => {
                 if let Some(v) = self.cells.get_mut(&c) {
                     if let Some(i) = v.iter().position(|x| *x == e) {
@@ -103,8 +122,12 @@ impl CasterGrid {
     /// `out` (each once).
     pub fn candidates(&self, centre: Vec3, range: f32, out: &mut Vec<Entity>) {
         out.extend(self.everywhere.iter().copied());
-        let reach = range + MARGIN;
-        let (lo, hi) = (cell_of(centre - reach), cell_of(centre + reach));
+        let key = CandidateKey::new(self, centre, range);
+        self.append_cells(key, out);
+    }
+
+    fn append_cells(&self, key: CandidateKey, out: &mut Vec<Entity>) {
+        let CandidateKey { lo, hi, .. } = key;
         for x in lo.x..=hi.x {
             for y in lo.y..=hi.y {
                 for z in lo.z..=hi.z {
@@ -133,6 +156,23 @@ pub fn grid_on() -> bool {
         }
         !off
     })
+}
+
+// Cache only conservative candidate lists, never exact visibility results.
+// The downstream light culling still tests current bounds, layers and frusta.
+fn persistent_candidates_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| cfg!(target_os = "ios")
+        && std::env::var_os("NVF_PLATINUM_SHADOW_CANDIDATE_REUSE").as_deref()
+            != Some(std::ffi::OsStr::new("0")))
+}
+static RETAINED_LISTS: AtomicU64 = AtomicU64::new(0);
+static RETAINED_ENTITIES: AtomicU64 = AtomicU64::new(0);
+static REBUILT_LISTS: AtomicU64 = AtomicU64::new(0);
+#[cfg(target_os = "ios")]
+pub(crate) fn persistent_candidate_totals() -> (bool, u64, u64, u64) {
+    (persistent_candidates_enabled(), RETAINED_LISTS.load(Relaxed),
+        RETAINED_ENTITIES.load(Relaxed), REBUILT_LISTS.load(Relaxed))
 }
 
 /// The grid's counts since the last summary: lamps served, their candidates, and the
@@ -168,7 +208,7 @@ impl Plugin for LightShadowCastersPlugin {
 
 type Meshes<'a> = (Entity, &'a GlobalTransform, Option<&'a Aabb>, Has<NoFrustumCulling>);
 
-type ChangedMeshes = (With<Mesh3d>, Or<(Changed<GlobalTransform>, Changed<Aabb>, Added<NoFrustumCulling>)>);
+type ChangedMeshes = (With<Mesh3d>, Or<(Added<Mesh3d>, Changed<GlobalTransform>, Changed<Aabb>, Added<NoFrustumCulling>)>);
 
 /// A mesh's bounds' centre and bounding radius in the world, and whether it is bounded
 /// (culled by its bounds).
@@ -190,6 +230,8 @@ fn caster_candidates(
     hold: Res<HoldLightShadowMaps>,
     mut out: ResMut<NvfShadowCasterCandidates>,
     mut grid: Local<Option<CasterGrid>>,
+    mut keys: Local<EntityHashMap<CandidateKey>>,
+    mut active: Local<EntityHashSet>,
     all: Query<Meshes, With<Mesh3d>>,
     changed: Query<Meshes, ChangedMeshes>,
     (mut gone, mut unbounded, mut culled): (RemovedComponents<Mesh3d>, RemovedComponents<Aabb>, RemovedComponents<NoFrustumCulling>),
@@ -198,6 +240,8 @@ fn caster_candidates(
     if settings.choice == 0 || !grid_on() {
         // Off: no grid; switched on again it is built anew.
         *grid = None;
+        keys.clear();
+        active.clear();
         if !out.lights.is_empty() {
             out.lights.clear();
         }
@@ -208,7 +252,8 @@ fn caster_candidates(
     }
     if let Some(g) = grid.as_mut() {
         for e in gone.read() {
-            g.remove(e);
+            // A remove/reinsert in the same frame is still a live mesh.
+            if all.get(e).is_err() { g.remove(e); }
         }
         for (e, t, aabb, no_culling) in &changed {
             let (c, r, b) = bounds(t, aabb, no_culling);
@@ -222,6 +267,8 @@ fn caster_candidates(
             }
         }
     } else {
+        keys.clear();
+        active.clear();
         gone.clear();
         unbounded.clear();
         culled.clear();
@@ -238,8 +285,15 @@ fn caster_candidates(
     EVERYWHERE.store(everywhere as u64, Relaxed);
     // The lamps drawing this frame (shadows switched on, a slot of the game's): looked up by
     // the slots (a few dozen), not by going over every entity with a place.
-    let out = &mut *out;
-    out.lights.clear();
+    let reuse = persistent_candidates_enabled();
+    // Avoid marking the resource changed on frames when every list remains
+    // valid. The original fallback still clears and rebuilds each frame.
+    active.clear();
+    if !reuse {
+        out.lights.clear();
+        keys.clear();
+    }
+    let (mut retained, mut retained_entities, mut rebuilt) = (0u64, 0u64, 0u64);
     // (The far texture's lamps too: left out until 2026-11-25, they fell back to the search
     // of every caster on each draw.)
     for &e in hold.slots.keys().chain(hold.far_slots.keys()).chain(hold.spot_slots.keys()) {
@@ -252,11 +306,38 @@ fn caster_candidates(
         if !on {
             continue;
         }
-        let mut list = Vec::new();
-        grid.candidates(t.translation(), range, &mut list);
+        if !active.insert(e) && reuse { continue; }
+        let key = CandidateKey::new(grid, t.translation(), range);
+        let count = if reuse && keys.get(&e) == Some(&key) && out.lights.contains_key(&e) {
+            let count = out.lights[&e].len();
+            retained += 1;
+            retained_entities += count as u64;
+            count
+        } else if reuse {
+            let list = out.lights.entry(e).or_default();
+            list.clear();
+            grid.candidates(t.translation(), range, list);
+            keys.insert(e, key);
+            rebuilt += 1;
+            list.len()
+        } else {
+            let mut list = Vec::new();
+            grid.candidates(t.translation(), range, &mut list);
+            let count = list.len();
+            out.lights.insert(e, list);
+            count
+        };
         SERVED.fetch_add(1, Relaxed);
-        CANDIDATES.fetch_add(list.len() as u64, Relaxed);
-        out.lights.insert(e, list);
+        CANDIDATES.fetch_add(count as u64, Relaxed);
+    }
+    if reuse {
+        if out.lights.keys().any(|e| !active.contains(e)) {
+            out.lights.retain(|e, _| active.contains(e));
+        }
+        keys.retain(|e, _| active.contains(e));
+        RETAINED_LISTS.fetch_add(retained, Relaxed);
+        RETAINED_ENTITIES.fetch_add(retained_entities, Relaxed);
+        REBUILT_LISTS.fetch_add(rebuilt, Relaxed);
     }
 }
 
@@ -264,6 +345,29 @@ fn caster_candidates(
 mod tests {
     use super::*;
     use bevy::camera::primitives::Sphere;
+
+    #[test]
+    fn candidate_key_tracks_membership_and_covered_cells_not_subcell_motion() {
+        let mut grid = CasterGrid::default();
+        let mesh = Entity::from_bits(1);
+        let centre = Vec3::splat(256.0);
+        grid.place(mesh, centre, 10.0, true);
+        let key = CandidateKey::new(&grid, centre, 100.0);
+        let mut before = Vec::new();
+        grid.candidates(centre, 100.0, &mut before);
+        grid.place(mesh, centre + Vec3::ONE, 10.0, true);
+        let next = CandidateKey::new(&grid, centre + Vec3::ONE, 100.0);
+        assert_eq!(key, next);
+        let mut after = Vec::new();
+        grid.candidates(centre + Vec3::ONE, 100.0, &mut after);
+        assert_eq!(before, after);
+        assert_ne!(key, CandidateKey::new(&grid, centre + Vec3::splat(CELL), 100.0));
+        grid.place(mesh, centre + Vec3::splat(CELL), 10.0, true);
+        assert_ne!(key, CandidateKey::new(&grid, centre, 100.0));
+        let before_remove = grid.revision;
+        grid.remove(mesh);
+        assert_ne!(before_remove, grid.revision);
+    }
 
     fn e(n: u32) -> Entity {
         Entity::from_raw_u32(n).unwrap()

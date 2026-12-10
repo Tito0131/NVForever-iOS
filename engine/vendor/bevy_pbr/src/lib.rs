@@ -423,19 +423,19 @@ impl Plugin for PbrPlugin {
             Core3d,
             (
                 per_view_shadow_pass::<EARLY_SHADOW_PASS>
-                    .after(early_prepass_build_indirect_parameters)
+                    .after(MeshPreprocessStage::Early)
                     .before(early_downsample_depth)
                     .before(per_view_shadow_pass::<LATE_SHADOW_PASS>),
                 per_view_shadow_pass::<LATE_SHADOW_PASS>
-                    .after(late_prepass_build_indirect_parameters)
+                    .after(MeshPreprocessStage::Late)
                     .before(main_build_indirect_parameters)
                     .before(Core3dSystems::MainPass),
                 shared_shadow_pass::<EARLY_SHADOW_PASS>
-                    .after(early_prepass_build_indirect_parameters)
+                    .after(MeshPreprocessStage::Early)
                     .before(early_downsample_depth)
                     .before(shared_shadow_pass::<LATE_SHADOW_PASS>),
                 shared_shadow_pass::<LATE_SHADOW_PASS>
-                    .after(late_prepass_build_indirect_parameters)
+                    .after(MeshPreprocessStage::Late)
                     .before(main_build_indirect_parameters)
                     .before(Core3dSystems::MainPass),
             ),

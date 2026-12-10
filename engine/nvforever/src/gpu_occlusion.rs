@@ -1,9 +1,9 @@
 //! Bevy's two-phase GPU occlusion culling on the main camera: the Graphics row Occlusion
-//! culling (off by default; graphics pass 2026-11-23, row #3783).
+//! culling (on by default for normal iOS play; off by default elsewhere).
 //!
 //! **The run's state is fixed at the start** ([`wanted`]): the test aid
 //! `NVF_OCCLUSION_CULLING` (`1` on, `0` off) when set, else the row's saved value in
-//! `NVForever.ini`, else off. The row keeps the next start's choice ([`OcclusionCullingRow`]),
+//! `NVForever.ini`, else the platform default. The row keeps the next start's choice ([`OcclusionCullingRow`]),
 //! as Authored materials does: the camera's culling and its depth pyramid are set up once,
 //! so a change takes effect at the next start.
 //!
@@ -42,20 +42,28 @@ static RUN: OnceLock<bool> = OnceLock::new();
 
 /// Whether this run culls by occlusion: the test aid when set, else the saved row (only for
 /// a `--play` run, `read_ini`: without one there is no settings page and the INI is not
-/// read, as for Authored materials), else off. Decided at the first call.
+/// read, as for Authored materials), else the platform default. Decided at the first call.
 pub fn wanted(read_ini: bool) -> bool {
     *RUN.get_or_init(|| {
         let stored = if read_ini { crate::settings::stored_at_start(KEY).and_then(|v| nvf_play::settings::parse_switch(&v)) } else { None };
-        decide(std::env::var(ENV).ok().as_deref(), stored)
+        decide(std::env::var(ENV).ok().as_deref(), stored, platform_default())
     })
 }
 
-/// [`wanted`]'s rule: the test aid's `1`/`0` first, then the saved row, then off.
-fn decide(aid: Option<&str>, stored: Option<bool>) -> bool {
+/// Default on for ordinary iOS play; preserve the benchmark baseline.
+fn platform_default() -> bool {
+    #[cfg(target_os = "ios")]
+    { !crate::ios_platform::benchmark_active() }
+    #[cfg(not(target_os = "ios"))]
+    { false }
+}
+
+/// The explicit test aid wins, then the saved row, then the platform default.
+fn decide(aid: Option<&str>, stored: Option<bool>, default: bool) -> bool {
     match aid {
         Some("1") => true,
         Some("0") => false,
-        _ => stored.unwrap_or(false),
+        _ => stored.unwrap_or(default),
     }
 }
 
@@ -64,10 +72,10 @@ fn decide(aid: Option<&str>, stored: Option<bool>) -> bool {
 pub struct OcclusionCullingRow(pub bool);
 
 /// Registers the Occlusion culling row (Graphics; nvf-settings-layout places it). Its value
-/// before the INI is read is the default (off, or the test aid's): what Defaults puts back
+/// before the INI is read is the platform default (or the test aid's): what Defaults puts back
 /// (nvf_play::settings `StartStates`). The INI's saved value replaces it at PostStartup.
 pub fn add_row(app: &mut App, group: &'static str) {
-    app.insert_resource(OcclusionCullingRow(decide(std::env::var(ENV).ok().as_deref(), None)));
+    app.insert_resource(OcclusionCullingRow(decide(std::env::var(ENV).ok().as_deref(), None, platform_default())));
     nvf_play::settings::add_setting(
         app,
         nvf_play::settings::Setting {
@@ -160,13 +168,16 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_test_aid_wins_then_the_saved_row_then_off() {
-        assert!(decide(Some("1"), Some(false)));
-        assert!(!decide(Some("0"), Some(true)));
-        assert!(decide(None, Some(true)));
-        assert!(!decide(None, Some(false)));
-        assert!(!decide(None, None), "off by default");
-        assert!(decide(Some("yes"), Some(true)), "an aid value other than 1 or 0 leaves the row's");
+    fn the_test_aid_wins_then_the_saved_row_then_platform_default() {
+        for default in [false, true] {
+            assert!(decide(Some("1"), Some(false), default));
+            assert!(!decide(Some("0"), Some(true), default));
+            assert!(decide(None, Some(true), default));
+            assert!(!decide(None, Some(false), default));
+            assert_eq!(decide(None, None, default), default);
+            assert_eq!(decide(Some("yes"), None, default), default);
+            assert!(decide(Some("yes"), Some(true), default));
+        }
     }
 
     #[test]

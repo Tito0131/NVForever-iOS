@@ -101,6 +101,10 @@ pub struct ExtractedWindow {
     late_target: Option<StandIn>,
     #[cfg(target_os = "ios")]
     late_fresh: bool,
+    #[cfg(target_os = "ios")]
+    late_direct_allowed: bool,
+    #[cfg(target_os = "ios")]
+    late_direct_blit: std::sync::Mutex<Option<PlatinumLateBlit>>,
 }
 
 /// NVForever (2026-11-13): while `true`, no window's surface is reconfigured: a size or
@@ -340,7 +344,86 @@ pub fn platinum_copy_payload_totals() -> (u64, u64) {
     (PLATINUM_COPY_BYTES.load(Relaxed), PLATINUM_COPY_UNKNOWN.load(Relaxed))
 }
 
+// A bounded, frame-local final draw. The bind group retains its actual
+// source texture. Use exactly the already-specialized output pipeline,
+// including color-space conversion, rather than inventing a second blit.
+#[cfg(target_os = "ios")]
+struct PlatinumLateBlit {
+    pipeline: crate::render_resource::RenderPipeline,
+    group: crate::render_resource::BindGroup,
+}
+#[cfg(target_os = "ios")]
+impl PlatinumLateBlit {
+    fn record(&self, encoder: &mut wgpu::CommandEncoder, view: &wgpu::TextureView) {
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("platinum late direct output"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view, depth_slice: None, resolve_target: None,
+                ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                    store: wgpu::StoreOp::Store },
+            })],
+            depth_stencil_attachment: None, timestamp_writes: None,
+            occlusion_query_set: None, multiview_mask: None,
+        });
+        pass.set_pipeline(&self.pipeline);
+        pass.set_bind_group(0, &self.group, &[]);
+        pass.draw(0..3, 0..1);
+    }
+}
+#[cfg(target_os = "ios")]
+pub fn platinum_late_direct_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("NVF_PLATINUM_LATE_DIRECT")
+        .as_deref() == Some(std::ffi::OsStr::new("1")))
+}
+#[cfg(target_os = "ios")]
+static PLATINUM_LATE_DIRECT_PRESENTS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+#[cfg(target_os = "ios")]
+static PLATINUM_LATE_DIRECT_BYTES: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+#[cfg(target_os = "ios")]
+static PLATINUM_LATE_DIRECT_FALLBACKS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+#[cfg(target_os = "ios")]
+pub fn platinum_late_direct_totals() -> (bool, u64, u64, u64) {
+    use core::sync::atomic::Ordering::Relaxed;
+    (platinum_late_direct_enabled(), PLATINUM_LATE_DIRECT_PRESENTS.load(Relaxed),
+        PLATINUM_LATE_DIRECT_BYTES.load(Relaxed), PLATINUM_LATE_DIRECT_FALLBACKS.load(Relaxed))
+}
+
 impl ExtractedWindow {
+    #[cfg(target_os = "ios")]
+    pub(crate) fn platinum_allow_late_direct(&mut self, allowed: bool) {
+        self.late_direct_allowed = allowed;
+        *self.late_direct_blit.get_mut().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+
+    /// Called only by the normal final, full-replace output node after its
+    /// pipeline and bind group have been resolved. A screenshot override
+    /// cannot match the stand-in's exact view identity.
+    #[cfg(target_os = "ios")]
+    pub fn platinum_defer_output_blit(&self, output: &TextureView,
+        pipeline: &crate::render_resource::RenderPipeline,
+        group: &crate::render_resource::BindGroup) -> bool {
+        if !self.late_direct_allowed || !self.late_copy_ready()
+            || self.late_target.as_ref().is_none_or(|s| s.view.id() != output.id())
+        { return false; }
+        let mut slot = self.late_direct_blit.lock().unwrap_or_else(|e| e.into_inner());
+        if slot.is_some() { return false; }
+        *slot = Some(PlatinumLateBlit { pipeline: pipeline.clone(), group: group.clone() });
+        true
+    }
+
+    // A late readback request must see the original output, not an unwritten
+    // stand-in. Materialize the draw before its finalization commands.
+    #[cfg(target_os = "ios")]
+    pub(crate) fn platinum_materialize_late_blit(&mut self, encoder: &mut wgpu::CommandEncoder) {
+        if let Some(job) = self.late_direct_blit.get_mut().unwrap_or_else(|e| e.into_inner()).take() {
+            if let Some(target) = &self.late_target {
+                job.record(encoder, &target.view);
+                PLATINUM_LATE_DIRECT_FALLBACKS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+            }
+        }
+    }
+
     #[cfg(target_os = "ios")]
     fn prepare_late(&mut self, device: &RenderDevice, config: &SurfaceConfiguration) {
         let (width,height,format) = (config.width,config.height,config.format);
@@ -371,6 +454,7 @@ impl ExtractedWindow {
     #[cfg(target_os = "ios")]
     pub(crate) fn present_late(&mut self, surface: &SurfaceData, device: &RenderDevice, queue: &RenderQueue, pending_empty_flush: &mut bool) -> bool {
         use core::sync::atomic::Ordering::Relaxed;
+        let direct = self.late_direct_blit.get_mut().unwrap_or_else(|e| e.into_inner()).take();
         if !core::mem::take(&mut self.late_fresh) {return false;}
         let Some(target) = self.late_target.as_ref() else {return false;};
         let shared = surface.shared();
@@ -385,13 +469,34 @@ impl ExtractedWindow {
             surface.hold_back();
             return true;
         }
-        let mut encoder=device.create_command_encoder(&wgpu::CommandEncoderDescriptor{label:Some("mojave late present copy")});
-        encoder.copy_texture_to_texture(target.texture.as_image_copy(),frame.texture.as_image_copy(),wgpu::Extent3d{width:target.width,height:target.height,depth_or_array_layers:1});
+        let direct_recorded = direct.is_some() && frame.texture.usage().contains(TextureUsages::RENDER_ATTACHMENT);
+        let mut encoder=device.create_command_encoder(&wgpu::CommandEncoderDescriptor{
+            label:Some(if direct_recorded {"platinum late direct output"} else {"mojave late present copy"})});
+        if direct_recorded {
+            let view = frame.texture.create_view(&TextureViewDescriptor {
+                format: Some(target.format.add_srgb_suffix()), ..default()
+            });
+            direct.as_ref().expect("direct output admitted").record(&mut encoder, &view);
+        } else {
+            if let Some(job) = direct.as_ref() {
+                job.record(&mut encoder, &target.view);
+                PLATINUM_LATE_DIRECT_FALLBACKS.fetch_add(1, Relaxed);
+            }
+            encoder.copy_texture_to_texture(target.texture.as_image_copy(),frame.texture.as_image_copy(),wgpu::Extent3d{width:target.width,height:target.height,depth_or_array_layers:1});
+        }
         wgpu::hal::metal::platinum_profile_submit(2, || queue.submit([encoder.finish()]));
         // A nonempty wgpu submission flushes staged queue writes and callbacks.
         // Only discharge the deferred flush after the copy actually submits.
         *pending_empty_flush = false;
         guard.present(queue,frame);
+        if direct_recorded {
+            PLATINUM_LATE_DIRECT_PRESENTS.fetch_add(1, Relaxed);
+            if let Some(bytes) = target.format.block_copy_size(None) {
+                PLATINUM_LATE_DIRECT_BYTES.fetch_add(u64::from(target.width) * u64::from(target.height) * u64::from(bytes), Relaxed);
+            }
+            self.needs_initial_present = false;
+            return true;
+        }
         LATE_COPIES.fetch_add(1,Relaxed);
         // Surface targets are uncompressed color textures. Do not assume RGBA8:
         // count the actual format footprint, including a possible HDR surface.
@@ -472,6 +577,10 @@ pub fn extract_windows(
                     late_target: None,
                     #[cfg(target_os = "ios")]
                     late_fresh: false,
+                    #[cfg(target_os = "ios")]
+                    late_direct_allowed: false,
+                    #[cfg(target_os = "ios")]
+                    late_direct_blit: std::sync::Mutex::new(None),
                 },
                 handle.clone(),
             ));
@@ -479,7 +588,10 @@ pub fn extract_windows(
         };
 
         #[cfg(target_os = "ios")]
-        { extracted_window.late_fresh = false; }
+        {
+            extracted_window.late_fresh = false;
+            extracted_window.platinum_allow_late_direct(false);
+        }
         if extracted_window.swap_chain_texture.is_none() {
             // If we called present on the previous swap-chain texture last update,
             // then drop the swap chain frame here, otherwise we can keep it for the

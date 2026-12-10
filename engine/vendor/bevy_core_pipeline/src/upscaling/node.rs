@@ -33,6 +33,8 @@ pub fn upscaling(
     blit_pipeline: Res<BlitPipeline>,
     clear_color_global: Res<ClearColor>,
     mut cache: Local<UpscalingBindGroupCache>,
+    #[cfg(target_os = "ios")]
+    windows: Query<(bevy_render::sync_world::MainEntity, &bevy_render::view::window::ExtractedWindow)>,
     mut ctx: RenderContext,
 ) {
     let (target, upscaling_target, camera) = view.into_inner();
@@ -111,6 +113,21 @@ pub fn upscaling(
             bind_group
         }
     };
+
+    // Move the already prepared final replace draw to late acquisition.
+    // The normal attachment call above marks the window for presentation.
+    // Multiple cameras, partial/blended views, screenshot overrides and
+    // pipeline-not-ready cases stay on the original graph path.
+    #[cfg(target_os = "ios")]
+    if replaces_output(camera.is_some_and(|c| c.viewport.is_some()), upscaling_target.1.blend_state)
+        && let Some(camera) = camera
+        && let Some(bevy_camera::NormalizedRenderTarget::Window(window)) = &camera.target
+        && let Some(output) = target.out_texture()
+        && let Some((_, extracted)) = windows.iter().find(|(id, _)| *id == window.entity())
+        && extracted.platinum_defer_output_blit(output, pipeline, bind_group)
+    {
+        return;
+    }
 
     let diagnostics = ctx.diagnostic_recorder();
     let diagnostics = diagnostics.as_deref();

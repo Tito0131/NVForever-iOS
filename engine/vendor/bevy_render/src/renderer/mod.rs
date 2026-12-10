@@ -130,8 +130,42 @@ pub fn render_system(
     #[cfg(feature = "trace")]
     let _span = info_span!("main_render_schedule").entered();
 
+    // Admit only a single normal camera and a single late surface, with no
+    // screenshot or readback consumer of the stand-in. The output node
+    // independently checks exact attachment identity and replacement mode.
+    #[cfg(target_os = "ios")]
+    if crate::view::window::platinum_late_direct_enabled() {
+        let allowed = world.resource::<crate::camera::SortedCameras>().0.len() == 1
+            && !crate::view::screenshot::has_pending_screenshots(world)
+            && !crate::gpu_readback::has_pending_readbacks(world);
+        if let Ok((_, mut windows, _, _)) = present_state.get_mut(world) {
+            let one_window = windows.iter().count() == 1;
+            for (_, mut window, surface) in &mut windows {
+                let eligible = allowed && one_window && surface.is_some() && window.late_copy_ready();
+                window.platinum_allow_late_direct(eligible);
+            }
+        }
+    }
     #[cfg(target_os = "ios")]
     wgpu::hal::metal::platinum_profile_submit(1, || world.run_schedule(RenderGraph));
+
+    // Recheck consumers after graph execution. Do not let finalization
+    // read the stand-in before a deferred output draw has been materialized.
+    #[cfg(target_os = "ios")]
+    if crate::view::window::platinum_late_direct_enabled()
+        && (crate::view::screenshot::has_pending_screenshots(world)
+            || crate::gpu_readback::has_pending_readbacks(world))
+    {
+        if let Ok((_, mut windows, queue, device)) = present_state.get_mut(world) {
+            let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("platinum late direct readback fallback"),
+            });
+            for (_, mut window, _) in &mut windows {
+                window.platinum_materialize_late_blit(&mut encoder);
+            }
+            wgpu::hal::metal::platinum_profile_submit(3, || queue.submit([encoder.finish()]));
+        }
+    }
     #[cfg(not(target_os = "ios"))]
     world.run_schedule(RenderGraph);
 

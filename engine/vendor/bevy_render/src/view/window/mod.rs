@@ -361,11 +361,15 @@ impl ExtractedWindow {
         self.swap_chain_texture_format = Some(format);
         self.late_fresh = true;
     }
+    #[cfg(target_os = "ios")]
+    pub(crate) fn late_copy_ready(&self) -> bool {
+        self.late_fresh && self.late_target.is_some() && self.swap_chain_texture.is_none()
+    }
     // Call after the graph and screenshot/readback commands have been submitted.
     // The queue orders the copy after all writes and before next frame's writes.
     // No CPU wait for GPU completion, no unbounded frame queue, no generated frames.
     #[cfg(target_os = "ios")]
-    pub(crate) fn present_late(&mut self, surface: &SurfaceData, device: &RenderDevice, queue: &RenderQueue) -> bool {
+    pub(crate) fn present_late(&mut self, surface: &SurfaceData, device: &RenderDevice, queue: &RenderQueue, pending_empty_flush: &mut bool) -> bool {
         use core::sync::atomic::Ordering::Relaxed;
         if !core::mem::take(&mut self.late_fresh) {return false;}
         let Some(target) = self.late_target.as_ref() else {return false;};
@@ -384,6 +388,9 @@ impl ExtractedWindow {
         let mut encoder=device.create_command_encoder(&wgpu::CommandEncoderDescriptor{label:Some("mojave late present copy")});
         encoder.copy_texture_to_texture(target.texture.as_image_copy(),frame.texture.as_image_copy(),wgpu::Extent3d{width:target.width,height:target.height,depth_or_array_layers:1});
         wgpu::hal::metal::platinum_profile_submit(2, || queue.submit([encoder.finish()]));
+        // A nonempty wgpu submission flushes staged queue writes and callbacks.
+        // Only discharge the deferred flush after the copy actually submits.
+        *pending_empty_flush = false;
         guard.present(queue,frame);
         LATE_COPIES.fetch_add(1,Relaxed);
         // Surface targets are uncompressed color textures. Do not assume RGBA8:

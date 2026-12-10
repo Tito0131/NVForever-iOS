@@ -4188,6 +4188,21 @@ pub enum MeshMorphBindGroupKey {
 }
 
 /// Creates the per-mesh bind groups for each type of mesh and each phase.
+fn platinum_idle_mesh_bindings_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| cfg!(target_os = "ios")
+        && std::env::var_os("NVF_PLATINUM_IDLE_MESH_BINDINGS").as_deref()
+            != Some(std::ffi::OsStr::new("0")))
+}
+#[cfg(target_os = "ios")]
+static PLATINUM_IDLE_MESH_PHASES: AtomicU64 = AtomicU64::new(0);
+/// Number of empty GPU phases whose mesh bind group construction was skipped.
+#[cfg(target_os = "ios")]
+pub fn platinum_idle_mesh_binding_totals() -> (bool, u64) {
+    (platinum_idle_mesh_bindings_enabled(), PLATINUM_IDLE_MESH_PHASES.load(Ordering::Relaxed))
+}
+
+/// Prepare the bindings for the mesh phases with draw work.
 pub fn prepare_mesh_bind_groups(
     mut commands: Commands,
     meshes: Res<RenderAssets<RenderMesh>>,
@@ -4260,10 +4275,40 @@ pub fn prepare_mesh_bind_groups(
             }
         };
 
-        // Loop over each phase.
+        // The allocation survives a frame clear, so buffer existence does
+        // not prove this phase has instances. In particular, a UI-only frame
+        // may still hold every GPU mesh buffer from gameplay. Skip only when
+        // the current frame's output and both late-dispatch arrays are empty,
+        // and no view has direct, indirect, or late preprocessing work.
+        let skip_idle = platinum_idle_mesh_bindings_enabled();
+        #[cfg(target_os = "ios")]
+        let mut skipped_phases = 0u64;
         for (phase_type_id, batched_phase_instance_buffers) in
             &gpu_batched_instance_buffers.phase_instance_buffers
         {
+            if skip_idle && batched_phase_instance_buffers.data_buffer.is_empty()
+                && batched_phase_instance_buffers.late_indexed_indirect_parameters_buffer.is_empty()
+                && batched_phase_instance_buffers.late_non_indexed_indirect_parameters_buffer.is_empty()
+                && batched_phase_instance_buffers.work_item_buffers.values().all(|items| {
+                    use gpu_preprocessing::PreprocessWorkItemBuffers;
+                    match items {
+                        PreprocessWorkItemBuffers::Direct(items) => items.is_empty(),
+                        PreprocessWorkItemBuffers::Indirect { indexed, non_indexed, gpu_occlusion_culling } =>
+                            indexed.is_empty() && non_indexed.is_empty()
+                            && gpu_occlusion_culling.as_ref().is_none_or(|late|
+                                late.late_indexed.is_empty() && late.late_non_indexed.is_empty()),
+                    }
+                })
+            {
+                // Release old resource references but keep the map capacity.
+                // A returning phase always rebuilds from current resources.
+                if let Some(groups) = gpu_preprocessing_mesh_bind_groups.get_mut(phase_type_id) {
+                    groups.reset();
+                }
+                #[cfg(target_os = "ios")]
+                { skipped_phases += 1; }
+                continue;
+            }
             let Some(instance_data_binding) =
                 batched_phase_instance_buffers.instance_data_binding()
             else {
@@ -4290,6 +4335,10 @@ pub fn prepare_mesh_bind_groups(
             );
         }
 
+        #[cfg(target_os = "ios")]
+        if skipped_phases != 0 {
+            PLATINUM_IDLE_MESH_PHASES.fetch_add(skipped_phases, Ordering::Relaxed);
+        }
         commands.insert_resource(MeshBindGroups::GpuPreprocessing(
             gpu_preprocessing_mesh_bind_groups,
         ));

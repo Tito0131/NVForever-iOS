@@ -2969,7 +2969,7 @@ fn rail_width(f: &Faces, rail: &[RailItem], controller: bool) -> f32 {
 /// the controls (its keys pass over it) [design: #1953].
 fn rail_label(item: RailItem, controller: bool) -> &'static str {
     match item {
-        RailItem::Search if controller => tr(KEYBOARD_SEARCH),
+        RailItem::Search if controller && !cfg!(target_os="ios") => tr(KEYBOARD_SEARCH),
         _ => tr(item.name()),
     }
 }

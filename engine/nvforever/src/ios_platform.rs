@@ -390,6 +390,7 @@ pub(crate) fn sample_performance(
     let _=writeln!(line,"renderer requested={:?} effective={:?} render_world={:?}",graphics.as_deref().map(|g|g.upscaler),status.as_deref().map(|v|v.effective()),drawn.as_deref().and_then(|v|v.get()));
     let _=writeln!(line,"late_spatial_completed_passes={} fused_grade_completed_passes={}",crate::upscaler::sgsr2::late_spatial_frames(),crate::upscaler::sgsr2::fused_grade_frames());
     let _=writeln!(line,"depth_prepass cumulative_early_snapshot_copies_skipped={}",bevy::core_pipeline::prepass::node::platinum_early_depth_copies_skipped());
+    let _=writeln!(line,"tile_memory cumulative_fused_main_passes={}",bevy::core_pipeline::core_3d::platinum_fused_main_passes());
     let _=writeln!(line,"handoff_pacing_enabled={} cumulative_admission_waits={}",handoff_pacing_enabled(),bevy::render::pipelined_rendering::platinum_admission_waits());
     let (direct_timeouts,deferred_reconfigures)=bevy::render::view::window::platinum_direct_recovery_totals();
     let _=writeln!(line,"presentation_recovery cumulative_direct_timeouts={direct_timeouts} cumulative_deferred_reconfigures={deferred_reconfigures} cumulative_missing_target_camera_skips={}",bevy::core_pipeline::schedule::platinum_missing_target_skips());

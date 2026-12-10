@@ -1,0 +1,23 @@
+name: Platinum - Runner allocation diagnostic
+on:
+  push:
+    branches: [platinum-runner-diagnostic]
+    paths: ['.github/workflows/platinum-runner-diagnostic.yml']
+permissions:
+  contents: read
+jobs:
+  macos-probe:
+    runs-on: macos-15
+    timeout-minutes: 5
+    steps:
+      - name: Confirm runner and toolchain
+        run: |
+          sw_vers
+          uname -m
+          xcodebuild -version
+  linux-control:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Confirm general runner allocation
+        run: uname -a

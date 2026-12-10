@@ -89,8 +89,12 @@ fn vertex(vertex_no_morph: Vertex) -> VertexOutput {
 @else // SKINNED
     var world_from_local = mesh_world_from_local;
 
-    out.world_position = mesh_functions::mesh_position_local_to_world(world_from_local, vec4<f32>(vertex.position, 1.0));
-    out.position = position_world_to_clip(out.world_position.xyz);
+    // Keep the precise position producer identical to the full prepass/main
+    // pipeline. Fragmentless iOS depth draws need no world-position varying.
+    let world_position = mesh_functions::mesh_position_local_to_world(world_from_local, vec4<f32>(vertex.position, 1.0));
+@if(!PLATINUM_POSITION_ONLY)
+    out.world_position = world_position;
+    out.position = position_world_to_clip(world_position.xyz);
 @if(UNCLIPPED_DEPTH_ORTHO_EMULATION) {
     out.unclipped_depth = out.position.z;
     out.position.z = min(out.position.z, 1.0); // Clamp depth to avoid clipping

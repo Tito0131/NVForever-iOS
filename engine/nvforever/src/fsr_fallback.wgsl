@@ -12,12 +12,41 @@
     return textureSampleLevel(source, linear_sampler, at / vec2<f32>(textureDimensions(source)), 0.0);
 }
 
-// Fast mobile scaling: filter RGB but preserve the nearest alpha marker.
-// The first-person Pip-Boy and image-space grade depend on exact markers.
+// Edge-adaptive spatial reconstruction. Operates inside the existing
+// upscale draw, not in a new fullscreen pass or a temporal history buffer.
+// Clamp every tap to the valid reduced rectangle, including at the edges.
+fn spatial_rgb(pixel: vec2<f32>) -> vec3<f32> {
+    let at = clamp(pixel, vec2<f32>(0.5), vec2<f32>(resolution.xy) - vec2<f32>(0.5));
+    return textureSampleLevel(source, linear_sampler, at / vec2<f32>(textureDimensions(source)), 0.0).rgb;
+}
+fn spatial_luma(rgb: vec3<f32>) -> f32 {
+    return sqrt(max(dot(rgb,vec3<f32>(0.2126,0.7152,0.0722)),0.0));
+}
 @fragment fn spatial(@builtin(position) p: vec4<f32>) -> @location(0) vec4<f32> {
     let at = clamp(p.xy * vec2<f32>(resolution.xy) / vec2<f32>(resolution.zw), vec2<f32>(0.5), vec2<f32>(resolution.xy) - vec2<f32>(0.5));
-    let rgb = textureSampleLevel(source, linear_sampler, at / vec2<f32>(textureDimensions(source)), 0.0).rgb;
+    var rgb = spatial_rgb(at);
+    if any(resolution.xy < resolution.zw) {
+        // Four diagonal taps measure source-pixel contrast. Smooth only
+        // detected edges along their tangent; flat regions stay bilinear.
+        let nw=spatial_luma(spatial_rgb(at+vec2<f32>(-0.75,-0.75)));
+        let ne=spatial_luma(spatial_rgb(at+vec2<f32>( 0.75,-0.75)));
+        let sw=spatial_luma(spatial_rgb(at+vec2<f32>(-0.75, 0.75)));
+        let se=spatial_luma(spatial_rgb(at+vec2<f32>( 0.75, 0.75)));
+        let mid=spatial_luma(rgb);
+        let lo=min(mid,min(min(nw,ne),min(sw,se)));
+        let hi=max(mid,max(max(nw,ne),max(sw,se)));
+        let contrast=hi-lo;
+        if contrast > max(0.045,hi*0.13) {
+            var direction=vec2<f32>(-(nw+ne-sw-se),nw+sw-ne-se);
+            let reduce=max((nw+ne+sw+se)*0.03125,0.015625);
+            direction=clamp(direction/(min(abs(direction.x),abs(direction.y))+reduce),vec2<f32>(-2.0),vec2<f32>(2.0));
+            let filtered=0.5*(spatial_rgb(at-direction*0.33)+spatial_rgb(at+direction*0.33));
+            let blend=clamp((contrast-max(0.045,hi*0.13))/max(contrast,0.0001),0.0,0.85);
+            rgb=mix(rgb,filtered,blend);
+        }
+    }
     let nearest = min(vec2<u32>(p.xy * vec2<f32>(resolution.xy) / vec2<f32>(resolution.zw)), resolution.xy - 1u);
+    // Preserve exact screen/grade alpha markers; never filter alpha.
     return vec4<f32>(rgb,textureLoad(source,nearest,0).a);
 }
 

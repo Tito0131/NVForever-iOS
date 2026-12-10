@@ -21,6 +21,16 @@ use crate::platform_impl::platform::DEVICE_ID;
 use crate::platform_impl::KeyEventExtra;
 use crate::window::{WindowAttributes, WindowId as RootWindowId};
 
+// The application selects this before the first UIKit view is constructed.
+// UIKit can set its screen-default scale again while attaching the view.
+pub(crate) fn platinum_output_scale() -> Option<CGFloat> {
+    static SCALE: std::sync::OnceLock<Option<f64>> = std::sync::OnceLock::new();
+    SCALE.get_or_init(|| std::env::var("NVF_IOS_OUTPUT_CONTENT_SCALE").ok()
+        .and_then(|value| value.parse::<f64>().ok())
+        .filter(|value| matches!(*value, 1.5 | 2.0)))
+        .map(|value| value as CGFloat)
+}
+
 pub struct WinitViewState {
     pinch_gesture_recognizer: RefCell<Option<Retained<UIPinchGestureRecognizer>>>,
     doubletap_gesture_recognizer: RefCell<Option<Retained<UITapGestureRecognizer>>>,
@@ -66,6 +76,11 @@ declare_class!(
         fn layout_subviews(&self) {
             let mtm = MainThreadMarker::new().unwrap();
             let _: () = unsafe { msg_send![super(self), layoutSubviews] };
+            if let Some(scale) = platinum_output_scale() {
+                if self.contentScaleFactor() != scale {
+                    self.setContentScaleFactor(scale);
+                }
+            }
 
             let window = self.window().unwrap();
             let window_bounds = window.bounds();
@@ -99,8 +114,9 @@ declare_class!(
         #[method(setContentScaleFactor:)]
         fn set_content_scale_factor(&self, untrusted_scale_factor: CGFloat) {
             let mtm = MainThreadMarker::new().unwrap();
+            let scale = platinum_output_scale().unwrap_or(untrusted_scale_factor);
             let _: () =
-                unsafe { msg_send![super(self), setContentScaleFactor: untrusted_scale_factor] };
+                unsafe { msg_send![super(self), setContentScaleFactor: scale] };
 
             // `window` is null when `setContentScaleFactor` is invoked prior to `[UIWindow
             // makeKeyAndVisible]` at window creation time (either manually or internally by
@@ -375,9 +391,7 @@ impl WinitView {
 
         // Application-owned, validated backing scale. Logical UIKit points and
         // touch conversion remain unchanged; the Metal drawable has fewer pixels.
-        let output_scale = std::env::var("NVF_IOS_OUTPUT_CONTENT_SCALE").ok()
-            .and_then(|value| value.parse::<f64>().ok())
-            .filter(|value| matches!(*value, 1.5 | 2.0));
+        let output_scale = platinum_output_scale().map(|scale| scale as f64);
         if let Some(scale_factor) = output_scale.or(window_attributes.platform_specific.scale_factor) {
             this.setContentScaleFactor(scale_factor as _);
         }

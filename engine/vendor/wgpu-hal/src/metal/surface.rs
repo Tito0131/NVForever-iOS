@@ -329,6 +329,8 @@ impl crate::Surface for super::Surface {
         // this gets ignored on iOS for certain OS/device combinations (iphone5s iOS 10.3)
         render_layer.setMaximumDrawableCount(config.maximum_frame_latency as usize + 1);
         render_layer.setDrawableSize(drawable_size);
+        #[cfg(target_os = "ios")]
+        log::info!("platinum drawable configured {}x{} contentsScale={}",config.extent.width,config.extent.height,render_layer.contentsScale());
         // https://developer.apple.com/documentation/quartzcore/cametallayer/allowsnextdrawabletimeout
         if available!(macos = 10.13, ios = 11.0, tvos = 11.0, visionos = 1.0) {
             // On iOS an interrupted or exhausted drawable pool must not block

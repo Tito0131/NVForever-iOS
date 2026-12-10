@@ -266,8 +266,8 @@ fn preset_label(world: &World, name: &str) -> String {
 #[derive(Resource, Clone, Copy, Default)]
 pub(crate) enum OutputResolution {
     Native,
-    #[default]
     Balanced,
+    #[default]
     Low,
 }
 #[cfg(target_os="ios")]
@@ -288,12 +288,29 @@ impl OutputResolution {
 #[cfg(target_os="ios")]
 fn sustained_defaults(text:&str)->String {
     let section=settings::SECTION;
-    if crate::ios_platform::benchmark_active() || fnv_install::ini_get(text,section,"mobile-output-resolution").is_some() {
-        return text.to_string();
+    if crate::ios_platform::benchmark_active() { return text.to_string(); }
+    let get=|key|fnv_install::ini_get(text,section,key);
+    let mut migrated=text.to_string();
+    if get("mobile-output-resolution").is_none() {
+        for (key,value) in [("mobile-output-resolution","Low"),("frame-cap","60"),
+            ("mobile-spatial-scaling","1"),("mobile-thermal-auto","1"),("mobile-resolution-auto","1")] {
+            if get(key).is_none() { migrated=fnv_install::ini_set(&migrated,section,key,value); }
+        }
+        if get("upscaler").is_none() && get("fsr-upscaling").is_none() {
+            migrated=fnv_install::ini_set(&migrated,section,"upscaler","SGSR 2");
+            migrated=fnv_install::ini_set(&migrated,section,"upscaler-quality","Quality");
+        }
     }
-    [("mobile-output-resolution","Balanced"),("frame-cap","60"),
-      ("mobile-spatial-scaling","1"),("mobile-thermal-auto","1"),
-      ("mobile-resolution-auto","1")].into_iter().fold(text.to_string(), |t,(k,v)| fnv_install::ini_set(&t,section,k,v))
+    // Build 178's Low request still used the native 3x drawable on the
+    // tested phone. Preserve its 956x440 world on the repaired 1.5x output
+    // by migrating only the exact old Low/Ultra pairing once.
+    if get("mobile-resolution-calibrated-v1").is_none()
+        && get("mobile-output-resolution").as_deref()==Some("Low")
+        && get("upscaler").as_deref()==Some("SGSR 2")
+        && get("upscaler-quality").as_deref()==Some("Ultra Performance") {
+        migrated=fnv_install::ini_set(&migrated,section,"upscaler-quality","Quality");
+    }
+    migrated
 }
 
 pub fn register(app: &mut App) {
@@ -301,6 +318,14 @@ pub fn register(app: &mut App) {
     {
         app.init_resource::<OutputResolution>();
         settings::add_ini_migration(app,"mobile-output-resolution",sustained_defaults);
+        // Persist the calibration on the next normal settings save, without
+        // exposing an internal migration marker or writing files on read.
+        settings::add_setting(app,Setting {
+            key:"mobile-resolution-calibrated-v1",group:"Display",label:"Resolution calibration",
+            note:"Internal settings migration marker.",switches:"",
+            get: |_|true,set:|_,_|{},slider:None,
+        });
+        settings::set_shown_when(app,"mobile-resolution-calibrated-v1","mobile-resolution-calibrated-v1",|_|false);
     }
     app.init_resource::<ThermalSettings>()
         .init_resource::<ThermalRuntime>()
@@ -368,7 +393,7 @@ pub fn register(app: &mut App) {
         app.init_resource::<crate::upscaler::sgsr2::SpatialScaling>();
         settings::add_setting(app,Setting {
             key:"mobile-spatial-scaling",group:"Display",label:"Fast spatial scaling",
-            note:"Optional: use a lighter spatial filter at reduced world resolutions instead of temporal SGSR 2. Reduces GPU work and history memory; can look softer or shimmer. Native resolution is unaffected.",
+            note:"Use edge-adaptive spatial anti-aliasing and reconstruction instead of temporal SGSR 2. Saves history memory; temporal reconstruction can still reduce motion shimmer more.",
             switches:"",get:|w|w.resource::<crate::upscaler::sgsr2::SpatialScaling>().0,
             set:|w,on|w.resource_mut::<crate::upscaler::sgsr2::SpatialScaling>().0=on,slider:None,
         });

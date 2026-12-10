@@ -166,6 +166,21 @@ pub fn run() -> AppExit {
         return app.run();
     }
     let mut args=vec!["mojave".into(),"--data".into(),game.display().to_string(),"--play".into(),"--window".into(),"borderless".into(),"--msaa".into(),"1".into(),"--graphics".into(),"vanilla".into(),"--no-grass".into(),"--no-sun-shadows".into(),"--no-lodgen".into(),"--upscaler".into(),"off".into(),"--frame-generation".into(),"off".into()];
+    // Fresh installs do not run the virtual INI migration when the file is
+    // missing. Give those installs the same 60 FPS / Low output / 67% world
+    // defaults. Existing saved choices remain canonical.
+    if !benchmark_active() {
+        let stored=nvf_play::settings::SettingsFile::for_run(false).0
+            .and_then(|path|fs::read_to_string(path).ok()).unwrap_or_default();
+        let has=|key|fnv_install::ini_get(&stored,nvf_play::settings::SECTION,key).is_some();
+        if !has("upscaler") && !has("fsr-upscaling") {
+            if let Some(index)=args.iter().position(|arg|arg=="--upscaler") {
+                args[index+1]="sgsr2".into();
+                args.extend(["--upscaler-quality".into(),"quality".into()]);
+            }
+        }
+        if !has("frame-cap") { args.extend(["--frame-cap".into(),"60".into()]); }
+    }
     // Use authored New Game / save restoration rather than a fabricated quest checkpoint.
     let next=marker().and_then(|p| {let bytes=fs::read(&p).ok()?;let value=serde_json::from_slice::<Option<PathBuf>>(&bytes).ok()?;let _=fs::remove_file(p);Some(value)}).flatten();
     if let Some(save)=next {args.extend(["--load".into(),save.display().to_string()]);} else {args.push("--menu".into());}

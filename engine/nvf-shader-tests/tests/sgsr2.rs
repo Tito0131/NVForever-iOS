@@ -43,6 +43,9 @@ fn fast_spatial_scaling_shader_validates_and_compiles() {
         naga::back::spv::write_vec(&module,&info,&Default::default(),Some(&options)).unwrap();
     }
     assert!(source.contains("textureLoad(source,nearest,0).a"));
+    assert!(source.contains("fn spatial_rgb(pixel: vec2<f32>)"));
+    assert!(source.contains("if contrast > max(0.045,hi*0.13)"));
+    assert!(source.contains("rgb=mix(rgb,filtered,blend)"));
 }
 
 

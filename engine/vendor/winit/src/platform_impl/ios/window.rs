@@ -529,6 +529,13 @@ impl Window {
         let window = WinitUIWindow::new(mtm, &window_attributes, frame, &view_controller);
 
         app_state::set_key_window(mtm, &window);
+        // Attaching a view to its UIWindow can restore the native screen scale.
+        // Reassert the selected backing scale before reporting initial pixels.
+        if let Some(scale) = super::view::platinum_output_scale() {
+            if view.contentScaleFactor() != scale {
+                view.setContentScaleFactor(scale);
+            }
+        }
 
         // Like the Windows and macOS backends, we send a `ScaleFactorChanged` and `Resized`
         // event on window creation if the DPI factor != 1.0

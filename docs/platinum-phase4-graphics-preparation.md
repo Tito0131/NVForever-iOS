@@ -212,3 +212,8 @@ Cache immutable, existing exterior grid coordinates in exact original admission 
 
 ## Consolidated gameplay IPA audit checkpoint
 Review of accumulated production changes found that the early zero-alpha additive shortcut must not run on nonlinear display addition: pow/pow round-trip of the background can round differently even with no added light. Limit that shortcut to ADD_LINEAR. Require final standard alpha/premultiplied blend state, exactly one color target, no alpha-to-coverage, no OIT, no depth or stencil writes before enabling transparent discard definition. Rename sampled fog locals for unambiguous shader identifiers. Prior geometry, resource, lighting, post-processing and A19 changes retained. Request a consolidated gameplay IPA from this commit, rather than treating the older #133 build as containing subsequent changes. Native integration checks and runtime shader compilation are distinct; device tests must compare identical saves, camera orientation, resolution and settings with rollback. Full native independent renderer takeover and measured sustained FPS remain unverified.
+
+
+### Consolidated geometry and frame-stability device checkpoint
+
+Source review completed at `1b2a20d628e3db96449f09dafc5f9245658eddc7`. Includes geometry/depth, presentation, submission consolidation, pacing, streaming, spatial anti-aliasing, and targeted mesh readiness retries. Integration #217 was still queued at dispatch; native compilation and on-device validation are outstanding. No further runtime changes in this checkpoint.

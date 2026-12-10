@@ -2989,6 +2989,10 @@ pub fn prepare_lights(
                 if light.occlusion_culling {
                     commands.entity(view_light_entity).insert((
                         OcclusionCulling,
+                        bevy_core_pipeline::mip_generation::experimental::depth::PlatinumHeldShadowDepth {
+                            held: hold_directional.as_deref().is_some_and(|hold| hold.holds(cascade_index)),
+                            source: depth_texture_view.id(),
+                        },
                         OcclusionCullingSubview { depth_texture_view },
                     ));
                     view_occlusion_culling_lights.push(view_light_entity);

@@ -33,12 +33,12 @@ use bevy_render::{
         ComputePipelineDescriptor, Extent3d, IntoBinding, PipelineCache, Sampler,
         SamplerBindingType, SamplerDescriptor, ShaderStages, SpecializedComputePipeline,
         SpecializedComputePipelines, StorageTextureAccess, TextureAspect, TextureDescriptor,
-        TextureDimension, TextureFormat, TextureSampleType, TextureUsages, TextureView,
+        Texture, TextureDimension, TextureFormat, TextureSampleType, TextureUsages, TextureView,
         TextureViewDescriptor, TextureViewDimension,
     },
     renderer::{RenderContext, RenderDevice, ViewQuery},
     texture::TextureCache,
-    view::{ExtractedView, NoIndirectDrawing, ViewDepthStencilTexture},
+    view::{ExtractedView, NoIndirectDrawing, RetainedViewEntity, ViewDepthStencilTexture},
 };
 use bevy_shader::Shader;
 use bevy_utils::default;
@@ -50,6 +50,36 @@ use bytemuck::{Pod, Zeroable};
 /// 2^12 is 4096, so that's the maximum size of the depth buffer that we
 /// support.
 pub const DEPTH_PYRAMID_MIP_COUNT: usize = 12;
+
+// Shadow producer's explicit hold contract, including the exact layer view.
+// Do not infer that a shadow map is unchanged from camera movement.
+#[derive(Component, Clone, Copy)]
+pub struct PlatinumHeldShadowDepth {
+    pub held: bool,
+    pub source: TextureViewId,
+}
+
+fn platinum_persistent_hiz_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| cfg!(target_os = "ios")
+        && std::env::var_os("NVF_PLATINUM_PERSISTENT_HIZ").as_deref()
+            != Some(std::ffi::OsStr::new("0")))
+}
+#[cfg(target_os = "ios")]
+static PLATINUM_HIZ_ALLOCATIONS: core::sync::atomic::AtomicU64 =
+    core::sync::atomic::AtomicU64::new(0);
+#[cfg(target_os = "ios")]
+static PLATINUM_HIZ_REUSES: core::sync::atomic::AtomicU64 =
+    core::sync::atomic::AtomicU64::new(0);
+#[cfg(target_os = "ios")]
+static PLATINUM_HIZ_HELD_SKIPS: core::sync::atomic::AtomicU64 =
+    core::sync::atomic::AtomicU64::new(0);
+#[cfg(target_os = "ios")]
+pub fn platinum_hiz_totals() -> (bool, u64, u64, u64) {
+    use core::sync::atomic::Ordering::Relaxed;
+    (platinum_persistent_hiz_enabled(), PLATINUM_HIZ_ALLOCATIONS.load(Relaxed),
+        PLATINUM_HIZ_REUSES.load(Relaxed), PLATINUM_HIZ_HELD_SKIPS.load(Relaxed))
+}
 
 /// The size of the immediates that `downsample_depth.wesl` takes.
 pub const DOWNSAMPLE_DEPTH_IMMEDIATE_SIZE: u32 = size_of::<DownsampleDepthConstants>() as u32;
@@ -84,7 +114,8 @@ pub fn early_downsample_depth(
         Option<&OcclusionCullingSubviewEntities>,
     )>,
     shadow_view_query: Query<
-        (&ViewDepthPyramid, &ViewDownsampleDepthBindGroup),
+        (&ViewDepthPyramid, &ViewDownsampleDepthBindGroup, &OcclusionCullingSubview,
+         Option<&PlatinumHeldShadowDepth>),
         With<OcclusionCullingSubview>,
     >,
     downsample_depth_pipelines: Option<Res<DownsampleDepthPipelines>>,
@@ -123,20 +154,30 @@ pub fn early_downsample_depth(
     // Downsample depth for shadow maps that have occlusion culling enabled.
     if let Some(view_light_entities) = maybe_view_light_entities {
         for &view_light_entity in &view_light_entities.0 {
-            let Ok((view_depth_pyramid, view_downsample_depth_bind_group)) =
+            let Ok((pyramid, bind_group, subview, held)) =
                 shadow_view_query.get(view_light_entity)
             else {
                 continue;
             };
-            downsample_depth(
+            // Only skip a held shadow layer if this exact persistent pyramid
+            // already contains its completed depth, from the same source view.
+            if pyramid.can_reuse_held_shadow(held, subview.depth_texture_view.id()) {
+                #[cfg(target_os = "ios")]
+                PLATINUM_HIZ_HELD_SKIPS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+                continue;
+            }
+            pyramid.invalidate_shadow_history();
+            let recorded = downsample_depth(
                 "early_downsample_depth",
                 &mut ctx,
                 downsample_depth_pipelines,
                 &pipeline_cache,
-                view_depth_pyramid,
-                view_downsample_depth_bind_group,
+                pyramid,
+                bind_group,
                 1,
             );
+            // An early reduction is not the completed shadow history.
+            let _ = recorded;
         }
     }
     time_span.end(ctx.command_encoder());
@@ -161,7 +202,8 @@ pub fn late_downsample_depth(
         Option<&OcclusionCullingSubviewEntities>,
     )>,
     shadow_view_query: Query<
-        (&ViewDepthPyramid, &ViewDownsampleDepthBindGroup),
+        (&ViewDepthPyramid, &ViewDownsampleDepthBindGroup, &OcclusionCullingSubview,
+         Option<&PlatinumHeldShadowDepth>),
         With<OcclusionCullingSubview>,
     >,
     downsample_depth_pipelines: Option<Res<DownsampleDepthPipelines>>,
@@ -193,20 +235,29 @@ pub fn late_downsample_depth(
     // Downsample depth for shadow maps that have occlusion culling enabled.
     if let Some(view_light_entities) = maybe_view_light_entities {
         for &view_light_entity in &view_light_entities.0 {
-            let Ok((view_depth_pyramid, view_downsample_depth_bind_group)) =
+            let Ok((pyramid, bind_group, subview, held)) =
                 shadow_view_query.get(view_light_entity)
             else {
                 continue;
             };
-            downsample_depth(
+            // Only skip a held shadow layer if this exact persistent pyramid
+            // already contains its completed depth, from the same source view.
+            if pyramid.can_reuse_held_shadow(held, subview.depth_texture_view.id()) {
+                #[cfg(target_os = "ios")]
+                PLATINUM_HIZ_HELD_SKIPS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+                continue;
+            }
+            pyramid.invalidate_shadow_history();
+            let recorded = downsample_depth(
                 "late_downsample_depth",
                 &mut ctx,
                 downsample_depth_pipelines,
                 &pipeline_cache,
-                view_depth_pyramid,
-                view_downsample_depth_bind_group,
+                pyramid,
+                bind_group,
                 1,
             );
+            if recorded { pyramid.publish_shadow_history(subview.depth_texture_view.id()); }
         }
     }
 }
@@ -221,7 +272,7 @@ fn downsample_depth(
     view_depth_pyramid: &ViewDepthPyramid,
     view_downsample_depth_bind_group: &ViewDownsampleDepthBindGroup,
     sample_count: u32,
-) {
+) -> bool {
     // Despite the name "single-pass downsampling", we actually need two
     // passes because of the lack of `coherent` buffers in WGPU/WGSL.
     // Between each pass, there's an implicit synchronization barrier.
@@ -241,7 +292,7 @@ fn downsample_depth(
             )
         })
     else {
-        return;
+        return false;
     };
 
     // Fetch the pipelines for the two passes.
@@ -249,7 +300,7 @@ fn downsample_depth(
         pipeline_cache.get_compute_pipeline(first_downsample_depth_pipeline_id),
         pipeline_cache.get_compute_pipeline(second_downsample_depth_pipeline_id),
     ) else {
-        return;
+        return false;
     };
 
     // Run the depth downsampling.
@@ -260,6 +311,7 @@ fn downsample_depth(
         first_downsample_depth_pipeline,
         second_downsample_depth_pipeline,
     );
+    true
 }
 
 /// A single depth downsample pipeline.
@@ -559,9 +611,29 @@ pub struct ViewDepthPyramid {
     pub mip_count: u32,
     /// The region of the depth buffer that the pyramid covers.
     source_rect: URect,
+    // Unlike frame-local scratch textures, the completed pyramid is read
+    // next frame. Own the allocation per retained view on iOS.
+    persistent_owner: Option<RetainedViewEntity>,
+    persistent_texture: Option<Texture>,
+    shadow_history_source: std::sync::Mutex<Option<TextureViewId>>,
 }
 
 impl ViewDepthPyramid {
+    fn can_reuse_held_shadow(&self, held: Option<&PlatinumHeldShadowDepth>, source: TextureViewId) -> bool {
+        self.persistent_texture.is_some()
+            && held.is_some_and(|held| held.held && held.source == source)
+            && *self.shadow_history_source.lock().unwrap_or_else(|e| e.into_inner()) == Some(source)
+    }
+    fn invalidate_shadow_history(&self) {
+        if self.persistent_texture.is_some() {
+            *self.shadow_history_source.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        }
+    }
+    fn publish_shadow_history(&self, source: TextureViewId) {
+        if self.persistent_texture.is_some() {
+            *self.shadow_history_source.lock().unwrap_or_else(|e| e.into_inner()) = Some(source);
+        }
+    }
     /// Allocates a new depth pyramid covering the given region of a depth buffer.
     pub fn new(
         render_device: &RenderDevice,
@@ -572,7 +644,7 @@ impl ViewDepthPyramid {
         texture_view_label: &'static str,
     ) -> ViewDepthPyramid {
         Self::new_reusing(render_device, texture_cache, depth_pyramid_dummy_texture,
-            source_rect, texture_label, texture_view_label, None)
+            source_rect, texture_label, texture_view_label, None, None)
     }
 
     // Still acquire a TextureCache lease on every frame. Retaining a view
@@ -585,6 +657,7 @@ impl ViewDepthPyramid {
         texture_label: &'static str,
         texture_view_label: &'static str,
         old: Option<&Self>,
+        persistent_owner: Option<RetainedViewEntity>,
     ) -> Self {
         // Calculate the size of the depth pyramid. This is the size of the
         // source region rounded down to the previous power of two.
@@ -598,10 +671,26 @@ impl ViewDepthPyramid {
         // Calculate the number of mip levels we need.
         let depth_pyramid_mip_count = depth_pyramid_size.max_mips(TextureDimension::D2);
 
-        // Create the depth pyramid.
-        let depth_pyramid = texture_cache.get(
-            render_device,
-            TextureDescriptor {
+        // A stable owner avoids accidentally exchanging previous-frame
+        // depth with a different same-sized camera or shadow view.
+        if let Some(old) = old.filter(|old| persistent_owner.is_some()
+            && old.persistent_owner == persistent_owner && old.persistent_texture.is_some()
+            && old.source_rect == source_rect && old.mip_count == depth_pyramid_mip_count
+            && old.mips.iter().skip(depth_pyramid_mip_count as usize)
+                .all(|view| view.id() == depth_pyramid_dummy_texture.id()))
+        {
+            #[cfg(target_os = "ios")]
+            PLATINUM_HIZ_REUSES.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+            return Self {
+                all_mips: old.all_mips.clone(), mips: old.mips.clone(),
+                mip_count: old.mip_count, source_rect, persistent_owner,
+                persistent_texture: old.persistent_texture.clone(),
+                shadow_history_source: std::sync::Mutex::new(
+                    *old.shadow_history_source.lock().unwrap_or_else(|e| e.into_inner())),
+            };
+        }
+
+        let descriptor = TextureDescriptor {
                 label: Some(texture_label),
                 size: depth_pyramid_size,
                 mip_level_count: depth_pyramid_mip_count,
@@ -610,14 +699,23 @@ impl ViewDepthPyramid {
                 format: TextureFormat::R32Float,
                 usage: TextureUsages::STORAGE_BINDING | TextureUsages::TEXTURE_BINDING,
                 view_formats: &[],
-            },
-        );
+        };
+        let depth_pyramid = if persistent_owner.is_some() {
+            let texture = render_device.create_texture(&descriptor);
+            let default_view = texture.create_view(&TextureViewDescriptor::default());
+            #[cfg(target_os = "ios")]
+            PLATINUM_HIZ_ALLOCATIONS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+            bevy_render::texture::CachedTexture { texture, default_view }
+        } else {
+            texture_cache.get(render_device, descriptor)
+        };
 
         // Reuse exact mip views only when the cache returned the same
         // allocation and the same source rectangle. Keep all culling data
         // and shader dispatch dimensions unchanged.
         if let Some(old) = old.filter(|old|
-            old.all_mips.id() == depth_pyramid.default_view.id()
+            persistent_owner.is_none() && old.persistent_owner.is_none()
+                && old.all_mips.id() == depth_pyramid.default_view.id()
                 && old.source_rect == source_rect
                 && old.mip_count == depth_pyramid_mip_count
                 && old.mips.iter().skip(depth_pyramid_mip_count as usize)
@@ -628,6 +726,9 @@ impl ViewDepthPyramid {
                 mips: old.mips.clone(),
                 mip_count: old.mip_count,
                 source_rect,
+                persistent_owner: None,
+                persistent_texture: None,
+                shadow_history_source: std::sync::Mutex::new(None),
             };
         }
 
@@ -658,6 +759,9 @@ impl ViewDepthPyramid {
             mips: depth_pyramid_mips,
             mip_count: depth_pyramid_mip_count,
             source_rect,
+            persistent_owner,
+            persistent_texture: persistent_owner.map(|_| depth_pyramid.texture),
+            shadow_history_source: std::sync::Mutex::new(None),
         }
     }
 
@@ -760,7 +864,7 @@ pub fn prepare_view_depth_pyramids(
         (Entity, &ExtractedView, Option<&MainPassResolutionOverride>, Option<&ViewDepthPyramid>),
         (With<OcclusionCulling>, Without<NoIndirectDrawing>),
     >,
-    stale_views: Query<Entity, (With<ViewDepthPyramid>, Without<OcclusionCulling>)>,
+    stale_views: Query<Entity, (With<ViewDepthPyramid>, Or<(Without<OcclusionCulling>, With<NoIndirectDrawing>)>)>,
 ) {
     // Remove old resources when occlusion culling gets disabled
     for view_entity in &stale_views {
@@ -780,6 +884,7 @@ pub fn prepare_view_depth_pyramids(
             "view depth pyramid texture",
             "view depth pyramid texture view",
             old.filter(|_| cfg!(target_os = "ios")),
+            platinum_persistent_hiz_enabled().then_some(view.retained_view_entity),
         ));
     }
 }

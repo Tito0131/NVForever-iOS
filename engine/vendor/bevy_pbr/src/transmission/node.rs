@@ -38,9 +38,22 @@ pub fn begin_deferred_resolve(
     // A transmissive pass may draw decals and sample a copy of opaque color.
     // It MUST precede the transparent pass whenever its phase has any items.
     if let Some(contract) = world.get::<bevy_core_pipeline::PlatinumLateSpatial>(view_entity) {
-        contract.permit_main_fusion(transmissive_phases
-            .get(&extracted_view.retained_view_entity)
-            .is_some_and(|phase| phase.items.is_empty()));
+        contract.permit_main_fusion(false);
+        if let Some(phase) = transmissive_phases.get(&extracted_view.retained_view_entity) {
+            if phase.items.is_empty() {
+                contract.permit_main_fusion(true);
+            }
+            #[cfg(target_os = "ios")]
+            if !phase.items.is_empty()
+                && phase.items.values().all(|item| item.before_copy)
+                && world.get::<ScreenSpaceTransmission>(view_entity).is_some()
+                && world.get::<ExtractedCamera>(view_entity)
+                    .is_some_and(|camera| camera.physical_target_size.is_some())
+                && world.get_resource::<bevy_core_pipeline::PlatinumDecalPhase>().is_some()
+            {
+                contract.permit_decal_fusion();
+            }
+        }
     }
     let transparent_follows = transparent_phases
         .get(&extracted_view.retained_view_entity)
@@ -51,6 +64,27 @@ pub fn begin_deferred_resolve(
 /// NVForever one resolve: the passes from here on resolve again ([`begin_deferred_resolve`]).
 pub fn end_deferred_resolve(view: ViewQuery<&ViewTarget>) {
     view.into_inner().set_resolve_deferred(false);
+}
+
+// The same sorted phase and draw commands as the standalone decal-only
+// path. Recheck admission before recording; never sample/copy main color.
+#[cfg(target_os = "ios")]
+pub(crate) fn platinum_record_decals<'w>(
+    world: &'w World,
+    entity: Entity,
+    pass: &mut bevy_render::render_phase::TrackedRenderPass<'w>,
+) -> bool {
+    let Some(view) = world.get::<ExtractedView>(entity) else { return false; };
+    let Some(phase) = world.get_resource::<ViewSortedRenderPhases<Transmissive3d>>()
+        .and_then(|phases| phases.get(&view.retained_view_entity)) else { return false; };
+    if phase.items.is_empty() || !phase.items.values().all(|item| item.before_copy) {
+        return false;
+    }
+    if let Err(err) = phase.render(pass, world, entity) {
+        error!("Error rendering the fused decal phase {err:?}");
+    }
+    // Match standalone error handling: do not replay a partially drawn phase.
+    true
 }
 
 pub fn main_transmissive_pass_3d(
@@ -68,6 +102,13 @@ pub fn main_transmissive_pass_3d(
     mut ctx: RenderContext,
 ) {
     let view_entity = view.entity();
+
+    #[cfg(target_os = "ios")]
+    if world.get::<bevy_core_pipeline::PlatinumLateSpatial>(view_entity)
+        .is_some_and(|contract| contract.main_transmission_recorded())
+    {
+        return;
+    }
 
     let (
         camera,

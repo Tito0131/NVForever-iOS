@@ -430,7 +430,7 @@ pub(crate) fn sample_performance(
     let _=writeln!(line,"renderer requested={:?} effective={:?} render_world={:?}",graphics.as_deref().map(|g|g.upscaler),status.as_deref().map(|v|v.effective()),drawn.as_deref().and_then(|v|v.get()));
     let _=writeln!(line,"late_spatial_completed_passes={} fused_grade_completed_passes={}",crate::upscaler::sgsr2::late_spatial_frames(),crate::upscaler::sgsr2::fused_grade_frames());
     let _=writeln!(line,"depth_prepass cumulative_early_snapshot_copies_skipped={}",bevy::core_pipeline::prepass::node::platinum_early_depth_copies_skipped());
-    let _=writeln!(line,"tile_memory cumulative_fused_main_passes={}",bevy::core_pipeline::core_3d::platinum_fused_main_passes());
+    let _=writeln!(line,"tile_memory cumulative_fused_main_passes={} cumulative_fused_decal_passes={}",bevy::core_pipeline::core_3d::platinum_fused_main_passes(),bevy::core_pipeline::core_3d::platinum_fused_decal_passes());
     let _=writeln!(line,"handoff_pacing_enabled={} cumulative_admission_waits={} render_idle_park_requested={} full_render_diagnostics={full_diagnostics}",handoff_pacing_enabled(),bevy::render::pipelined_rendering::platinum_admission_waits(),std::env::var_os("NVF_PLATINUM_RENDER_IDLE_PARK").as_deref()==Some(std::ffi::OsStr::new("1")));
     let _=writeln!(line,"render_idle_park cumulative_waits={}",bevy::render::pipelined_rendering::platinum_idle_park_waits());
     let _=writeln!(line,"late_flush_merge cumulative_merged={} requested={}",bevy::render::renderer::platinum_merged_finalizations(),std::env::var_os("NVF_PLATINUM_MERGE_LATE_FLUSH").as_deref()==Some(std::ffi::OsStr::new("1")));

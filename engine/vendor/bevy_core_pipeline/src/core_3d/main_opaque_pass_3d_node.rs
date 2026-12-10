@@ -26,6 +26,13 @@ use bevy_render::render_phase::ViewSortedRenderPhases;
 #[cfg(target_os = "ios")]
 static PLATINUM_FUSED_MAIN_PASSES: core::sync::atomic::AtomicU64 =
     core::sync::atomic::AtomicU64::new(0);
+#[cfg(target_os = "ios")]
+static PLATINUM_FUSED_DECAL_PASSES: core::sync::atomic::AtomicU64 =
+    core::sync::atomic::AtomicU64::new(0);
+#[cfg(target_os = "ios")]
+pub fn platinum_fused_decal_passes() -> u64 {
+    PLATINUM_FUSED_DECAL_PASSES.load(core::sync::atomic::Ordering::Relaxed)
+}
 
 #[cfg(target_os = "ios")]
 pub fn platinum_fused_main_passes() -> u64 {
@@ -132,8 +139,8 @@ pub fn main_opaque_pass_3d(
         render_pass.draw(0..3, 0..1);
     }
 
-    // The SGSR2 scene contract and an explicit empty transmission phase
-    // permit fusion independently of subsequent spatial or temporal upscale.
+    // The SGSR2 scene contract and an explicit proof of no scene-color
+    // transmission readers permit fusion, including decal-only phases.
     // Depth/normal/motion prepass data is already produced; it is not a
     // main-pass attachment. Deferred rendering and OIT remain excluded.
     // The standalone transparent system skips only work recorded here.
@@ -149,8 +156,31 @@ pub fn main_opaque_pass_3d(
             .filter(|contract| contract.main_fusion_permitted())
         && let Some(phases) = world.get_resource::<ViewSortedRenderPhases<Transparent3d>>()
         && let Some(transparent_phase) = phases.get(&extracted_view.retained_view_entity)
-        && !transparent_phase.items.is_empty()
+        && (!transparent_phase.items.is_empty() || contract.main_fusion_has_decals())
     {
+        if contract.main_fusion_has_decals() {
+            // This path is admitted only when every transmission item is a
+            // pre-copy decal. Preserve the opaque -> decal -> transparent
+            // order and reset dynamic state between each logical phase.
+            let raw = render_pass.wgpu_pass();
+            raw.set_scissor_rect(0, 0, depth.texture().width(), depth.texture().height());
+            raw.set_blend_constant(bevy_render::render_resource::WgpuColor::TRANSPARENT);
+            raw.set_stencil_reference(0);
+            if let Some(viewport) =
+                Viewport::from_viewport_and_override(camera.viewport.as_ref(), resolution_override)
+            {
+                render_pass.set_camera_viewport(&viewport);
+            }
+            if !world.get_resource::<crate::PlatinumDecalPhase>()
+                .is_some_and(|adapter| (adapter.0)(world, view_entity, &mut render_pass))
+            {
+                // Missing or stale proof: leave both scheduled passes intact.
+                pass_span.end(&mut render_pass);
+                return;
+            }
+            contract.mark_main_transmission_recorded();
+            PLATINUM_FUSED_DECAL_PASSES.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        }
         // Start the logical transparent phase with fresh tracked bindings,
         // just as its standalone render pass would. Do not reorder draws.
         let raw = render_pass.wgpu_pass();
@@ -158,16 +188,19 @@ pub fn main_opaque_pass_3d(
         // transparent-black blend constant. Restore those dynamic states too.
         raw.set_scissor_rect(0, 0, depth.texture().width(), depth.texture().height());
         raw.set_blend_constant(bevy_render::render_resource::WgpuColor::TRANSPARENT);
+        raw.set_stencil_reference(0);
         if let Some(viewport) =
             Viewport::from_viewport_and_override(camera.viewport.as_ref(), resolution_override)
         {
             render_pass.set_camera_viewport(&viewport);
         }
-        if let Err(err) = transparent_phase.render(&mut render_pass, world, view_entity) {
-            error!("Error encountered while rendering the fused transparent phase {err:?}");
+        if !transparent_phase.items.is_empty() {
+            if let Err(err) = transparent_phase.render(&mut render_pass, world, view_entity) {
+                error!("Error encountered while rendering the fused transparent phase {err:?}");
+            }
+            contract.mark_main_transparency_recorded();
+            PLATINUM_FUSED_MAIN_PASSES.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
         }
-        contract.mark_main_transparency_recorded();
-        PLATINUM_FUSED_MAIN_PASSES.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
     }
 
     pass_span.end(&mut render_pass);

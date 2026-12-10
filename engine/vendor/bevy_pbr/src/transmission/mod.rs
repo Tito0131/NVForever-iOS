@@ -33,6 +33,9 @@ impl Plugin for ScreenSpaceTransmissionPlugin {
             return;
         };
 
+        #[cfg(target_os = "ios")]
+        render_app.insert_resource(bevy_core_pipeline::PlatinumDecalPhase(node::platinum_record_decals));
+
         render_app
             .init_resource::<DrawFunctions<Transmissive3d>>()
             .init_resource::<ViewSortedRenderPhases<Transmissive3d>>()

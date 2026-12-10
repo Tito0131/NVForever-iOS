@@ -254,12 +254,23 @@ impl Plugin for PipelinedRenderingPlugin {
                 let fast_receive=std::env::var_os("NVF_PLATINUM_GAMEPLAY_RENDERER").as_deref()!=Some(std::ffi::OsStr::new("0"));
                 #[cfg(not(target_os="ios"))]
                 let fast_receive=false;
+                // Park only the dedicated render thread when it has returned its world.
+                // Never replace the main-thread receive/executor pump: the active render
+                // world may still need main-thread services while it is being returned.
+                #[cfg(target_os="ios")]
+                let idle_park=fast_receive && std::env::var_os("NVF_PLATINUM_RENDER_IDLE_PARK").as_deref()==Some(std::ffi::OsStr::new("1"));
+                #[cfg(not(target_os="ios"))]
+                let idle_park=false;
                 loop {
                     // Take an already queued world directly. While waiting,
                     // keep the original scope so this thread can still help
                     // compute tasks, and retain the existing closed-channel exit.
                     let ready=if fast_receive {app_to_render_receiver.try_recv().ok()}else{None};
-                    let sent_app = if let Some(app)=ready {Some(Ok(app))}else{
+                    let sent_app = if let Some(app)=ready {Some(Ok(app))}else if idle_park {
+                        // The world is owned by the main thread now. Block until the next
+                        // world is sent (or the channel closes); no scope/task wakeups.
+                        Some(app_to_render_receiver.recv_blocking())
+                    } else {
                         compute_task_pool.scope(|s| {
                             s.spawn(async { app_to_render_receiver.recv().await });
                         }).pop()

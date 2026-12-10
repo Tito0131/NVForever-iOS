@@ -157,7 +157,7 @@ pub fn main_opaque_pass_3d(
         // A fresh render pass defaults to the full attachment scissor and
         // transparent-black blend constant. Restore those dynamic states too.
         raw.set_scissor_rect(0, 0, depth.texture().width(), depth.texture().height());
-        raw.set_blend_constant(bevy_render::render_resource::Color::TRANSPARENT);
+        raw.set_blend_constant(bevy_render::render_resource::WgpuColor::TRANSPARENT);
         if let Some(viewport) =
             Viewport::from_viewport_and_override(camera.viewport.as_ref(), resolution_override)
         {

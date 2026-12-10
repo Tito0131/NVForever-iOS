@@ -48,7 +48,7 @@ pub use wgpu::{
     BindingType, Blas, BlasBuildEntry, BlasGeometries, BlasGeometrySizeDescriptors,
     BlasTriangleGeometry, BlasTriangleGeometrySizeDescriptor, BlendComponent, BlendFactor,
     BlendOperation, BlendState, BufferAddress, BufferAsyncError, BufferBinding, BufferBindingType,
-    BufferDescriptor, BufferSize, BufferUsages, Color, ColorTargetState, ColorWrites, CommandEncoder,
+    BufferDescriptor, BufferSize, BufferUsages, Color as WgpuColor, ColorTargetState, ColorWrites, CommandEncoder,
     CommandEncoderDescriptor, CompareFunction, ComputePass, ComputePassDescriptor,
     ComputePipelineDescriptor as RawComputePipelineDescriptor, CreateBlasDescriptor,
     CreateTlasDescriptor, DepthBiasState, DepthStencilState, DownlevelFlags, Extent3d, Face,

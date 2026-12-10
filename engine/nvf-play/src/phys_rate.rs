@@ -123,6 +123,8 @@ impl RateChoice {
     /// The rate it asks for at most, steps a second: Match FPS's ceiling is `display` (the
     /// frame rate [`display_hz`] found; [`MIN_HZ`] while that is not known).
     pub fn hz(self, display: Option<u32>) -> u32 {
+        // Keep the original game simulation cadence on iOS regardless of display refresh or legacy settings.
+        if cfg!(target_os="ios") { return MIN_HZ; }
         match self {
             RateChoice::Fixed(hz) => hz.clamp(MIN_HZ, MAX_HZ),
             RateChoice::Fps => display.unwrap_or(MIN_HZ).clamp(MIN_HZ, MAX_HZ),
@@ -519,7 +521,7 @@ pub fn register_setting(app: &mut App) {
             slider: None,
         },
         crate::settings::ChoiceList {
-            names: |_| RateChoice::LISTED.iter().map(|c| c.name()).collect(),
+            names: |_| if cfg!(target_os="ios") { vec![RateChoice::Fixed(MIN_HZ).name()] } else { RateChoice::LISTED.iter().map(|c| c.name()).collect() },
             chosen: |w| w.resource::<PhysRate>().setting.name(),
             pick: pick_setting,
             save: |w| w.resource::<PhysRate>().setting.stored(),
@@ -535,7 +537,7 @@ fn pick_setting(w: &mut World, name: &str) -> bool {
     let choice = RateChoice::LISTED.into_iter().find(|c| c.name().eq_ignore_ascii_case(name.trim())).or_else(|| RateChoice::parse_stored(name));
     match choice {
         Some(c) => {
-            w.resource_mut::<PhysRate>().setting = c;
+            w.resource_mut::<PhysRate>().setting = if cfg!(target_os="ios") { RateChoice::Fixed(MIN_HZ) } else { c };
             true
         }
         None => false,
@@ -558,7 +560,7 @@ fn source(forced: Option<RateChoice>, choice: RateChoice, display: Option<u32>) 
 /// (module notes): the choice, the guard's limit, the clock's speed.
 fn pace(virt: Res<Time<Virtual>>, forced: Option<Res<ForcedRate>>, screen: Res<DisplayPace>, mut rate: ResMut<PhysRate>, mut phys: ResMut<PhysState>, mut told: Local<Option<(f32, f32)>>) {
     let forced = forced.map(|f| f.0);
-    let choice = forced.unwrap_or(rate.setting);
+    let choice = if cfg!(target_os="ios") { RateChoice::Fixed(MIN_HZ) } else { forced.unwrap_or(rate.setting) };
     let ceiling = choice.hz(screen.0);
     let following = choice == RateChoice::Fps;
     if ceiling != rate.ceiling || following != rate.following {

@@ -756,6 +756,66 @@ mod platinum_gpu {
         [s.pending, s.peak_pending, s.submitted, s.completed, s.waits, s.wait_us, s.deadline_exhausted]
     }
 
+    // Sample adjacent native presentation timestamps, not CPU submit
+    // cadence. Retain only one pair, tolerate callback reordering and dropped
+    // drawables (presentedTime == 0). No extra command buffers or waits.
+    #[derive(Default)]
+    struct PresentPair {
+        group: u64,
+        times: [Option<f64>; 2],
+        finished: [bool; 2],
+    }
+    static PRESENT_SEQUENCE: atomic::AtomicU64 = atomic::AtomicU64::new(0);
+    static PRESENT_PAIR: Mutex<PresentPair> = Mutex::new(PresentPair {
+        group: 0, times: [None; 2], finished: [false; 2],
+    });
+    // completed pairs, valid intervals, invalid pairs, sum us, max us,
+    // intervals over 25 ms, over 33.34 ms, abandoned incomplete pairs.
+    static PRESENT_TIMING: Mutex<[u64; 8]> = Mutex::new([0; 8]);
+    pub(super) fn present_timing() -> [u64; 8] { *PRESENT_TIMING.lock() }
+    pub(super) fn sample_present(drawable: &ProtocolObject<dyn MTLDrawable>) {
+        let seq = PRESENT_SEQUENCE.fetch_add(1, Relaxed);
+        let slot = (seq % 30) as usize;
+        if slot > 1 { return; }
+        let group = seq / 30;
+        if slot == 0 {
+            let mut pair = PRESENT_PAIR.lock();
+            if group != 0 && !pair.finished.iter().all(|&v| v) {
+                PRESENT_TIMING.lock()[7] += 1;
+            }
+            *pair = PresentPair { group, ..Default::default() };
+        }
+        let block = block2::RcBlock::new(move |ptr: NonNull<ProtocolObject<dyn MTLDrawable>>| {
+            let raw = unsafe { ptr.as_ref() };
+            let timestamp: f64 = unsafe { objc2::msg_send![raw, presentedTime] };
+            let mut pair = PRESENT_PAIR.lock();
+            if pair.group != group || pair.finished[slot] { return; }
+            pair.finished[slot] = true;
+            if timestamp.is_finite() && timestamp > 0.0 {
+                pair.times[slot] = Some(timestamp);
+            }
+            if pair.finished.iter().all(|&v| v) {
+                let mut totals = PRESENT_TIMING.lock();
+                totals[0] += 1;
+                if let [Some(first), Some(second)] = pair.times {
+                    let delta = second - first;
+                    if delta.is_finite() && delta > 0.0 && delta <= 1.0 {
+                        let us = (delta * 1_000_000.0).round() as u64;
+                        totals[1] += 1;
+                        totals[3] = totals[3].saturating_add(us);
+                        totals[4] = totals[4].max(us);
+                        totals[5] += u64::from(us > 25_000);
+                        totals[6] += u64::from(us > 33_340);
+                        return;
+                    }
+                }
+                totals[2] += 1;
+            }
+        });
+        // The Objective-C API copies the block for asynchronous delivery.
+        unsafe { let _: () = objc2::msg_send![drawable, addPresentedHandler: block2::RcBlock::as_ptr(&block)]; }
+    }
+
     // Submission groups: untagged, graph scope, late copy, finalization.
     // [nonempty submits, sampled submits, sampled CBs skipped].
     static SUBMITS: [atomic::AtomicU64; 4] = [const { atomic::AtomicU64::new(0) }; 4];
@@ -973,6 +1033,12 @@ pub fn platinum_gpu_totals() -> ([[u64; 3]; 4], [[[u64; 5]; 4]; 4]) {
     platinum_gpu::snapshot()
 }
 
+/// Native displayed-frame interval samples (adjacent drawable pairs).
+#[cfg(target_os = "ios")]
+pub fn platinum_present_timing() -> [u64; 8] {
+    platinum_gpu::present_timing()
+}
+
 /// Soft backpressure for the iOS late-drawable renderer. Does not issue
 /// commands or wait for a whole device, and is called outside queue locks.
 #[cfg(target_os = "ios")]
@@ -1154,6 +1220,10 @@ impl crate::Queue for Queue {
             // because we immediately commit this buffer.
             let command_buffer = self.shared.raw.commandBuffer().unwrap();
             command_buffer.setLabel(Some(ns_string!("(wgpu internal) Present")));
+            #[cfg(target_os = "ios")]
+            if available!(ios = 10.3) {
+                platinum_gpu::sample_present(&texture.drawable);
+            }
 
             // https://developer.apple.com/documentation/quartzcore/cametallayer/1478157-presentswithtransaction?language=objc
             if !texture.present_with_transaction {

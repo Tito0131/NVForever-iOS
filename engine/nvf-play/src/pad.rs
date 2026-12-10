@@ -1464,6 +1464,9 @@ pub const HELP_AT: MenuAt = MenuAt { code: None, tab: HELP_PAGE };
 /// the hints' shape ("[B]") [design, #1662: the gamepad strings are the original's button
 /// pictures, which are not drawn].
 pub fn game_hint(game: &str, keys: &[KeyCode], at: MenuAt) -> String {
+    // Original localized PC button strings must obey the same touch-only
+    // presentation policy as generated hints. Keep all input bindings intact.
+    if cfg!(target_os = "ios") { return String::new(); }
     match labels() {
         Labels::Keys => game.to_string(),
         _ => hint(keys, at),
@@ -1752,6 +1755,15 @@ mod tests {
     #[test]
     fn hints_follow_the_labels_in_use() {
         let at = at_menu(fnv_game::game::menus::MAP);
+        if cfg!(target_os = "ios") {
+            for device in [Labels::Keys, Labels::Xbox, Labels::PlayStation] {
+                set_labels(device);
+                assert!(hint(&[KeyCode::KeyR], at).is_empty());
+                assert!(game_hint("[E]", &[KeyCode::KeyE, KeyCode::Escape], HELP_AT).is_empty());
+            }
+            set_labels(Labels::Keys);
+            return;
+        }
         assert_eq!(labels(), Labels::Keys);
         assert_eq!(hint(&[KeyCode::KeyR], at), "[R]");
         assert_eq!(hint_bracketed(&[KeyCode::KeyE, KeyCode::Escape], HELP_AT), "[E]");

@@ -16,21 +16,27 @@
 // Same five base taps and at most two directional taps as the original
 // spatial pass. No temporal resources, extra fullscreen pass or new bindings.
 // Clamp every tap to the valid reduced rectangle, not the backing texture.
-fn spatial_rgb(pixel: vec2<f32>) -> vec3<f32> {
-    let at = clamp(pixel, vec2<f32>(0.5), vec2<f32>(resolution.xy) - vec2<f32>(0.5));
-    return textureSampleLevel(source, linear_sampler, at / vec2<f32>(textureDimensions(source)), 0.0).rgb;
+fn spatial_rgb(pixel: vec2<f32>, last_center: vec2<f32>, backing_size: vec2<f32>) -> vec3<f32> {
+    let at = clamp(pixel, vec2<f32>(0.5), last_center);
+    return textureSampleLevel(source, linear_sampler, at / backing_size, 0.0).rgb;
 }
 fn spatial_luma(rgb: vec3<f32>) -> f32 {
     return sqrt(max(dot(rgb,vec3<f32>(0.2126,0.7152,0.0722)),0.0));
 }
 @fragment fn spatial(@builtin(position) p: vec4<f32>) -> @location(0) vec4<f32> {
-    let at = clamp(p.xy * vec2<f32>(resolution.xy) / vec2<f32>(resolution.zw), vec2<f32>(0.5), vec2<f32>(resolution.xy) - vec2<f32>(0.5));
-    var rgb = spatial_rgb(at);
+    // Share geometry across every tap and the exact nearest alpha load.
+    // Preserve the original multiply/divide order and clamp in texel space.
+    let source_pixel = p.xy * vec2<f32>(resolution.xy) / vec2<f32>(resolution.zw);
+    let last_center = vec2<f32>(resolution.xy) - vec2<f32>(0.5);
+    let backing_size = vec2<f32>(textureDimensions(source));
+    let at = clamp(source_pixel, vec2<f32>(0.5), last_center);
+    // Already clamped; avoid the second clamp of the center tap.
+    var rgb = textureSampleLevel(source, linear_sampler, at / backing_size, 0.0).rgb;
     if any(resolution.xy < resolution.zw) {
-        let nw_rgb = spatial_rgb(at + vec2<f32>(-0.75,-0.75));
-        let ne_rgb = spatial_rgb(at + vec2<f32>( 0.75,-0.75));
-        let sw_rgb = spatial_rgb(at + vec2<f32>(-0.75, 0.75));
-        let se_rgb = spatial_rgb(at + vec2<f32>( 0.75, 0.75));
+        let nw_rgb = spatial_rgb(at + vec2<f32>(-0.75,-0.75), last_center, backing_size);
+        let ne_rgb = spatial_rgb(at + vec2<f32>( 0.75,-0.75), last_center, backing_size);
+        let sw_rgb = spatial_rgb(at + vec2<f32>(-0.75, 0.75), last_center, backing_size);
+        let se_rgb = spatial_rgb(at + vec2<f32>( 0.75, 0.75), last_center, backing_size);
         let nw=spatial_luma(nw_rgb);
         let ne=spatial_luma(ne_rgb);
         let sw=spatial_luma(sw_rgb);
@@ -51,7 +57,7 @@ fn spatial_luma(rgb: vec3<f32>) -> f32 {
             if magnitude > contrast*0.0625 {
                 let direction=tangent/max(magnitude,0.0001);
                 // Extend along the edge only, bounded in source pixels.
-                let filtered=0.5*(spatial_rgb(at-direction*0.95)+spatial_rgb(at+direction*0.95));
+                let filtered=0.5*(spatial_rgb(at-direction*0.95, last_center, backing_size)+spatial_rgb(at+direction*0.95, last_center, backing_size));
                 let filtered_luma=spatial_luma(filtered);
                 // Do not import an unrelated high-contrast neighboring edge.
                 if filtered_luma >= lo && filtered_luma <= hi {
@@ -70,7 +76,7 @@ fn spatial_luma(rgb: vec3<f32>) -> f32 {
             rgb=mix(rgb,neighborhood,subpixel);
         }
     }
-    let nearest = min(vec2<u32>(p.xy * vec2<f32>(resolution.xy) / vec2<f32>(resolution.zw)), resolution.xy - 1u);
+    let nearest = min(vec2<u32>(source_pixel), resolution.xy - 1u);
     // Preserve exact screen/grade alpha markers; never filter alpha.
     return vec4<f32>(rgb,textureLoad(source,nearest,0).a);
 }

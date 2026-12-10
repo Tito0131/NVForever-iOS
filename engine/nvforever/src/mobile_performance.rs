@@ -1,5 +1,5 @@
 //! Android's explicit performance choices reuse the canonical renderer/settings rows.
-//! Manual choices persist; opt-in thermal limits affect only the effective workload.
+//! Manual choices persist; thermal safety affects only the effective workload.
 use crate::frame_pace::{self, FramePace};
 use crate::graphics::Graphics;
 use crate::upscaler::{UpscaleQuality, UpscalerChoice};
@@ -477,7 +477,7 @@ pub fn register(app: &mut App) {
             key: "mobile-thermal-auto",
             group: "Display",
             label: "Automatic thermal adjustment",
-            note: if cfg!(target_os="ios") { "Target sustainable 60 FPS; reduce further if hot. Critical protection is always on." } else { "Reduce workload in menus and while hot, then recover when cool. Saved choices stay." },
+            note: if cfg!(target_os="ios") { "Save power in menus. Serious and critical thermal protection is always on." } else { "Reduce workload in menus and while hot, then recover when cool. Saved choices stay." },
             switches: "",
             get: |w| w.resource::<ThermalSettings>().automatic,
             set: |w, automatic| w.resource_mut::<ThermalSettings>().automatic = automatic,
@@ -713,14 +713,14 @@ fn thermal_update(
         // Reduce drawing while menus are open; do not change gameplay/physics
         // or the persisted requested cap. Exclude ordinary A/B benchmarks.
         runtime.resolution_auto=settings.resolution_auto && !crate::ios_platform::benchmark_active();
-        runtime.automatic_cap=settings.automatic && !crate::ios_platform::benchmark_active();
+        runtime.automatic_cap=!crate::ios_platform::benchmark_active();
         runtime.ios_menu_saving=settings.automatic && !runtime.suspended
             && !crate::ios_platform::benchmark_active()
             && play.as_deref().is_some_and(|s| *s.get()==nvf_play::PlayState::Menu)
             // Pip-Boy scrolling and navigation must retain normal interactive cadence.
             && !pipboy.as_ref().is_some_and(|p|p.opening());
         // Critical OS feedback always enforces the emergency ceiling, even in
-        // manual or benchmark mode. Serious uses the opt-in policy and hysteresis.
+        // manual or benchmark mode. Serious uses hysteresis in ordinary gameplay.
         runtime.ios_critical=!runtime.suspended
             && runtime.sample.is_some_and(|s|s.status>=6);
     }
@@ -752,9 +752,15 @@ fn thermal_update(
             time.delta_secs_f64()*1000.0,enabled,gameplay,sample.map(|s|s.status),baseline,cap);
     }
     let previous = runtime.policy.level;
+    // A persisted manual preference must not defeat Serious thermal protection.
+    // Keep the benchmark contract and the independent resolution opt-in intact.
+    #[cfg(target_os="ios")]
+    let cap_consent = settings.automatic || runtime.automatic_cap;
+    #[cfg(not(target_os="ios"))]
+    let cap_consent = settings.automatic;
     runtime.policy.update(
         elapsed.as_millis().try_into().unwrap_or(u64::MAX),
-        settings.automatic,
+        cap_consent,
         sample,
     );
     if runtime.policy.level != previous {
@@ -786,7 +792,11 @@ fn thermal_status(world: &World) -> String {
     let settings = world.resource::<ThermalSettings>();
     #[cfg(target_os="ios")]
     if runtime.ios_critical { return format!("Critical - {} FPS", runtime_cap(world, world.resource::<FramePace>().cap)); }
+    #[cfg(target_os="ios")]
+    if runtime.policy.level == Level::Hot { return format!("Serious heat - {} FPS", runtime_cap(world, world.resource::<FramePace>().cap)); }
     if !settings.automatic && !settings.resolution_auto {
+        #[cfg(target_os="ios")]
+        if runtime.automatic_cap { return "Manual resolution - heat protection on".into(); }
         return "Off - manual settings".into();
     }
     #[cfg(target_os="ios")]

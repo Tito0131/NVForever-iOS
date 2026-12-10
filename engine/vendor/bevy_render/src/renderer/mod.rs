@@ -149,23 +149,12 @@ pub fn render_system(
     #[cfg(target_os = "ios")]
     wgpu::hal::metal::platinum_profile_submit(1, || world.run_schedule(RenderGraph));
 
-    // Recheck consumers after graph execution. Do not let finalization
-    // read the stand-in before a deferred output draw has been materialized.
+    // Recheck consumers after graph execution. If a late output draw
+    // needs materialization, record it in the readback encoder below,
+    // immediately before the readback commands, not in a separate submit.
     #[cfg(target_os = "ios")]
-    if crate::view::window::platinum_late_direct_enabled()
-        && (crate::view::screenshot::has_pending_screenshots(world)
-            || crate::gpu_readback::has_pending_readbacks(world))
-    {
-        if let Ok((_, mut windows, queue, device)) = present_state.get_mut(world) {
-            let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("platinum late direct readback fallback"),
-            });
-            for (_, mut window, _) in &mut windows {
-                window.platinum_materialize_late_blit(&mut encoder);
-            }
-            wgpu::hal::metal::platinum_profile_submit(3, || queue.submit([encoder.finish()]));
-        }
-    }
+    let needs_readback = crate::view::screenshot::has_pending_screenshots(world)
+        || crate::gpu_readback::has_pending_readbacks(world);
     #[cfg(not(target_os = "ios"))]
     world.run_schedule(RenderGraph);
 
@@ -178,36 +167,42 @@ pub fn render_system(
         windows.next().is_some_and(|(_, window, surface)| surface.is_some() && window.late_copy_ready()) && windows.next().is_none()
     });
     {
-        let render_device = world.resource::<RenderDevice>();
-        let render_queue = world.resource::<RenderQueue>();
-
         #[cfg(target_os = "ios")]
         {
-            // Retain the queue flush (pending uploads, callbacks and fence order)
-            // even if no screenshot/readback is requested. Skip only the dummy
-            // user command encoder, not the queue synchronization contract.
-            if !crate::view::screenshot::has_pending_screenshots(world)
-                && !crate::gpu_readback::has_pending_readbacks(world) {
+            // Retain queue ordering, staged writes and callbacks even on
+            // frames with no readback. Do not allocate a dummy encoder.
+            if !needs_readback {
                 if can_merge_late {
                     pending_empty_flush = true;
                 } else {
-                    // This helper already tags its actual submit.
-                    flush_empty_finalization(render_queue);
+                    flush_empty_finalization(world.resource::<RenderQueue>());
                 }
             } else {
                 wgpu::hal::metal::platinum_profile_submit(3, || {
                     PLATINUM_FULL_FINALIZATIONS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-                    let mut encoder = render_device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    let mut encoder = world.resource::<RenderDevice>().create_command_encoder(&wgpu::CommandEncoderDescriptor {
                         label: Some("platinum frame finalization"),
                     });
+                    // Record the deferred output before any readback. The
+                    // mutable window borrow ends before readback accesses
+                    // the world. A missing job records no commands.
+                    if crate::view::window::platinum_late_direct_enabled() {
+                        if let Ok((_, mut windows, _, _)) = present_state.get_mut(world) {
+                            for (_, mut window, _) in &mut windows {
+                                window.platinum_materialize_late_blit(&mut encoder);
+                            }
+                        }
+                    }
                     crate::view::screenshot::submit_screenshot_commands(world, screenshot_state, &mut encoder);
                     crate::gpu_readback::submit_readback_commands(world, &mut encoder);
-                    render_queue.submit([encoder.finish()]);
+                    world.resource::<RenderQueue>().submit([encoder.finish()]);
                 });
             }
         }
         #[cfg(not(target_os = "ios"))]
         {
+            let render_device = world.resource::<RenderDevice>();
+            let render_queue = world.resource::<RenderQueue>();
             let mut encoder =
                 render_device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
     

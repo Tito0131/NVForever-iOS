@@ -32,6 +32,7 @@ pub struct PlatinumLateSpatial {
     final_prepass_only: bool,
     size: core::sync::atomic::AtomicU64,
     fused: core::sync::atomic::AtomicBool,
+    full_grade_ready: core::sync::atomic::AtomicBool,
     main_transparency_recorded: core::sync::atomic::AtomicBool,
     main_transmission_recorded: core::sync::atomic::AtomicBool,
     main_fusion_permitted: core::sync::atomic::AtomicBool,
@@ -39,7 +40,7 @@ pub struct PlatinumLateSpatial {
 }
 impl PlatinumLateSpatial {
     pub fn new(eligible: bool) -> Self {
-        Self { eligible, main_fusion_candidate: eligible, final_prepass_only: eligible, size: core::sync::atomic::AtomicU64::new(0), fused: core::sync::atomic::AtomicBool::new(false), main_transparency_recorded: core::sync::atomic::AtomicBool::new(false), main_transmission_recorded: core::sync::atomic::AtomicBool::new(false), main_fusion_permitted: core::sync::atomic::AtomicBool::new(false), main_fusion_has_decals: core::sync::atomic::AtomicBool::new(false) }
+        Self { eligible, main_fusion_candidate: eligible, final_prepass_only: eligible, size: core::sync::atomic::AtomicU64::new(0), fused: core::sync::atomic::AtomicBool::new(false), full_grade_ready: core::sync::atomic::AtomicBool::new(false), main_transparency_recorded: core::sync::atomic::AtomicBool::new(false), main_transmission_recorded: core::sync::atomic::AtomicBool::new(false), main_fusion_permitted: core::sync::atomic::AtomicBool::new(false), main_fusion_has_decals: core::sync::atomic::AtomicBool::new(false) }
     }
     /// Admission for the main scene pass, independent of later post effects.
     pub fn with_main_fusion_candidate(mut self, candidate: bool) -> Self {
@@ -54,6 +55,14 @@ impl PlatinumLateSpatial {
     pub(crate) fn final_prepass_only(&self) -> bool { self.final_prepass_only }
     pub fn arm(&self, width: u32, height: u32) {
         self.size.store((u64::from(width) << 32) | u64::from(height), core::sync::atomic::Ordering::Relaxed);
+    }
+    // Independent of the reduced-rectangle path: temporal reconstruction
+    // has already produced a full-size scene. Never arm late spatial scaling.
+    pub fn arm_full_grade(&self) {
+        self.full_grade_ready.store(self.eligible, core::sync::atomic::Ordering::Relaxed);
+    }
+    pub fn full_grade_ready(&self) -> bool {
+        self.full_grade_ready.load(core::sync::atomic::Ordering::Relaxed)
     }
     pub fn mark_grade_fused(&self) { self.fused.store(true, core::sync::atomic::Ordering::Relaxed); }
     // PBR must prove the intervening phase is empty or consists entirely

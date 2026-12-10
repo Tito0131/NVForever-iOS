@@ -196,7 +196,7 @@ pub(crate) fn camera_settings(fsr: Option<&FsrUpscaling>, dlss: Option<&DlssUpsc
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 pub(crate) fn extract(
     mut commands: Commands,
-    cameras: Extract<Query<(RenderEntity, &Camera, &Projection, &GlobalTransform, Option<&FsrUpscaling>, Option<&DlssUpscaling>, Option<&Sgsr2Upscaling>, Option<&crate::imagespace::ImageSpaceGrade>)>>,
+    cameras: Extract<Query<(RenderEntity, &Camera, &Projection, &GlobalTransform, Option<&FsrUpscaling>, Option<&DlssUpscaling>, Option<&Sgsr2Upscaling>, Option<&crate::imagespace::ImageSpaceGrade>, Has<bevy::anti_alias::fxaa::Fxaa>, Has<bevy::anti_alias::smaa::Smaa>, Has<crate::taa::TemporalAa>)>>,
     existing: Query<Entity, With<UpscaleCamera>>,
     frame: Extract<Res<FrameCount>>,
     time: Extract<Res<Time<Real>>>,
@@ -205,9 +205,10 @@ pub(crate) fn extract(
     play_state: Extract<Option<Res<State<nvf_play::PlayState>>>>,
     pipboy_screen: Extract<Option<Res<nvf_play::pipboy::PipBoyScreen>>>,
     graphics: Extract<Option<Res<crate::graphics::Graphics>>>,
+    air: Extract<Option<Res<crate::medium_air_demand::AirWanted>>>,
 ) {
     let mut active = Vec::new();
-    for (entity, camera, projection, transform, fsr, dlss, sgsr2, grade) in &cameras {
+    for (entity, camera, projection, transform, fsr, dlss, sgsr2, grade, fxaa, smaa, taa) in &cameras {
         let (Some(settings), Projection::Perspective(projection)) = (camera_settings(fsr, dlss, sgsr2, support.0), projection) else { continue };
         if !camera.is_active || camera.physical_viewport_size().is_none_or(|s| s.x < 32 || s.y < 32) {
             continue;
@@ -225,6 +226,8 @@ pub(crate) fn extract(
             && !pipboy_screen.as_ref().is_some_and(|screen| screen.on_model)
             && !nvf_assets::authored::physical_pbr();
         let late_candidate = main_fusion_candidate
+            && !fxaa && !smaa && !taa
+            && !air.as_ref().is_some_and(|a| a.0)
             && !crate::hdr::on()
             && graphics.as_deref().is_some_and(|g| {
                 !g.glow && !g.bloom && !g.sharpen && !g.ambient_occlusion

@@ -28,6 +28,14 @@ pub struct TonemappingBindGroupCache {
     cached: crate::platinum_cache::Cache<(BufferId, TextureViewId, TextureViewId, bevy_render::render_resource::SamplerId, bevy_render::render_resource::SamplerId, bevy_render::render_resource::BindGroupLayoutId), BindGroup, 4>,
 }
 
+#[cfg(target_os = "ios")]
+static PLATINUM_FULL_GRADE_DRAWS: core::sync::atomic::AtomicU64 =
+    core::sync::atomic::AtomicU64::new(0);
+#[cfg(target_os = "ios")]
+pub fn platinum_full_grade_draws() -> u64 {
+    PLATINUM_FULL_GRADE_DRAWS.load(core::sync::atomic::Ordering::Relaxed)
+}
+
 pub fn tonemapping(
     view: ViewQuery<(
         &ExtractedCamera,
@@ -61,7 +69,7 @@ pub fn tonemapping(
     }
 
     // Never skip the separate grade unless the complete fused draw is recorded.
-    let fused = late_spatial.filter(|late| late.rect().is_some())
+    let fused = late_spatial.filter(|late| late.rect().is_some() || late.full_grade_ready())
         .and_then(|_| point_index)
         .and_then(|index| {
             let pipeline = pipeline_cache.get_render_pipeline(view_tonemapping_pipeline.1?)?;
@@ -183,6 +191,12 @@ pub fn tonemapping(
 
     time_span.end(ctx.command_encoder());
     if fused.is_some() {
-        if let Some(late)=late_spatial { late.mark_grade_fused(); }
+        if let Some(late)=late_spatial {
+            late.mark_grade_fused();
+            #[cfg(target_os = "ios")]
+            if late.full_grade_ready() && late.rect().is_none() {
+                PLATINUM_FULL_GRADE_DRAWS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+            }
+        }
     }
 }

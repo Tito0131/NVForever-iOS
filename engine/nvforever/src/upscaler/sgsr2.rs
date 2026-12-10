@@ -588,6 +588,21 @@ pub(crate) fn sgsr2_pass(
     history.clip_from_world = Some(now);
     history.index = next;
     prepared.history_valid.store(true, Ordering::Relaxed);
+    // Only a completed temporal reconstruction may admit the full-output
+    // variant. The extracted contract excludes intervening image effects;
+    // the normal tonemapper still falls back if its fused pipeline or
+    // uniform isn't ready. This does not set the reduced-resolution rect.
+    if platinum_full_grade_enabled()
+        && target.main_texture().format() == wgpu::TextureFormat::Rgba16Float
+        && target.main_texture().width() == output_size.x
+        && target.main_texture().height() == output_size.y
+        && view.viewport.x == 0 && view.viewport.y == 0
+        && view.viewport.z == output_size.x && view.viewport.w == output_size.y
+        && grade.is_some_and(|g| g.platinum_pointwise_frame())
+        && let Some(path) = late.filter(|path| path.eligible)
+    {
+        path.arm_full_grade();
+    }
 }
 
 #[cfg(test)]
@@ -613,6 +628,12 @@ mod tests {
 }
 
 
+pub(crate) fn platinum_full_grade_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| cfg!(target_os = "ios")
+        && std::env::var_os("NVF_PLATINUM_FULL_GRADE").as_deref()
+            != Some(std::ffi::OsStr::new("0")))
+}
 fn platinum_fused_depth_enabled() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ENABLED.get_or_init(|| cfg!(target_os = "ios")

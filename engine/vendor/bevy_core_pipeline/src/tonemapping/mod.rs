@@ -29,6 +29,8 @@ mod node;
 pub use bevy_render::view::{DebandDither, Tonemapping};
 use bevy_utils::default;
 pub use node::tonemapping;
+#[cfg(target_os = "ios")]
+pub use node::platinum_full_grade_draws;
 
 use crate::FullscreenShader;
 

@@ -86,3 +86,11 @@ fn fused_depth_mapping_preserves_sample_order_and_discontinuity() {
     assert!(source.contains("bottom_right = correct_depth_samples(bottom_right);"));
     assert!(source.contains("if (params.flags & 4u) != 0u"));
 }
+
+#[test]
+fn fused_grade_preserves_intermediate_half_precision() {
+    let source = include_str!("../../vendor/bevy_core_pipeline/src/tonemapping/tonemapping_frag.wesl");
+    assert!(source.contains("unpack2x16float(pack2x16float(output_rgb.xy))"));
+    assert!(source.contains("unpack2x16float(pack2x16float(vec2(output_rgb.z, hdr_color.a)))"));
+    assert!(source.contains("return platinum_grade(intermediate);"));
+}

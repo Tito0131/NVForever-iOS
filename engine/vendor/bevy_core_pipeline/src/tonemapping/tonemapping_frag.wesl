@@ -80,7 +80,13 @@ fn fragment(in: FullscreenVertexOutput) -> @location(0) vec4<f32> {
 }
 
 @if(PLATINUM_POINT_GRADE) {
-    return platinum_grade(vec4<f32>(output_rgb, hdr_color.a));
+    // The separate path stores tone-mapped color to an RGBA16Float
+    // intermediate before grading. Keep that precision boundary without
+    // the render-target write and reload (including the alpha marker).
+    let intermediate = vec4(
+        unpack2x16float(pack2x16float(output_rgb.xy)),
+        unpack2x16float(pack2x16float(vec2(output_rgb.z, hdr_color.a))));
+    return platinum_grade(intermediate);
 } @else {
     return vec4<f32>(output_rgb, hdr_color.a);
 }

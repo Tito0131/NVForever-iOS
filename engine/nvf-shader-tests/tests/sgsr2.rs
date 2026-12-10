@@ -43,9 +43,14 @@ fn fast_spatial_scaling_shader_validates_and_compiles() {
         naga::back::spv::write_vec(&module,&info,&Default::default(),Some(&options)).unwrap();
     }
     assert!(source.contains("textureLoad(source,nearest,0).a"));
-    assert!(source.contains("fn spatial_rgb(pixel: vec2<f32>)"));
-    assert!(source.contains("if contrast > max(0.045,hi*0.13)"));
-    assert!(source.contains("rgb=mix(rgb,filtered,blend)"));
+    // Validate the current edge-adaptive implementation rather than the
+    // obsolete helper signature and thresholds from the earlier filter.
+    assert!(source.contains("fn spatial_rgb(pixel: vec2<f32>, last_center: vec2<f32>, backing_size: vec2<f32>)"));
+    assert!(source.contains("clamp(pixel, vec2<f32>(0.5), last_center)"));
+    assert!(source.contains("let threshold=max(0.035,hi*0.10)"));
+    assert!(source.contains("if contrast > threshold"));
+    assert!(source.contains("rgb=mix(rgb,filtered,contrast_strength*confidence*0.75)"));
+    assert!(source.contains("rgb=mix(rgb,neighborhood,subpixel)"));
 }
 
 

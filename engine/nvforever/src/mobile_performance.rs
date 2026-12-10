@@ -714,7 +714,7 @@ fn thermal_update(
         });
         let enabled=consent && support.as_ref().is_some_and(|s|s.0);
         let gameplay=play.as_ref().is_some_and(|s|*s.get()==nvf_play::PlayState::Playing)
-            && loading.is_none();
+            && !loading.as_ref().is_some_and(|loading|loading.active());
         let cap=pace.as_ref().map_or(60,|p|p.cap);
         runtime.sustained.update(elapsed.as_millis().try_into().unwrap_or(u64::MAX),
             time.delta_secs_f64()*1000.0,enabled,gameplay,sample.map(|s|s.status),baseline,cap);

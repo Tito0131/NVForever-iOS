@@ -5,6 +5,34 @@ use crate::{
 
 use bevy_ecs::{prelude::*, query::QueryFilter};
 
+// Avoid launching the channel-based traversal pipeline for a handful
+// of dirty entities. Dense work retains the original parallel algorithm.
+#[cfg(all(target_os = "ios", feature = "std"))]
+fn platinum_sparse_transforms_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("NVF_PLATINUM_SPARSE_TRANSFORMS")
+        .as_deref() != Some(std::ffi::OsStr::new("0")))
+}
+#[cfg(all(target_os = "ios", feature = "multi_threaded"))]
+const PLATINUM_SPARSE_DIRTY_LIMIT: usize = 256;
+#[cfg(all(target_os = "ios", feature = "multi_threaded"))]
+static PLATINUM_SPARSE_PASSES: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+#[cfg(all(target_os = "ios", feature = "multi_threaded"))]
+static PLATINUM_SPARSE_MARKS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+#[cfg(all(target_os = "ios", feature = "multi_threaded"))]
+static PLATINUM_DENSE_PASSES: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+/// Cumulative scheduling-path counts, not measured CPU savings.
+#[cfg(all(target_os = "ios", feature = "multi_threaded"))]
+pub fn platinum_transform_totals() -> (bool, u64, u64, u64) {
+    use core::sync::atomic::Ordering::Relaxed;
+    (platinum_sparse_transforms_enabled(), PLATINUM_SPARSE_PASSES.load(Relaxed),
+        PLATINUM_SPARSE_MARKS.load(Relaxed), PLATINUM_DENSE_PASSES.load(Relaxed))
+}
+/// Cumulative scheduling-path counts for builds without parallel transforms.
+#[cfg(all(target_os = "ios", not(feature = "multi_threaded")))]
+pub fn platinum_transform_totals() -> (bool, u64, u64, u64) { (false, 0, 0, 0) }
+
 /// Generic system that propagates transforms,
 /// using [`TransformHelper`] for any entity matching the filter `F`.
 /// Useful for moving and rendering in the same frame.
@@ -53,27 +81,47 @@ pub fn sync_simple_transforms(
     )>,
     mut orphaned: RemovedComponents<ChildOf>,
 ) {
+    // Preserve change ticks when the matrix is actually identical.
+    #[cfg(all(target_os = "ios", feature = "std"))]
+    let retain_unchanged = platinum_sparse_transforms_enabled();
+    #[cfg(not(all(target_os = "ios", feature = "std")))]
+    let retain_unchanged = false;
     // Update changed entities.
     #[cfg(feature = "multi_threaded")]
     query
         .p0()
         .par_iter_mut()
         .for_each(|(transform, mut global_transform)| {
-            *global_transform = GlobalTransform::from(*transform);
+            let computed = GlobalTransform::from(*transform);
+            if retain_unchanged {
+                global_transform.set_if_neq(computed);
+            } else {
+                *global_transform = computed;
+            }
         });
     #[cfg(not(feature = "multi_threaded"))]
     query
         .p0()
         .iter_mut()
         .for_each(|(transform, mut global_transform)| {
-            *global_transform = GlobalTransform::from(*transform);
+            let computed = GlobalTransform::from(*transform);
+            if retain_unchanged {
+                global_transform.set_if_neq(computed);
+            } else {
+                *global_transform = computed;
+            }
         });
     // Update orphaned entities.
     let mut query = query.p1();
     let mut iter = query.iter_many_mut(orphaned.read()).matched();
     while let Some((transform, mut global_transform)) = iter.fetch_next() {
         if !transform.is_changed() && !global_transform.is_added() {
-            *global_transform = GlobalTransform::from(*transform);
+            let computed = GlobalTransform::from(*transform);
+            if retain_unchanged {
+                global_transform.set_if_neq(computed);
+            } else {
+                *global_transform = computed;
+            }
         }
     }
 }
@@ -114,6 +162,10 @@ pub fn mark_dirty_trees(
     mut transforms: Query<&mut TransformTreeChanged>,
     parents: Query<&ChildOf>,
     static_optimizations: Res<StaticTransformOptimizations>,
+    #[cfg(all(target_os = "ios", feature = "multi_threaded"))]
+    mut sparse_entities: Local<alloc::vec::Vec<Entity>>,
+    #[cfg(all(target_os = "ios", feature = "multi_threaded"))]
+    mut sparse_visited: Local<bevy_ecs::entity::EntityHashSet>,
     // Cached allocations for multi-threaded parallel implementation
     #[cfg(feature = "multi_threaded")] mut shared_bitset: Local<
         alloc::vec::Vec<core::sync::atomic::AtomicU64>,
@@ -149,6 +201,38 @@ pub fn mark_dirty_trees(
                 break;
             };
         }
+    }
+
+    #[cfg(all(target_os = "ios", feature = "multi_threaded"))]
+    if platinum_sparse_transforms_enabled() {
+        use core::sync::atomic::Ordering::Relaxed;
+        // Stop probing as soon as a dense workload is proven. Do not
+        // consume removal events until the sparse path is selected.
+        sparse_entities.clear();
+        sparse_entities.extend(changed.iter().take(PLATINUM_SPARSE_DIRTY_LIMIT + 1));
+        if sparse_entities.len() <= PLATINUM_SPARSE_DIRTY_LIMIT {
+            sparse_visited.clear();
+            let mut marks = 0u64;
+            // Track entity identities including generations, not stale ticks.
+            for mut entity in sparse_entities.drain(..).chain(orphaned.read()) {
+                loop {
+                    if !sparse_visited.insert(entity) { break; }
+                    if let Ok(mut tree) = transforms.get_mut(entity) {
+                        tree.set_changed();
+                        marks += 1;
+                    }
+                    match parents.get(entity).ok().map(ChildOf::parent) {
+                        Some(parent) => entity = parent,
+                        None => break,
+                    }
+                }
+            }
+            PLATINUM_SPARSE_PASSES.fetch_add(1, Relaxed);
+            PLATINUM_SPARSE_MARKS.fetch_add(marks, Relaxed);
+            return;
+        }
+        sparse_entities.clear();
+        PLATINUM_DENSE_PASSES.fetch_add(1, Relaxed);
     }
 
     // Concurrent and parallel implementation with three sets of asynchronous workers:
@@ -517,6 +601,11 @@ mod parallel {
         nodes: NodeQuery,
         static_optimizations: Res<StaticTransformOptimizations>,
     ) {
+        #[cfg(target_os = "ios")]
+        let retain_unchanged = super::platinum_sparse_transforms_enabled()
+            && static_optimizations.is_enabled();
+        #[cfg(not(target_os = "ios"))]
+        let retain_unchanged = false;
         // Process roots in parallel, seeding the work queue
         roots.par_iter_mut().for_each_init(
             || queue.local_queue.borrow_local_mut(),
@@ -526,7 +615,12 @@ mod parallel {
                     return;
                 }
 
-                *parent_transform = GlobalTransform::from(*transform);
+                let computed = GlobalTransform::from(*transform);
+                if retain_unchanged {
+                    parent_transform.set_if_neq(computed);
+                } else {
+                    *parent_transform = computed;
+                }
 
                 // SAFETY: the parent entities passed into this function are taken from iterating
                 // over the root entity query. Queries iterate over disjoint entities, preventing

@@ -55,7 +55,7 @@ fn benchmark_setup(doc:&Path)->String {
     let default_late=!direct_default;
     std::env::set_var("NVF_SWAPCHAIN_LATENCY","2");
     std::env::set_var("NVF_IOS_LATE_DRAWABLE",if default_late {"1"} else {"0"});
-    std::env::set_var("NVF_PLATINUM_GRAPH_BACKPRESSURE","1");
+    std::env::set_var("NVF_PLATINUM_GRAPH_BACKPRESSURE","0");
     std::env::set_var("NVF_IOS_CPU_DIAGNOSTIC_STRIDE","4");
     std::env::set_var("NVF_IOS_METAL_ATTACHMENT_DIAGNOSTICS","1");
     std::env::set_var("NVF_PLATINUM_GAMEPLAY_RENDERER","1");
@@ -69,7 +69,7 @@ fn benchmark_setup(doc:&Path)->String {
     let late=b.late_drawable.unwrap_or(default_late);
     if let Some(on)=b.gpu_occlusion { std::env::set_var("NVF_OCCLUSION_CULLING",if on {"1"} else {"0"}); }
     std::env::set_var("NVF_IOS_LATE_DRAWABLE",if late {"1"} else {"0"});
-    std::env::set_var("NVF_PLATINUM_GRAPH_BACKPRESSURE",if b.graph_backpressure.unwrap_or(true) {"1"} else {"0"});
+    std::env::set_var("NVF_PLATINUM_GRAPH_BACKPRESSURE",if b.graph_backpressure.unwrap_or(false) {"1"} else {"0"});
     std::env::set_var("NVF_IOS_METAL_ATTACHMENT_DIAGNOSTICS",if b.metal_attachment_diagnostics.unwrap_or(true) {"1"} else {"0"});
     let stride=if b.full_render_diagnostics {1} else {4};
     std::env::set_var("NVF_IOS_CPU_DIAGNOSTIC_STRIDE",stride.to_string());

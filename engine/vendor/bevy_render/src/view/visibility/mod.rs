@@ -27,6 +27,28 @@ mod range;
 use bevy_camera::visibility::*;
 pub use range::*;
 
+// Retain the sorted CPU visibility vectors rather than freeing and
+// rebuilding them for every camera and every shadow subview each frame.
+#[cfg(target_os = "ios")]
+fn platinum_visibility_reuse_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("NVF_PLATINUM_VISIBILITY_REUSE")
+        .as_deref() != Some(std::ffi::OsStr::new("0")))
+}
+#[cfg(target_os = "ios")]
+static PLATINUM_VISIBILITY_UNCHANGED: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+#[cfg(target_os = "ios")]
+static PLATINUM_VISIBILITY_PAIRS_RETAINED: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+#[cfg(target_os = "ios")]
+static PLATINUM_VISIBILITY_CAPACITY_REUSED: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+/// Counts retained lists and pairs, not measured time or allocations.
+#[cfg(target_os = "ios")]
+pub fn platinum_visibility_totals() -> (bool, u64, u64, u64) {
+    use core::sync::atomic::Ordering::Relaxed;
+    (platinum_visibility_reuse_enabled(), PLATINUM_VISIBILITY_UNCHANGED.load(Relaxed),
+        PLATINUM_VISIBILITY_PAIRS_RETAINED.load(Relaxed), PLATINUM_VISIBILITY_CAPACITY_REUSED.load(Relaxed))
+}
+
 /// Stores a list of all entities that are visible from a single view or
 /// subview, as well as the change lists.
 ///
@@ -199,7 +221,33 @@ impl RenderVisibleEntitiesClass {
         #[cfg(feature = "trace")]
         let _update_from = info_span!("update_from", name = "update_from").entered();
 
-        let old_entities_cpu_culling = mem::take(&mut self.entities_cpu_culling);
+        #[cfg(target_os = "ios")]
+        let reuse = platinum_visibility_reuse_enabled();
+        #[cfg(not(target_os = "ios"))]
+        let reuse = false;
+        self.update_cpu_culled_entities_impl(visible_mesh_entities_cpu_culling, reuse);
+    }
+
+    fn update_cpu_culled_entities_impl(
+        &mut self,
+        visible_mesh_entities_cpu_culling: &[(Entity, MainEntity)],
+        reuse: bool,
+    ) {
+        // Compare the full pair, not only the main entity: render-world
+        // synchronization can recreate an entity without changing its main ID.
+        // The caller has already cleared last frame's delta lists. Never
+        // clear them here because other visibility producers may append.
+        if reuse && self.entities_cpu_culling == visible_mesh_entities_cpu_culling {
+            #[cfg(target_os = "ios")]
+            if !visible_mesh_entities_cpu_culling.is_empty() {
+                use core::sync::atomic::Ordering::Relaxed;
+                PLATINUM_VISIBILITY_UNCHANGED.fetch_add(1, Relaxed);
+                PLATINUM_VISIBILITY_PAIRS_RETAINED.fetch_add(visible_mesh_entities_cpu_culling.len() as u64, Relaxed);
+            }
+            return;
+        }
+        let old_owned = if reuse { None } else { Some(mem::take(&mut self.entities_cpu_culling)) };
+        let old_entities_cpu_culling = old_owned.as_deref().unwrap_or(&self.entities_cpu_culling);
 
         // March over the old and new visible CPU culling entity lists in
         // lockstep, diffing as we go to determine the added and removed
@@ -218,10 +266,6 @@ impl RenderVisibleEntitiesClass {
                     self.removed_entities
                         .push(*old_entity_cpu_culling_iter.next().unwrap());
                 }
-
-                // Add the visible entity to the list.
-                self.entities_cpu_culling
-                    .push((*render_entity, *visible_main_entity));
 
                 // If the next entity in the old list isn't equal to the entity we
                 // just marked visible, then our entity is newly visible this frame.
@@ -249,6 +293,16 @@ impl RenderVisibleEntitiesClass {
             self.removed_entities
                 .extend(old_entity_cpu_culling_iter.copied());
         }
+        // The diff is complete and no iterator still borrows the old list.
+        // Keep the old capacity for changed lists; growth remains unrestricted.
+        #[cfg(target_os = "ios")]
+        if reuse && !visible_mesh_entities_cpu_culling.is_empty()
+            && self.entities_cpu_culling.capacity() >= visible_mesh_entities_cpu_culling.len()
+        {
+            PLATINUM_VISIBILITY_CAPACITY_REUSED.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        }
+        self.entities_cpu_culling.clear();
+        self.entities_cpu_culling.extend_from_slice(visible_mesh_entities_cpu_culling);
     }
 
     /// Returns the list of newly-added entities.
@@ -425,6 +479,32 @@ fn collect_visible_cpu_culled_entities_for_subview(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn persistent_visibility_matches_original_deltas_and_pair_identity() {
+        let a = (Entity::PLACEHOLDER, MainEntity::from(Entity::from_bits(1)));
+        let b = (Entity::PLACEHOLDER, MainEntity::from(Entity::from_bits(2)));
+        let c = (Entity::PLACEHOLDER, MainEntity::from(Entity::from_bits(3)));
+        let remapped_b = (Entity::from_bits(4), b.1);
+        let mut original = RenderVisibleEntitiesClass::default();
+        let mut persistent = RenderVisibleEntitiesClass::default();
+        let frames = [vec![a,b,c], vec![a,b,c], vec![b,c], vec![remapped_b,c],
+            vec![], vec![a,c], vec![a,c]];
+        for frame in frames {
+            original.prepare_for_new_frame();
+            persistent.prepare_for_new_frame();
+            let capacity = persistent.entities_cpu_culling.capacity();
+            let allocation = persistent.entities_cpu_culling.as_ptr();
+            original.update_cpu_culled_entities_impl(&frame, false);
+            persistent.update_cpu_culled_entities_impl(&frame, true);
+            assert_eq!(persistent.entities_cpu_culling, original.entities_cpu_culling);
+            assert_eq!(persistent.added_entities, original.added_entities);
+            assert_eq!(persistent.removed_entities, original.removed_entities);
+            if capacity >= frame.len() && capacity > 0 {
+                assert_eq!(persistent.entities_cpu_culling.as_ptr(), allocation);
+            }
+        }
+    }
 
     #[test]
     fn cpu_visible_entity_pair_lookup_uses_main_entity_sort_order() {

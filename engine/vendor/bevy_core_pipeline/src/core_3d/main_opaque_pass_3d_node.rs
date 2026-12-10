@@ -143,7 +143,7 @@ pub fn main_opaque_pass_3d(
             prepass.depth.is_some() && prepass.normal.is_none()
                 && prepass.motion_vectors.is_none() && prepass.deferred.is_none())
         && let Some(contract) = world.get::<crate::PlatinumLateSpatial>(view_entity)
-            .filter(|contract| contract.eligible)
+            .filter(|contract| contract.eligible && contract.main_fusion_permitted())
         && let Some(phases) = world.get_resource::<ViewSortedRenderPhases<Transparent3d>>()
         && let Some(transparent_phase) = phases.get(&extracted_view.retained_view_entity)
         && !transparent_phase.items.is_empty()

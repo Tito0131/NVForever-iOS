@@ -455,6 +455,12 @@ impl SpecializedComputePipeline for DownsampleDepthPipeline {
 
     fn specialize(&self, key: Self::Key) -> ComputePipelineDescriptor {
         let mut shader_defs = vec![];
+        // Apple GPUs execute many short-lived depth reductions each frame.
+        // The packed tile trades 4 KiB of workgroup storage for seven fewer
+        // barriers. Other platforms and meshlet variants retain the original.
+        if cfg!(target_os = "ios") {
+            shader_defs.push("PLATINUM_DEPTH_REDUCTION".into());
+        }
         if key.contains(DownsampleDepthPipelineKey::MULTISAMPLE) {
             shader_defs.push("MULTISAMPLE".into());
         }

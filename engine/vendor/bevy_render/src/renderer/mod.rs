@@ -135,7 +135,8 @@ pub fn render_system(
     #[cfg(target_os = "ios")]
     let mut pending_empty_flush = false;
     #[cfg(target_os = "ios")]
-    let can_merge_late = merge_late_flush_enabled() && present_state.get_mut(world).is_ok_and(|(_, windows, _, _)| {
+    let can_merge_late = crate::view::window::late_drawable_requested()
+        && merge_late_flush_enabled() && present_state.get_mut(world).is_ok_and(|(_, windows, _, _)| {
         let mut windows = windows.iter();
         windows.next().is_some_and(|(_, window, surface)| surface.is_some() && window.late_copy_ready()) && windows.next().is_none()
     });
@@ -148,15 +149,16 @@ pub fn render_system(
             // Retain the queue flush (pending uploads, callbacks and fence order)
             // even if no screenshot/readback is requested. Skip only the dummy
             // user command encoder, not the queue synchronization contract.
-            wgpu::hal::metal::platinum_profile_submit(3, || {
-                if !crate::view::screenshot::has_pending_screenshots(world)
-                    && !crate::gpu_readback::has_pending_readbacks(world) {
-                    if can_merge_late {
-                        pending_empty_flush = true;
-                    } else {
-                        flush_empty_finalization(render_queue);
-                    }
+            if !crate::view::screenshot::has_pending_screenshots(world)
+                && !crate::gpu_readback::has_pending_readbacks(world) {
+                if can_merge_late {
+                    pending_empty_flush = true;
                 } else {
+                    // This helper already tags its actual submit.
+                    flush_empty_finalization(render_queue);
+                }
+            } else {
+                wgpu::hal::metal::platinum_profile_submit(3, || {
                     PLATINUM_FULL_FINALIZATIONS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
                     let mut encoder = render_device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
                         label: Some("platinum frame finalization"),
@@ -164,8 +166,8 @@ pub fn render_system(
                     crate::view::screenshot::submit_screenshot_commands(world, screenshot_state, &mut encoder);
                     crate::gpu_readback::submit_readback_commands(world, &mut encoder);
                     render_queue.submit([encoder.finish()]);
-                }
-            });
+                });
+            }
         }
         #[cfg(not(target_os = "ios"))]
         {

@@ -295,7 +295,7 @@ impl SurfaceGuard<'_> {
 
 // Requested at launch, not while a surface is live. Normal rendering is unchanged.
 #[cfg(target_os = "ios")]
-fn late_drawable_requested() -> bool {
+pub(crate) fn late_drawable_requested() -> bool {
     static ENABLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ENABLE.get_or_init(|| std::env::var("NVF_IOS_LATE_DRAWABLE").is_ok_and(|v| v == "1"))
 }

@@ -705,6 +705,48 @@ impl_atomic_pod!(MeshInputUniform, MeshInputUniformBlob);
 
 impl_atomic_pod!(PreviousMeshInputUniform, PreviousMeshInputUniformBlob);
 
+// A rigid mesh with identical GPU input needs no new temporal record.
+// Compare every byte other than the two per-frame bookkeeping fields;
+// material slots, allocation offsets, flags and geometry are included.
+// Exclude deforming meshes because their previous joint/morph data can
+// change without a change to the object transform. Same-frame updates
+// also retain the original path to avoid altering temporal semantics.
+#[cfg(any(target_os = "ios", test))]
+fn platinum_can_keep_rigid_input(old: &MeshInputUniform, new: &MeshInputUniform) -> bool {
+    if old.timestamp == new.timestamp
+        || old.current_skin_index != u32::MAX || new.current_skin_index != u32::MAX
+        || old.morph_descriptor_index != u32::MAX || new.morph_descriptor_index != u32::MAX
+    {
+        return false;
+    }
+    let mut normalized = *new;
+    normalized.timestamp = old.timestamp;
+    normalized.previous_input_index = old.previous_input_index;
+    bytemuck::bytes_of(old) == bytemuck::bytes_of(&normalized)
+}
+
+#[cfg(target_os = "ios")]
+fn platinum_rigid_residency_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("NVF_PLATINUM_RIGID_RESIDENCY")
+        .as_deref() != Some(std::ffi::OsStr::new("0")))
+}
+
+#[cfg(target_os = "ios")]
+static PLATINUM_RIGID_INPUTS_RETAINED: AtomicU64 = AtomicU64::new(0);
+#[cfg(target_os = "ios")]
+static PLATINUM_BOUNDS_RETAINED: AtomicU64 = AtomicU64::new(0);
+#[cfg(target_os = "ios")]
+static PLATINUM_EMPTY_MESH_TASKS_SKIPPED: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(target_os = "ios")]
+pub fn platinum_rigid_residency_totals() -> (bool, u64, u64, u64) {
+    (platinum_rigid_residency_enabled(),
+        PLATINUM_RIGID_INPUTS_RETAINED.load(Ordering::Relaxed),
+        PLATINUM_BOUNDS_RETAINED.load(Ordering::Relaxed),
+        PLATINUM_EMPTY_MESH_TASKS_SKIPPED.load(Ordering::Relaxed))
+}
+
 /// Information about each mesh instance needed to cull it on GPU.
 ///
 /// This consists of its axis-aligned bounding box (AABB).
@@ -2611,6 +2653,11 @@ pub fn collect_meshes_for_gpu_building(
         let mesh_culling_data_buffer = &*mesh_culling_data_buffer;
         let morph_indices = &*morph_indices;
 
+        #[cfg(target_os = "ios")]
+        let retain_rigid = platinum_rigid_residency_enabled();
+        #[cfg(target_os = "ios")]
+        let mut empty_tasks = 0u64;
+
         // Spawn workers on the taskpool to prepare and update meshes in parallel.
         ComputeTaskPool::get().scope(|scope| {
             // Iterate through each queue, spawning a task for each queue. This loop completes quickly
@@ -2625,6 +2672,11 @@ pub fn collect_meshes_for_gpu_building(
                         ref mut changed,
                         ref mut removed,
                     } => {
+                        #[cfg(target_os = "ios")]
+                        if retain_rigid && changed.is_empty() && removed.is_empty() {
+                            empty_tasks += 1;
+                            continue;
+                        }
                         let prepared_tx = prepared_tx.clone();
                         let reextract_tx = reextract_tx.clone();
                         let removed_tx = removed_tx.clone();
@@ -2664,12 +2716,21 @@ pub fn collect_meshes_for_gpu_building(
                         ref mut changed_gpu_culling,
                         ref mut removed,
                     } => {
+                        #[cfg(target_os = "ios")]
+                        if retain_rigid && changed_cpu_culling.is_empty()
+                            && changed_gpu_culling.is_empty() && removed.is_empty()
+                        {
+                            empty_tasks += 1;
+                            continue;
+                        }
                         let prepared_tx = prepared_tx.clone();
                         let reextract_tx = reextract_tx.clone();
                         let removed_tx = removed_tx.clone();
                         scope.spawn(async move {
                             #[cfg(feature = "trace")]
                             let _span = info_span!("prepared_mesh_producer").entered();
+                            #[cfg(target_os = "ios")]
+                            let (mut retained_inputs, mut retained_bounds) = (0u64, 0u64);
                             for (entity, mesh_instance_builder, mesh_culling_builder) in
                                 changed_cpu_culling
                                     .drain(..)
@@ -2733,20 +2794,47 @@ pub fn collect_meshes_for_gpu_building(
                                 let current_uniform_index =
                                     render_mesh_instance.gpu_specific.current_uniform_index();
 
-                                let previous_world_from_local = current_input_buffer
-                                    .get_unchecked(current_uniform_index)
-                                    .world_from_local;
-                                let previous_input_index =
-                                    previous_input_buffer.push(PreviousMeshInputUniform {
-                                        world_from_local: previous_world_from_local,
-                                    });
-                                prepared.mesh_input_uniform.previous_input_index =
-                                    previous_input_index;
+                                let old_input = current_input_buffer.get_unchecked(current_uniform_index);
+                                #[cfg(target_os = "ios")]
+                                let keep_input = retain_rigid
+                                    && platinum_can_keep_rigid_input(&old_input, &prepared.mesh_input_uniform);
+                                #[cfg(not(target_os = "ios"))]
+                                let keep_input = false;
+                                if !keep_input {
+                                    let previous_input_index =
+                                        previous_input_buffer.push(PreviousMeshInputUniform {
+                                            world_from_local: old_input.world_from_local,
+                                        });
+                                    prepared.mesh_input_uniform.previous_input_index =
+                                        previous_input_index;
+                                    current_input_buffer
+                                        .set(current_uniform_index, prepared.mesh_input_uniform);
+                                } else {
+                                    // An older timestamp makes the shader use the unchanged
+                                    // current transform as the previous transform.
+                                    #[cfg(target_os = "ios")]
+                                    { retained_inputs += 1; }
+                                }
 
-                                current_input_buffer
-                                    .set(current_uniform_index, prepared.mesh_input_uniform);
+                                // Bounds are model-space and may stay constant even when the
+                                // object moves. Do not dirty an identical culling record.
+                                #[cfg(target_os = "ios")]
+                                if retain_rigid
+                                    && bytemuck::bytes_of(&mesh_culling_data_buffer.get(current_uniform_index))
+                                        == bytemuck::bytes_of(&mesh_culling_builder)
+                                {
+                                    retained_bounds += 1;
+                                    continue;
+                                }
                                 mesh_culling_data_buffer
                                     .set(current_uniform_index, mesh_culling_builder);
+                            }
+
+                            // Publish once per worker, not once per mesh.
+                            #[cfg(target_os = "ios")]
+                            if retain_rigid {
+                                PLATINUM_RIGID_INPUTS_RETAINED.fetch_add(retained_inputs, Ordering::Relaxed);
+                                PLATINUM_BOUNDS_RETAINED.fetch_add(retained_bounds, Ordering::Relaxed);
                             }
 
                             for entity in removed.drain(..) {
@@ -2764,6 +2852,10 @@ pub fn collect_meshes_for_gpu_building(
             drop(reextract_tx);
             drop(removed_tx);
         });
+        #[cfg(target_os = "ios")]
+        if retain_rigid {
+            PLATINUM_EMPTY_MESH_TASKS_SKIPPED.fetch_add(empty_tasks, Ordering::Relaxed);
+        }
     }
 
     while let Ok(batch) = prepared_rx.recv() {
@@ -5069,5 +5161,39 @@ mod tests {
             // Check for equality.
             assert_eq!(test_zero_positions, reference_zero_positions);
         }
+    }
+}
+
+#[cfg(test)]
+mod platinum_rigid_residency_tests {
+    use super::*;
+    fn rigid() -> MeshInputUniform {
+        MeshInputUniform { current_skin_index: u32::MAX, morph_descriptor_index: u32::MAX,
+            timestamp: 7, previous_input_index: 3, ..Default::default() }
+    }
+    #[test]
+    fn only_temporal_bookkeeping_can_be_ignored() {
+        let old = rigid();
+        let mut new = old;
+        new.timestamp = 8;
+        new.previous_input_index = u32::MAX;
+        assert!(platinum_can_keep_rigid_input(&old, &new));
+        new.first_vertex_index += 1;
+        assert!(!platinum_can_keep_rigid_input(&old, &new));
+        new.first_vertex_index = old.first_vertex_index;
+        new.world_from_local[0].x += 1.0;
+        assert!(!platinum_can_keep_rigid_input(&old, &new));
+    }
+    #[test]
+    fn deforming_and_same_frame_inputs_are_never_retained() {
+        let old = rigid();
+        assert!(!platinum_can_keep_rigid_input(&old, &old));
+        let mut new = old;
+        new.timestamp += 1;
+        new.current_skin_index = 0;
+        assert!(!platinum_can_keep_rigid_input(&old, &new));
+        new.current_skin_index = u32::MAX;
+        new.morph_descriptor_index = 0;
+        assert!(!platinum_can_keep_rigid_input(&old, &new));
     }
 }

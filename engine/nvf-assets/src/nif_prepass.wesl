@@ -103,8 +103,11 @@ fn test_fragment(in: VertexOutput) -> u32 {
         if alpha < BLENDED_CUTOFF {
             discard;
         }
-    } else {
-        // Premultiplied and multiply shapes: as Bevy tests them.
+    } else if alpha_mode == pbr_types::STANDARD_MATERIAL_FLAGS_ALPHA_MODE_PREMULTIPLIED {
+        // Only premultiplied mode can discard in Bevy's remaining fallback.
+        // Preserve its full RGBA test (including alternate UV selection).
+        // Opaque/multiply modes cannot discard in that helper and need no
+        // second material lookup or base-color texture sample here.
         prepass_sample_color_and_alpha_discard(in);
     }
     return mask;

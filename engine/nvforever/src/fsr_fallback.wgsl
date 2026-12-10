@@ -90,3 +90,5 @@ fn spatial_luma(rgb: vec3<f32>) -> f32 {
     let c = max(textureSampleLevel(source, linear_sampler, p.xy / vec2<f32>(resolution.xy), 0.0).rgb, vec3<f32>(0.0));
     return max(dot(c, vec3<f32>(0.2126, 0.7152, 0.0722)), 1.0e-4);
 }
+
+// Consolidated device-validation checkpoint; no shader behavior change.

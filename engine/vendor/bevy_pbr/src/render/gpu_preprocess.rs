@@ -1675,6 +1675,15 @@ pub(crate) fn run_build_indirect_parameters(
         return;
     };
 
+    // Counted multi-draw consumes the GPU-generated batch counter. The
+    // fixed-count variant writes every command (including zero-instance
+    // commands) and neither reads nor increments this counter. Match the
+    // feature used to specialize build_indirect_params.wesl; preserve the
+    // established reset path everywhere except iOS without that feature.
+    let reset_batch_counts = !cfg!(target_os = "ios")
+        || ctx.render_device().wgpu_device().features()
+            .contains(WgpuFeatures::MULTI_DRAW_INDIRECT_COUNT);
+
     // On iOS do not allocate a command buffer for a view with no actual
     // reset/build dispatch. Even a reset-only phase is real work and must run.
     #[cfg(target_os = "ios")]
@@ -1683,10 +1692,10 @@ pub(crate) fn run_build_indirect_parameters(
         let Some(indices) = view_build_indirect_parameters_uniform_indices.get(phase_id) else { return false; };
         (groups.reset_indexed_indirect_batch_sets.is_some()
             && groups.build_indexed_indirect.is_some()
-            && (buffers.batch_set_count(true) > 0 || indices.indexed.iter().any(|m| m.batch_count > 0)))
+            && ((reset_batch_counts && buffers.batch_set_count(true) > 0) || indices.indexed.iter().any(|m| m.batch_count > 0)))
         || (groups.reset_non_indexed_indirect_batch_sets.is_some()
             && groups.build_non_indexed_indirect.is_some()
-            && (buffers.batch_set_count(false) > 0 || indices.non_indexed.iter().any(|m| m.batch_count > 0)))
+            && ((reset_batch_counts && buffers.batch_set_count(false) > 0) || indices.non_indexed.iter().any(|m| m.batch_count > 0)))
     }) {
         return;
     }
@@ -1719,31 +1728,37 @@ pub(crate) fn run_build_indirect_parameters(
             &phase_build_indirect_params_bind_groups.reset_indexed_indirect_batch_sets,
             &phase_build_indirect_params_bind_groups.build_indexed_indirect,
         ) {
-            compute_pass.set_pipeline(reset_indirect_batch_sets_pipeline);
-            compute_pass.set_bind_group(0, reset_indexed_indirect_batch_sets_bind_group, &[]);
             let workgroup_count = phase_indirect_parameters_buffers
                 .batch_set_count(true)
                 .div_ceil(WORKGROUP_SIZE);
-            if workgroup_count > 0 {
+            if reset_batch_counts && workgroup_count > 0 {
+                compute_pass.set_pipeline(reset_indirect_batch_sets_pipeline);
+                compute_pass.set_bind_group(0, reset_indexed_indirect_batch_sets_bind_group, &[]);
                 compute_pass.dispatch_workgroups(workgroup_count as u32, 1, 1);
             }
 
-            compute_pass.set_pipeline(build_indexed_indirect_params_pipeline);
-
+            // Only encode state changes for real dispatches. In particular,
+            // a reset-only batch must still run on the counted-draw path.
+            let mut build_pipeline_set = false;
             for indexed_build_indirect_parameters_metadata in
                 &build_indirect_parameters_uniform_index.indexed
             {
+                let workgroup_count = indexed_build_indirect_parameters_metadata
+                    .batch_count
+                    .div_ceil(WORKGROUP_SIZE as u32);
+                if workgroup_count == 0 {
+                    continue;
+                }
+                if !build_pipeline_set {
+                    compute_pass.set_pipeline(build_indexed_indirect_params_pipeline);
+                    build_pipeline_set = true;
+                }
                 compute_pass.set_bind_group(
                     0,
                     build_indirect_indexed_params_bind_group,
                     &[indexed_build_indirect_parameters_metadata.uniform_offset],
                 );
-                let workgroup_count = indexed_build_indirect_parameters_metadata
-                    .batch_count
-                    .div_ceil(WORKGROUP_SIZE as u32);
-                if workgroup_count > 0 {
-                    compute_pass.dispatch_workgroups(workgroup_count, 1, 1);
-                }
+                compute_pass.dispatch_workgroups(workgroup_count, 1, 1);
             }
         }
 
@@ -1755,31 +1770,37 @@ pub(crate) fn run_build_indirect_parameters(
             &phase_build_indirect_params_bind_groups.reset_non_indexed_indirect_batch_sets,
             &phase_build_indirect_params_bind_groups.build_non_indexed_indirect,
         ) {
-            compute_pass.set_pipeline(reset_indirect_batch_sets_pipeline);
-            compute_pass.set_bind_group(0, reset_non_indexed_indirect_batch_sets_bind_group, &[]);
             let workgroup_count = phase_indirect_parameters_buffers
                 .batch_set_count(false)
                 .div_ceil(WORKGROUP_SIZE);
-            if workgroup_count > 0 {
+            if reset_batch_counts && workgroup_count > 0 {
+                compute_pass.set_pipeline(reset_indirect_batch_sets_pipeline);
+                compute_pass.set_bind_group(0, reset_non_indexed_indirect_batch_sets_bind_group, &[]);
                 compute_pass.dispatch_workgroups(workgroup_count as u32, 1, 1);
             }
 
-            compute_pass.set_pipeline(build_non_indexed_indirect_params_pipeline);
-
+            // Only encode state changes for real dispatches. In particular,
+            // a reset-only batch must still run on the counted-draw path.
+            let mut build_pipeline_set = false;
             for non_indexed_build_indirect_parameters_metadata in
                 &build_indirect_parameters_uniform_index.non_indexed
             {
+                let workgroup_count = non_indexed_build_indirect_parameters_metadata
+                    .batch_count
+                    .div_ceil(WORKGROUP_SIZE as u32);
+                if workgroup_count == 0 {
+                    continue;
+                }
+                if !build_pipeline_set {
+                    compute_pass.set_pipeline(build_non_indexed_indirect_params_pipeline);
+                    build_pipeline_set = true;
+                }
                 compute_pass.set_bind_group(
                     0,
                     build_indirect_non_indexed_params_bind_group,
                     &[non_indexed_build_indirect_parameters_metadata.uniform_offset],
                 );
-                let workgroup_count = non_indexed_build_indirect_parameters_metadata
-                    .batch_count
-                    .div_ceil(WORKGROUP_SIZE as u32);
-                if workgroup_count > 0 {
-                    compute_pass.dispatch_workgroups(workgroup_count, 1, 1);
-                }
+                compute_pass.dispatch_workgroups(workgroup_count, 1, 1);
             }
         }
     }

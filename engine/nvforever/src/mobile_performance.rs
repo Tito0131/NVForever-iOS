@@ -460,14 +460,14 @@ pub fn register(app: &mut App) {
         setting(
             "mobile-fps",
             "Frame rate limit",
-            if cfg!(target_os="ios") { "60 FPS is the sustained-performance target. Higher limits can increase heat; Off is uncapped. Actual FPS depends on workload and display cadence." } else { "30 FPS reduces power use; 60 FPS makes motion smoother. Actual frame rate depends on the scene and phone." },
+            "60 FPS targets smooth gameplay; 30 FPS reduces power use. Actual FPS depends on workload and display cadence.",
         ),
         ChoiceList {
-            names: |w| names(if cfg!(target_os="ios") { vec!["30".into(),"60".into(),"90".into(),"120".into(),"Off".into()] } else { vec!["30".into(), "60".into()] }, fps_chosen(w)),
+            names: |w| names(vec!["30".into(), "60".into()], fps_chosen(w)),
             chosen: fps_chosen,
             pick: pick_fps,
             save: fps_chosen,
-            load: |_, value| matches!(value, "30" | "60" | CUSTOM) || cfg!(target_os="ios") && matches!(value,"90"|"120"|"Off"),
+            load: |_, value| matches!(value, "30" | "60" | CUSTOM) || cfg!(target_os="ios") && matches!(value,"90"|"120"|"144"|"Off"),
             ask_keep: false,
         },
     );
@@ -574,7 +574,7 @@ impl ThermalRuntime {
         #[cfg(not(target_os="ios"))]
         let cap=self.policy.cap(requested);
         #[cfg(target_os="ios")]
-        let cap=self.policy.ios_cap(if self.automatic_cap {policy::sustained_gameplay_cap(requested)} else {requested});
+        let cap=self.policy.ios_cap(requested);
         #[cfg(target_os="ios")]
         {
             let ceiling=if self.ios_critical {20} else if self.ios_menu_saving {30} else {0};
@@ -627,6 +627,10 @@ impl ThermalRuntime {
         if matches!(requested, UpscalerChoice::Sgsr2(_)) { UpscalerChoice::Sgsr2(quality) } else { UpscalerChoice::Fsr(quality) }
     }
 }
+
+/// Absolute iOS frame ceiling, shared by saved settings, launch and benchmark overrides.
+#[cfg(target_os="ios")]
+pub(crate) fn ios_frame_cap(requested: u32) -> u32 { policy::sustained_gameplay_cap(requested) }
 
 /// The actual limiter uses this without changing the requested/persisted FramePace.
 /// Absent on desktop: the original cap is returned exactly.
@@ -759,12 +763,12 @@ fn thermal_update(
 }
 
 fn fps_chosen(world: &World) -> String {
-    match world.resource::<FramePace>().cap {
+    let cap = world.resource::<FramePace>().cap;
+    #[cfg(target_os="ios")]
+    let cap = if cap == 30 { 30 } else { 60 };
+    match cap {
         30 => "30",
         60 => "60",
-        90 if cfg!(target_os="ios") => "90",
-        120 if cfg!(target_os="ios") => "120",
-        0 if cfg!(target_os="ios") => "Off",
         _ => CUSTOM,
     }
     .into()
@@ -773,9 +777,6 @@ fn pick_fps(world: &mut World, value: &str) -> bool {
     let cap = match value {
         "30" => 30,
         "60" => 60,
-        "90" if cfg!(target_os="ios") => 90,
-        "120" if cfg!(target_os="ios") => 120,
-        "Off" if cfg!(target_os="ios") => 0,
         _ => return false,
     };
     FrameLimit::for_cap(world, cap).is_some_and(|request| request.take(world))

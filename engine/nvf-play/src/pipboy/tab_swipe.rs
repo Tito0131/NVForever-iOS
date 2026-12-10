@@ -115,15 +115,32 @@ pub(crate) struct Navigation<'w,'s> {
     state:Option<ResMut<'w,Swipe>>, options:Option<Res<'w,Options>>,
     nodes:NavigationStrips<'w,'s>,
 }
+fn needs_regions(phase: TouchPhase, pending: bool) -> bool {
+    phase == TouchPhase::Started || pending
+}
+
+#[cfg(test)]
+#[test]
+fn region_work_is_limited_to_new_or_owned_navigation_contacts() {
+    for phase in [TouchPhase::Started, TouchPhase::Moved, TouchPhase::Ended, TouchPhase::Canceled] {
+        assert!(needs_regions(phase, true));
+        assert_eq!(needs_regions(phase, false), phase == TouchPhase::Started);
+    }
+}
+
 impl Navigation<'_,'_> {
     pub(super) fn cancel(&mut self) {if let Some(state)=self.state.as_deref_mut() {state.cancel();}}
-    pub(super) fn observe(&mut self,pip:&PipBoy,screen:&super::PipBoyScreen,point:&super::touch_items::Point,id:Option<u64>,at:Option<Vec2>,mut regions:Vec<Region>)->bool {
+    pub(super) fn observe(&mut self,pip:&PipBoy,screen:&super::PipBoyScreen,point:&super::touch_items::Point,id:Option<u64>,at:Option<Vec2>,regions:impl FnOnce()->Vec<Region>)->bool {
         let (Some(state),Some(options))=(self.state.as_deref_mut(),self.options.as_deref()) else {return false};
         let changed=state.enabled.is_some_and(|old|old!=options.enabled);
         let pending=state.contact.is_some();
         state.enabled=Some(options.enabled);
         if changed {state.cancel();if pending {return true}}
         if !options.enabled {state.cancel();return false}
+        // Only a new contact or an existing navigation gesture can use strip
+        // geometry. Ordinary item scrolling must not rebuild the native regions.
+        if !needs_regions(point.phase, pending) {return false}
+        let mut regions=regions();
         for (entity,strip,node,transform,clip,visible) in &self.nodes {
             if visible.is_some_and(|v|!v.get()) || !node.size().is_finite() || node.size().min_element()<=0.0 {continue}
             let mut rect=Rect::from_center_size(transform.transform_point2(Vec2::ZERO),node.size());

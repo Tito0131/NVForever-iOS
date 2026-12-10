@@ -1383,7 +1383,7 @@ pub(crate) fn drive_pointer(
             out.write(PointerInput::new(touch_items::POINTER, Location { target: target.clone(), position: Vec2::splat(-1.0) }, PointerAction::Cancel));
         }
         if let Some((point, at)) = touch.take_projected() {
-            let nav = navigation.observe(&pip,&screen,&point,touch.contact_id(),at,touch_routing.navigation_regions(&pip));
+            let nav = navigation.observe(&pip,&screen,&point,touch.contact_id(),at,|| touch_routing.navigation_regions(&pip));
             if nav {
                 touch.suppress_navigation();
                 out.write(PointerInput::new(touch_items::POINTER,Location {target:target.clone(),position:at.unwrap_or(Vec2::splat(-1.0))},PointerAction::Cancel));

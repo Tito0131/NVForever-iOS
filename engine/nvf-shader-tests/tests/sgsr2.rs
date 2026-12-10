@@ -17,6 +17,7 @@ fn reset_path_keeps_spatial_filter_and_output_stores() {
 fn sgsr2_passes_validate_and_compile_to_spirv() {
     for (entry, source) in [
         ("convert", include_str!("../../vendor/sgsr2/convert.wgsl")),
+        ("convert_raw_depth", include_str!("../../vendor/sgsr2/convert.wgsl")),
         ("upscale", include_str!("../../vendor/sgsr2/upscale.wgsl")),
         ("upscale_marked", include_str!("../../vendor/sgsr2/upscale.wgsl")),
     ] {
@@ -87,7 +88,10 @@ fn fused_depth_mapping_preserves_sample_order_and_discontinuity() {
     assert!(source.contains("textureLoad(depth, p10, 0), textureLoad(depth, p00, 0)"));
     assert!(source.contains("top_left = correct_depth_samples(top_left);"));
     assert!(source.contains("bottom_right = correct_depth_samples(bottom_right);"));
-    assert!(source.contains("if (params.flags & 4u) != 0u"));
+    assert!(source.contains("if fused_depth {"));
+    assert!(source.contains("convert_impl(id, false);"));
+    assert!(source.contains("convert_impl(id, true);"));
+    assert!(!source.contains("if (params.flags & 4u) != 0u"));
 }
 
 #[test]

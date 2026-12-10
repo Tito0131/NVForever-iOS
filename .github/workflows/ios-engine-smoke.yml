@@ -13,7 +13,7 @@ on:
         options: [macos-15-intel, macos-15]
         default: macos-15-intel
   push:
-    branches: [mojave-engine-integration, mojave-0.0.29-dev, mojave-0.0.30-dev, mojave-0.0.31-dev, platinum-native-reconstruction]
+    branches: [mojave-engine-integration, mojave-0.0.29-dev, mojave-0.0.30-dev, mojave-0.0.31-dev, platinum-native-reconstruction, platinum-sustained-efficiency]
     paths:
       - '.github/workflows/ios-engine-smoke.yml'
       - 'docs/platinum-ipa-milestone.txt'
@@ -48,7 +48,7 @@ jobs:
     # Reconstruction commits normally use the independent cargo-check workflow.
     # Explicit marker on the pushed head commit or a manual dispatch requests
     # an optimized device IPA. Other existing development branches are unchanged.
-    if: ${{ github.event_name == 'workflow_dispatch' || github.ref_name != 'platinum-native-reconstruction' || contains(github.event.head_commit.message, '[platinum-ipa]') }}
+    if: ${{ github.event_name == 'workflow_dispatch' || (github.ref_name != 'platinum-native-reconstruction' && github.ref_name != 'platinum-sustained-efficiency') || contains(github.event.head_commit.message, '[platinum-ipa]') }}
     runs-on: ${{ inputs.runner || 'macos-15-intel' }}
     timeout-minutes: 350
     env:

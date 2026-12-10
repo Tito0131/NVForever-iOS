@@ -29,6 +29,9 @@ permissions:
 
 jobs:
   ios-integration-check:
+    # The sustained-efficiency branch defers standalone verification until
+    # explicitly requested; manual dispatch remains available.
+    if: ${{ github.event_name == 'workflow_dispatch' || github.ref_name != 'platinum-sustained-efficiency' || contains(github.event.head_commit.message, '[platinum-check]') }}
     runs-on: ${{ inputs.runner || 'macos-15' }}
     timeout-minutes: 90
     env:

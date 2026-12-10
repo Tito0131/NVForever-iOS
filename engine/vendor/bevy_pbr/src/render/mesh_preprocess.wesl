@@ -278,6 +278,8 @@ fn main(@builtin(global_invocation_id) global_invocation_id: vec3<u32>) {
         let neg_infinity = bitcast<f32>(0xff800000u);
         var ndc_bounds = vec4(infinity, infinity, neg_infinity, neg_infinity);
         var max_depth_view = neg_infinity;
+        @if(PLATINUM_SELECTIVE_OCCLUSION)
+        var valid_projection = true;
 
         // Build up the AABB by taking each corner of this mesh's OBB, transforming
         // it, and updating the AABB and depth accordingly.
@@ -305,6 +307,14 @@ fn main(@builtin(global_invocation_id) global_invocation_id: vec3<u32>) {
             @if(!EARLY_PHASE)
             let ndc_pos = position_world_to_ndc(world_pos);
 
+            // Check all corners before min/max or near-plane clamping can
+            // hide invalid projections. Keep ambiguous candidates visible.
+            @if(PLATINUM_SELECTIVE_OCCLUSION) {
+                valid_projection = valid_projection
+                    && all(abs(ndc_pos.xy) <= vec2(1.0))
+                    && ndc_pos.z >= 0.0 && ndc_pos.z < 1.0;
+            }
+
             // Reduce in NDC; the UV conversion is monotonic on each axis.
             ndc_bounds = vec4(min(ndc_bounds.xy, ndc_pos.xy), max(ndc_bounds.zw, ndc_pos.xy));
             max_depth_view = max(max_depth_view, view_pos.z);
@@ -329,7 +339,7 @@ fn main(@builtin(global_invocation_id) global_invocation_id: vec3<u32>) {
         let max_depth_ndc = view_z_to_depth_ndc(max_depth_view);
 
         @if(PLATINUM_SELECTIVE_OCCLUSION)
-        let occluded = occlusion_culling::platinum_is_occluded(aabb, max_depth_ndc, depth_pyramid);
+        let occluded = valid_projection && occlusion_culling::platinum_is_occluded(aabb, max_depth_ndc, depth_pyramid);
         @else
         let occluded = max_depth_ndc < occlusion_culling::get_occluder_depth(
             aabb, occlusion_culling::get_aabb_size_in_pixels(aabb, depth_pyramid), depth_pyramid);

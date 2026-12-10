@@ -392,8 +392,8 @@ pub fn register(app: &mut App) {
     {
         app.init_resource::<crate::upscaler::sgsr2::SpatialScaling>();
         settings::add_setting(app,Setting {
-            key:"mobile-spatial-scaling",group:"Display",label:"Fast spatial scaling",
-            note:"Use edge-adaptive spatial anti-aliasing and reconstruction instead of temporal SGSR 2. Saves history memory; temporal reconstruction can still reduce motion shimmer more.",
+            key:"mobile-spatial-scaling",group:"Display",label:"Fast spatial anti-aliasing",
+            note:"On: low-overhead edge and subpixel reconstruction. Off: temporal SGSR 2, which can reduce motion shimmer further but uses motion vectors and history. World and output resolution are unchanged.",
             switches:"",get:|w|w.resource::<crate::upscaler::sgsr2::SpatialScaling>().0,
             set:|w,on|w.resource_mut::<crate::upscaler::sgsr2::SpatialScaling>().0=on,slider:None,
         });

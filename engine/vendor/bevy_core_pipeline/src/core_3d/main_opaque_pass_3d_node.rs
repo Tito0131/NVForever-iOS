@@ -132,26 +132,32 @@ pub fn main_opaque_pass_3d(
         render_pass.draw(0..3, 0..1);
     }
 
-    // Only the game's extracted simple gameplay contract can admit fusion.
-    // The existing standalone transparent system remains scheduled and will
-    // skip this view only if its nonempty phase was actually recorded here.
+    // The SGSR2 scene contract and an explicit empty transmission phase
+    // permit fusion independently of subsequent spatial or temporal upscale.
+    // Depth/normal/motion prepass data is already produced; it is not a
+    // main-pass attachment. Deferred rendering and OIT remain excluded.
+    // The standalone transparent system skips only work recorded here.
     #[cfg(target_os = "ios")]
     if platinum_fusion_enabled()
         && depth.texture().sample_count() == 1
+        && target.sampled_main_texture().is_none()
         && Viewport::from_viewport_and_override(camera.viewport.as_ref(), resolution_override).is_some()
         && world.get::<crate::oit::OrderIndependentTransparencySettings>(view_entity).is_none()
         && world.get::<crate::prepass::ViewPrepassTextures>(view_entity).is_some_and(|prepass|
-            prepass.depth.is_some() && prepass.normal.is_none()
-                && prepass.motion_vectors.is_none() && prepass.deferred.is_none())
+            prepass.depth.is_some() && prepass.deferred.is_none())
         && let Some(contract) = world.get::<crate::PlatinumLateSpatial>(view_entity)
-            .filter(|contract| contract.eligible && contract.main_fusion_permitted())
+            .filter(|contract| contract.main_fusion_permitted())
         && let Some(phases) = world.get_resource::<ViewSortedRenderPhases<Transparent3d>>()
         && let Some(transparent_phase) = phases.get(&extracted_view.retained_view_entity)
         && !transparent_phase.items.is_empty()
     {
         // Start the logical transparent phase with fresh tracked bindings,
         // just as its standalone render pass would. Do not reorder draws.
-        let _ = render_pass.wgpu_pass();
+        let raw = render_pass.wgpu_pass();
+        // A fresh render pass defaults to the full attachment scissor and
+        // transparent-black blend constant. Restore those dynamic states too.
+        raw.set_scissor_rect(0, 0, depth.texture().width(), depth.texture().height());
+        raw.set_blend_constant(bevy_render::render_resource::Color::TRANSPARENT);
         if let Some(viewport) =
             Viewport::from_viewport_and_override(camera.viewport.as_ref(), resolution_override)
         {

@@ -25,6 +25,8 @@ pub mod upscaling;
 #[derive(bevy_ecs::component::Component)]
 pub struct PlatinumLateSpatial {
     pub eligible: bool,
+    // Independent of whether late spatial scaling/pointwise grading is legal.
+    main_fusion_candidate: bool,
     size: core::sync::atomic::AtomicU64,
     fused: core::sync::atomic::AtomicBool,
     main_transparency_recorded: core::sync::atomic::AtomicBool,
@@ -32,7 +34,12 @@ pub struct PlatinumLateSpatial {
 }
 impl PlatinumLateSpatial {
     pub fn new(eligible: bool) -> Self {
-        Self { eligible, size: core::sync::atomic::AtomicU64::new(0), fused: core::sync::atomic::AtomicBool::new(false), main_transparency_recorded: core::sync::atomic::AtomicBool::new(false), main_fusion_permitted: core::sync::atomic::AtomicBool::new(false) }
+        Self { eligible, main_fusion_candidate: eligible, size: core::sync::atomic::AtomicU64::new(0), fused: core::sync::atomic::AtomicBool::new(false), main_transparency_recorded: core::sync::atomic::AtomicBool::new(false), main_fusion_permitted: core::sync::atomic::AtomicBool::new(false) }
+    }
+    /// Admission for the main scene pass, independent of later post effects.
+    pub fn with_main_fusion_candidate(mut self, candidate: bool) -> Self {
+        self.main_fusion_candidate = candidate;
+        self
     }
     pub fn arm(&self, width: u32, height: u32) {
         self.size.store((u64::from(width) << 32) | u64::from(height), core::sync::atomic::Ordering::Relaxed);
@@ -44,7 +51,7 @@ impl PlatinumLateSpatial {
         self.main_fusion_permitted.store(permitted, core::sync::atomic::Ordering::Relaxed);
     }
     pub(crate) fn main_fusion_permitted(&self) -> bool {
-        self.main_fusion_permitted.load(core::sync::atomic::Ordering::Relaxed)
+        self.main_fusion_candidate && self.main_fusion_permitted.load(core::sync::atomic::Ordering::Relaxed)
     }
     pub(crate) fn mark_main_transparency_recorded(&self) {
         self.main_transparency_recorded.store(true, core::sync::atomic::Ordering::Relaxed);

@@ -216,18 +216,23 @@ pub(crate) fn extract(
         // Conservative whitelist: leave every existing spatial/depth-dependent
         // post effect on the established early-upscale path. Only ordinary
         // gameplay with spatial scaling and pointwise grade may arm the marker.
-        let late_candidate = cfg!(target_os="ios")
+        // The intervening opaque reference capture is FSR-specific. Keep
+        // fusion limited to the existing SGSR2 gameplay renderer, irrespective
+        // of whether subsequent post-processing can operate at reduced size.
+        let main_fusion_candidate = cfg!(target_os="ios")
             && matches!(settings,UpscaleSettings::Sgsr2(_))
             && play_state.as_ref().is_some_and(|state| *state.get()==nvf_play::PlayState::Playing)
             && !pipboy_screen.as_ref().is_some_and(|screen| screen.on_model)
+            && !nvf_assets::authored::physical_pbr();
+        let late_candidate = main_fusion_candidate
             && !crate::hdr::on()
             && graphics.as_deref().is_some_and(|g| {
                 !g.glow && !g.bloom && !g.sharpen && !g.ambient_occlusion
                     && !g.light_shafts && !g.heat_haze && !g.volumetric_clouds
                     && !g.volumetric_light && !crate::ssgi::effective_enabled(g.ssgi)
-                    && !nvf_assets::authored::physical_pbr()
             });
-        commands.entity(entity).insert(bevy::core_pipeline::PlatinumLateSpatial::new(late_candidate));
+        commands.entity(entity).insert(bevy::core_pipeline::PlatinumLateSpatial::new(late_candidate)
+            .with_main_fusion_candidate(main_fusion_candidate));
         if let Some(grade)=grade.filter(|g| late_candidate && g.platinum_pointwise_frame()) {
             commands.entity(entity).insert(bevy::core_pipeline::tonemapping::PlatinumPointGrade {
                 tint: grade.tint, fade: grade.fade,

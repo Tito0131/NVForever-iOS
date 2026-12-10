@@ -138,6 +138,7 @@ pub fn main_opaque_pass_3d(
     #[cfg(target_os = "ios")]
     if platinum_fusion_enabled()
         && depth.texture().sample_count() == 1
+        && Viewport::from_viewport_and_override(camera.viewport.as_ref(), resolution_override).is_some()
         && world.get::<crate::oit::OrderIndependentTransparencySettings>(view_entity).is_none()
         && world.get::<crate::prepass::ViewPrepassTextures>(view_entity).is_some_and(|prepass|
             prepass.depth.is_some() && prepass.normal.is_none()
@@ -151,6 +152,11 @@ pub fn main_opaque_pass_3d(
         // Start the logical transparent phase with fresh tracked bindings,
         // just as its standalone render pass would. Do not reorder draws.
         let _ = render_pass.wgpu_pass();
+        if let Some(viewport) =
+            Viewport::from_viewport_and_override(camera.viewport.as_ref(), resolution_override)
+        {
+            render_pass.set_camera_viewport(&viewport);
+        }
         if let Err(err) = transparent_phase.render(&mut render_pass, world, view_entity) {
             error!("Error encountered while rendering the fused transparent phase {err:?}");
         }

@@ -407,6 +407,33 @@ impl SpecializedMeshPipeline for PrepassPipelineSpecializer {
             )?;
         }
 
+        // Material specialization may introduce a fragment stage for fading,
+        // alpha coverage or first-person depth. Decide only AFTER that hook.
+        // The stock vertex entry point with no fragment consumer only needs
+        // positions and (when present) joints/weights or morph indices.
+        #[cfg(target_os = "ios")]
+        if descriptor.fragment.is_none()
+            && descriptor.vertex.shader == self.pipeline.default_prepass_shader
+            && !["NORMAL_PREPASS", "NORMAL_PREPASS_OR_DEFERRED_PREPASS",
+                "MOTION_VECTOR_PREPASS", "DEFERRED_PREPASS",
+                "UNCLIPPED_DEPTH_ORTHO_EMULATION", "PREPASS_FRAGMENT", "MAY_DISCARD"]
+                .iter().any(|def| descriptor.vertex.shader_defs.contains(&ShaderDefVal::from(*def)))
+        {
+            const UNUSED_DEFS: &[&str] = &[
+                "VERTEX_UVS", "VERTEX_UVS_A", "VERTEX_UVS_B",
+                "VERTEX_UVS_A_COMPRESSED", "VERTEX_UVS_B_COMPRESSED",
+                "VERTEX_COLORS", "VERTEX_OUTPUT_INSTANCE_INDEX", "VISIBILITY_RANGE_DITHER",
+            ];
+            descriptor.vertex.shader_defs.retain(|def|
+                !UNUSED_DEFS.iter().any(|unused| *def == ShaderDefVal::from(*unused)));
+            // Leave the original buffer strides, offsets and slots intact.
+            // Only remove the declarations for UV0, UV1 and vertex color.
+            for buffer in &mut descriptor.vertex.buffers {
+                buffer.attributes.retain(|attribute| !matches!(attribute.shader_location, 1 | 2 | 7));
+            }
+            descriptor.vertex.shader_defs.push("PLATINUM_POSITION_ONLY".into());
+        }
+
         Ok(descriptor)
     }
 }

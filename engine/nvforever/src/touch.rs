@@ -223,7 +223,7 @@ const WAIT_BUTTON: usize = 22;
 const GRAB_BUTTON: usize = 23;
 fn ios_button_allowed(i:usize)->bool { !cfg!(target_os="ios") || BUTTONS[i].playing && i!=5 }
 fn ads_fire(i: usize) -> bool { cfg!(target_os = "ios") && i == ADS_FIRE_BUTTON }
-fn fire_drag_button(i: usize) -> bool { if cfg!(target_os = "ios") { ads_fire(i) || BUTTONS[i].control == Some(Control::Block) } else { BUTTONS[i].control == Some(Control::Use) } }
+fn fire_drag_button(i: usize) -> bool { if cfg!(target_os = "ios") { ads_fire(i) || matches!(BUTTONS[i].control, Some(Control::Block | Control::Grab)) } else { BUTTONS[i].control == Some(Control::Use) } }
 
 fn button_active(i: usize, playing: bool, paused_now: bool) -> bool {
     if cfg!(target_os = "ios") && (paused_now || !playing || !ios_button_allowed(i)) { return false; }
@@ -1362,7 +1362,7 @@ fn labels(mut commands: Commands, mut images: ResMut<Assets<Image>>) {
                             Some(Control::Use) => "fire",
                             Some(Control::Jump) => "jump",
                             Some(Control::CrouchSneak) => "sneak",
-                            Some(Control::Grab) => "take",
+                            Some(Control::Grab) => "grab",
                             _ => "",
                         }
                     };

@@ -420,6 +420,7 @@ pub(crate) fn sample_performance(
     let _=writeln!(line,"depth_prepass cumulative_early_snapshot_copies_skipped={}",bevy::core_pipeline::prepass::node::platinum_early_depth_copies_skipped());
     let _=writeln!(line,"tile_memory cumulative_fused_main_passes={}",bevy::core_pipeline::core_3d::platinum_fused_main_passes());
     let _=writeln!(line,"handoff_pacing_enabled={} cumulative_admission_waits={} render_idle_park_requested={} full_render_diagnostics={full_diagnostics}",handoff_pacing_enabled(),bevy::render::pipelined_rendering::platinum_admission_waits(),std::env::var_os("NVF_PLATINUM_RENDER_IDLE_PARK").as_deref()==Some(std::ffi::OsStr::new("1")));
+    let _=writeln!(line,"render_idle_park cumulative_waits={}",bevy::render::pipelined_rendering::platinum_idle_park_waits());
     let (direct_timeouts,deferred_reconfigures)=bevy::render::view::window::platinum_direct_recovery_totals();
     let _=writeln!(line,"presentation_recovery cumulative_direct_timeouts={direct_timeouts} cumulative_deferred_reconfigures={deferred_reconfigures} cumulative_missing_target_camera_skips={}",bevy::core_pipeline::schedule::platinum_missing_target_skips());
     if let (Some(g),Some(v))=(graphics.as_deref(),status.as_deref()) {let _=writeln!(line,"upscaler_status={}",v.describe(g.upscaler));}

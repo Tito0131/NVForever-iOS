@@ -1179,6 +1179,18 @@ pub fn respecialize_late_meshes(
     bytes: Option<Res<bevy::render::render_asset::RenderAssetBytesPerFrame>>,
     mut meshes: ParamSet<(Query<Entity, Added<Mesh3d>>, Query<&mut Mesh3d>)>,
 ) {
+    // All three PBR specialization paths now keep missing GPU meshes in
+    // their per-view pending queues. The iOS renderer no longer needs to
+    // mark every freshly spawned mesh dirty seven times. Keep the old
+    // path as an explicit rollback and for other platforms' test baselines.
+    #[cfg(target_os = "ios")]
+    {
+        static LEGACY_RETRY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if !*LEGACY_RETRY.get_or_init(|| std::env::var_os("NVF_PLATINUM_LEGACY_MESH_RETRY")
+            .as_deref() == Some(std::ffi::OsStr::new("1"))) {
+            return;
+        }
+    }
     let late = &mut *late;
     late.frame = late.frame.wrapping_add(1);
     if bytes.is_some_and(|b| b.max_bytes.is_some()) {

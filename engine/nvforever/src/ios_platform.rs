@@ -142,8 +142,16 @@ pub fn run() -> AppExit {
     let output_scale=if benchmark_active(){None}else{output.content_scale()};
     if let Some(scale)=output_scale {std::env::set_var("NVF_IOS_OUTPUT_CONTENT_SCALE",scale);}
     else {std::env::remove_var("NVF_IOS_OUTPUT_CONTENT_SCALE");}
+    // The earlier direct-output A19 baseline used an accidentally native-sized
+    // Low drawable. At the corrected 1.5x output the late copy has one quarter
+    // of that pixel payload. Queue the scene before requesting the drawable.
+    // Keep explicit benchmark choices and direct output at higher A19 sizes.
+    if !benchmark_active() && output_scale == Some("1.5") {
+        std::env::set_var("NVF_IOS_LATE_DRAWABLE","1");
+    }
+    let late_requested=std::env::var("NVF_IOS_LATE_DRAWABLE").is_ok_and(|v|v=="1");
     if let Ok(mut out)=fs::OpenOptions::new().append(true).open(&log) {
-        let _=writeln!(out,"output_resolution_startup={} content_scale={:?} benchmark_native_override={}",output.name(),output_scale,benchmark_active());
+        let _=writeln!(out,"output_resolution_startup={} content_scale={:?} benchmark_native_override={} late_drawable_final_request={late_requested}",output.name(),output_scale,benchmark_active());
     }
     // Apply saved texture detail before any image loader or worker can run.
     // The ordinary settings loader reads the same canonical key later.

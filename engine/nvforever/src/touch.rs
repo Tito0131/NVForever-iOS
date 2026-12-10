@@ -191,6 +191,13 @@ struct TouchState {
     combined_mouse: ButtonInput<MouseButton>,
 }
 impl TouchState {
+    // The dedicated stick wins if both left-side movement controls are held.
+    // Grab remains a Button so its native hold/release edges are independent.
+    fn movement_contact(&self) -> Option<&Contact> {
+        self.contacts.values().find(|c| matches!(c.role, Role::Move))
+            .or_else(|| self.contacts.iter().filter(|(_,c)| matches!(c.role, Role::Button(GRAB_BUTTON)))
+                .min_by_key(|(id,_)| **id).map(|(_,c)| c))
+    }
     fn cancel_touch(&mut self) {
         self.contacts.clear();
         self.prompt_contact = None;
@@ -223,7 +230,7 @@ const WAIT_BUTTON: usize = 22;
 const GRAB_BUTTON: usize = 23;
 fn ios_button_allowed(i:usize)->bool { !cfg!(target_os="ios") || BUTTONS[i].playing && i!=5 }
 fn ads_fire(i: usize) -> bool { cfg!(target_os = "ios") && i == ADS_FIRE_BUTTON }
-fn fire_drag_button(i: usize) -> bool { if cfg!(target_os = "ios") { ads_fire(i) || matches!(BUTTONS[i].control, Some(Control::Block | Control::Grab)) } else { BUTTONS[i].control == Some(Control::Use) } }
+fn fire_drag_button(i: usize) -> bool { if cfg!(target_os = "ios") { ads_fire(i) || BUTTONS[i].control == Some(Control::Block) } else { BUTTONS[i].control == Some(Control::Use) } }
 
 fn button_active(i: usize, playing: bool, paused_now: bool) -> bool {
     if cfg!(target_os = "ios") && (paused_now || !playing || !ios_button_allowed(i)) { return false; }
@@ -530,23 +537,17 @@ fn sync_touch(state: &mut TouchState, bindings: Option<&Bindings>, pause: bool) 
     wanted_mouse.clear();
     let mut controls = std::mem::take(&mut state.scratch_controls);
     controls.clear();
+    if state.playing && !state.movement_options.analog {
+        if let Some(c) = state.movement_contact() {
+            let d = c.position - c.origin;
+            if d.x > state.move_deadzone.x { controls.push(Control::SlideRight); }
+            if d.x < -state.move_deadzone.x { controls.push(Control::SlideLeft); }
+            if d.y > state.move_deadzone.y { controls.push(Control::Back); }
+            if d.y < -state.move_deadzone.y { controls.push(Control::Forward); }
+        }
+    }
     for c in state.contacts.values() {
         match c.role {
-            Role::Move if state.playing && !state.movement_options.analog => {
-                let d = c.position - c.origin;
-                if d.x > state.move_deadzone.x {
-                    controls.push(Control::SlideRight);
-                }
-                if d.x < -state.move_deadzone.x {
-                    controls.push(Control::SlideLeft);
-                }
-                if d.y > state.move_deadzone.y {
-                    controls.push(Control::Back);
-                }
-                if d.y < -state.move_deadzone.y {
-                    controls.push(Control::Forward);
-                }
-            }
             Role::Button(i) | Role::DialogueOverlay(i) => {
                 let b = BUTTONS[i];
                 if b.playing != state.playing {
@@ -1183,7 +1184,7 @@ fn input(
                     !(matches!(role, Role::Look) && state.look_owner.is_some()) && !state.contacts.values().any(|c| {
                         matches!(
                             (role, c.role),
-                            (Role::Move, Role::Move) | (Role::Look, Role::Look)
+                            (Role::Move, Role::Move) | (Role::Look, Role::Look) | (Role::Button(GRAB_BUTTON), Role::Button(GRAB_BUTTON))
                         )
                     })
                 });
@@ -1300,7 +1301,7 @@ fn input(
         touches.clear();
     }
     if options.analog && state.interactive_actions && !state.ui_capture {
-        let axes = state.contacts.values().find(|c| matches!(c.role, Role::Move)).map_or(Vec2::ZERO, |c|
+        let axes = state.movement_contact().map_or(Vec2::ZERO, |c|
             movement::axes((c.position-c.origin)*size, layout.config.diameter(Target::Stick, size)*0.5, layout.config.aiming.dead_zone));
         movement.publish(axes, previous_move);
     }
@@ -3442,6 +3443,24 @@ mod tests {
         let dead = layout.config.aiming.dead_zone;
         touch(app,w,id,TouchPhase::Moved,200.0,700.0-radius*(dead+amount*(1.0-dead)));
         app.update();
+    }
+    #[test]
+    fn grab_movement_has_independent_hold_and_stick_priority() {
+        let mut state = TouchState::default();
+        let contact = |role, position| Contact { origin: Vec2::ZERO, position, role, started: 0.0, dragged: true };
+        state.contacts.insert(2, contact(Role::Button(GRAB_BUTTON), Vec2::new(0.0,-0.1)));
+        state.contacts.insert(3, contact(Role::Look, Vec2::new(0.1,0.0)));
+        assert!(matches!(state.movement_contact().unwrap().role, Role::Button(GRAB_BUTTON)));
+        let axes = movement::axes(state.movement_contact().unwrap().position * 1000.0, 100.0, 0.1);
+        assert_eq!(axes, Vec2::Y);
+        state.contacts.insert(1, contact(Role::Move, Vec2::X));
+        assert!(matches!(state.movement_contact().unwrap().role, Role::Move));
+        state.contacts.remove(&1);
+        assert!(matches!(state.movement_contact().unwrap().role, Role::Button(GRAB_BUTTON)));
+        state.contacts.remove(&2);
+        assert!(state.movement_contact().is_none());
+        state.cancel_touch();
+        assert!(state.contacts.is_empty());
     }
     #[test]
     fn default_touch_stick_changes_actual_native_velocity_continuously_and_keeps_legacy_scheme() {

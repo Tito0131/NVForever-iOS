@@ -12,7 +12,7 @@ const BUILD_ID: &str = match option_env!("MOJAVE_BUILD_ID") { Some(id)=>id, None
 // Never changes saved graphics settings or overrides the thermal safety cap.
 #[derive(serde::Deserialize,Default)]
 #[serde(default,deny_unknown_fields)]
-struct Benchmark { drawable_latency:Option<u32>, fixed_resolution:bool, frame_cap:Option<u32>, late_drawable:Option<bool>, handoff_pacing:Option<bool>, baseline_cpu_pools:bool, parallel_update:bool, full_render_diagnostics:bool, gpu_occlusion:Option<bool>, taa_resource_reuse:Option<bool>, indexed_first_person_culling:Option<bool>, blur_resource_reuse:Option<bool>, stream_scratch_reuse:Option<bool>, metal_attachment_diagnostics:Option<bool>, platinum_shadow:bool, platinum_asset_capture:bool, platinum_preview:bool, platinum_resident_draw:bool, platinum_gpu_preview:bool, platinum_phase4_live:bool, platinum_gameplay_renderer:Option<bool> }
+struct Benchmark { drawable_latency:Option<u32>, fixed_resolution:bool, preserve_output_resolution:bool, frame_cap:Option<u32>, late_drawable:Option<bool>, handoff_pacing:Option<bool>, baseline_cpu_pools:bool, parallel_update:bool, full_render_diagnostics:bool, gpu_occlusion:Option<bool>, taa_resource_reuse:Option<bool>, indexed_first_person_culling:Option<bool>, blur_resource_reuse:Option<bool>, stream_scratch_reuse:Option<bool>, metal_attachment_diagnostics:Option<bool>, platinum_shadow:bool, platinum_asset_capture:bool, platinum_preview:bool, platinum_resident_draw:bool, platinum_gpu_preview:bool, platinum_phase4_live:bool, platinum_gameplay_renderer:Option<bool> }
 static BENCHMARK: std::sync::OnceLock<Benchmark> = std::sync::OnceLock::new();
 // fixed_resolution remains accepted for older benchmark files; benchmarks hold the selected resolution.
 pub(crate) fn benchmark_parallel_update()->bool { BENCHMARK.get().is_some_and(|b|b.parallel_update) }
@@ -139,19 +139,26 @@ pub fn run() -> AppExit {
         .and_then(|ini|fnv_install::ini_get(&ini,nvf_play::settings::SECTION,"mobile-output-resolution"))
         .and_then(|name|crate::mobile_performance::OutputResolution::from_name(&name))
         .unwrap_or_default();
-    let output_scale=if benchmark_active(){None}else{output.content_scale()};
+    let benchmark_native_override=benchmark_active()
+        && !BENCHMARK.get().is_some_and(|b|b.preserve_output_resolution);
+    let output_scale=if benchmark_native_override {None}else{output.content_scale()};
     if let Some(scale)=output_scale {std::env::set_var("NVF_IOS_OUTPUT_CONTENT_SCALE",scale);}
     else {std::env::remove_var("NVF_IOS_OUTPUT_CONTENT_SCALE");}
     // The earlier direct-output A19 baseline used an accidentally native-sized
     // Low drawable. At the corrected 1.5x output the late copy has one quarter
     // of that pixel payload. Queue the scene before requesting the drawable.
     // Keep explicit benchmark choices and direct output at higher A19 sizes.
+    std::env::remove_var("NVF_IOS_LATE_DRAWABLE_MAX_PIXELS");
     if !benchmark_active() && output_scale == Some("1.5") {
         std::env::set_var("NVF_IOS_LATE_DRAWABLE","1");
+        // Fail back to direct output if UIKit ever reports an unexpectedly
+        // large backing texture. This is a copy-cost ceiling, NOT a resolution
+        // limit; do not alter the user's requested output or world dimensions.
+        std::env::set_var("NVF_IOS_LATE_DRAWABLE_MAX_PIXELS","1500000");
     }
     let late_requested=std::env::var("NVF_IOS_LATE_DRAWABLE").is_ok_and(|v|v=="1");
     if let Ok(mut out)=fs::OpenOptions::new().append(true).open(&log) {
-        let _=writeln!(out,"output_resolution_startup={} content_scale={:?} benchmark_native_override={} late_drawable_final_request={late_requested}",output.name(),output_scale,benchmark_active());
+        let _=writeln!(out,"output_resolution_startup={} content_scale={:?} benchmark_native_override={benchmark_native_override} late_drawable_final_request={late_requested}",output.name(),output_scale);
     }
     // Apply saved texture detail before any image loader or worker can run.
     // The ordinary settings loader reads the same canonical key later.

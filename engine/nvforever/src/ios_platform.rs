@@ -12,7 +12,7 @@ const BUILD_ID: &str = match option_env!("MOJAVE_BUILD_ID") { Some(id)=>id, None
 // Never changes saved graphics settings or overrides the thermal safety cap.
 #[derive(serde::Deserialize,Default)]
 #[serde(default,deny_unknown_fields)]
-struct Benchmark { drawable_latency:Option<u32>, fixed_resolution:bool, preserve_output_resolution:bool, frame_cap:Option<u32>, late_drawable:Option<bool>, graph_backpressure:Option<bool>, handoff_pacing:Option<bool>, baseline_cpu_pools:bool, parallel_update:bool, full_render_diagnostics:bool, gpu_occlusion:Option<bool>, taa_resource_reuse:Option<bool>, indexed_first_person_culling:Option<bool>, blur_resource_reuse:Option<bool>, stream_scratch_reuse:Option<bool>, metal_attachment_diagnostics:Option<bool>, platinum_shadow:bool, platinum_asset_capture:bool, platinum_preview:bool, platinum_resident_draw:bool, platinum_gpu_preview:bool, platinum_phase4_live:bool, platinum_gameplay_renderer:Option<bool> }
+struct Benchmark { drawable_latency:Option<u32>, fixed_resolution:bool, preserve_output_resolution:bool, frame_cap:Option<u32>, late_drawable:Option<bool>, graph_backpressure:Option<bool>, handoff_pacing:Option<bool>, render_idle_park:Option<bool>, baseline_cpu_pools:bool, parallel_update:bool, full_render_diagnostics:bool, gpu_occlusion:Option<bool>, taa_resource_reuse:Option<bool>, indexed_first_person_culling:Option<bool>, blur_resource_reuse:Option<bool>, stream_scratch_reuse:Option<bool>, metal_attachment_diagnostics:Option<bool>, platinum_shadow:bool, platinum_asset_capture:bool, platinum_preview:bool, platinum_resident_draw:bool, platinum_gpu_preview:bool, platinum_phase4_live:bool, platinum_gameplay_renderer:Option<bool> }
 static BENCHMARK: std::sync::OnceLock<Benchmark> = std::sync::OnceLock::new();
 // fixed_resolution remains accepted for older benchmark files; benchmarks hold the selected resolution.
 pub(crate) fn benchmark_parallel_update()->bool { BENCHMARK.get().is_some_and(|b|b.parallel_update) }
@@ -56,6 +56,7 @@ fn benchmark_setup(doc:&Path)->String {
     std::env::set_var("NVF_SWAPCHAIN_LATENCY","2");
     std::env::set_var("NVF_IOS_LATE_DRAWABLE",if default_late {"1"} else {"0"});
     std::env::set_var("NVF_PLATINUM_GRAPH_BACKPRESSURE","0");
+    std::env::set_var("NVF_PLATINUM_RENDER_IDLE_PARK","1");
     std::env::set_var("NVF_IOS_CPU_DIAGNOSTIC_STRIDE","4");
     std::env::set_var("NVF_IOS_METAL_ATTACHMENT_DIAGNOSTICS","0");
     std::env::set_var("NVF_PLATINUM_GAMEPLAY_RENDERER","1");
@@ -72,6 +73,7 @@ fn benchmark_setup(doc:&Path)->String {
     if let Some(on)=b.gpu_occlusion { std::env::set_var("NVF_OCCLUSION_CULLING",if on {"1"} else {"0"}); }
     std::env::set_var("NVF_IOS_LATE_DRAWABLE",if late {"1"} else {"0"});
     std::env::set_var("NVF_PLATINUM_GRAPH_BACKPRESSURE",if b.graph_backpressure.unwrap_or(false) {"1"} else {"0"});
+    std::env::set_var("NVF_PLATINUM_RENDER_IDLE_PARK",if b.render_idle_park.unwrap_or(!b.baseline_cpu_pools) {"1"} else {"0"});
     std::env::set_var("NVF_IOS_METAL_ATTACHMENT_DIAGNOSTICS",if b.metal_attachment_diagnostics.unwrap_or(b.full_render_diagnostics) {"1"} else {"0"});
     let stride=if b.full_render_diagnostics {1} else {4};
     std::env::set_var("NVF_IOS_CPU_DIAGNOSTIC_STRIDE",stride.to_string());
@@ -334,7 +336,9 @@ pub(crate) fn sample_performance(
             s.camera_forward_y_bounds=Some(s.camera_forward_y_bounds.map_or((y,y),|(lo,hi)|(lo.min(y),hi.max(y))));
         }
     }
-    if s.samples%6==0 && s.elapsed>=4.0 {crate::crash::alloc_sample(true);}
+    // Instrumenting every allocation across all workers is a profiling-only cost.
+    let full_diagnostics=BENCHMARK.get().is_some_and(|b|b.full_render_diagnostics);
+    if full_diagnostics && s.samples%6==0 && s.elapsed>=4.0 {crate::crash::alloc_sample(true);}
     if s.elapsed<5.0 {return;}
     // End allocation sampling before report formatting and census allocations.
     let (allocs,bytes,frees)=crate::crash::alloc_snapshot();
@@ -410,12 +414,12 @@ pub(crate) fn sample_performance(
     let n=phases.frames.max(1) as f64;
     let _=writeln!(line,"Update schedule wall segments (include concurrent work, not exclusive CPU): {:?} ms/frame [input,physics,activation,scripts,UI,sync]",phases.sums.map(|v|v*1000.0/n));
     phases.sums=[0.0;6];phases.frames=0;
-    if s.samples%6==0 {let _=writeln!(line,"Allocator activity (final ~1s every 30s; requested bytes, not resident memory): {} alloc/realloc calls, {} bytes, {} frees",allocs,bytes,frees);}
+    if full_diagnostics && s.samples%6==0 {let _=writeln!(line,"Allocator activity (final ~1s every 30s; requested bytes, not resident memory): {} alloc/realloc calls, {} bytes, {} frees",allocs,bytes,frees);}
     let _=writeln!(line,"renderer requested={:?} effective={:?} render_world={:?}",graphics.as_deref().map(|g|g.upscaler),status.as_deref().map(|v|v.effective()),drawn.as_deref().and_then(|v|v.get()));
     let _=writeln!(line,"late_spatial_completed_passes={} fused_grade_completed_passes={}",crate::upscaler::sgsr2::late_spatial_frames(),crate::upscaler::sgsr2::fused_grade_frames());
     let _=writeln!(line,"depth_prepass cumulative_early_snapshot_copies_skipped={}",bevy::core_pipeline::prepass::node::platinum_early_depth_copies_skipped());
     let _=writeln!(line,"tile_memory cumulative_fused_main_passes={}",bevy::core_pipeline::core_3d::platinum_fused_main_passes());
-    let _=writeln!(line,"handoff_pacing_enabled={} cumulative_admission_waits={}",handoff_pacing_enabled(),bevy::render::pipelined_rendering::platinum_admission_waits());
+    let _=writeln!(line,"handoff_pacing_enabled={} cumulative_admission_waits={} render_idle_park_requested={} full_render_diagnostics={full_diagnostics}",handoff_pacing_enabled(),bevy::render::pipelined_rendering::platinum_admission_waits(),std::env::var_os("NVF_PLATINUM_RENDER_IDLE_PARK").as_deref()==Some(std::ffi::OsStr::new("1")));
     let (direct_timeouts,deferred_reconfigures)=bevy::render::view::window::platinum_direct_recovery_totals();
     let _=writeln!(line,"presentation_recovery cumulative_direct_timeouts={direct_timeouts} cumulative_deferred_reconfigures={deferred_reconfigures} cumulative_missing_target_camera_skips={}",bevy::core_pipeline::schedule::platinum_missing_target_skips());
     if let (Some(g),Some(v))=(graphics.as_deref(),status.as_deref()) {let _=writeln!(line,"upscaler_status={}",v.describe(g.upscaler));}

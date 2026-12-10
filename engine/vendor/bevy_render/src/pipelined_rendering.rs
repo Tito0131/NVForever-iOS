@@ -25,11 +25,13 @@ mod platinum_handoff_policy;
 pub struct PlatinumFrameAdmission {
     cap: u32,
     last_send: Option<std::time::Instant>,
+    timer_credit: std::time::Duration,
 }
 
 #[cfg(target_os = "ios")]
 impl PlatinumFrameAdmission {
     pub fn set_cap(&mut self, cap: u32) {
+        if cap != self.cap { self.timer_credit = std::time::Duration::ZERO; }
         if cap == 0 { self.last_send = None; }
         self.cap = cap;
     }
@@ -50,15 +52,19 @@ pub fn platinum_admission_waits() -> u64 {
 }
 
 #[cfg(target_os = "ios")]
-fn pace_render_admission(world: &World) {
+fn pace_render_admission(world: &mut World) {
     use core::sync::atomic::Ordering::Relaxed;
     use std::time::Instant;
-    let Some(pace) = world.get_resource::<PlatinumFrameAdmission>() else { return; };
+    let Some(mut pace) = world.get_resource_mut::<PlatinumFrameAdmission>() else { return; };
     let now = Instant::now();
-    let wait = platinum_handoff_policy::remaining(pace.last_send, pace.cap, now);
+    let wait = platinum_handoff_policy::corrected_remaining(pace.last_send, pace.cap, now, pace.timer_credit);
+    // A workload-late frame must not carry timing credit forward.
+    pace.timer_credit = std::time::Duration::ZERO;
     if !wait.is_zero() {
         std::thread::sleep(wait);
-        ADMISSION_SLEEP_US.store(now.elapsed().as_micros() as u64, Relaxed);
+        let elapsed = now.elapsed();
+        pace.timer_credit = platinum_handoff_policy::timer_credit(pace.cap, wait, elapsed);
+        ADMISSION_SLEEP_US.store(elapsed.as_micros() as u64, Relaxed);
         ADMISSION_WAITS.fetch_add(1, Relaxed);
     }
 }

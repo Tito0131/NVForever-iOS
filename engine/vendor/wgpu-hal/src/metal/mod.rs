@@ -694,6 +694,68 @@ mod platinum_gpu {
         let _reset = Reset(KIND.with(|k| k.replace(kind.min(3))));
         f()
     }
+    // Reuse the existing native fence completion handler to count nonempty
+    // graph submissions in flight. This does not count displayed frames.
+    // The wait is only used by the late-drawable path, which otherwise has
+    // no drawable-pool throttle before recording the next scene.
+    #[derive(Default)]
+    struct GraphAdmission {
+        pending: u64,
+        peak_pending: u64,
+        submitted: u64,
+        completed: u64,
+        waits: u64,
+        wait_us: u64,
+        deadline_exhausted: u64,
+    }
+    static GRAPH_ADMISSION: Mutex<GraphAdmission> = Mutex::new(GraphAdmission {
+        pending: 0, peak_pending: 0, submitted: 0, completed: 0,
+        waits: 0, wait_us: 0, deadline_exhausted: 0,
+    });
+    static GRAPH_COMPLETED: Condvar = Condvar::new();
+
+    pub(super) fn track_graph_submission(nonempty: bool) -> bool {
+        if !nonempty || KIND.with(|k| k.get()) != 1 { return false; }
+        let mut state = GRAPH_ADMISSION.lock();
+        state.pending += 1;
+        state.submitted += 1;
+        state.peak_pending = state.peak_pending.max(state.pending);
+        true
+    }
+    pub(super) fn finish_graph_submission() {
+        let mut state = GRAPH_ADMISSION.lock();
+        state.pending = state.pending.saturating_sub(1);
+        state.completed += 1;
+        GRAPH_COMPLETED.notify_all();
+    }
+    pub(super) fn wait_for_graph_room() {
+        use std::time::{Duration, Instant};
+        // Normal operation is nonblocking. Only wait when two real graph
+        // submissions still have unfinished native fence callbacks. Never
+        // wait indefinitely on a suspended or lost device.
+        static ENABLED: OnceLock<bool> = OnceLock::new();
+        if !*ENABLED.get_or_init(|| std::env::var_os("NVF_PLATINUM_GRAPH_BACKPRESSURE")
+            .as_deref() != Some(std::ffi::OsStr::new("0"))) { return; }
+        let mut state = GRAPH_ADMISSION.lock();
+        if state.pending < 2 { return; }
+        let started = Instant::now();
+        let deadline = started + Duration::from_millis(8);
+        state.waits += 1;
+        while state.pending >= 2 {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() { break; }
+            GRAPH_COMPLETED.wait_for(&mut state, remaining);
+        }
+        state.wait_us = state.wait_us.saturating_add(started.elapsed().as_micros().min(u128::from(u64::MAX)) as u64);
+        if state.pending >= 2 { state.deadline_exhausted += 1; }
+        // Fail open after the bounded wait. Never drop simulation, draw
+        // commands or a presentation because a callback was delayed.
+    }
+    pub(super) fn graph_admission_totals() -> [u64; 7] {
+        let s = GRAPH_ADMISSION.lock();
+        [s.pending, s.peak_pending, s.submitted, s.completed, s.waits, s.wait_us, s.deadline_exhausted]
+    }
+
     // Submission groups: untagged, graph scope, late copy, finalization.
     // [nonempty submits, sampled submits, sampled CBs skipped].
     static SUBMITS: [atomic::AtomicU64; 4] = [const { atomic::AtomicU64::new(0) }; 4];
@@ -911,6 +973,18 @@ pub fn platinum_gpu_totals() -> ([[u64; 3]; 4], [[[u64; 5]; 4]; 4]) {
     platinum_gpu::snapshot()
 }
 
+/// Soft backpressure for the iOS late-drawable renderer. Does not issue
+/// commands or wait for a whole device, and is called outside queue locks.
+#[cfg(target_os = "ios")]
+pub fn platinum_wait_for_graph_room() {
+    platinum_gpu::wait_for_graph_room();
+}
+
+#[cfg(target_os = "ios")]
+pub fn platinum_graph_admission_totals() -> [u64; 7] {
+    platinum_gpu::graph_admission_totals()
+}
+
 /// Bounded native graph-submission timing; excludes presentation, other
 /// submits, and buffers with unavailable timestamps.
 #[cfg(target_os = "ios")]
@@ -996,9 +1070,16 @@ impl crate::Queue for Queue {
 
             let extra_command_buffer = {
                 let fence_sync = Arc::clone(&signal_fence.sync);
+                // Nonempty tagged graph submissions already have a native
+                // final-command-buffer fence handler. Track completion here
+                // rather than introducing another handler or queue submission.
+                #[cfg(target_os = "ios")]
+                let tracked_graph = platinum_gpu::track_graph_submission(!command_buffers.is_empty());
                 let block = block2::RcBlock::new(move |_cmd_buf| {
                     *fence_sync.0.lock() = signal_value;
                     fence_sync.1.notify_all();
+                    #[cfg(target_os = "ios")]
+                    if tracked_graph { platinum_gpu::finish_graph_submission(); }
                 });
 
                 let raw = match command_buffers.last() {

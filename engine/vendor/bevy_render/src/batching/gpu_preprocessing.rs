@@ -2924,6 +2924,20 @@ pub fn prepare_indirect_parameters_build_jobs(
 }
 
 /// A system that writes all instance buffers to the GPU.
+fn platinum_idle_buffer_jobs_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| cfg!(target_os = "ios")
+        && std::env::var_os("NVF_PLATINUM_IDLE_BUFFER_JOBS").as_deref()
+            != Some(std::ffi::OsStr::new("0")))
+}
+#[cfg(target_os = "ios")]
+static PLATINUM_EMPTY_BUFFER_JOBS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+/// Counts empty phase and work-item jobs not submitted to the task pool.
+#[cfg(target_os = "ios")]
+pub fn platinum_idle_buffer_jobs_totals() -> (bool, u64) {
+    (platinum_idle_buffer_jobs_enabled(), PLATINUM_EMPTY_BUFFER_JOBS.load(core::sync::atomic::Ordering::Relaxed))
+}
+/// Upload the populated instance and work-item buffers.
 pub fn write_batched_instance_buffers<GFBD>(
     render_device: Res<RenderDevice>,
     render_queue: Res<RenderQueue>,
@@ -2947,6 +2961,9 @@ pub fn write_batched_instance_buffers<GFBD>(
 
     let bin_unpacking_buffers = &mut *bin_unpacking_buffers;
 
+    let skip_empty = platinum_idle_buffer_jobs_enabled();
+    #[cfg(target_os = "ios")]
+    let mut skipped_jobs = 0u64;
     ComputeTaskPool::get().scope(|scope| {
         scope.spawn(async {
             #[cfg(feature = "trace")]
@@ -2969,6 +2986,13 @@ pub fn write_batched_instance_buffers<GFBD>(
                 ref mut late_non_indexed_indirect_parameters_buffer,
             } = *phase_instance_buffers;
 
+            if skip_empty && data_buffer.is_empty()
+                && late_indexed_indirect_parameters_buffer.is_empty()
+                && late_non_indexed_indirect_parameters_buffer.is_empty()
+            {
+                #[cfg(target_os = "ios")]
+                { skipped_jobs += 1; }
+            } else {
             scope.spawn(async {
                 #[cfg(feature = "trace")]
                 let _span = bevy_log::info_span!("write_phase_instance_buffers").entered();
@@ -2977,8 +3001,21 @@ pub fn write_batched_instance_buffers<GFBD>(
                 late_non_indexed_indirect_parameters_buffer
                     .write_buffer(render_device, render_queue);
             });
+            }
 
             for phase_work_item_buffers in work_item_buffers.values_mut() {
+                let empty = match &*phase_work_item_buffers {
+                    PreprocessWorkItemBuffers::Direct(items) => items.is_empty(),
+                    PreprocessWorkItemBuffers::Indirect { indexed, non_indexed, gpu_occlusion_culling } =>
+                        indexed.is_empty() && non_indexed.is_empty()
+                        && gpu_occlusion_culling.as_ref().is_none_or(|late|
+                            late.late_indexed.is_empty() && late.late_non_indexed.is_empty()),
+                };
+                if skip_empty && empty {
+                    #[cfg(target_os = "ios")]
+                    { skipped_jobs += 1; }
+                    continue;
+                }
                 scope.spawn(async {
                     #[cfg(feature = "trace")]
                     let _span = bevy_log::info_span!("write_work_item_buffers").entered();
@@ -3025,6 +3062,10 @@ pub fn write_batched_instance_buffers<GFBD>(
                 .write_buffer(render_device, render_queue);
         });
     });
+    #[cfg(target_os = "ios")]
+    if skipped_jobs != 0 {
+        PLATINUM_EMPTY_BUFFER_JOBS.fetch_add(skipped_jobs, core::sync::atomic::Ordering::Relaxed);
+    }
 
     // Create the resources necessary to perform sparse uploads of the current
     // input buffer if necessary.

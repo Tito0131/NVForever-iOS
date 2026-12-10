@@ -12,7 +12,7 @@ const BUILD_ID: &str = match option_env!("MOJAVE_BUILD_ID") { Some(id)=>id, None
 // Never changes saved graphics settings or overrides the thermal safety cap.
 #[derive(serde::Deserialize,Default)]
 #[serde(default,deny_unknown_fields)]
-struct Benchmark { drawable_latency:Option<u32>, fixed_resolution:bool, preserve_output_resolution:bool, frame_cap:Option<u32>, late_drawable:Option<bool>, graph_backpressure:Option<bool>, handoff_pacing:Option<bool>, render_idle_park:Option<bool>, merge_late_flush:Option<bool>, baseline_cpu_pools:bool, parallel_update:bool, full_render_diagnostics:bool, gpu_occlusion:Option<bool>, taa_resource_reuse:Option<bool>, indexed_first_person_culling:Option<bool>, blur_resource_reuse:Option<bool>, stream_scratch_reuse:Option<bool>, metal_attachment_diagnostics:Option<bool>, platinum_shadow:bool, platinum_asset_capture:bool, platinum_preview:bool, platinum_resident_draw:bool, platinum_gpu_preview:bool, platinum_phase4_live:bool, platinum_gameplay_renderer:Option<bool>, shared_camera_encoder:Option<bool>, batch_encoder_finish:Option<bool>, empty_graph_elision:Option<bool>, fused_main_pass:Option<bool>, transient_2d_depth:Option<bool>, final_prepass_only:Option<bool>, indirect_consumer_scope:Option<bool>, persistent_hiz:Option<bool>, rigid_residency:Option<bool>, sgsr_fused_depth:Option<bool>, sgsr_skip_depth_expansion:Option<bool>, full_output_grade_fusion:Option<bool>, late_direct_output:Option<bool>, sgsr_marked_alpha:Option<bool>, sparse_transforms:Option<bool>, visibility_reuse:Option<bool>, shadow_candidate_reuse:Option<bool>, transform_worker_park:Option<bool>, indexed_game_sync:Option<bool> }
+struct Benchmark { drawable_latency:Option<u32>, fixed_resolution:bool, preserve_output_resolution:bool, frame_cap:Option<u32>, late_drawable:Option<bool>, graph_backpressure:Option<bool>, handoff_pacing:Option<bool>, render_idle_park:Option<bool>, merge_late_flush:Option<bool>, baseline_cpu_pools:bool, parallel_update:bool, full_render_diagnostics:bool, gpu_occlusion:Option<bool>, taa_resource_reuse:Option<bool>, indexed_first_person_culling:Option<bool>, blur_resource_reuse:Option<bool>, stream_scratch_reuse:Option<bool>, metal_attachment_diagnostics:Option<bool>, platinum_shadow:bool, platinum_asset_capture:bool, platinum_preview:bool, platinum_resident_draw:bool, platinum_gpu_preview:bool, platinum_phase4_live:bool, platinum_gameplay_renderer:Option<bool>, shared_camera_encoder:Option<bool>, batch_encoder_finish:Option<bool>, empty_graph_elision:Option<bool>, fused_main_pass:Option<bool>, transient_2d_depth:Option<bool>, final_prepass_only:Option<bool>, indirect_consumer_scope:Option<bool>, persistent_hiz:Option<bool>, rigid_residency:Option<bool>, sgsr_fused_depth:Option<bool>, sgsr_skip_depth_expansion:Option<bool>, full_output_grade_fusion:Option<bool>, late_direct_output:Option<bool>, sgsr_marked_alpha:Option<bool>, sparse_transforms:Option<bool>, visibility_reuse:Option<bool>, shadow_candidate_reuse:Option<bool>, transform_worker_park:Option<bool>, indexed_game_sync:Option<bool>, idle_skin:Option<bool>, idle_buffer_jobs:Option<bool> }
 static BENCHMARK: std::sync::OnceLock<Benchmark> = std::sync::OnceLock::new();
 // fixed_resolution remains accepted for older benchmark files; benchmarks hold the selected resolution.
 pub(crate) fn benchmark_parallel_update()->bool { BENCHMARK.get().is_some_and(|b|b.parallel_update) }
@@ -80,6 +80,8 @@ fn benchmark_setup(doc:&Path)->String {
     std::env::set_var("NVF_PLATINUM_SHADOW_CANDIDATE_REUSE","1");
     std::env::set_var("NVF_PLATINUM_TRANSFORM_WORKER_PARK","1");
     std::env::set_var("NVF_PLATINUM_INDEXED_GAME_SYNC","1");
+    std::env::set_var("NVF_PLATINUM_IDLE_SKIN","1");
+    std::env::set_var("NVF_PLATINUM_IDLE_BUFFER_JOBS","1");
     let path=doc.join("Mojave-Benchmark.json");
     if !path.exists(){return format!("benchmark=off drawable_latency=2 late_drawable_requested={default_late} gpu_occlusion_override=None taa_resource_reuse=true indexed_first_person_culling=true blur_resource_reuse=true stream_scratch_reuse=true metal_attachment_diagnostics=false cpu_only_render_publish_stride=4");}
     let value=fs::metadata(&path).ok().filter(|m|m.len()<=4096).and_then(|_|fs::read(&path).ok())
@@ -124,6 +126,8 @@ fn benchmark_setup(doc:&Path)->String {
     std::env::set_var("NVF_PLATINUM_SHADOW_CANDIDATE_REUSE",if b.shadow_candidate_reuse.unwrap_or(true){"1"}else{"0"});
     std::env::set_var("NVF_PLATINUM_TRANSFORM_WORKER_PARK",if b.transform_worker_park.unwrap_or(true){"1"}else{"0"});
     std::env::set_var("NVF_PLATINUM_INDEXED_GAME_SYNC",if b.indexed_game_sync.unwrap_or(true){"1"}else{"0"});
+    std::env::set_var("NVF_PLATINUM_IDLE_SKIN",if b.idle_skin.unwrap_or(true){"1"}else{"0"});
+    std::env::set_var("NVF_PLATINUM_IDLE_BUFFER_JOBS",if b.idle_buffer_jobs.unwrap_or(true){"1"}else{"0"});
     let _=BENCHMARK.set(b);
     format!("{report} platinum_preview={preview} platinum_resident_draw={resident} platinum_gpu_preview={gpu_preview} platinum_phase4_live={phase4_live} platinum_gameplay_renderer={gameplay}")
 }
@@ -463,6 +467,9 @@ pub(crate) fn sample_performance(
     let _=writeln!(line,"cpu_shadow_candidates enabled={shadow_candidates} cumulative_lists_retained={candidate_lists} cumulative_candidate_entries_retained={candidate_entities} cumulative_lists_rebuilt={candidate_rebuilds}");
     let (visibility_reuse, retained_lists, retained_pairs, reused_capacity)=bevy::render::view::visibility::platinum_visibility_totals();
     let _=writeln!(line,"cpu_visibility enabled={visibility_reuse} cumulative_unchanged_lists_retained={retained_lists} cumulative_unchanged_pairs_retained={retained_pairs} cumulative_changed_lists_capacity_reused={reused_capacity}");
+    let (idle_skin, skin_uploads, skin_bytes, skin_scans)=bevy::pbr::platinum_idle_skin_totals();
+    let (idle_jobs, empty_jobs)=bevy::render::batching::gpu_preprocessing::platinum_idle_buffer_jobs_totals();
+    let _=writeln!(line,"idle_render skin_enabled={idle_skin} cumulative_skin_uploads_skipped={skin_uploads} cumulative_skin_bytes_skipped={skin_bytes} cumulative_joint_scans_skipped={skin_scans} buffer_jobs_enabled={idle_jobs} cumulative_empty_jobs_skipped={empty_jobs}");
     let (indexed_sync, sync_refs, sync_candidates, sync_scans)=nvf_play::moved::platinum_indexed_sync_totals();
     let _=writeln!(line,"cpu_game_sync indexed_enabled={indexed_sync} cumulative_indexed_refs={sync_refs} cumulative_candidate_visits={sync_candidates} cumulative_legacy_scene_scans={sync_scans}");
     let (transform_worker_park, worker_waits)=bevy::transform::systems::platinum_transform_worker_totals();

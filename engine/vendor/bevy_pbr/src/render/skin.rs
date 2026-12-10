@@ -93,6 +93,26 @@ pub struct SkinUniforms {
     /// We use this as part of our heuristic to decide whether to use
     /// fine-grained change detection.
     total_joints: usize,
+    idle_without_joints: bool,
+}
+fn platinum_idle_skin_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| cfg!(target_os = "ios")
+        && std::env::var_os("NVF_PLATINUM_IDLE_SKIN").as_deref()
+            != Some(std::ffi::OsStr::new("0")))
+}
+#[cfg(target_os = "ios")]
+static IDLE_SKIN_UPLOADS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+#[cfg(target_os = "ios")]
+static IDLE_SKIN_BYTES: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+#[cfg(target_os = "ios")]
+static IDLE_SKIN_SCAN_SKIPS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+/// Counts skipped stale staging uploads and joint scans.
+#[cfg(target_os = "ios")]
+pub fn platinum_idle_skin_totals() -> (bool, u64, u64, u64) {
+    use core::sync::atomic::Ordering::Relaxed;
+    (platinum_idle_skin_enabled(), IDLE_SKIN_UPLOADS.load(Relaxed),
+        IDLE_SKIN_BYTES.load(Relaxed), IDLE_SKIN_SCAN_SKIPS.load(Relaxed))
 }
 
 pub fn skin_uniforms_from_world(device: Res<RenderDevice>, mut commands: Commands) {
@@ -125,6 +145,7 @@ pub fn skin_uniforms_from_world(device: Res<RenderDevice>, mut commands: Command
         allocator: Allocator::new(MAX_TOTAL_JOINTS),
         skin_uniform_info: MainEntityHashMap::default(),
         total_joints: 0,
+        idle_without_joints: false,
     };
 
     commands.insert_resource(res);
@@ -180,9 +201,20 @@ pub fn prepare_skins(
 ) {
     let uniform = uniform.into_inner();
 
-    if uniform.current_staging_buffer.is_empty() {
+    // Preserve allocation capacity, but never upload stale high-water data
+    // when no live skin owns any joints.
+    if platinum_idle_skin_enabled() && uniform.total_joints == 0 {
+        uniform.idle_without_joints = true;
+        #[cfg(target_os = "ios")]
+        if !uniform.current_staging_buffer.is_empty() {
+            use core::sync::atomic::Ordering::Relaxed;
+            IDLE_SKIN_UPLOADS.fetch_add(1, Relaxed);
+            IDLE_SKIN_BYTES.fetch_add((uniform.current_staging_buffer.len() * size_of::<Mat4>()) as u64, Relaxed);
+        }
         return;
     }
+    if uniform.current_staging_buffer.is_empty() { return; }
+    let resumed = mem::take(&mut uniform.idle_without_joints);
 
     // Swap current and previous buffers.
     mem::swap(&mut uniform.current_buffer, &mut uniform.prev_buffer);
@@ -229,6 +261,10 @@ pub fn prepare_skins(
             0,
             bytemuck::must_cast_slice(&uniform.current_staging_buffer[..]),
         );
+    } else if resumed {
+        // Initialize both history sides on the first visible frame.
+        render_queue.write_buffer(&uniform.prev_buffer, 0,
+            bytemuck::must_cast_slice(&uniform.current_staging_buffer[..]));
     }
 
     // Write the data from `uniform.current_staging_buffer` into
@@ -300,7 +336,13 @@ pub fn extract_skins(
 
     // Extract the transforms for all joints from the scene, and write them into
     // the staging buffer at the appropriate spot.
-    for (skin_entity, skin) in &skinned_meshes {
+    // The change/asset handling above and removal processing below still run.
+    let skip_joint_scan = platinum_idle_skin_enabled() && skin_uniforms.skin_uniform_info.is_empty();
+    #[cfg(target_os = "ios")]
+    if skip_joint_scan {
+        IDLE_SKIN_SCAN_SKIPS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+    }
+    for (skin_entity, skin) in skinned_meshes.iter().take(if skip_joint_scan { 0 } else { usize::MAX }) {
         extract_joints_for_skin(
             skin_entity.into(),
             skin,

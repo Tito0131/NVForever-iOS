@@ -18,3 +18,6 @@ pub use skin::{extract_skins, prepare_skins, skins_use_uniform_buffers, SkinUnif
 
 pub const CORE_3D_SHADOW_MAP_FORMAT: wgpu_types::TextureFormat =
     wgpu_types::TextureFormat::Depth32Float;
+
+#[cfg(target_os = "ios")]
+pub use skin::platinum_idle_skin_totals;

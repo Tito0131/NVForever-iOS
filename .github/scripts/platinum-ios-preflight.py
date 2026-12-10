@@ -98,8 +98,14 @@ assert f"<string>{version}</string>" in workflow
 assert f"Platinum-Engine-{version}" in workflow
 assert f"p['CFBundleShortVersionString'] == '{version}'" in workflow
 assert "com.illusionz131.mojave" in workflow
-assert "<key>CADisableMinimumFrameDurationOnPhone</key><true/>" in workflow
-assert "p[\'CADisableMinimumFrameDurationOnPhone\'] is True" in workflow
+assert "<key>CADisableMinimumFrameDurationOnPhone</key><false/>" in workflow
+assert "<key>LSSupportsGameMode</key><true/>" in workflow
+assert "<key>GCSupportsGameMode</key><true/>" in workflow
+assert "<key>LSApplicationCategoryType</key><string>public.app-category.games</string>" in workflow
+assert "p[\'CADisableMinimumFrameDurationOnPhone\'] is False" in workflow
+assert "p[\'LSSupportsGameMode\'] is True" in workflow
+assert "p[\'GCSupportsGameMode\'] is True" in workflow
+assert "p[\'LSApplicationCategoryType\'] == \'public.app-category.games\'" in workflow
 
 base = "engine/vendor/bevy_post_process/src/auto_exposure/"
 assert 'PLATINUM_IOS_SPARSE_HISTOGRAM' in read(base + "pipeline.rs")

@@ -181,6 +181,91 @@ mod early {
     }
 }
 
+// The experimental iOS recording scope is restricted to a single, ordered
+// camera schedule. No native encoder is shared across worker threads, views,
+// queue submissions, explicit finished buffers, or diagnostic encoder spans.
+#[cfg(target_os = "ios")]
+#[derive(Default)]
+struct PlatinumRecording {
+    encoder: Option<CommandEncoder>,
+    commands: Vec<PendingCommandBuffer>,
+    leased: bool,
+}
+
+#[cfg(target_os = "ios")]
+std::thread_local! {
+    static PLATINUM_RECORDING: core::cell::RefCell<Option<PlatinumRecording>> =
+        const { core::cell::RefCell::new(None) };
+}
+
+#[cfg(target_os = "ios")]
+static SHARED_VIEWS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+#[cfg(target_os = "ios")]
+static SHARED_CONTEXTS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+#[cfg(target_os = "ios")]
+static SHARED_REUSES: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+#[cfg(target_os = "ios")]
+static SHARED_SEALS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+/// Opt-in until native compatibility and sustained frame pacing are measured.
+#[cfg(target_os = "ios")]
+pub fn platinum_shared_camera_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| !cfg!(feature = "tracing-tracy") && !encoder_spans_on()
+        && std::env::var_os("NVF_PLATINUM_SHARED_CAMERA_ENCODER").as_deref()
+            == Some(std::ffi::OsStr::new("1")))
+}
+
+#[cfg(target_os = "ios")]
+pub fn platinum_shared_camera_totals() -> (bool, [u64; 4]) {
+    use core::sync::atomic::Ordering::Relaxed;
+    (platinum_shared_camera_enabled(), [
+        SHARED_VIEWS.load(Relaxed), SHARED_CONTEXTS.load(Relaxed),
+        SHARED_REUSES.load(Relaxed), SHARED_SEALS.load(Relaxed),
+    ])
+}
+
+#[cfg(target_os = "ios")]
+impl PlatinumRecording {
+    fn seal(&mut self) {
+        assert!(!self.leased, "shared camera encoder still leased at explicit queue boundary");
+        if let Some(encoder) = self.encoder.take() {
+            self.commands.push(PendingCommandBuffer::Encoder {
+                encoder,
+                #[cfg(feature = "trace")]
+                name: "platinum shared camera encoder".into(),
+            });
+            SHARED_SEALS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        }
+    }
+}
+
+// Clear abandoned work if a camera schedule unwinds. Never leak an encoder
+// into the next view or frame after a failed recording.
+#[cfg(target_os = "ios")]
+struct PlatinumRecordingGuard;
+#[cfg(target_os = "ios")]
+impl Drop for PlatinumRecordingGuard {
+    fn drop(&mut self) { PLATINUM_RECORDING.with(|s| { s.borrow_mut().take(); }); }
+}
+
+/// Call only for schedules configured with SingleThreadedExecutor. Preserve
+/// the root graph's deferred command order and seal at each camera boundary.
+#[cfg(target_os = "ios")]
+pub fn platinum_record_camera(world: &mut World, schedule: impl bevy_ecs::schedule::ScheduleLabel) {
+    PLATINUM_RECORDING.with(|s| {
+        let mut state = s.borrow_mut();
+        assert!(state.is_none(), "nested shared camera recording");
+        *state = Some(PlatinumRecording::default());
+    });
+    let _guard = PlatinumRecordingGuard;
+    world.run_schedule(schedule);
+    let mut state = PLATINUM_RECORDING.with(|s| s.borrow_mut().take().expect("camera recording scope"));
+    state.seal();
+    world.resource_mut::<PendingCommandBuffers>().append(&mut state.commands);
+    SHARED_VIEWS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+}
+
 wgpu_wrapper!(struct WgpuPendingCommandBuffersInner(PendingCommandBuffersInner));
 
 /// A resource that holds command buffers and encoders that are pending submission to the render queue.
@@ -196,17 +281,33 @@ impl Default for PendingCommandBuffers {
 }
 
 impl PendingCommandBuffers {
+    #[cfg(target_os = "ios")]
+    fn platinum_flush_recording(&mut self) {
+        PLATINUM_RECORDING.with(|s| {
+            if let Some(state) = s.borrow_mut().as_mut() {
+                state.seal();
+                self.0.commands.append(&mut state.commands);
+            }
+        });
+    }
+
     pub fn push(&mut self, buffers: impl IntoIterator<Item = CommandBuffer>) {
+        #[cfg(target_os = "ios")]
+        self.platinum_flush_recording();
         self.0
             .commands
             .extend(buffers.into_iter().map(PendingCommandBuffer::Buffer));
     }
 
     fn append(&mut self, commands: &mut Vec<PendingCommandBuffer>) {
+        #[cfg(target_os = "ios")]
+        self.platinum_flush_recording();
         self.0.commands.append(commands);
     }
 
     pub fn push_encoder(&mut self, encoder: CommandEncoder, name: impl Into<Cow<'static, str>>) {
+        #[cfg(target_os = "ios")]
+        self.platinum_flush_recording();
         #[cfg(not(feature = "trace"))]
         let _ = name;
 
@@ -218,6 +319,8 @@ impl PendingCommandBuffers {
     }
 
     pub fn finish(&mut self) -> impl Iterator<Item = CommandBuffer> {
+        #[cfg(target_os = "ios")]
+        self.platinum_flush_recording();
         #[cfg(feature = "trace")]
         let _finish_command_buffers_span = info_span!("finish_command_buffers").entered();
 
@@ -235,11 +338,17 @@ impl PendingCommandBuffers {
     }
 
     pub fn is_empty(&self) -> bool {
-        self.0.commands.is_empty()
+        self.len() == 0
     }
 
     pub fn len(&self) -> usize {
-        self.0.commands.len()
+        let count = self.0.commands.len();
+        #[cfg(target_os = "ios")]
+        let count = count + PLATINUM_RECORDING.with(|s| {
+            s.borrow().as_ref().map_or(0, |state|
+                state.commands.len() + usize::from(state.encoder.is_some()))
+        });
+        count
     }
 }
 
@@ -457,6 +566,8 @@ struct RenderContextStateInner {
     encoder_span_id: Option<u64>,
     commands: Vec<PendingCommandBuffer>,
     render_device: Option<RenderDevice>,
+    #[cfg(target_os = "ios")]
+    platinum_leased: bool,
 }
 
 impl RenderContextStateInner {
@@ -593,6 +704,20 @@ fn encoder_spans_on() -> bool {
 impl Drop for RenderContext<'_, '_> {
     fn drop(&mut self) {
         self.end_encoder_span();
+        #[cfg(target_os = "ios")]
+        if self.state.0.platinum_leased {
+            let inner = &mut *self.state.0;
+            PLATINUM_RECORDING.with(|s| {
+                let mut slot = s.borrow_mut();
+                let state = slot.as_mut().expect("active camera recording");
+                assert!(state.leased);
+                state.commands.append(&mut inner.commands);
+                assert!(state.encoder.is_none());
+                state.encoder = inner.command_encoder.take();
+                state.leased = false;
+            });
+            inner.platinum_leased = false;
+        }
     }
 }
 
@@ -611,6 +736,23 @@ impl<'w, 's> RenderContext<'w, 's> {
     fn ensure_device(&mut self) {
         if self.state.0.render_device.is_none() {
             self.state.0.render_device = Some(self.render_device.clone());
+        }
+        #[cfg(target_os = "ios")]
+        if !self.state.0.platinum_leased && platinum_shared_camera_enabled() {
+            let inner = &mut *self.state.0;
+            PLATINUM_RECORDING.with(|s| {
+                let mut slot = s.borrow_mut();
+                if let Some(state) = slot.as_mut() {
+                    assert!(!state.leased, "nested camera render contexts");
+                    assert!(inner.command_encoder.is_none() && inner.commands.is_empty());
+                    state.leased = true;
+                    inner.platinum_leased = true;
+                    inner.command_encoder = state.encoder.take();
+                    use core::sync::atomic::Ordering::Relaxed;
+                    SHARED_CONTEXTS.fetch_add(1, Relaxed);
+                    if inner.command_encoder.is_some() { SHARED_REUSES.fetch_add(1, Relaxed); }
+                }
+            });
         }
     }
 
@@ -702,6 +844,10 @@ impl<'w, 's> RenderContext<'w, 's> {
 
     /// Adds a finished command buffer to be submitted later.
     pub fn add_command_buffer(&mut self, command_buffer: CommandBuffer) {
+        // An explicitly finished buffer is a hard recording boundary. First
+        // take any prior shared work so it is ordered ahead of that buffer.
+        #[cfg(target_os = "ios")]
+        self.ensure_device();
         self.end_encoder_span();
         self.state.flush_encoder();
         self.state

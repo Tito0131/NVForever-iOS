@@ -240,6 +240,8 @@ pub(super) fn report(line:&mut String, previous_swap:&mut Option<(u64,u64,u64,u6
     let _=writeln!(line,"gpu_preprocessing_capability={} meaning=maximum_supported_mode_not_proof_occlusion_executed",match GPU_CULL_CAPABILITY.load(Relaxed){1=>"cpu_only",2=>"preprocessing_only",3=>"culling_supported",_=>"unavailable"});
     let _=writeln!(line,"gpu_bracket disabled=true reason=replaced_by_native_metal");
     let _=writeln!(line,"render_graph_clear_submits_merged cumulative={} meaning=uncovered_window_clear_appended_to_graph",bevy::core_pipeline::schedule::platinum_clear_submits_merged());
+    let (shared_camera, shared_totals)=bevy::render::renderer::platinum_shared_camera_totals();
+    let _=writeln!(line,"render_shared_camera enabled={} views={} recording_contexts={} encoder_reuses={} scope_seals={} meaning=logical_recording_reuses_not_measured_gpu_time",shared_camera,shared_totals[0],shared_totals[1],shared_totals[2],shared_totals[3]);
     let (batch_finish, finish_totals)=bevy::render::renderer::platinum_batch_finish_totals();
     let _=writeln!(line,"render_encoder_finish batched={} cumulative_slots={} worker_jobs={} submit_groups={} meaning=cpu_finish_jobs_not_gpu_commits",batch_finish,finish_totals[0],finish_totals[1],finish_totals[2]);
     let (commits,attachments)=wgpu::hal::metal::platinum_metal_operations();

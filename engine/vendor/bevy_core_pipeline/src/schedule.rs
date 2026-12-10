@@ -61,6 +61,11 @@ impl Core3d {
 
         let mut schedule = Schedule::new(Self);
 
+        #[cfg(target_os = "ios")]
+        if bevy_render::renderer::platinum_shared_camera_enabled() {
+            schedule.set_executor(bevy_ecs::schedule::SingleThreadedExecutor::new());
+        }
+
         schedule.set_build_settings(ScheduleBuildSettings {
             auto_insert_apply_deferred: false,
             ..Default::default()
@@ -99,6 +104,11 @@ impl Core2d {
         use Core2dSystems::*;
 
         let mut schedule = Schedule::new(Self);
+
+        #[cfg(target_os = "ios")]
+        if bevy_render::renderer::platinum_shared_camera_enabled() {
+            schedule.set_executor(bevy_ecs::schedule::SingleThreadedExecutor::new());
+        }
 
         schedule.set_build_settings(ScheduleBuildSettings {
             auto_insert_apply_deferred: false,
@@ -270,6 +280,18 @@ pub fn camera_driver(
             let _span =
                 bevy_log::info_span!("camera_schedule", camera = root_view.to_string()).entered();
 
+            // Only the two audited camera schedules are configured for
+            // ordered shared recording. Custom/auxiliary schedules keep
+            // the original deferred recording path.
+            #[cfg(target_os = "ios")]
+            if bevy_render::renderer::platinum_shared_camera_enabled()
+                && (schedule == Core3d.intern() || schedule == Core2d.intern())
+            {
+                bevy_render::renderer::platinum_record_camera(world, schedule);
+            } else {
+                world.run_schedule(schedule);
+            }
+            #[cfg(not(target_os = "ios"))]
             world.run_schedule(schedule);
         }
     }

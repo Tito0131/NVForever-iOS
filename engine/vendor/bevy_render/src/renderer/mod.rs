@@ -9,7 +9,8 @@ pub use render_context::{
 };
 pub use render_device::*;
 #[cfg(target_os = "ios")]
-pub use render_context::platinum_batch_finish_totals;
+pub use render_context::{platinum_batch_finish_totals, platinum_shared_camera_enabled,
+    platinum_shared_camera_totals, platinum_record_camera};
 
 pub(crate) use wgpu_wrapper::wgpu_wrapper;
 

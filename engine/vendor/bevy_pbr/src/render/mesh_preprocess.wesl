@@ -323,19 +323,19 @@ fn main(@builtin(global_invocation_id) global_invocation_id: vec3<u32>) {
         @else   // EARLY_PHASE
         max_depth_view = min(-view.clip_from_view[3][2], max_depth_view);
 
-        // Figure out the depth of the occluder, and compare it to our own depth.
-
-        let aabb_pixel_size = occlusion_culling::get_aabb_size_in_pixels(aabb, depth_pyramid);
-        let occluder_depth_ndc =
-            occlusion_culling::get_occluder_depth(aabb, aabb_pixel_size, depth_pyramid);
-
         @if(EARLY_PHASE)
         let max_depth_ndc = prev_view_z_to_depth_ndc(max_depth_view);
         @else   // EARLY_PHASE
         let max_depth_ndc = view_z_to_depth_ndc(max_depth_view);
 
+        @if(PLATINUM_SELECTIVE_OCCLUSION)
+        let occluded = occlusion_culling::platinum_is_occluded(aabb, max_depth_ndc, depth_pyramid);
+        @else
+        let occluded = max_depth_ndc < occlusion_culling::get_occluder_depth(
+            aabb, occlusion_culling::get_aabb_size_in_pixels(aabb, depth_pyramid), depth_pyramid);
+
         // Are we culled out?
-        if (max_depth_ndc < occluder_depth_ndc) {
+        if (occluded) {
 @if(EARLY_PHASE) {
             // If this is the early phase, we need to make a note of this mesh so
             // that we examine it again in the late phase, so that we handle the

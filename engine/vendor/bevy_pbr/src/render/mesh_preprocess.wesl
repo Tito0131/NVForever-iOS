@@ -159,6 +159,18 @@ fn view_frustum_intersects_obb(
     return true;
 }
 
+// Fetch the previous transform only for meshes that need it. Late occlusion
+// uses current-frame geometry; rejected late work items never write a Mesh.
+fn previous_mesh_transform(input_index: u32, current_transform: mat3x4<f32>) -> mat3x4<f32> {
+    if (current_input[input_index].timestamp == view.frame_count) {
+        let previous_index = current_input[input_index].previous_input_index;
+        if (previous_index != 0xffffffffu) {
+            return previous_input[previous_index].world_from_local;
+        }
+    }
+    return current_transform;
+}
+
 @compute
 @workgroup_size(64)
 fn main(@builtin(global_invocation_id) global_invocation_id: vec3<u32>) {
@@ -238,23 +250,12 @@ fn main(@builtin(global_invocation_id) global_invocation_id: vec3<u32>) {
     }
 }
 
-    // See whether the `MeshInputUniform` was updated on this frame. If it
-    // wasn't, then we know the transforms of this mesh must be identical to
-    // those on the previous frame, and therefore we don't need to access the
-    // `previous_input_index` (in fact, we can't; that index are only valid for
-    // one frame and will be invalid).
-    let timestamp = current_input[input_index].timestamp;
-    let mesh_changed_this_frame = timestamp == view.frame_count;
-
-    // Look up the previous model matrix, if it could have been.
-    let previous_input_index = current_input[input_index].previous_input_index;
-    var previous_world_from_local_affine_transpose: mat3x4<f32>;
-    if (mesh_changed_this_frame && previous_input_index != 0xffffffffu) {
-        previous_world_from_local_affine_transpose =
-            previous_input[previous_input_index].world_from_local;
-    } else {
-        previous_world_from_local_affine_transpose = world_from_local_affine_transpose;
-    }
+    // Early occlusion projects the previous transform. Other variants can
+    // defer this read until the mesh actually survives culling.
+@if(EARLY_PHASE)
+    let previous_world_from_local_affine_transpose =
+        previous_mesh_transform(input_index, world_from_local_affine_transpose);
+@if(EARLY_PHASE)
     let previous_world_from_local =
         maths::affine3_to_square(previous_world_from_local_affine_transpose);
 
@@ -275,7 +276,7 @@ fn main(@builtin(global_invocation_id) global_invocation_id: vec3<u32>) {
         // Initialize the AABB and the maximum depth.
         let infinity = bitcast<f32>(0x7f800000u);
         let neg_infinity = bitcast<f32>(0xff800000u);
-        var aabb = vec4(infinity, infinity, neg_infinity, neg_infinity);
+        var ndc_bounds = vec4(infinity, infinity, neg_infinity, neg_infinity);
         var max_depth_view = neg_infinity;
 
         // Build up the AABB by taking each corner of this mesh's OBB, transforming
@@ -304,12 +305,17 @@ fn main(@builtin(global_invocation_id) global_invocation_id: vec3<u32>) {
             @if(!EARLY_PHASE)
             let ndc_pos = position_world_to_ndc(world_pos);
 
-            let uv_pos = ndc_to_uv(ndc_pos.xy);
-
-            // Update the AABB and maximum view-space depth.
-            aabb = vec4(min(aabb.xy, uv_pos), max(aabb.zw, uv_pos));
+            // Reduce in NDC; the UV conversion is monotonic on each axis.
+            ndc_bounds = vec4(min(ndc_bounds.xy, ndc_pos.xy), max(ndc_bounds.zw, ndc_pos.xy));
             max_depth_view = max(max_depth_view, view_pos.z);
         }
+
+        // Convert only the two extrema. UV flips Y, so pair min X with
+        // max Y, and max X with min Y. Preserve all eight projected corners.
+        let aabb = vec4(
+            ndc_to_uv(vec2(ndc_bounds.x, ndc_bounds.w)),
+            ndc_to_uv(vec2(ndc_bounds.z, ndc_bounds.y)),
+        );
 
         // Clip to the near plane to avoid the NDC depth becoming negative.
         @if(EARLY_PHASE)
@@ -356,6 +362,10 @@ fn main(@builtin(global_invocation_id) global_invocation_id: vec3<u32>) {
         }
     }
 }
+
+@if(!EARLY_PHASE)
+    let previous_world_from_local_affine_transpose =
+        previous_mesh_transform(input_index, world_from_local_affine_transpose);
 
     // Calculate inverse transpose.
     let local_from_world_transpose = transpose(maths::inverse_affine3(transpose(

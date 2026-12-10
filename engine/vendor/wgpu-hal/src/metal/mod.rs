@@ -735,7 +735,7 @@ mod platinum_gpu {
         // wait indefinitely on a suspended or lost device.
         static ENABLED: OnceLock<bool> = OnceLock::new();
         if !*ENABLED.get_or_init(|| std::env::var_os("NVF_PLATINUM_GRAPH_BACKPRESSURE")
-            .as_deref() != Some(std::ffi::OsStr::new("0"))) { return; }
+            .as_deref() == Some(std::ffi::OsStr::new("1"))) { return; }
         let mut state = GRAPH_ADMISSION.lock();
         if state.pending < 2 { return; }
         let started = Instant::now();
@@ -918,7 +918,7 @@ mod platinum_gpu {
                     totals[7] += s.invalid;
                     if let Some(first) = s.earliest {
                         let span = s.latest - first;
-                        if span.is_finite() && span > 0.0 && span <= 10.0 {
+                        if s.invalid == 0 && span.is_finite() && span > 0.0 && span <= 10.0 {
                             let us = (span * 1_000_000.0).round() as u64;
                             totals[1] += 1;
                             totals[3] = totals[3].saturating_add(us);
@@ -1051,8 +1051,9 @@ pub fn platinum_graph_admission_totals() -> [u64; 7] {
     platinum_gpu::graph_admission_totals()
 }
 
-/// Bounded native graph-submission timing; excludes presentation, other
-/// submits, and buffers with unavailable timestamps.
+/// Bounded native graph-submission timing; excludes presentation and other
+/// submits. Reject incomplete timestamp sets rather than reporting a partial
+/// GPU span as the full submission.
 #[cfg(target_os = "ios")]
 pub fn platinum_graph_spans() -> ([u64; 8], bool) {
     platinum_gpu::graph_spans()

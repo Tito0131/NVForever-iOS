@@ -121,6 +121,7 @@ struct VertexOutput {
     @if(NORMAL_PREPASS_OR_DEFERRED_PREPASS && VERTEX_TANGENTS)
     @location(3) world_tangent: vec4<f32>,
 
+    @if(!PLATINUM_POSITION_ONLY)
     @location(4) world_position: vec4<f32>,
     @if(MOTION_VECTOR_PREPASS)
     @location(5) previous_world_position: vec4<f32>,

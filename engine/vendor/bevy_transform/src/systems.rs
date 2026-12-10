@@ -227,8 +227,15 @@ pub fn mark_dirty_trees(
         // Stop probing as soon as a dense workload is proven. Do not
         // consume removal events until the sparse path is selected.
         sparse_entities.clear();
-        sparse_entities.extend(changed.iter().take(PLATINUM_SPARSE_DIRTY_LIMIT + 1));
-        if sparse_entities.len() <= PLATINUM_SPARSE_DIRTY_LIMIT {
+        // Large streaming removals are dense workloads too. Count unread
+        // events without consuming them; leave the original parallel
+        // pipeline in charge when either input exceeds the serial budget.
+        let orphan_count = orphaned.len();
+        let remaining = PLATINUM_SPARSE_DIRTY_LIMIT.saturating_sub(orphan_count);
+        if orphan_count <= PLATINUM_SPARSE_DIRTY_LIMIT {
+            sparse_entities.extend(changed.iter().take(remaining + 1));
+        }
+        if orphan_count <= PLATINUM_SPARSE_DIRTY_LIMIT && sparse_entities.len() <= remaining {
             sparse_visited.clear();
             let mut marks = 0u64;
             // Track entity identities including generations, not stale ticks.

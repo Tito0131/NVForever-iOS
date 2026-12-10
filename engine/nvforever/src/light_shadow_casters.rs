@@ -306,7 +306,8 @@ fn caster_candidates(
         if !on {
             continue;
         }
-        if !active.insert(e) && reuse { continue; }
+        // Only maintain the persistent bookkeeping on the enabled path.
+        if reuse && !active.insert(e) { continue; }
         let key = CandidateKey::new(grid, t.translation(), range);
         let count = if reuse && keys.get(&e) == Some(&key) && out.lights.contains_key(&e) {
             let count = out.lights[&e].len();

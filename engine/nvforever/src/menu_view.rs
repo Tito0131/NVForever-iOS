@@ -145,7 +145,7 @@ fn quiet_menu_admission(
     keys: Option<Res<ButtonInput<KeyCode>>>,
     buttons: Option<Res<ButtonInput<MouseButton>>>,
     (mut touch_events, mut keyboard_events, mut mouse_events, mut cursor_events,
-        mut wheel_events, mut pad_events, mut resized): (
+        mut wheel_events, mut pad_events, mut resized, mut focus, mut lifecycle): (
         MessageReader<bevy::input::touch::TouchInput>,
         MessageReader<bevy::input::keyboard::KeyboardInput>,
         MessageReader<bevy::input::mouse::MouseButtonInput>,
@@ -153,6 +153,8 @@ fn quiet_menu_admission(
         MessageReader<bevy::input::mouse::MouseWheel>,
         MessageReader<bevy::input::gamepad::RawGamepadEvent>,
         MessageReader<bevy::window::WindowResized>,
+        MessageReader<bevy::window::WindowFocused>,
+        MessageReader<bevy::window::AppLifecycle>,
     ),
     mut quiet: Local<QuietMenu>,
 ) {
@@ -164,6 +166,8 @@ fn quiet_menu_admission(
         | (wheel_events.read().count() != 0)
         | (pad_events.read().count() != 0)
         | (resized.read().count() != 0)
+        | (focus.read().count() != 0)
+        | (lifecycle.read().count() != 0)
         | touches.as_ref().is_some_and(|t| t.iter().next().is_some())
         | keys.as_ref().is_some_and(|k| k.get_pressed().next().is_some())
         | buttons.as_ref().is_some_and(|b| b.get_pressed().next().is_some());
@@ -191,7 +195,8 @@ impl Plugin for MenuViewPlugin {
         // reflection's in PostUpdate), before the frame is drawn.
         app.add_systems(First, release);
         #[cfg(target_os = "ios")]
-        app.add_systems(Last, (hold, quiet_menu_admission).chain());
+        app.add_systems(Last, (hold, quiet_menu_admission
+            .run_if(bevy::ecs::schedule::common_conditions::resource_exists::<crate::mobile_performance::ThermalRuntime>)).chain());
         #[cfg(not(target_os = "ios"))]
         app.add_systems(Last, hold);
     }

@@ -784,19 +784,24 @@ fn register_frame_cap(app: &mut App) {
 
 /// The Frame Rate Limit row's choices: Off, then each limit.
 fn frame_cap_names() -> Vec<String> {
+    if cfg!(target_os="ios") { return vec!["30".into(), "60".into()]; }
     frame_pace::CAPS.iter().map(|&c| if c == 0 { "Off".to_string() } else { c.to_string() }).collect()
 }
 
 fn frame_cap_chosen(w: &World) -> String {
     let cap = w.resource::<FramePace>().cap;
+    if cfg!(target_os="ios") { return if cap == 30 { "30" } else { "60" }.into(); }
     frame_cap_names()[frame_pace::CAPS.iter().position(|&c| c == cap).unwrap_or(0)].clone()
 }
 
 /// The limit `text` names (or an older slider's part stands for).
 fn take_frame_cap(w: &mut World, text: &str) -> bool {
-    match nvf_play::settings::choice_of(text, &frame_cap_names(), |v| choice_index(v, frame_pace::CAPS.len())) {
+    // Decode old slider fractions with their original six choices before clamping.
+    let legacy: Vec<String> = frame_pace::CAPS.iter().map(|&c| if c == 0 { "Off".into() } else { c.to_string() }).collect();
+    match nvf_play::settings::choice_of(text, &legacy, |v| choice_index(v, frame_pace::CAPS.len())) {
         Some(i) => {
-            w.resource_mut::<FramePace>().cap = frame_pace::CAPS[i];
+            let cap = frame_pace::CAPS[i];
+            w.resource_mut::<FramePace>().cap = if cfg!(target_os="ios") && cap != 30 { 60 } else { cap };
             true
         }
         None => false,
@@ -1057,7 +1062,7 @@ pub(crate) fn benchmark_texts(world: &World) -> std::collections::BTreeMap<Strin
 /// The display sync of this name (or INI text, `DisplaySync::parse`); false: not one.
 fn set_display_sync(world: &mut World, name: &str) -> bool {
     let Some(d) = DisplaySync::parse(name) else { return false };
-    world.resource_mut::<FramePace>().sync = d;
+    world.resource_mut::<FramePace>().sync = if cfg!(target_os="ios") { DisplaySync::Vsync } else { d };
     true
 }
 
@@ -1076,7 +1081,7 @@ fn read_old_vsync(world: &mut World) {
     let Some(old) = fnv_install::ini_get(&text, section, "vsync") else { return };
     match DisplaySync::parse(&old) {
         Some(d) => {
-            world.resource_mut::<FramePace>().sync = d;
+            world.resource_mut::<FramePace>().sync = if cfg!(target_os="ios") { DisplaySync::Vsync } else { d };
             info!("settings: display-sync {} from the old vsync={} in {}", d.name(), old.trim(), path.display());
         }
         None => warn!("settings: [{section}] vsync={old} in {} is not 1 or 0; left as it is", path.display()),

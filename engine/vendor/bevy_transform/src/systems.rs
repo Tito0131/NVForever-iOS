@@ -850,10 +850,39 @@ mod parallel {
         sender: Sender<Vec<Entity>>,
         receiver: Arc<Mutex<Receiver<Vec<Entity>>>>,
         local_queue: Parallel<Vec<Entity>>,
-        // A single predicate mutex protects receiving, publishing, and
-        // the final busy-count transition in the parked path.
+        // The parked path has one synchronization domain. Do not put an
+        // internally synchronized MPSC channel behind another mutex.
+        parked: Mutex<ParkedQueue>,
         wake: Condvar,
         park: bool,
+    }
+
+    #[derive(Default)]
+    struct ParkedQueue {
+        batches: std::collections::VecDeque<Vec<Entity>>,
+        busy: usize,
+    }
+
+    impl ParkedQueue {
+        fn publish(&mut self, outbox: &mut Vec<Entity>) -> usize {
+            let mut sent = 0;
+            for chunk in outbox.chunks(WorkQueue::CHUNK_SIZE) {
+                self.batches.push_back(chunk.to_vec());
+                sent += 1;
+            }
+            outbox.clear();
+            sent
+        }
+
+        fn claim(&mut self) -> Option<Vec<Entity>> {
+            let mut batch = self.batches.pop_front()?;
+            while batch.len() < WorkQueue::CHUNK_SIZE / 2 {
+                let Some(mut extra) = self.batches.pop_front() else { break; };
+                batch.append(&mut extra);
+            }
+            self.busy += 1;
+            Some(batch)
+        }
     }
 
     struct BusyBatch<'a>(&'a WorkQueue);
@@ -870,6 +899,7 @@ mod parallel {
                 sender: tx,
                 receiver: Arc::new(Mutex::new(rx)),
                 local_queue: Default::default(),
+                parked: Mutex::new(ParkedQueue::default()),
                 wake: Condvar::new(),
                 #[cfg(target_os = "ios")]
                 park: super::platinum_park_transform_workers(),
@@ -883,20 +913,19 @@ mod parallel {
 
         fn take_batch(&self) -> Option<Vec<Entity>> {
             if self.park {
-                let mut rx = self.receiver.lock().unwrap_or_else(|e| e.into_inner());
+                let mut state = self.parked.lock().unwrap_or_else(|e| e.into_inner());
                 loop {
-                    if let Some(tasks) = self.take_locked(&rx) {
+                    if let Some(tasks) = state.claim() {
                         return Some(tasks);
                     }
-                    if self.busy_threads.load(Ordering::Relaxed) == 0 {
+                    if state.busy == 0 {
                         return None;
                     }
-                    // The predicate and all notifications use this same
-                    // mutex. The wait atomically releases it, so new work
-                    // and the last completion cannot be missed.
+                    // Work and completion share the condition predicate.
+                    // A spurious wake simply repeats the predicate check.
                     #[cfg(target_os = "ios")]
                     super::PLATINUM_TRANSFORM_PARKS.fetch_add(1, Ordering::Relaxed);
-                    rx = self.wake.wait(rx).unwrap_or_else(|e| e.into_inner());
+                    state = self.wake.wait(state).unwrap_or_else(|e| e.into_inner());
                 }
             }
 
@@ -936,10 +965,15 @@ mod parallel {
 
         fn finish_batch(&self) {
             if self.park {
-                let _rx = self.receiver.lock().unwrap_or_else(|e| e.into_inner());
-                if self.busy_threads.fetch_sub(1, Ordering::Relaxed) == 1 {
-                    self.wake.notify_all();
-                }
+                let last = {
+                    let mut state = self.parked.lock().unwrap_or_else(|e| e.into_inner());
+                    debug_assert!(state.busy > 0);
+                    state.busy -= 1;
+                    state.busy == 0
+                };
+                // Release the mutex before waking workers so they can
+                // immediately check the predicate without lock contention.
+                if last { self.wake.notify_all(); }
             } else {
                 self.busy_threads.fetch_sub(1, Ordering::Relaxed);
             }
@@ -948,8 +982,10 @@ mod parallel {
         fn publish_batches(&self, outbox: &mut Vec<Entity>) -> usize {
             if outbox.is_empty() { return 0; }
             if self.park {
-                let _rx = self.receiver.lock().unwrap_or_else(|e| e.into_inner());
-                let sent = Self::send_batches_with(&self.sender, outbox);
+                let sent = {
+                    let mut state = self.parked.lock().unwrap_or_else(|e| e.into_inner());
+                    state.publish(outbox)
+                };
                 if sent == 1 {
                     self.wake.notify_one();
                 } else if sent > 1 {
@@ -978,6 +1014,16 @@ mod parallel {
 
         #[inline]
         fn send_batches(&mut self) -> usize {
+            if self.park {
+                // Root traversal has completed and no traversal workers have
+                // started. Exclusive access needs no mutex acquisition.
+                let state = self.parked.get_mut().unwrap_or_else(|e| e.into_inner());
+                let mut sent = 0;
+                for outbox in self.local_queue.iter_mut() {
+                    sent += state.publish(outbox);
+                }
+                return sent;
+            }
             let Self {
                 sender,
                 local_queue,
@@ -996,6 +1042,21 @@ mod parallel {
     #[cfg(test)]
     mod parking_tests {
         use super::*;
+
+        #[test]
+        fn parked_queue_tracks_claimed_and_pending_work_separately() {
+            let mut state = ParkedQueue::default();
+            let entity = Entity::from_bits(1);
+            let mut input = alloc::vec![entity; WorkQueue::CHUNK_SIZE + 1];
+            assert_eq!(state.publish(&mut input), 2);
+            assert!(input.is_empty());
+            assert_eq!(state.claim().unwrap().len(), WorkQueue::CHUNK_SIZE);
+            assert_eq!(state.claim().unwrap().len(), 1);
+            assert!(state.claim().is_none());
+            assert_eq!(state.busy, 2);
+            state.busy -= 2;
+            assert!(state.batches.is_empty());
+        }
 
         #[test]
         fn parked_queue_preserves_work_and_terminates_after_last_batch() {

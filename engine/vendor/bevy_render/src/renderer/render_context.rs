@@ -298,11 +298,107 @@ fn finish_parallel(
         .map(|(_, command_buffer)| command_buffer)
 }
 
-// On iOS many early finish slots are already ready by submission. Avoid entering
-// the task-pool scope (and sorting) in the all-ready case. For unfinished slots
-// use the existing parallel wait/finish strategy and restore original order.
+// iOS sustained-efficiency policy: finish ordered groups rather than launch a
+// task, Arc, mutex and condition variable for each tiny encoder. The legacy
+// early-finish path remains available for controlled device comparison.
+#[cfg(target_os = "ios")]
+fn platinum_batch_finish_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("NVF_PLATINUM_BATCH_FINISH").as_deref()
+        != Some(std::ffi::OsStr::new("0")))
+}
+
+#[cfg(target_os = "ios")]
+static PLATINUM_BATCH_FINISH_COMMANDS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+#[cfg(target_os = "ios")]
+static PLATINUM_BATCH_FINISH_TASKS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+#[cfg(target_os = "ios")]
+static PLATINUM_BATCH_FINISH_GROUPS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+#[cfg(target_os = "ios")]
+pub fn platinum_batch_finish_totals() -> (bool, [u64; 3]) {
+    use core::sync::atomic::Ordering::Relaxed;
+    (platinum_batch_finish_enabled(), [
+        PLATINUM_BATCH_FINISH_COMMANDS.load(Relaxed),
+        PLATINUM_BATCH_FINISH_TASKS.load(Relaxed),
+        PLATINUM_BATCH_FINISH_GROUPS.load(Relaxed),
+    ])
+}
+
+#[cfg(target_os = "ios")]
+fn finish_one(command: PendingCommandBuffer) -> CommandBuffer {
+    match command {
+        PendingCommandBuffer::Buffer(buffer) => buffer,
+        PendingCommandBuffer::Early(slot) => slot.wait(),
+        PendingCommandBuffer::Encoder { encoder, #[cfg(feature = "trace")] name } => {
+            #[cfg(feature = "trace")]
+            let _span = info_span!("finish_command_buffer", system = name.as_ref()).entered();
+            encoder.finish()
+        }
+    }
+}
+
+// Bound task fan-out independently of the number of render systems. A small
+// submit finishes locally; a large submit uses at most four ordered groups.
+#[cfg(target_os = "ios")]
+fn platinum_finish_group_size(len: usize) -> usize {
+    len.div_ceil(4).max(8)
+}
+
 #[cfg(target_os = "ios")]
 fn finish_parallel(
+    commands: impl Iterator<Item = PendingCommandBuffer>,
+) -> alloc::vec::IntoIter<CommandBuffer> {
+    use core::sync::atomic::Ordering::Relaxed;
+    if !platinum_batch_finish_enabled() {
+        return finish_parallel_legacy(commands).collect::<Vec<_>>().into_iter();
+    }
+    let mut commands: Vec<_> = commands.collect();
+    let count = commands.len();
+    if count == 0 { return Vec::new().into_iter(); }
+    PLATINUM_BATCH_FINISH_COMMANDS.fetch_add(count as u64, Relaxed);
+    PLATINUM_BATCH_FINISH_GROUPS.fetch_add(1, Relaxed);
+    let size = platinum_finish_group_size(count);
+    // No worker wakeups for small submissions or already-finished buffers.
+    if count <= size || commands.iter().all(|c| matches!(c, PendingCommandBuffer::Buffer(_))) {
+        return commands.into_iter().map(finish_one).collect::<Vec<_>>().into_iter();
+    }
+    let mut groups = Vec::with_capacity(4);
+    // Split backwards so the first group retains its allocation. Restore
+    // original order explicitly; worker completion order is never GPU order.
+    while commands.len() > size {
+        let split_at = commands.len() - size;
+        groups.push(commands.split_off(split_at));
+    }
+    groups.push(commands);
+    groups.reverse();
+    PLATINUM_BATCH_FINISH_TASKS.fetch_add(groups.len() as u64, Relaxed);
+    let mut finished = ComputeTaskPool::get().scope(|scope| {
+        for (index, group) in groups.into_iter().enumerate() {
+            scope.spawn(async move {
+                (index, group.into_iter().map(finish_one).collect::<Vec<_>>())
+            });
+        }
+    });
+    finished.sort_unstable_by_key(|(index, _)| *index);
+    let mut ordered = Vec::with_capacity(count);
+    for (_, mut group) in finished { ordered.append(&mut group); }
+    ordered.into_iter()
+}
+
+#[cfg(all(target_os = "ios", test))]
+#[test]
+fn platinum_finish_groups_are_bounded() {
+    for len in 1usize..=1024 {
+        let size = platinum_finish_group_size(len);
+        assert!(len.div_ceil(size) <= 4);
+        assert!(size >= 8);
+        if len <= 8 { assert_eq!(len.div_ceil(size), 1); }
+    }
+}
+
+#[cfg(target_os = "ios")]
+fn finish_parallel_legacy(
     commands: impl Iterator<Item = PendingCommandBuffer>,
 ) -> impl Iterator<Item = CommandBuffer> {
     let mut ready = Vec::with_capacity(commands.size_hint().0);
@@ -426,24 +522,27 @@ impl SystemBuffer for RenderContextState {
             }
         }
 
-        // On iOS move finished slots directly into the shared pending vector.
-        // This preserves the original command order and early-finish tasks,
-        // while avoiding a temporary collected Vec for each rendering system.
+        // Keep graph ordering in the existing deferred queue; only the
+        // strategy for finishing the encoders changes on iOS.
         #[cfg(target_os = "ios")]
         if !inner.commands.is_empty() {
             let mut pending = world.resource_mut::<PendingCommandBuffers>();
-            pending.0.commands.extend(inner.commands.drain(..).map(|command| match command {
-                PendingCommandBuffer::Encoder {
-                    encoder,
-                    #[cfg(feature = "trace")]
-                    name,
-                } => PendingCommandBuffer::Early(early::EarlyFinish::start(
-                    encoder,
-                    #[cfg(feature = "trace")]
-                    name,
-                )),
-                other => other,
-            }));
+            if platinum_batch_finish_enabled() {
+                pending.append(&mut inner.commands);
+            } else {
+                pending.0.commands.extend(inner.commands.drain(..).map(|command| match command {
+                    PendingCommandBuffer::Encoder {
+                        encoder,
+                        #[cfg(feature = "trace")]
+                        name,
+                    } => PendingCommandBuffer::Early(early::EarlyFinish::start(
+                        encoder,
+                        #[cfg(feature = "trace")]
+                        name,
+                    )),
+                    other => other,
+                }));
+            }
         }
 
         #[cfg(not(target_os = "ios"))]

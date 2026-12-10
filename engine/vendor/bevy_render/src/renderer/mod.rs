@@ -8,6 +8,8 @@ pub use render_context::{
     CurrentView, FlushCommands, PendingCommandBuffers, RenderContext, RenderContextState, ViewQuery,
 };
 pub use render_device::*;
+#[cfg(target_os = "ios")]
+pub use render_context::platinum_batch_finish_totals;
 
 pub(crate) use wgpu_wrapper::wgpu_wrapper;
 

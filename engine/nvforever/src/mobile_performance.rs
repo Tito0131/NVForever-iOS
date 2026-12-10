@@ -293,7 +293,7 @@ fn sustained_defaults(text:&str)->String {
     let mut migrated=text.to_string();
     if get("mobile-output-resolution").is_none() {
         for (key,value) in [("mobile-output-resolution","Low"),("frame-cap","60"),
-            ("mobile-spatial-scaling","1"),("mobile-thermal-auto","1"),("mobile-resolution-auto","1")] {
+            ("mobile-spatial-scaling","1"),("mobile-thermal-auto","1"),("mobile-resolution-auto","0")] {
             if get(key).is_none() { migrated=fnv_install::ini_set(&migrated,section,key,value); }
         }
         if get("upscaler").is_none() && get("fsr-upscaling").is_none() {
@@ -477,7 +477,7 @@ pub fn register(app: &mut App) {
             key: "mobile-thermal-auto",
             group: "Display",
             label: "Automatic thermal adjustment",
-            note: if cfg!(target_os="ios") { "Limit hot or menu FPS; Fair targets 60 with adaptive resolution on. Critical protection is always on." } else { "Reduce workload in menus and while hot, then recover when cool. Saved choices stay." },
+            note: if cfg!(target_os="ios") { "Target sustainable 60 FPS; reduce further if hot. Critical protection is always on." } else { "Reduce workload in menus and while hot, then recover when cool. Saved choices stay." },
             switches: "",
             get: |w| w.resource::<ThermalSettings>().automatic,
             set: |w, automatic| w.resource_mut::<ThermalSettings>().automatic = automatic,
@@ -489,7 +489,7 @@ pub fn register(app: &mut App) {
         setting(
             "mobile-thermal-status",
             "Thermal adjustment status",
-            if cfg!(target_os="ios") { "Shows the temporary FPS limit and optional automatic resolution. Fair never reduces the FPS limit." } else { "Shows the temporary limit. Native rendering stays native; automatic resolution changes apply to supported upscalers. Phone thermal reports may be incomplete." },
+            if cfg!(target_os="ios") { "Shows the sustainable FPS limit and optional automatic resolution. Serious heat reduces the limit further." } else { "Shows the temporary limit. Native rendering stays native; automatic resolution changes apply to supported upscalers. Phone thermal reports may be incomplete." },
         ),
         ChoiceList {
             names: |w| vec![thermal_status(w)],
@@ -504,7 +504,7 @@ pub fn register(app: &mut App) {
 
 #[derive(Resource)]
 struct ThermalSettings { automatic: bool, resolution_auto: bool }
-impl Default for ThermalSettings { fn default() -> Self { Self { automatic: cfg!(target_os = "ios"), resolution_auto: cfg!(target_os = "ios") } } }
+impl Default for ThermalSettings { fn default() -> Self { Self { automatic: cfg!(target_os = "ios"), resolution_auto: false } } }
 #[cfg(target_os="ios")]
 fn set_texture_detail(name:&str)->bool {
     let skip=match name {"Full"=>0,"Half"=>1,"Quarter"=>2,_=>return false};
@@ -574,7 +574,7 @@ impl ThermalRuntime {
         #[cfg(not(target_os="ios"))]
         let cap=self.policy.cap(requested);
         #[cfg(target_os="ios")]
-        let cap=self.policy.ios_cap(if self.automatic_cap {self.sustained.ceiling(requested)} else {requested});
+        let cap=self.policy.ios_cap(if self.automatic_cap {policy::sustained_gameplay_cap(requested)} else {requested});
         #[cfg(target_os="ios")]
         {
             let ceiling=if self.ios_critical {20} else if self.ios_menu_saving {30} else {0};
@@ -648,6 +648,7 @@ fn thermal_update(
     #[cfg(target_os="ios")] pace: Option<Res<FramePace>>,
     #[cfg(target_os="ios")] support: Option<Res<crate::upscaler::sgsr2::Support>>,
     #[cfg(target_os="ios")] loading: Option<Res<nvf_play::loading::Loading>>,
+    #[cfg(target_os="ios")] pipboy: Option<Res<nvf_play::pipboy::PipBoy>>,
 ) {
     let mut boundary = false;
     for event in lifecycle.read() {
@@ -711,7 +712,9 @@ fn thermal_update(
         runtime.automatic_cap=settings.automatic && !crate::ios_platform::benchmark_active();
         runtime.ios_menu_saving=settings.automatic && !runtime.suspended
             && !crate::ios_platform::benchmark_active()
-            && play.as_deref().is_some_and(|s| *s.get()==nvf_play::PlayState::Menu);
+            && play.as_deref().is_some_and(|s| *s.get()==nvf_play::PlayState::Menu)
+            // Pip-Boy scrolling and navigation must retain normal interactive cadence.
+            && !pipboy.as_ref().is_some_and(|p|p.opening());
         // Critical OS feedback always enforces the emergency ceiling, even in
         // manual or benchmark mode. Serious uses the opt-in policy and hysteresis.
         runtime.ios_critical=!runtime.suspended

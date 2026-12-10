@@ -60,6 +60,13 @@ impl Sample {
     }
 }
 
+// Automatic iOS workload must be paced before thermal pressure rises.
+// This is a ceiling, never a floor; retain explicit lower caps.
+#[cfg(any(target_os="ios", test))]
+pub(super) fn sustained_gameplay_cap(requested: u32) -> u32 {
+    if requested == 0 { 60 } else { requested.min(60) }
+}
+
 // Apple Nominal/Fair/Serious/Critical -> shared policy status. Fair is
 // monitoring only, while Serious immediately requests reduced workload.
 #[cfg(any(target_os="ios", test))]
@@ -243,9 +250,9 @@ impl Sustained {
             self.cool_since=None;
         }
     }
+    #[cfg(test)]
     pub fn ceiling(&self, requested: u32) -> u32 {
-        if self.fair_ms<5000 {return requested;}
-        if requested==0 {60} else {requested.min(60)}
+        sustained_gameplay_cap(requested)
     }
 }
 
@@ -259,6 +266,12 @@ mod tests {
             headroom_milli: headroom,
             age_ms: 0,
         })
+    }
+    #[test]
+    fn sustainable_cap_applies_before_heat_and_preserves_lower_limits() {
+        for (requested, expected) in [(0,60),(20,20),(30,30),(60,60),(90,60),(120,60),(144,60)] {
+            assert_eq!(sustained_gameplay_cap(requested), expected);
+        }
     }
     #[test]
     fn sustained_fair_progressively_reduces_work_and_preserves_sixty() {

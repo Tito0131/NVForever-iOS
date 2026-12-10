@@ -148,11 +148,15 @@ pub(crate) fn policy(
     Some(Policy {
         render_size,
         jitter_phases: wgpu_ffx::get_jitter_phase_count(render_size.x as i32, output.x as i32),
-        // Reduced texture detail explicitly trades sharpness for bandwidth.
-        // Avoid an additional aggressive mip bias in this mode; full detail
-        // keeps the original sharp reconstruction policy.
+        // Temporal reconstruction recovers subpixel coverage over frames.
+        // On mobile the old additional full negative mip level could feed
+        // unstable high-frequency detail into history. Retain the scale-
+        // derived bias and use a half-level rather than full-level offset.
+        // Reduced texture detail still gets no extra bias. Desktop unchanged.
         mip_bias: (render_size.x as f32 / output.x as f32).log2()
-            - if cfg!(target_os="ios") && nvf_assets::texture::mobile_texture_applied_detail()!=0 {0.0}else{1.0},
+            - if cfg!(target_os="ios") {
+                if nvf_assets::texture::mobile_texture_applied_detail()!=0 {0.0}else{0.5}
+            }else{1.0},
     })
 }
 

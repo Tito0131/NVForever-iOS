@@ -112,6 +112,7 @@ pub const GOODBYE_HINT: &str = "[Tab] Goodbye";
 /// [`GOODBYE_HINT`] for the device in use: with a controller its B, which leaves as Tab
 /// does ("[B] Goodbye", `crate::pad::menu_buttons`) [design, #1662].
 pub fn goodbye_hint() -> String {
+    if cfg!(target_os="ios") { return "Goodbye".into(); }
     let at = crate::pad::at_menu(fnv_game::game::menus::DIALOGUE);
     format!("{} Goodbye", crate::pad::hint_bracketed(&[KeyCode::Tab], at))
 }

@@ -12,7 +12,7 @@ const BUILD_ID: &str = match option_env!("MOJAVE_BUILD_ID") { Some(id)=>id, None
 // Never changes saved graphics settings or overrides the thermal safety cap.
 #[derive(serde::Deserialize,Default)]
 #[serde(default,deny_unknown_fields)]
-struct Benchmark { drawable_latency:Option<u32>, fixed_resolution:bool, preserve_output_resolution:bool, frame_cap:Option<u32>, late_drawable:Option<bool>, handoff_pacing:Option<bool>, baseline_cpu_pools:bool, parallel_update:bool, full_render_diagnostics:bool, gpu_occlusion:Option<bool>, taa_resource_reuse:Option<bool>, indexed_first_person_culling:Option<bool>, blur_resource_reuse:Option<bool>, stream_scratch_reuse:Option<bool>, metal_attachment_diagnostics:Option<bool>, platinum_shadow:bool, platinum_asset_capture:bool, platinum_preview:bool, platinum_resident_draw:bool, platinum_gpu_preview:bool, platinum_phase4_live:bool, platinum_gameplay_renderer:Option<bool> }
+struct Benchmark { drawable_latency:Option<u32>, fixed_resolution:bool, preserve_output_resolution:bool, frame_cap:Option<u32>, late_drawable:Option<bool>, graph_backpressure:Option<bool>, handoff_pacing:Option<bool>, baseline_cpu_pools:bool, parallel_update:bool, full_render_diagnostics:bool, gpu_occlusion:Option<bool>, taa_resource_reuse:Option<bool>, indexed_first_person_culling:Option<bool>, blur_resource_reuse:Option<bool>, stream_scratch_reuse:Option<bool>, metal_attachment_diagnostics:Option<bool>, platinum_shadow:bool, platinum_asset_capture:bool, platinum_preview:bool, platinum_resident_draw:bool, platinum_gpu_preview:bool, platinum_phase4_live:bool, platinum_gameplay_renderer:Option<bool> }
 static BENCHMARK: std::sync::OnceLock<Benchmark> = std::sync::OnceLock::new();
 // fixed_resolution remains accepted for older benchmark files; benchmarks hold the selected resolution.
 pub(crate) fn benchmark_parallel_update()->bool { BENCHMARK.get().is_some_and(|b|b.parallel_update) }
@@ -55,6 +55,7 @@ fn benchmark_setup(doc:&Path)->String {
     let default_late=!direct_default;
     std::env::set_var("NVF_SWAPCHAIN_LATENCY","2");
     std::env::set_var("NVF_IOS_LATE_DRAWABLE",if default_late {"1"} else {"0"});
+    std::env::set_var("NVF_PLATINUM_GRAPH_BACKPRESSURE","1");
     std::env::set_var("NVF_IOS_CPU_DIAGNOSTIC_STRIDE","4");
     std::env::set_var("NVF_IOS_METAL_ATTACHMENT_DIAGNOSTICS","1");
     std::env::set_var("NVF_PLATINUM_GAMEPLAY_RENDERER","1");
@@ -68,6 +69,7 @@ fn benchmark_setup(doc:&Path)->String {
     let late=b.late_drawable.unwrap_or(default_late);
     if let Some(on)=b.gpu_occlusion { std::env::set_var("NVF_OCCLUSION_CULLING",if on {"1"} else {"0"}); }
     std::env::set_var("NVF_IOS_LATE_DRAWABLE",if late {"1"} else {"0"});
+    std::env::set_var("NVF_PLATINUM_GRAPH_BACKPRESSURE",if b.graph_backpressure.unwrap_or(true) {"1"} else {"0"});
     std::env::set_var("NVF_IOS_METAL_ATTACHMENT_DIAGNOSTICS",if b.metal_attachment_diagnostics.unwrap_or(true) {"1"} else {"0"});
     let stride=if b.full_render_diagnostics {1} else {4};
     std::env::set_var("NVF_IOS_CPU_DIAGNOSTIC_STRIDE",stride.to_string());
@@ -157,8 +159,9 @@ pub fn run() -> AppExit {
         std::env::set_var("NVF_IOS_LATE_DRAWABLE_MAX_PIXELS","1500000");
     }
     let late_requested=std::env::var("NVF_IOS_LATE_DRAWABLE").is_ok_and(|v|v=="1");
+    let graph_backpressure=std::env::var("NVF_PLATINUM_GRAPH_BACKPRESSURE").is_ok_and(|v|v=="1");
     if let Ok(mut out)=fs::OpenOptions::new().append(true).open(&log) {
-        let _=writeln!(out,"output_resolution_startup={} content_scale={:?} benchmark_native_override={benchmark_native_override} late_drawable_final_request={late_requested}",output.name(),output_scale);
+        let _=writeln!(out,"output_resolution_startup={} content_scale={:?} benchmark_native_override={benchmark_native_override} late_drawable_final_request={late_requested} graph_backpressure={graph_backpressure}",output.name(),output_scale);
     }
     // Apply saved texture detail before any image loader or worker can run.
     // The ordinary settings loader reads the same canonical key later.

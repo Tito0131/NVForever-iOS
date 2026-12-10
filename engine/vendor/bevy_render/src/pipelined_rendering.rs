@@ -43,6 +43,12 @@ static ADMISSION_SLEEP_US: core::sync::atomic::AtomicU64 = core::sync::atomic::A
 #[cfg(target_os = "ios")]
 static ADMISSION_WAITS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 #[cfg(target_os = "ios")]
+static IDLE_PARK_WAITS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+#[cfg(target_os = "ios")]
+pub fn platinum_idle_park_waits() -> u64 {
+    IDLE_PARK_WAITS.load(core::sync::atomic::Ordering::Relaxed)
+}
+#[cfg(target_os = "ios")]
 pub fn platinum_admission_sleep_us() -> u64 {
     ADMISSION_SLEEP_US.swap(0, core::sync::atomic::Ordering::Relaxed)
 }
@@ -269,6 +275,8 @@ impl Plugin for PipelinedRenderingPlugin {
                     let sent_app = if let Some(app)=ready {Some(Ok(app))}else if idle_park {
                         // The world is owned by the main thread now. Block until the next
                         // world is sent (or the channel closes); no scope/task wakeups.
+                        #[cfg(target_os="ios")]
+                        IDLE_PARK_WAITS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
                         Some(app_to_render_receiver.recv_blocking())
                     } else {
                         compute_task_pool.scope(|s| {
@@ -454,6 +462,21 @@ mod tests {
         fn drop(&mut self) {
             panic!("render app drop panic");
         }
+    }
+
+    #[test]
+    fn parked_render_receiver_wakes_for_worlds_and_channel_close() {
+        let (send, recv) = async_channel::bounded::<SubApp>(1);
+        let (done, finished) = mpsc::channel();
+        let thread = thread::spawn(move || {
+            let mut count = 0;
+            while let Ok(_world) = recv.recv_blocking() { count += 1; }
+            done.send(count).unwrap();
+        });
+        for _ in 0..3 { send.send_blocking(SubApp::new()).ok().unwrap(); }
+        drop(send);
+        assert_eq!(finished.recv_timeout(TIMEOUT).unwrap(), 3);
+        thread.join().unwrap();
     }
 
     #[test]

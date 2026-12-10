@@ -740,12 +740,86 @@ mod platinum_gpu {
         (submits, *ROLES.lock())
     }
 
+    // A complete sampled graph submission span, not the sum of overlapping
+    // command-buffer durations and not the time of the entire displayed frame.
+    // [samples, valid samples, rejected samples, sum span us, max span us,
+    // sum execution us, sum valid CBs, sum invalid CBs].
+    static GRAPH_SPANS: Mutex<[u64; 8]> = Mutex::new([0; 8]);
+    static GRAPH_SPAN_PENDING: atomic::AtomicBool = atomic::AtomicBool::new(false);
+    #[derive(Default)]
+    struct GraphSpan {
+        remaining: usize,
+        earliest: Option<f64>,
+        latest: f64,
+        execution_us: u64,
+        valid: u64,
+        invalid: u64,
+    }
+    pub(super) fn graph_spans() -> ([u64; 8], bool) {
+        (*GRAPH_SPANS.lock(), GRAPH_SPAN_PENDING.load(Relaxed))
+    }
+    fn sample_graph_span(buffers: &[&CommandBuffer]) {
+        // Never accumulate a queue of outstanding profiling samples. Oversize
+        // submissions are explicitly not sampled rather than partially reported.
+        if buffers.is_empty() || buffers.len() > 128
+            || GRAPH_SPAN_PENDING.swap(true, atomic::Ordering::AcqRel) {
+            return;
+        }
+        let sample = Arc::new(Mutex::new(GraphSpan {
+            remaining: buffers.len(),
+            ..Default::default()
+        }));
+        for buffer in buffers {
+            let sample = Arc::clone(&sample);
+            let block = block2::RcBlock::new(move |ptr: NonNull<ProtocolObject<dyn MTLCommandBuffer>>| {
+                let raw = unsafe { ptr.as_ref() };
+                let start: f64 = unsafe { objc2::msg_send![raw, GPUStartTime] };
+                let end: f64 = unsafe { objc2::msg_send![raw, GPUEndTime] };
+                let delta = end - start;
+                let mut s = sample.lock();
+                if raw.status() == MTLCommandBufferStatus::Completed
+                    && start.is_finite() && end.is_finite()
+                    && start > 0.0 && delta > 0.0 && delta <= 10.0
+                {
+                    s.earliest = Some(s.earliest.map_or(start, |v| v.min(start)));
+                    s.latest = s.latest.max(end);
+                    s.execution_us = s.execution_us.saturating_add((delta * 1_000_000.0).round() as u64);
+                    s.valid += 1;
+                } else {
+                    s.invalid += 1;
+                }
+                s.remaining -= 1;
+                if s.remaining == 0 {
+                    let mut totals = GRAPH_SPANS.lock();
+                    totals[0] += 1;
+                    totals[6] += s.valid;
+                    totals[7] += s.invalid;
+                    if let Some(first) = s.earliest {
+                        let span = s.latest - first;
+                        if span.is_finite() && span > 0.0 && span <= 10.0 {
+                            let us = (span * 1_000_000.0).round() as u64;
+                            totals[1] += 1;
+                            totals[3] = totals[3].saturating_add(us);
+                            totals[4] = totals[4].max(us);
+                            totals[5] = totals[5].saturating_add(s.execution_us);
+                        } else { totals[2] += 1; }
+                    } else { totals[2] += 1; }
+                    GRAPH_SPAN_PENDING.store(false, atomic::Ordering::Release);
+                }
+            });
+            unsafe { buffer.raw.addCompletedHandler(block2::RcBlock::as_ptr(&block)) };
+        }
+    }
+
     pub(super) fn sample(buffers: &[&CommandBuffer]) {
         if buffers.is_empty() { return; }
         let group = KIND.with(|k| usize::from(k.get()));
         // Include untagged submissions; the old explicit hook was never hit.
         BUFFERS[group].fetch_add(buffers.len() as u64, Relaxed);
         let sequence = SUBMITS[group].fetch_add(1, Relaxed);
+        if group == 1 && sequence % 30 == 0 {
+            sample_graph_span(buffers);
+        }
         if sequence % 60 != 0 { return; }
         let mut roles = ROLES.lock();
         let pending: u64 = roles.iter().flatten().map(|r| r[4]).sum();
@@ -835,6 +909,13 @@ pub fn platinum_profile_submit<T>(kind: u8, f: impl FnOnce() -> T) -> T {
 #[cfg(target_os = "ios")]
 pub fn platinum_gpu_totals() -> ([[u64; 3]; 4], [[[u64; 5]; 4]; 4]) {
     platinum_gpu::snapshot()
+}
+
+/// Bounded native graph-submission timing; excludes presentation, other
+/// submits, and buffers with unavailable timestamps.
+#[cfg(target_os = "ios")]
+pub fn platinum_graph_spans() -> ([u64; 8], bool) {
+    platinum_gpu::graph_spans()
 }
 
 /// Cumulative actual commit calls and render attachment actions, not memory traffic.

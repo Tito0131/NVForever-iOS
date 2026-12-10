@@ -565,6 +565,20 @@ pub enum PreprocessWorkItemBuffers {
     },
 }
 
+impl PreprocessWorkItemBuffers {
+    /// True only when no direct, indirect, or late work is reserved.
+    /// Shared by idle upload and mesh binding preparation.
+    pub fn platinum_has_no_work(&self) -> bool {
+        match self {
+            Self::Direct(items) => items.is_empty(),
+            Self::Indirect { indexed, non_indexed, gpu_occlusion_culling } =>
+                indexed.is_empty() && non_indexed.is_empty()
+                && gpu_occlusion_culling.as_ref().is_none_or(|late|
+                    late.late_indexed.is_empty() && late.late_non_indexed.is_empty()),
+        }
+    }
+}
+
 /// The work item buffers we use when GPU occlusion culling is in use.
 pub struct GpuOcclusionCullingWorkItemBuffers {
     /// The buffer of work items corresponding to indexed meshes.
@@ -3004,14 +3018,7 @@ pub fn write_batched_instance_buffers<GFBD>(
             }
 
             for phase_work_item_buffers in work_item_buffers.values_mut() {
-                let empty = match &*phase_work_item_buffers {
-                    PreprocessWorkItemBuffers::Direct(items) => items.is_empty(),
-                    PreprocessWorkItemBuffers::Indirect { indexed, non_indexed, gpu_occlusion_culling } =>
-                        indexed.is_empty() && non_indexed.is_empty()
-                        && gpu_occlusion_culling.as_ref().is_none_or(|late|
-                            late.late_indexed.is_empty() && late.late_non_indexed.is_empty()),
-                };
-                if skip_empty && empty {
+                if skip_empty && phase_work_item_buffers.platinum_has_no_work() {
                     #[cfg(target_os = "ios")]
                     { skipped_jobs += 1; }
                     continue;

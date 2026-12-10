@@ -513,6 +513,14 @@ impl SpecializedComputePipeline for DownsampleDepthPipeline {
         if cfg!(target_os = "ios") {
             shader_defs.push("PLATINUM_DEPTH_REDUCTION".into());
         }
+        // Independent A/B switch: compare actual GPU counters before
+        // adopting the bounded tail as a release default.
+        if cfg!(target_os = "ios") && key.contains(DownsampleDepthPipelineKey::SECOND_PHASE)
+            && std::env::var_os("NVF_PLATINUM_BOUNDED_DEPTH_TAIL").as_deref()
+                == Some(std::ffi::OsStr::new("1"))
+        {
+            shader_defs.push("PLATINUM_BOUNDED_DEPTH_TAIL".into());
+        }
         if key.contains(DownsampleDepthPipelineKey::MULTISAMPLE) {
             shader_defs.push("MULTISAMPLE".into());
         }

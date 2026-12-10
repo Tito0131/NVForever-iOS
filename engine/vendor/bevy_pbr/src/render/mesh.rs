@@ -4289,16 +4289,8 @@ pub fn prepare_mesh_bind_groups(
             if skip_idle && batched_phase_instance_buffers.data_buffer.is_empty()
                 && batched_phase_instance_buffers.late_indexed_indirect_parameters_buffer.is_empty()
                 && batched_phase_instance_buffers.late_non_indexed_indirect_parameters_buffer.is_empty()
-                && batched_phase_instance_buffers.work_item_buffers.values().all(|items| {
-                    use gpu_preprocessing::PreprocessWorkItemBuffers;
-                    match items {
-                        PreprocessWorkItemBuffers::Direct(items) => items.is_empty(),
-                        PreprocessWorkItemBuffers::Indirect { indexed, non_indexed, gpu_occlusion_culling } =>
-                            indexed.is_empty() && non_indexed.is_empty()
-                            && gpu_occlusion_culling.as_ref().is_none_or(|late|
-                                late.late_indexed.is_empty() && late.late_non_indexed.is_empty()),
-                    }
-                })
+                && batched_phase_instance_buffers.work_item_buffers.values()
+                    .all(gpu_preprocessing::PreprocessWorkItemBuffers::platinum_has_no_work)
             {
                 // Release old resource references but keep the map capacity.
                 // A returning phase always rebuilds from current resources.

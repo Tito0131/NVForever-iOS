@@ -27,15 +27,22 @@ pub struct PlatinumLateSpatial {
     pub eligible: bool,
     size: core::sync::atomic::AtomicU64,
     fused: core::sync::atomic::AtomicBool,
+    main_transparency_recorded: core::sync::atomic::AtomicBool,
 }
 impl PlatinumLateSpatial {
     pub fn new(eligible: bool) -> Self {
-        Self { eligible, size: core::sync::atomic::AtomicU64::new(0), fused: core::sync::atomic::AtomicBool::new(false) }
+        Self { eligible, size: core::sync::atomic::AtomicU64::new(0), fused: core::sync::atomic::AtomicBool::new(false), main_transparency_recorded: core::sync::atomic::AtomicBool::new(false) }
     }
     pub fn arm(&self, width: u32, height: u32) {
         self.size.store((u64::from(width) << 32) | u64::from(height), core::sync::atomic::Ordering::Relaxed);
     }
     pub fn mark_grade_fused(&self) { self.fused.store(true, core::sync::atomic::Ordering::Relaxed); }
+    pub(crate) fn mark_main_transparency_recorded(&self) {
+        self.main_transparency_recorded.store(true, core::sync::atomic::Ordering::Relaxed);
+    }
+    pub(crate) fn main_transparency_recorded(&self) -> bool {
+        self.main_transparency_recorded.load(core::sync::atomic::Ordering::Relaxed)
+    }
     pub fn grade_fused(&self) -> bool { self.fused.load(core::sync::atomic::Ordering::Relaxed) }
     pub fn rect(&self) -> Option<(u32,u32)> {
         let packed = self.size.load(core::sync::atomic::Ordering::Relaxed);

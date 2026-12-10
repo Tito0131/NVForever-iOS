@@ -354,9 +354,12 @@ pub(crate) fn handle_uncovered_swap_chains(world: &mut World) {
     }
 
     let render_device = world.resource::<RenderDevice>();
+    #[cfg(not(target_os = "ios"))]
     let render_queue = world.resource::<RenderQueue>();
 
-    let mut encoder = render_device.create_command_encoder(&CommandEncoderDescriptor::default());
+    let mut encoder = render_device.create_command_encoder(&CommandEncoderDescriptor {
+        label: Some("uncovered_swap_chain_clear"),
+    });
 
     for (swap_chain_texture, clear_color) in &windows_to_clear {
         #[cfg(feature = "trace")]
@@ -382,5 +385,22 @@ pub(crate) fn handle_uncovered_swap_chains(world: &mut World) {
         encoder.begin_render_pass(&pass_descriptor);
     }
 
+    #[cfg(target_os = "ios")]
+    {
+        // This runs after all camera recording and diagnostic resolve, just
+        // before graph submission. Append the clear in its original GPU order
+        // instead of forcing another queue submission/fence.
+        world.resource_mut::<PendingCommandBuffers>()
+            .push_encoder(encoder, "uncovered_swap_chain_clear");
+        PLATINUM_CLEAR_SUBMITS_MERGED.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+    }
+    #[cfg(not(target_os = "ios"))]
     render_queue.submit([encoder.finish()]);
+}
+
+#[cfg(target_os = "ios")]
+static PLATINUM_CLEAR_SUBMITS_MERGED: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+#[cfg(target_os = "ios")]
+pub fn platinum_clear_submits_merged() -> u64 {
+    PLATINUM_CLEAR_SUBMITS_MERGED.load(core::sync::atomic::Ordering::Relaxed)
 }

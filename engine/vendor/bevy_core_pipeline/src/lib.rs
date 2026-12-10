@@ -108,7 +108,12 @@ impl Plugin for CorePipelinePlugin {
             RenderGraph,
             (
                 camera_driver.in_set(RenderGraphSystems::Render),
+                #[cfg(not(target_os = "ios"))]
                 (submit_pending_command_buffers, handle_uncovered_swap_chains)
+                    .chain()
+                    .in_set(RenderGraphSystems::Submit),
+                #[cfg(target_os = "ios")]
+                (handle_uncovered_swap_chains, submit_pending_command_buffers)
                     .chain()
                     .in_set(RenderGraphSystems::Submit),
             ),

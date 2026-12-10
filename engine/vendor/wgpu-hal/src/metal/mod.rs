@@ -876,6 +876,11 @@ mod platinum_gpu {
     // sum execution us, sum valid CBs, sum invalid CBs].
     static GRAPH_SPANS: Mutex<[u64; 8]> = Mutex::new([0; 8]);
     static GRAPH_SPAN_PENDING: atomic::AtomicBool = atomic::AtomicBool::new(false);
+    // [empty buffers excluded, all-empty submissions, oversize submissions,
+    // busy samples, partial spans, partial span us, partial execution us].
+    // Partial data must never be mixed with fully observed graph durations.
+    static GRAPH_COVERAGE: Mutex<[u64; 7]> = Mutex::new([0; 7]);
+    pub(super) fn graph_coverage() -> [u64; 7] { *GRAPH_COVERAGE.lock() }
     #[derive(Default)]
     struct GraphSpan {
         remaining: usize,
@@ -889,17 +894,26 @@ mod platinum_gpu {
         (*GRAPH_SPANS.lock(), GRAPH_SPAN_PENDING.load(Relaxed))
     }
     fn sample_graph_span(buffers: &[&CommandBuffer]) {
-        // Never accumulate a queue of outstanding profiling samples. Oversize
-        // submissions are explicitly not sampled rather than partially reported.
-        if buffers.is_empty() || buffers.len() > 128
-            || GRAPH_SPAN_PENDING.swap(true, atomic::Ordering::AcqRel) {
-            return;
+        // A transition-only or otherwise proven empty native command buffer
+        // has no GPU work to timestamp. In the previous policy a single zero
+        // timestamp rejected an entire graph, even when every real pass timed.
+        // Keep unknown/external recording in the sample conservatively.
+        let work_count = buffers.iter().filter(|b| b.platinum_has_native_work).count();
+        {
+            let mut coverage = GRAPH_COVERAGE.lock();
+            coverage[0] += (buffers.len() - work_count) as u64;
+            if work_count == 0 { coverage[1] += 1; return; }
+            if work_count > 128 { coverage[2] += 1; return; }
+            if GRAPH_SPAN_PENDING.swap(true, atomic::Ordering::AcqRel) {
+                coverage[3] += 1;
+                return;
+            }
         }
         let sample = Arc::new(Mutex::new(GraphSpan {
-            remaining: buffers.len(),
+            remaining: work_count,
             ..Default::default()
         }));
-        for buffer in buffers {
+        for buffer in buffers.iter().filter(|b| b.platinum_has_native_work) {
             let sample = Arc::clone(&sample);
             let block = block2::RcBlock::new(move |ptr: NonNull<ProtocolObject<dyn MTLCommandBuffer>>| {
                 let raw = unsafe { ptr.as_ref() };
@@ -932,7 +946,15 @@ mod platinum_gpu {
                             totals[3] = totals[3].saturating_add(us);
                             totals[4] = totals[4].max(us);
                             totals[5] = totals[5].saturating_add(s.execution_us);
-                        } else { totals[2] += 1; }
+                        } else {
+                            totals[2] += 1;
+                            if s.invalid != 0 && span.is_finite() && span > 0.0 && span <= 10.0 {
+                                let mut coverage = GRAPH_COVERAGE.lock();
+                                coverage[4] += 1;
+                                coverage[5] = coverage[5].saturating_add((span * 1_000_000.0).round() as u64);
+                                coverage[6] = coverage[6].saturating_add(s.execution_us);
+                            }
+                        }
                     } else { totals[2] += 1; }
                     GRAPH_SPAN_PENDING.store(false, atomic::Ordering::Release);
                 }
@@ -1066,6 +1088,8 @@ pub fn platinum_graph_admission_totals() -> [u64; 7] {
 pub fn platinum_graph_spans() -> ([u64; 8], bool) {
     platinum_gpu::graph_spans()
 }
+#[cfg(target_os = "ios")]
+pub fn platinum_graph_coverage() -> [u64; 7] { platinum_gpu::graph_coverage() }
 
 /// Cumulative actual commit calls and render attachment actions, not memory traffic.
 #[cfg(target_os = "ios")]

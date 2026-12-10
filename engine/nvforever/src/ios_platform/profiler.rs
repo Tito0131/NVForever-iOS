@@ -239,6 +239,7 @@ pub(super) fn report(line:&mut String, previous_swap:&mut Option<(u64,u64,u64,u6
     let _=writeln!(line,"gpu_queue_probe pending={} issued_main_id={} completed_main_id={} meaning=callback_delay_not_gpu_execution",QUEUE_PENDING.load(Relaxed),QUEUE_ISSUED_FRAME.load(Relaxed),QUEUE_COMPLETED_FRAME.load(Relaxed));
     let _=writeln!(line,"gpu_preprocessing_capability={} meaning=maximum_supported_mode_not_proof_occlusion_executed",match GPU_CULL_CAPABILITY.load(Relaxed){1=>"cpu_only",2=>"preprocessing_only",3=>"culling_supported",_=>"unavailable"});
     let _=writeln!(line,"gpu_bracket disabled=true reason=replaced_by_native_metal");
+    let _=writeln!(line,"render_graph_clear_submits_merged cumulative={} meaning=uncovered_window_clear_appended_to_graph",bevy::core_pipeline::schedule::platinum_clear_submits_merged());
     let (batch_finish, finish_totals)=bevy::render::renderer::platinum_batch_finish_totals();
     let _=writeln!(line,"render_encoder_finish batched={} cumulative_slots={} worker_jobs={} submit_groups={} meaning=cpu_finish_jobs_not_gpu_commits",batch_finish,finish_totals[0],finish_totals[1],finish_totals[2]);
     let (commits,attachments)=wgpu::hal::metal::platinum_metal_operations();
@@ -254,6 +255,8 @@ pub(super) fn report(line:&mut String, previous_swap:&mut Option<(u64,u64,u64,u6
     let (graph_spans,graph_span_pending)=wgpu::hal::metal::platinum_graph_spans();
     let _=writeln!(line,"native_graph_span samples={} valid={} rejected={} sum_span_us={} max_span_us={} sum_command_execution_us={} valid_cb={} invalid_cb={} pending={graph_span_pending} meaning=sampled_graph_submit_native_gpu_span_not_displayed_frame_time",
         graph_spans[0],graph_spans[1],graph_spans[2],graph_spans[3],graph_spans[4],graph_spans[5],graph_spans[6],graph_spans[7]);
+    let coverage=wgpu::hal::metal::platinum_graph_coverage();
+    let _=writeln!(line,"native_graph_span_coverage empty_cb_excluded={} all_empty={} oversize={} busy={} partial_samples={} partial_span_sum_us={} partial_execution_sum_us={} meaning=partial_values_never_full_gpu_time",coverage[0],coverage[1],coverage[2],coverage[3],coverage[4],coverage[5],coverage[6]);
     let (submits,roles)=wgpu::hal::metal::platinum_gpu_totals();
     let _=writeln!(line,"native_metal_schema=2 sampling=per_submission_scope role=original_encoder_label");
     for (i,name) in ["untagged","render_graph","late_copy","finalization"].into_iter().enumerate() {

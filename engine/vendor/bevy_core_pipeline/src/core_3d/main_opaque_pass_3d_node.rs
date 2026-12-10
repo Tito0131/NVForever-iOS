@@ -18,6 +18,29 @@ use bevy_render::{
 
 use super::AlphaMask3d;
 
+#[cfg(target_os = "ios")]
+use super::Transparent3d;
+#[cfg(target_os = "ios")]
+use bevy_render::render_phase::ViewSortedRenderPhases;
+
+#[cfg(target_os = "ios")]
+static PLATINUM_FUSED_MAIN_PASSES: core::sync::atomic::AtomicU64 =
+    core::sync::atomic::AtomicU64::new(0);
+
+#[cfg(target_os = "ios")]
+pub fn platinum_fused_main_passes() -> u64 {
+    PLATINUM_FUSED_MAIN_PASSES.load(core::sync::atomic::Ordering::Relaxed)
+}
+
+// A single native pass avoids a color/depth store-load boundary on tile GPUs.
+// Keep an independent fallback for diagnosis, evaluated once per process.
+#[cfg(target_os = "ios")]
+fn platinum_fusion_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("NVF_PLATINUM_FUSED_MAIN_PASS").as_deref()
+        != Some(std::ffi::OsStr::new("0")))
+}
+
 pub fn main_opaque_pass_3d(
     world: &World,
     view: ViewQuery<(
@@ -107,6 +130,32 @@ pub fn main_opaque_pass_3d(
             &[view_uniform_offset.offset, skybox_bind_group.1],
         );
         render_pass.draw(0..3, 0..1);
+    }
+
+    // Only the game's extracted simple gameplay contract can admit fusion.
+    // The existing standalone transparent system remains scheduled and will
+    // skip this view only if its nonempty phase was actually recorded here.
+    #[cfg(target_os = "ios")]
+    if platinum_fusion_enabled()
+        && depth.texture().sample_count() == 1
+        && world.get::<crate::oit::OrderIndependentTransparencySettings>(view_entity).is_none()
+        && world.get::<crate::prepass::ViewPrepassTextures>(view_entity).is_some_and(|prepass|
+            prepass.depth.is_some() && prepass.normal.is_none()
+                && prepass.motion_vectors.is_none() && prepass.deferred.is_none())
+        && let Some(contract) = world.get::<crate::PlatinumLateSpatial>(view_entity)
+            .filter(|contract| contract.eligible)
+        && let Some(phases) = world.get_resource::<ViewSortedRenderPhases<Transparent3d>>()
+        && let Some(transparent_phase) = phases.get(&extracted_view.retained_view_entity)
+        && !transparent_phase.items.is_empty()
+    {
+        // Start the logical transparent phase with fresh tracked bindings,
+        // just as its standalone render pass would. Do not reorder draws.
+        let _ = render_pass.wgpu_pass();
+        if let Err(err) = transparent_phase.render(&mut render_pass, world, view_entity) {
+            error!("Error encountered while rendering the fused transparent phase {err:?}");
+        }
+        contract.mark_main_transparency_recorded();
+        PLATINUM_FUSED_MAIN_PASSES.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
     }
 
     pass_span.end(&mut render_pass);

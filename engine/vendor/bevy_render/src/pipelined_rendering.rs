@@ -14,6 +14,55 @@ use bevy_tasks::ComputeTaskPool;
 
 use crate::RenderApp;
 
+#[cfg(target_os = "ios")]
+#[path = "platinum_handoff_policy.rs"]
+mod platinum_handoff_policy;
+
+/// Explicit mobile frame admission. The main world selects the cap; the
+/// returned render world is paced immediately before its next channel send.
+#[cfg(target_os = "ios")]
+#[derive(Resource, Default)]
+pub struct PlatinumFrameAdmission {
+    cap: u32,
+    last_send: Option<std::time::Instant>,
+}
+
+#[cfg(target_os = "ios")]
+impl PlatinumFrameAdmission {
+    pub fn set_cap(&mut self, cap: u32) {
+        if cap == 0 { self.last_send = None; }
+        self.cap = cap;
+    }
+    pub fn active(&self) -> bool { self.cap != 0 }
+}
+
+#[cfg(target_os = "ios")]
+static ADMISSION_SLEEP_US: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+#[cfg(target_os = "ios")]
+static ADMISSION_WAITS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+#[cfg(target_os = "ios")]
+pub fn platinum_admission_sleep_us() -> u64 {
+    ADMISSION_SLEEP_US.swap(0, core::sync::atomic::Ordering::Relaxed)
+}
+#[cfg(target_os = "ios")]
+pub fn platinum_admission_waits() -> u64 {
+    ADMISSION_WAITS.load(core::sync::atomic::Ordering::Relaxed)
+}
+
+#[cfg(target_os = "ios")]
+fn pace_render_admission(world: &World) {
+    use core::sync::atomic::Ordering::Relaxed;
+    use std::time::Instant;
+    let Some(pace) = world.get_resource::<PlatinumFrameAdmission>() else { return; };
+    let now = Instant::now();
+    let wait = platinum_handoff_policy::remaining(pace.last_send, pace.cap, now);
+    if !wait.is_zero() {
+        std::thread::sleep(wait);
+        ADMISSION_SLEEP_US.store(now.elapsed().as_micros() as u64, Relaxed);
+        ADMISSION_WAITS.fetch_add(1, Relaxed);
+    }
+}
+
 /// A Label for the sub app that runs the parts of pipelined rendering that need to run on the main thread.
 ///
 /// The Main schedule of this app can be used to run logic after the render schedule starts, but
@@ -298,11 +347,20 @@ fn renderer_extract(app_world: &mut World, _world: &mut World) {
                 render_app.extract(world);
                 #[cfg(target_os="ios")]
                 handoff_phase(1,extract_at);
+                // The previous render world has returned and extraction has
+                // completed, so no renderer main-thread work can be waiting here.
+                #[cfg(target_os="ios")]
+                pace_render_admission(world);
                 #[cfg(target_os="ios")]
                 let send_at=std::time::Instant::now();
                 render_channels.send_blocking(render_app);
                 #[cfg(target_os="ios")]
-                handoff_phase(2,send_at);
+                {
+                    handoff_phase(2,send_at);
+                    if let Some(mut pace)=world.get_resource_mut::<PlatinumFrameAdmission>() {
+                        pace.last_send=pace.active().then(std::time::Instant::now);
+                    }
+                }
             } else {
                 // Renderer thread panicked
                 world.write_message(AppExit::error());

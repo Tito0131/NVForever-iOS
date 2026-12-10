@@ -252,8 +252,36 @@ fn pace_log_frame_start(mut log: ResMut<PaceLog>) {
 /// input).
 pub(crate) fn after_hand_off(world: &mut World) {
     pace_log(world);
+    #[cfg(target_os="ios")]
+    if world.get_resource::<bevy::render::pipelined_rendering::PlatinumFrameAdmission>()
+        .is_some_and(|p|p.active()) {
+        // The actual handoff was already paced; do not sleep a second time.
+        if let Some(mut clock)=world.get_resource_mut::<CapClock>() { clock.0=None; }
+        return;
+    }
     if world.contains_resource::<WaitsAfterHandOff>() {
         wait_for_cap(world);
+    }
+}
+
+/// Set the actual handoff cap before returning the render world. Explicit
+/// iOS caps (including thermal limits) must not rely on the maximum display
+/// refresh report to throttle a variable-refresh drawable queue.
+#[cfg(target_os="ios")]
+pub(crate) fn configure_handoff_pacing(world: &mut World) {
+    use bevy::render::pipelined_rendering::PlatinumFrameAdmission;
+    let cap=world.get_resource::<FramePace>().map_or(0, |pace| {
+        if !crate::ios_platform::handoff_pacing_enabled()
+            || crate::dlss::frame_generation_running()
+            || world.get_resource::<crate::frame_gen::FrameGenCap>().is_some_and(|c|c.0!=0) {
+            return 0;
+        }
+        let requested=crate::mobile_performance::runtime_cap(world,pace.cap);
+        effective_cap(requested,world.get_resource::<Refresh>().map_or(0,|r|r.vrr_cap))
+    });
+    if cap!=0 || world.contains_resource::<PlatinumFrameAdmission>() {
+        world.init_resource::<PlatinumFrameAdmission>();
+        world.resource_mut::<PlatinumFrameAdmission>().set_cap(cap);
     }
 }
 

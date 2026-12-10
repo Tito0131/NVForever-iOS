@@ -83,7 +83,9 @@ impl Drop for Span { fn drop(&mut self) {
     record(self.index,us);
 } }
 pub(crate) fn handoff(at:Instant) {
-    let us=micros(at.elapsed()); HANDOFF.store(us,Relaxed); record(2,us);
+    let admission=bevy::render::pipelined_rendering::platinum_admission_sleep_us();
+    let us=micros(at.elapsed()).saturating_sub(admission); HANDOFF.store(us,Relaxed); record(2,us);
+    if admission>0 { LIMITER.store(admission,Relaxed); record(3,admission); }
     let parts=bevy::render::pipelined_rendering::mojave_handoff_phases_us();
     for (i,us) in parts.into_iter().enumerate(){HANDOFF_PARTS[i].store(us,Relaxed);record(40+i,us);}
     let (update,ready,wait)=bevy::render::pipelined_rendering::platinum_return_metrics();

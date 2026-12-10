@@ -8,3 +8,6 @@ mod cache;
 
 #[path = "../../engine/nvforever/src/stream_scratch_policy.rs"]
 mod stream_scratch;
+
+#[path = "../../engine/vendor/bevy_render/src/platinum_handoff_policy.rs"]
+mod handoff;

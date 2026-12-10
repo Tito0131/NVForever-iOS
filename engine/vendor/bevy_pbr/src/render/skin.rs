@@ -94,6 +94,28 @@ pub struct SkinUniforms {
     /// fine-grained change detection.
     total_joints: usize,
     idle_without_joints: bool,
+    // Logical upload extent, distinct from historical allocated capacity.
+    // Recompute only when a removal may invalidate the maximum.
+    live_joint_end: usize,
+    live_joint_end_dirty: bool,
+}
+
+fn platinum_skin_extent_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| cfg!(target_os = "ios")
+        && std::env::var_os("NVF_PLATINUM_SKIN_EXTENT").as_deref()
+            != Some(std::ffi::OsStr::new("0")))
+}
+#[cfg(target_os = "ios")]
+static SKIN_TRAILING_BYTES_SKIPPED: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+#[cfg(target_os = "ios")]
+static SKIN_EXTENT_RECOMPUTES: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+/// Logical upload savings, not physical memory or GPU bandwidth measurements.
+#[cfg(target_os = "ios")]
+pub fn platinum_skin_extent_totals() -> (bool, u64, u64) {
+    use core::sync::atomic::Ordering::Relaxed;
+    (platinum_skin_extent_enabled(), SKIN_TRAILING_BYTES_SKIPPED.load(Relaxed),
+        SKIN_EXTENT_RECOMPUTES.load(Relaxed))
 }
 fn platinum_idle_skin_enabled() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -146,6 +168,8 @@ pub fn skin_uniforms_from_world(device: Res<RenderDevice>, mut commands: Command
         skin_uniform_info: MainEntityHashMap::default(),
         total_joints: 0,
         idle_without_joints: false,
+        live_joint_end: 0,
+        live_joint_end_dirty: false,
     };
 
     commands.insert_resource(res);
@@ -215,6 +239,15 @@ pub fn prepare_skins(
     }
     if uniform.current_staging_buffer.is_empty() { return; }
     let resumed = mem::take(&mut uniform.idle_without_joints);
+    let full_len = uniform.current_staging_buffer.len();
+    // Keep the original high-water allocation and every existing joint
+    // offset. Only omit the trailing region that no live skin references.
+    let upload_len = if platinum_skin_extent_enabled() && uniform.total_joints != 0 {
+        debug_assert!(uniform.live_joint_end <= full_len);
+        if uniform.live_joint_end > 0 && uniform.live_joint_end <= full_len {
+            uniform.live_joint_end
+        } else { full_len }
+    } else { full_len };
 
     // Swap current and previous buffers.
     mem::swap(&mut uniform.current_buffer, &mut uniform.prev_buffer);
@@ -222,9 +255,10 @@ pub fn prepare_skins(
     // Resize the buffers if necessary. Include extra space equal to `MAX_JOINTS`
     // because we need to be able to bind a full uniform buffer's worth of data
     // if skins use uniform buffers on this platform.
-    let needed_size = (uniform.current_staging_buffer.len() as u64 + MAX_JOINTS as u64)
+    let needed_size = (upload_len as u64 + MAX_JOINTS as u64)
         * size_of::<Mat4>() as u64;
-    if uniform.current_buffer.size() < needed_size {
+    let recreated = uniform.current_buffer.size() < needed_size;
+    if recreated {
         let mut new_size = uniform.current_buffer.size();
         while new_size < needed_size {
             // 1.5× growth factor.
@@ -259,12 +293,12 @@ pub fn prepare_skins(
         render_queue.write_buffer(
             &uniform.prev_buffer,
             0,
-            bytemuck::must_cast_slice(&uniform.current_staging_buffer[..]),
+            bytemuck::must_cast_slice(&uniform.current_staging_buffer[..upload_len]),
         );
     } else if resumed {
         // Initialize both history sides on the first visible frame.
         render_queue.write_buffer(&uniform.prev_buffer, 0,
-            bytemuck::must_cast_slice(&uniform.current_staging_buffer[..]));
+            bytemuck::must_cast_slice(&uniform.current_staging_buffer[..upload_len]));
     }
 
     // Write the data from `uniform.current_staging_buffer` into
@@ -272,8 +306,15 @@ pub fn prepare_skins(
     render_queue.write_buffer(
         &uniform.current_buffer,
         0,
-        bytemuck::must_cast_slice(&uniform.current_staging_buffer[..]),
+        bytemuck::must_cast_slice(&uniform.current_staging_buffer[..upload_len]),
     );
+
+    #[cfg(target_os = "ios")]
+    if upload_len < full_len {
+        let writes = if recreated || resumed { 2 } else { 1 };
+        SKIN_TRAILING_BYTES_SKIPPED.fetch_add(((full_len - upload_len) * size_of::<Mat4>() * writes) as u64,
+            core::sync::atomic::Ordering::Relaxed);
+    }
 
     // We don't need to write `uniform.prev_buffer` because we already wrote it
     // last frame, and the data should still be on the GPU.
@@ -361,6 +402,16 @@ pub fn extract_skins(
         if !changed_skinned_meshes.contains(skinned_mesh_entity) {
             remove_skin(skin_uniforms, skinned_mesh_entity.into());
         }
+    }
+    // Finalize once after all additions/removals, never per removed skin.
+    if platinum_skin_extent_enabled() && skin_uniforms.live_joint_end_dirty {
+        skin_uniforms.live_joint_end = skin_uniforms.skin_uniform_info.values()
+            .filter(|info| !info.joints.is_empty())
+            .map(|info| info.offset() as usize + info.joints.len())
+            .max().unwrap_or(0);
+        skin_uniforms.live_joint_end_dirty = false;
+        #[cfg(target_os = "ios")]
+        SKIN_EXTENT_RECOMPUTES.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
     }
 }
 
@@ -517,6 +568,10 @@ fn add_skin(
 
     // Record the number of joints.
     skin_uniforms.total_joints += skinned_mesh.joints.len();
+    if platinum_skin_extent_enabled() && !skin_uniform_info.joints.is_empty() {
+        skin_uniforms.live_joint_end = skin_uniforms.live_joint_end.max(
+            skin_uniform_info.offset() as usize + skin_uniform_info.joints.len());
+    }
 
     skin_uniforms
         .skin_uniform_info
@@ -530,6 +585,12 @@ fn remove_skin(skin_uniforms: &mut SkinUniforms, skinned_mesh_entity: MainEntity
         return;
     };
 
+    if platinum_skin_extent_enabled() && !old_skin_uniform_info.joints.is_empty()
+        && old_skin_uniform_info.offset() as usize + old_skin_uniform_info.joints.len()
+            >= skin_uniforms.live_joint_end
+    {
+        skin_uniforms.live_joint_end_dirty = true;
+    }
     // Free the allocation.
     skin_uniforms
         .allocator

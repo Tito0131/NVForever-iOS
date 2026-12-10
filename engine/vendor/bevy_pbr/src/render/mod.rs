@@ -20,4 +20,4 @@ pub const CORE_3D_SHADOW_MAP_FORMAT: wgpu_types::TextureFormat =
     wgpu_types::TextureFormat::Depth32Float;
 
 #[cfg(target_os = "ios")]
-pub use skin::platinum_idle_skin_totals;
+pub use skin::{platinum_idle_skin_totals, platinum_skin_extent_totals};

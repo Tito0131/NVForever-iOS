@@ -320,7 +320,11 @@ pub struct ApplyFramePace;
 
 impl Plugin for FramePacePlugin {
     fn build(&self, app: &mut App) {
-        app.insert_resource(self.0)
+        #[cfg(target_os="ios")]
+        let initial = FramePace { cap: crate::mobile_performance::ios_frame_cap(self.0.cap), ..self.0 };
+        #[cfg(not(target_os="ios"))]
+        let initial = self.0;
+        app.insert_resource(initial)
             .init_resource::<Refresh>()
             .init_resource::<CapClock>()
             .add_systems(Update, (apply_vsync, watch_refresh, tell_physics).chain().in_set(ApplyFramePace))
@@ -378,6 +382,10 @@ pub fn own_cap(pace: &FramePace, refresh: &Refresh, fsr_fg_cap: u32) -> u32 {
         (DisplaySync::Vsync, Some(hz)) if pace.cap >= hz => 0,
         _ => pace.cap,
     };
+    // iOS must retain an explicit limiter even when a display reports 60 Hz.
+    // ProMotion may change cadence independently of the monitor report.
+    #[cfg(target_os="ios")]
+    let page = crate::mobile_performance::ios_frame_cap(pace.cap);
     let shown = effective_cap(page, refresh.vrr_cap);
     if fsr_fg_cap == 0 {
         return shown;

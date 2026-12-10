@@ -10,6 +10,8 @@ pub(crate) const PRESET_KEY: &str = "mobile-performance";
 #[path = "mobile_performance_policy.rs"]
 mod policy;
 use policy::{Level, Policy, Sample};
+#[cfg(target_os="ios")]
+use policy::Sustained;
 
 pub(crate) const RESOLUTION_KEY: &str = "mobile-resolution";
 const CUSTOM: &str = "Custom";
@@ -374,7 +376,7 @@ pub fn register(app: &mut App) {
     #[cfg(target_os="ios")]
     settings::add_setting(app, Setting {
         key: "mobile-resolution-auto", group: "Display", label: "Automatic resolution scaling",
-        note: "When enabled, thermal pressure may lower world resolution and cooling restores the selected setting. Off keeps the selected resolution fixed.",
+        note: "Reduce world resolution when frame budgets are missed or thermal pressure rises. Restore gradually when cool. Off keeps the selected resolution fixed.",
         switches: "", get: |w| w.resource::<ThermalSettings>().resolution_auto,
         set: |w,on| w.resource_mut::<ThermalSettings>().resolution_auto=on, slider: None,
     });
@@ -450,7 +452,7 @@ pub fn register(app: &mut App) {
             key: "mobile-thermal-auto",
             group: "Display",
             label: "Automatic thermal adjustment",
-            note: if cfg!(target_os="ios") { "Reduce menu and Serious-state FPS; Critical protection is always on. Automatic resolution is a separate setting." } else { "Reduce workload in menus and while hot, then recover when cool. Saved choices stay." },
+            note: if cfg!(target_os="ios") { "Limit hot or menu FPS; Fair targets 60 with adaptive resolution on. Critical protection is always on." } else { "Reduce workload in menus and while hot, then recover when cool. Saved choices stay." },
             switches: "",
             get: |w| w.resource::<ThermalSettings>().automatic,
             set: |w, automatic| w.resource_mut::<ThermalSettings>().automatic = automatic,
@@ -500,6 +502,10 @@ pub(crate) struct ThermalRuntime {
     resolution_auto: bool,
     #[cfg(target_os="ios")]
     resolution_policy: Policy,
+    #[cfg(target_os="ios")]
+    sustained: Sustained,
+    #[cfg(target_os="ios")]
+    automatic_cap: bool,
     #[cfg(target_os = "ios")]
     ios_critical: bool,
     #[cfg(target_os = "ios")]
@@ -523,6 +529,10 @@ impl Default for ThermalRuntime {
             resolution_auto: false,
             #[cfg(target_os="ios")]
             resolution_policy: Policy::default(),
+            #[cfg(target_os="ios")]
+            sustained: Sustained::default(),
+            #[cfg(target_os="ios")]
+            automatic_cap: false,
             #[cfg(target_os = "ios")]
             ios_critical: false,
             #[cfg(target_os = "ios")]
@@ -539,7 +549,7 @@ impl ThermalRuntime {
         #[cfg(not(target_os="ios"))]
         let cap=self.policy.cap(requested);
         #[cfg(target_os="ios")]
-        let cap=self.policy.ios_cap(requested);
+        let cap=self.policy.ios_cap(if self.automatic_cap {self.sustained.ceiling(requested)} else {requested});
         #[cfg(target_os="ios")]
         {
             let ceiling=if self.ios_critical {20} else if self.ios_menu_saving {30} else {0};
@@ -549,8 +559,8 @@ impl ThermalRuntime {
     }
     #[cfg(target_os="ios")]
     pub(crate) fn thermal_diagnostics(&self)->String {
-        format!("thermal_policy level={:?} menu_power_saving={} critical_cap={} adaptive_rank={} resolution_policy={} observed_state_ms_nominal_fair_serious_critical={:?} observed_transitions={}",
-            self.policy.level,self.ios_menu_saving,self.ios_critical,if self.resolution_auto { self.resolution_policy.fsr_rank(0) } else {0},if self.resolution_auto{"automatic"}else{"manual"},self.ios_thermal_ms,self.ios_thermal_transitions)
+        format!("sustained_workload rank={} measured_update_fps={:?} fair_ms={} automatic_cap={}\nthermal_policy level={:?} menu_power_saving={} critical_cap={} adaptive_rank={} resolution_policy={} observed_state_ms_nominal_fair_serious_critical={:?} observed_transitions={}",
+            self.sustained.rank,self.sustained.fps,self.sustained.fair_ms,self.automatic_cap,self.policy.level,self.ios_menu_saving,self.ios_critical,if self.resolution_auto { self.resolution_policy.fsr_rank(0).max(self.sustained.rank) } else {0},if self.resolution_auto{"automatic"}else{"manual"},self.ios_thermal_ms,self.ios_thermal_transitions)
     }
     pub(crate) fn render_request(
         &self,
@@ -562,7 +572,7 @@ impl ThermalRuntime {
         let requested = {
             if !self.resolution_auto || !supported { return requested; }
             match requested {
-                UpscalerChoice::Off if self.resolution_policy.level != Level::Manual =>
+                UpscalerChoice::Off if self.resolution_policy.level != Level::Manual || self.sustained.rank>0 =>
                     UpscalerChoice::Sgsr2(UpscaleQuality::NativeAa),
                 other => other,
             }
@@ -579,7 +589,7 @@ impl ThermalRuntime {
             UpscaleQuality::UltraPerformance => 4,
         };
         #[cfg(target_os="ios")]
-        let effective_rank = self.resolution_policy.fsr_rank(rank);
+        let effective_rank = self.resolution_policy.fsr_rank(rank).max(self.sustained.rank);
         #[cfg(not(target_os="ios"))]
         let effective_rank = self.policy.fsr_rank(rank);
         let quality = match effective_rank {
@@ -609,6 +619,10 @@ fn thermal_update(
     mut lifecycle: MessageReader<bevy::window::AppLifecycle>,
     mut focus: MessageReader<bevy::window::WindowFocused>,
     play: Option<Res<State<nvf_play::PlayState>>>,
+    #[cfg(target_os="ios")] graphics: Option<Res<Graphics>>,
+    #[cfg(target_os="ios")] pace: Option<Res<FramePace>>,
+    #[cfg(target_os="ios")] support: Option<Res<crate::upscaler::sgsr2::Support>>,
+    #[cfg(target_os="ios")] loading: Option<Res<nvf_play::loading::Loading>>,
 ) {
     let mut boundary = false;
     for event in lifecycle.read() {
@@ -627,7 +641,7 @@ fn thermal_update(
     if boundary {
         runtime.policy = Policy::default();
         #[cfg(target_os="ios")]
-        { runtime.resolution_policy = Policy::default(); }
+        { runtime.resolution_policy = Policy::default(); runtime.sustained=Sustained::default(); }
         runtime.sample = None;
         #[cfg(any(target_os = "android", target_os = "ios"))]
         {
@@ -669,6 +683,7 @@ fn thermal_update(
         // Reduce drawing while menus are open; do not change gameplay/physics
         // or the persisted requested cap. Exclude ordinary A/B benchmarks.
         runtime.resolution_auto=settings.resolution_auto && !crate::ios_platform::benchmark_active();
+        runtime.automatic_cap=settings.automatic && !crate::ios_platform::benchmark_active();
         runtime.ios_menu_saving=settings.automatic && !runtime.suspended
             && !crate::ios_platform::benchmark_active()
             && play.as_deref().is_some_and(|s| *s.get()==nvf_play::PlayState::Menu);
@@ -690,6 +705,19 @@ fn thermal_update(
             consent,
             sample.map(policy::ios_resolution_sample),
         );
+        let baseline=graphics.as_ref().map_or(0,|g| match g.upscaler.sgsr2() {
+            Some(UpscaleQuality::Quality)=>1,
+            Some(UpscaleQuality::Balanced)=>2,
+            Some(UpscaleQuality::Performance)=>3,
+            Some(UpscaleQuality::UltraPerformance)=>4,
+            _=>0,
+        });
+        let enabled=consent && support.as_ref().is_some_and(|s|s.0);
+        let gameplay=play.as_ref().is_some_and(|s|*s.get()==nvf_play::PlayState::Playing)
+            && loading.is_none();
+        let cap=pace.as_ref().map_or(60,|p|p.cap);
+        runtime.sustained.update(elapsed.as_millis().try_into().unwrap_or(u64::MAX),
+            time.delta_secs_f64()*1000.0,enabled,gameplay,sample.map(|s|s.status),baseline,cap);
     }
     let previous = runtime.policy.level;
     runtime.policy.update(
@@ -733,7 +761,7 @@ fn thermal_status(world: &World) -> String {
         return "Off - manual settings".into();
     }
     #[cfg(target_os="ios")]
-    if runtime.resolution_auto && runtime.resolution_policy.level != Level::Manual {
+    if runtime.resolution_auto && (runtime.resolution_policy.level != Level::Manual || runtime.sustained.rank>0) {
         return format!("Adaptive resolution - {}; {} FPS", Rendering::from_request(crate::upscaler::effective(world)).map_or(CUSTOM,Rendering::name),runtime_cap(world,world.resource::<FramePace>().cap));
     }
     if runtime.suspended {

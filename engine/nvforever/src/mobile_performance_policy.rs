@@ -163,6 +163,92 @@ impl Policy {
     }
 }
 
+/// Mobile-only session workload floor. The saved resolution remains the
+/// baseline. Frame feedback measures foreground update cadence, not GPU time.
+#[cfg(any(target_os="ios",test))]
+#[derive(Clone, Debug, Default)]
+pub(super) struct Sustained {
+    pub rank: u8,
+    pub fps: Option<f32>,
+    pub fair_ms: u64,
+    window_ms: f64,
+    window_frames: u32,
+    last_ms: Option<u64>,
+    last_change: Option<u64>,
+    cool_since: Option<u64>,
+}
+#[cfg(any(target_os="ios",test))]
+impl Sustained {
+    pub fn update(&mut self, now: u64, delta_ms: f64, enabled: bool, gameplay: bool,
+                  status: Option<i32>, baseline: u8, cap: u32) {
+        if !enabled || status.is_none() {
+            *self=Self::default();
+            return;
+        }
+        let status=status.unwrap();
+        let gap=self.last_ms.replace(now).map_or(0, |last| now.saturating_sub(last));
+        if gap>5000 {
+            self.fair_ms=0;
+            self.cool_since=None;
+            self.window_ms=0.0;
+            self.window_frames=0;
+            self.fps=None;
+        }
+        if status==1 {
+            self.fair_ms=self.fair_ms.saturating_add(gap.min(2000));
+        } else {
+            self.fair_ms=0;
+        }
+        let thermal_floor=if status>=3 {4} else if self.fair_ms>=30000 {4}
+            else if self.fair_ms>=15000 {3} else if self.fair_ms>=5000 {2} else {0};
+        if thermal_floor>self.rank {
+            self.rank=thermal_floor;
+            self.last_change=Some(now);
+            self.cool_since=None;
+            self.window_ms=0.0;
+            self.window_frames=0;
+        }
+        // Do not interpret loading, menus, suspension or long interrupted
+        // updates as continuous gameplay. Keep thermal pressure's floor.
+        if !gameplay || !delta_ms.is_finite() || delta_ms<=0.0 || delta_ms>500.0 {
+            self.window_ms=0.0;
+            self.window_frames=0;
+            self.cool_since=None;
+            self.fps=None;
+            return;
+        }
+        self.window_ms+=delta_ms;
+        self.window_frames+=1;
+        if self.window_ms<5000.0 { return; }
+        let fps=self.window_frames as f32*1000.0/self.window_ms as f32;
+        self.fps=Some(fps);
+        self.window_ms=0.0;
+        self.window_frames=0;
+        let target=if cap==0 {60} else {cap.min(60)} as f32;
+        if fps<target*0.90 {
+            self.cool_since=None;
+            let effective=self.rank.max(baseline);
+            if effective<4 && self.last_change.is_none_or(|last|now.saturating_sub(last)>=8000) {
+                self.rank=effective+1;
+                self.last_change=Some(now);
+            }
+        } else if status==0 && fps>=target*0.95 && self.rank>0 {
+            let since=*self.cool_since.get_or_insert(now);
+            if now.saturating_sub(since)>=60000 {
+                self.rank=self.rank.saturating_sub(1);
+                self.last_change=Some(now);
+                self.cool_since=None;
+            }
+        } else {
+            self.cool_since=None;
+        }
+    }
+    pub fn ceiling(&self, requested: u32) -> u32 {
+        if self.fair_ms<5000 {return requested;}
+        if requested==0 {60} else {requested.min(60)}
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -173,6 +259,48 @@ mod tests {
             headroom_milli: headroom,
             age_ms: 0,
         })
+    }
+    #[test]
+    fn sustained_fair_progressively_reduces_work_and_preserves_sixty() {
+        let mut p=Sustained::default();
+        for t in (0..=30_000).step_by(1000) {
+            p.update(t,16.67,true,false,Some(1),0,60);
+            assert_eq!(p.ceiling(60),60);
+            if t==5000 {assert_eq!(p.rank,2);assert_eq!(p.ceiling(120),60);}
+            if t==15000 {assert_eq!(p.rank,3);}
+        }
+        assert_eq!(p.rank,4);
+        p.update(31000,16.67,true,false,Some(3),0,60);
+        assert_eq!(p.rank,4);
+    }
+    #[test]
+    fn sustained_missed_budget_reduces_from_requested_rank_and_recovers_slowly() {
+        let mut p=Sustained::default();
+        for i in 0..=200 {
+            p.update(i*25,25.0,true,true,Some(0),2,60);
+        }
+        assert_eq!(p.rank,3);
+        for i in 1..=4000 {
+            p.update(5000+i*16,16.0,true,true,Some(0),2,60);
+        }
+        assert_eq!(p.rank,3,"first full cool minute has not passed");
+        for i in 4001..=4400 {
+            p.update(5000+i*16,16.0,true,true,Some(0),2,60);
+        }
+        assert_eq!(p.rank,2);
+        p.update(80000,16.0,false,true,Some(0),2,60);
+        assert_eq!(p.rank,0);
+    }
+    #[test]
+    fn sustained_excludes_menu_and_interruption_from_frame_feedback() {
+        let mut p=Sustained::default();
+        for i in 0..1000 {p.update(i*50,50.0,true,false,Some(0),0,60);}
+        assert_eq!(p.rank,0);
+        p.update(90000,10000.0,true,true,Some(0),0,60);
+        assert_eq!(p.rank,0);
+        assert!(p.fps.is_none());
+        p.update(90001,16.0,true,true,Some(6),0,60);
+        assert_eq!(p.rank,4);
     }
     #[test]
     fn ios_resolution_can_reduce_load_early_without_reducing_frame_cap() {

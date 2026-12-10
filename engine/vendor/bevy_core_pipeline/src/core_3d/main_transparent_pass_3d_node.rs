@@ -32,6 +32,13 @@ pub fn main_transparent_pass_3d(
 ) {
     let view_entity = view.entity();
 
+    #[cfg(target_os = "ios")]
+    if world.get::<crate::PlatinumLateSpatial>(view_entity)
+        .is_some_and(|contract| contract.main_transparency_recorded())
+    {
+        return;
+    }
+
     let (
         camera,
         extracted_view,

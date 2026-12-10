@@ -1395,7 +1395,7 @@ fn platinum_early_mesh_steps(
         run_build_indirect_parameters(&mut ctx, view.retained_view_entity,
             build_indirect_params_bind_groups.as_deref(), &pipeline_cache,
             indirect_parameters_buffers.as_deref(), &build_indirect_parameters_uniform_indices,
-            &preprocess_pipelines.early_phase, true, "early_prepass_indirect_parameters_building");
+            &preprocess_pipelines.early_phase, IndirectBuildScope::CameraPrepass, "early_prepass_indirect_parameters_building");
     }
 }
 
@@ -1612,7 +1612,7 @@ fn platinum_late_mesh_steps(
         run_build_indirect_parameters(&mut ctx, view.retained_view_entity,
             build_indirect_params_bind_groups.as_deref(), &pipeline_cache,
             indirect_parameters_buffers.as_deref(), &build_indirect_parameters_uniform_indices,
-            &preprocess_pipelines.late_phase, true, "late_prepass_indirect_parameters_building");
+            &preprocess_pipelines.late_phase, IndirectBuildScope::CameraPrepass, "late_prepass_indirect_parameters_building");
     }
 }
 
@@ -1638,7 +1638,7 @@ pub fn early_prepass_build_indirect_parameters(
         indirect_parameters_buffers.as_deref(),
         &build_indirect_parameters_uniform_indices,
         &preprocess_pipelines.early_phase,
-        true,
+        IndirectBuildScope::CameraPrepass,
         "early_prepass_indirect_parameters_building",
     );
 }
@@ -1666,7 +1666,7 @@ pub fn late_prepass_build_indirect_parameters(
         indirect_parameters_buffers.as_deref(),
         &build_indirect_parameters_uniform_indices,
         &preprocess_pipelines.late_phase,
-        true,
+        IndirectBuildScope::CameraPrepass,
         "late_prepass_indirect_parameters_building",
     );
 }
@@ -1691,9 +1691,61 @@ pub fn main_build_indirect_parameters(
         indirect_parameters_buffers.as_deref(),
         &build_indirect_parameters_uniform_indices,
         &preprocess_pipelines.main_phase,
-        false,
+        IndirectBuildScope::CameraMain,
         "main_indirect_parameters_building",
     );
+}
+
+/// Consumer scope for the indirect command build. Unknown/custom phases
+/// deliberately keep their old behavior. Shadow views have their own build.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum IndirectBuildScope {
+    CameraPrepass,
+    CameraMain,
+    Shadow,
+}
+
+#[cfg(target_os = "ios")]
+static PLATINUM_INDIRECT_PHASES_SKIPPED: core::sync::atomic::AtomicU64 =
+    core::sync::atomic::AtomicU64::new(0);
+#[cfg(target_os = "ios")]
+static PLATINUM_INDIRECT_JOBS_SKIPPED: core::sync::atomic::AtomicU64 =
+    core::sync::atomic::AtomicU64::new(0);
+
+fn platinum_indirect_scope_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| cfg!(target_os = "ios")
+        && std::env::var_os("NVF_PLATINUM_INDIRECT_SCOPE").as_deref()
+            != Some(std::ffi::OsStr::new("0")))
+}
+
+#[cfg(target_os = "ios")]
+pub fn platinum_indirect_scope_totals() -> (bool, u64, u64) {
+    use core::sync::atomic::Ordering::Relaxed;
+    (platinum_indirect_scope_enabled(), PLATINUM_INDIRECT_PHASES_SKIPPED.load(Relaxed),
+        PLATINUM_INDIRECT_JOBS_SKIPPED.load(Relaxed))
+}
+
+fn phase_has_indirect_consumer(scope: IndirectBuildScope, phase_id: core::any::TypeId) -> bool {
+    use bevy_core_pipeline::{
+        core_3d::{Opaque3d, AlphaMask3d, Transparent3d},
+        deferred::{Opaque3dDeferred, AlphaMask3dDeferred},
+        prepass::{Opaque3dPrepass, AlphaMask3dPrepass},
+    };
+    use core::any::TypeId;
+    let main = phase_id == TypeId::of::<Opaque3d>()
+        || phase_id == TypeId::of::<AlphaMask3d>()
+        || phase_id == TypeId::of::<Transparent3d>()
+        || phase_id == TypeId::of::<crate::Transmissive3d>();
+    let prepass = phase_id == TypeId::of::<Opaque3dPrepass>()
+        || phase_id == TypeId::of::<AlphaMask3dPrepass>()
+        || phase_id == TypeId::of::<Opaque3dDeferred>()
+        || phase_id == TypeId::of::<AlphaMask3dDeferred>();
+    match scope {
+        IndirectBuildScope::CameraPrepass => !main,
+        IndirectBuildScope::CameraMain => !prepass,
+        IndirectBuildScope::Shadow => true,
+    }
 }
 
 /// Shared logic common to all render graph systems that build indirect
@@ -1706,7 +1758,7 @@ pub(crate) fn run_build_indirect_parameters(
     indirect_parameters_buffers: Option<&IndirectParametersBuffers>,
     build_indirect_parameters_uniform_indices: &BuildIndirectParametersMetadata,
     preprocess_phase_pipelines: &PreprocessPhasePipelines,
-    prepass_only: bool,
+    scope: IndirectBuildScope,
     label: &'static str,
 ) {
     let Some(build_indirect_params_bind_groups) = build_indirect_params_bind_groups else {
@@ -1765,16 +1817,46 @@ pub(crate) fn run_build_indirect_parameters(
         || ctx.render_device().wgpu_device().features()
             .contains(WgpuFeatures::MULTI_DRAW_INDIRECT_COUNT);
 
-    // Core3d's main-only phase commands are rebuilt after late preprocessing,
-    // immediately before their consumers. The depth/shadow passes use distinct
-    // phase IDs. Never exclude a custom or unknown phase.
+    // Route the current view's metadata to the actual consumers. Preserve
+    // the earlier iOS filter even when the expanded optimization is disabled.
+    let scoped = platinum_indirect_scope_enabled();
     let phase_needed = |phase_id: &core::any::TypeId| {
         use bevy_core_pipeline::core_3d::{Opaque3d, AlphaMask3d, Transparent3d};
-        !cfg!(target_os = "ios") || !prepass_only
+        if !cfg!(target_os = "ios") { return true; }
+        if scoped { return phase_has_indirect_consumer(scope, *phase_id); }
+        scope != IndirectBuildScope::CameraPrepass
             || (*phase_id != core::any::TypeId::of::<Opaque3d>()
                 && *phase_id != core::any::TypeId::of::<AlphaMask3d>()
                 && *phase_id != core::any::TypeId::of::<Transparent3d>())
     };
+
+    // Count only omitted, nonempty build jobs with valid matching resources.
+    // This is a count of planned dispatches, not measured GPU time.
+    #[cfg(target_os = "ios")]
+    if scoped {
+        use core::sync::atomic::Ordering::Relaxed;
+        let mut skipped_phases = 0u64;
+        let mut skipped_jobs = 0u64;
+        for (phase, indices) in view_build_indirect_parameters_uniform_indices.iter() {
+            if phase_needed(phase) { continue; }
+            let Some(groups) = build_indirect_params_bind_groups.get(phase) else { continue; };
+            if indirect_parameters_buffers.get(phase).is_none() { continue; }
+            let indexed = if groups.reset_indexed_indirect_batch_sets.is_some()
+                && groups.build_indexed_indirect.is_some() {
+                indices.indexed.iter().filter(|job| job.batch_count > 0).count()
+            } else { 0 };
+            let non_indexed = if groups.reset_non_indexed_indirect_batch_sets.is_some()
+                && groups.build_non_indexed_indirect.is_some() {
+                indices.non_indexed.iter().filter(|job| job.batch_count > 0).count()
+            } else { 0 };
+            if indexed + non_indexed > 0 {
+                skipped_phases += 1;
+                skipped_jobs += (indexed + non_indexed) as u64;
+            }
+        }
+        PLATINUM_INDIRECT_PHASES_SKIPPED.fetch_add(skipped_phases, Relaxed);
+        PLATINUM_INDIRECT_JOBS_SKIPPED.fetch_add(skipped_jobs, Relaxed);
+    }
 
     // On iOS do not allocate a command buffer for a view with no actual
     // reset/build dispatch. Even a reset-only phase is real work and must run.
@@ -4454,4 +4536,27 @@ pub fn write_mesh_culling_data_buffer(
         &mut sparse_buffer_update_bind_groups,
         &sparse_buffer_update_pipelines,
     );
+}
+
+#[cfg(test)]
+mod platinum_indirect_scope_tests {
+    use super::*;
+    use core::any::TypeId;
+    use bevy_core_pipeline::{core_3d::{Opaque3d, AlphaMask3d, Transparent3d}, deferred::{Opaque3dDeferred, AlphaMask3dDeferred}, prepass::{Opaque3dPrepass, AlphaMask3dPrepass}};
+    #[test]
+    fn scopes_exclude_only_known_non_consumers() {
+        for phase in [TypeId::of::<Opaque3d>(), TypeId::of::<AlphaMask3d>(), TypeId::of::<Transparent3d>(), TypeId::of::<crate::Transmissive3d>()] {
+            assert!(!phase_has_indirect_consumer(IndirectBuildScope::CameraPrepass, phase));
+            assert!(phase_has_indirect_consumer(IndirectBuildScope::CameraMain, phase));
+            assert!(phase_has_indirect_consumer(IndirectBuildScope::Shadow, phase));
+        }
+        for phase in [TypeId::of::<Opaque3dPrepass>(), TypeId::of::<AlphaMask3dPrepass>(), TypeId::of::<Opaque3dDeferred>(), TypeId::of::<AlphaMask3dDeferred>()] {
+            assert!(phase_has_indirect_consumer(IndirectBuildScope::CameraPrepass, phase));
+            assert!(!phase_has_indirect_consumer(IndirectBuildScope::CameraMain, phase));
+            assert!(phase_has_indirect_consumer(IndirectBuildScope::Shadow, phase));
+        }
+        for scope in [IndirectBuildScope::CameraPrepass, IndirectBuildScope::CameraMain, IndirectBuildScope::Shadow] {
+            assert!(phase_has_indirect_consumer(scope, TypeId::of::<()>()));
+        }
+    }
 }

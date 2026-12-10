@@ -38,6 +38,10 @@ var<immediate> constants: Constants;
 // * True single pass downsampling
 
 var<workgroup> intermediate_memory: array<array<f32, 16>, 16>;
+// Separate storage avoids read/write aliasing between mip-1 and mip-2.
+// 4096 extra bytes per workgroup; only on the iOS depth-pyramid variant.
+@if(PLATINUM_DEPTH_REDUCTION)
+var<workgroup> platinum_mip_1_tile: array<array<vec4f, 16>, 16>;
 
 @compute
 @workgroup_size(256, 1, 1)
@@ -91,30 +95,52 @@ fn downsample_mips_0_and_1(x: u32, y: u32, workgroup_id: vec2u, local_invocation
 
     if constants.max_mip_level <= 1u { return; }
 
-    for (var i = 0u; i < 4u; i++) {
-        intermediate_memory[x][y] = v[i];
+    @if(PLATINUM_DEPTH_REDUCTION) {
+        // All four 32x32 quadrants have independent mip-2 reductions.
+        // Publish the four per-lane values together and synchronize once instead
+        // of reusing the same scalar tile four times (eight barriers).
+        platinum_mip_1_tile[x][y] = v;
         workgroupBarrier();
         if local_invocation_index < 64u {
-            v[i] = reduce_4(vec4(
-                intermediate_memory[x * 2u + 0u][y * 2u + 0u],
-                intermediate_memory[x * 2u + 1u][y * 2u + 0u],
-                intermediate_memory[x * 2u + 0u][y * 2u + 1u],
-                intermediate_memory[x * 2u + 1u][y * 2u + 1u],
-            ));
-            pix = (workgroup_id * 16u) + vec2(
-                x + (i % 2u) * 8u,
-                y + (i / 2u) * 8u,
-            );
-            textureStore(mip_2, pix, vec4(v[i]));
+            let a = platinum_mip_1_tile[x * 2u + 0u][y * 2u + 0u];
+            let b = platinum_mip_1_tile[x * 2u + 1u][y * 2u + 0u];
+            let c = platinum_mip_1_tile[x * 2u + 0u][y * 2u + 1u];
+            let d = platinum_mip_1_tile[x * 2u + 1u][y * 2u + 1u];
+            let reduced = min(min(a, b), min(c, d));
+            for (var i = 0u; i < 4u; i++) {
+                let offset = vec2(i % 2u, i / 2u) * 8u;
+                textureStore(mip_2, workgroup_id * 16u + vec2(x, y) + offset, vec4(reduced[i]));
+                intermediate_memory[x + offset.x][y + offset.y] = reduced[i];
+            }
         }
-        workgroupBarrier();
-    }
+        // The existing barrier in downsample_mips_2_to_5 publishes the scalar
+        // mip-2 tile before its next reduction. No additional barrier is needed.
+    } @else {
+        for (var i = 0u; i < 4u; i++) {
+            intermediate_memory[x][y] = v[i];
+            workgroupBarrier();
+            if local_invocation_index < 64u {
+                v[i] = reduce_4(vec4(
+                    intermediate_memory[x * 2u + 0u][y * 2u + 0u],
+                    intermediate_memory[x * 2u + 1u][y * 2u + 0u],
+                    intermediate_memory[x * 2u + 0u][y * 2u + 1u],
+                    intermediate_memory[x * 2u + 1u][y * 2u + 1u],
+                ));
+                pix = (workgroup_id * 16u) + vec2(
+                    x + (i % 2u) * 8u,
+                    y + (i / 2u) * 8u,
+                );
+                textureStore(mip_2, pix, vec4(v[i]));
+            }
+            workgroupBarrier();
+        }
 
-    if local_invocation_index < 64u {
-        intermediate_memory[x + 0u][y + 0u] = v[0];
-        intermediate_memory[x + 8u][y + 0u] = v[1];
-        intermediate_memory[x + 0u][y + 8u] = v[2];
-        intermediate_memory[x + 8u][y + 8u] = v[3];
+        if local_invocation_index < 64u {
+            intermediate_memory[x + 0u][y + 0u] = v[0];
+            intermediate_memory[x + 8u][y + 0u] = v[1];
+            intermediate_memory[x + 0u][y + 8u] = v[2];
+            intermediate_memory[x + 8u][y + 8u] = v[3];
+        }
     }
 }
 

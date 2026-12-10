@@ -351,15 +351,38 @@ fn init_pipelines(mut commands: Commands, device: Res<RenderDevice>, assets: Res
     commands.insert_resource(PostPipelines { single, composite_layout, sampler, base, glow, glow_hdr, composite: HashMap::default() });
 }
 
-fn prepare<C: Component>(
+// Keep effect resources proportional to the passes that can actually run.
+trait PostActivity: Component {
+    fn activity(&self) -> (bool, bool);
+}
+impl PostActivity for PostEffects {
+    fn activity(&self) -> (bool, bool) {
+        (self.params.z > 0.0, self.params.w > 0.0)
+    }
+}
+impl PostActivity for BrightPass {
+    fn activity(&self) -> (bool, bool) {
+        (self.params.z > 0.0, false)
+    }
+}
+
+fn prepare<C: PostActivity>(
     mut commands: Commands,
     cache: Res<PipelineCache>,
     mut pipelines: ResMut<PostPipelines>,
     mut textures: ResMut<TextureCache>,
     device: Res<RenderDevice>,
-    views: Query<(Entity, &ExtractedView), With<C>>,
+    views: Query<(Entity, &ExtractedView, &C, Has<PostView<C>>)>,
 ) {
-    for (entity, view) in &views {
+    for (entity, view, effect, has_prepared) in &views {
+        let (bloom, sharpen) = effect.activity();
+        #[cfg(target_os="ios")]
+        if !bloom && !sharpen {
+            if has_prepared { commands.entity(entity).remove::<PostView<C>>(); }
+            continue;
+        }
+        #[cfg(not(target_os="ios"))]
+        let _ = (bloom, sharpen, has_prepared);
         let format = view.target_format;
         let composite = match pipelines.composite.get(&format) {
             Some(id) => *id,
@@ -376,6 +399,10 @@ fn prepare<C: Component>(
             }
         };
         let size = (view.viewport.zw() / 4).max(UVec2::ONE);
+        // The sharpen-only composite never samples glow (params.z <= 0).
+        // Keep a valid binding without leasing two quarter-resolution targets.
+        #[cfg(target_os="ios")]
+        let size = if bloom { size } else { UVec2::ONE };
         let mut quarter = |label: &'static str| {
             textures.get(
                 &device,
@@ -455,15 +482,19 @@ fn glow_and_composite<C>(
 ) {
     let Some(composite) = cache.get_render_pipeline(pv.composite) else { return };
     let ids = if hdr { &pipelines.glow_hdr } else { &pipelines.glow };
-    let glow: Option<Vec<_>> = ids.iter().map(|id| cache.get_render_pipeline(*id)).collect();
-    let Some(glow) = glow else { return };
-    let single: BindGroupLayout = cache.get_bind_group_layout(&pipelines.single);
+    // Resolve only the pipelines the frame uses, before swapping targets.
+    // A fixed-size array avoids allocating a Vec each active frame.
+    let glow = if bloom {
+        let [Some(bright), Some(across), Some(down)] = ids.map(|id| cache.get_render_pipeline(id)) else { return; };
+        Some([bright, across, down])
+    } else { None };
     // GPU time of the pass (recorded with --log-frame-times, graphics.rs).
     let diagnostics = ctx.diagnostic_recorder();
     let diagnostics = diagnostics.as_deref();
     let span = diagnostics.time_span(ctx.command_encoder(), label);
     let post = target.post_process_write();
-    if bloom {
+    if let Some(glow) = glow {
+        let single: BindGroupLayout = cache.get_bind_group_layout(&pipelines.single);
         let bright = PostBindGroupCache::get_or_insert(&mut bg_cache.single, (post.source.id(), buf_id), || {
             device.create_bind_group("post_bright", &single, &BindGroupEntries::sequential((post.source, &pipelines.sampler, binding.clone())))
         });

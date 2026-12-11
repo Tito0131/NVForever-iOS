@@ -3035,6 +3035,20 @@ impl Ai {
         self.set_using(game, actor, choice.doing.furniture());
     }
 
+    /// Restore known actors under the loading cover using the saved package,
+    /// not a fresh package evaluation. Unavailable paths retry on the next
+    /// normal actor update.
+    pub fn resume_loaded_activities(&mut self, game: &mut Game, nav: &NavGraph) {
+        let ready: Vec<_> = self.restored_activity.iter().filter_map(|(&actor, saved)| {
+            (self.agents.contains_key(&actor)
+                && game.extra.get(&actor).and_then(|e| e.current_package) == Some(saved.package))
+                .then_some((actor, saved.package))
+        }).collect();
+        for (actor, package) in ready {
+            if game.present(actor) { self.resume_activity(game, nav, actor, package); }
+        }
+    }
+
     /// Restore package activity without firing its arrival/goal scripts a second
     /// time. Navigation paths are rebuilt from the saved position against the
     /// current graph; serialized triangle indices are not stable across loads.

@@ -1532,8 +1532,8 @@ fn nif_fragment(
     @if(!PREPASS_PIPELINE && !BLEND_MULTIPLY && BLEND_PREMULTIPLIED_ALPHA) if (pbr_input.material.flags & STANDARD_MATERIAL_FLAGS_ALPHA_MODE_RESERVED_BITS) == STANDARD_MATERIAL_FLAGS_ALPHA_MODE_ADD {
         // Additive: fog (and, in views without HDR, the tonemapping) on the colour at
         // alpha 1, which Bevy's premultiplying leaves as it is with alpha 0; then the
-        // display-value sum over the opaque frame behind (the anchor in nif_material.rs
-        // keeps Bevy's copy of it in every view). A ONE / ONE shape adds its colour whole,
+        // display-value sum over the opaque frame behind (the transmission pass
+        // supplies the copy to views with actual readers). A ONE / ONE shape adds its colour whole,
         // faded only by the view-angle falloff.
         let add_a = select(out.color.a, falloff, surface.add_whole > 0.5);
         // Fog takes the added light away and adds no fog colour of its own: the frame

@@ -245,7 +245,7 @@ pub struct ActorSpeeds {
 }
 
 /// What an actor is doing about its package.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Activity {
     /// No package, or nothing decided yet.
@@ -812,6 +812,7 @@ pub struct Ai {
     /// Progress a loaded save kept, by actor, until the actor takes up that package again
     /// ([`crate::progress`]).
     pub(crate) restored: BTreeMap<FormId, crate::progress::Progress>,
+    pub(crate) restored_activity: BTreeMap<FormId, crate::progress::ActivityCheckpoint>,
     /// Restrained actors, whose package begins again once they are released
     /// ([`Ai::begin_in_place`]).
     restrained: std::collections::BTreeSet<FormId>,
@@ -985,7 +986,7 @@ fn hdist(a: [f32; 3], b: [f32; 3]) -> f32 {
 
 impl Ai {
     pub fn new(cfg: AiConfig) -> Ai {
-        Ai { cfg, agents: BTreeMap::new(), events: Vec::new(), taken: BTreeMap::new(), furniture: Default::default(), social: Default::default(), low: BTreeMap::new(), process_stats: Default::default(), far: Default::default(), coming: Default::default(), loaded: None, speeds: BTreeMap::new(), paces: BTreeMap::new(), applied_switches: None, applied_locks: None, withheld_locks: Vec::new(), applied_obstacles: None, applied_presence: None, presence_index: None, closing_doors: Vec::new(), locked_doors: Vec::new(), unseen_greets: Default::default(), lead_progress: BTreeMap::new(), talk_ended: BTreeMap::new(), restrained: Default::default(), woken: Default::default(), columns: BTreeMap::new(), script_moved: BTreeMap::new(), restored: BTreeMap::new(), stalled: BTreeMap::new() }
+        Ai { cfg, agents: BTreeMap::new(), events: Vec::new(), taken: BTreeMap::new(), furniture: Default::default(), social: Default::default(), low: BTreeMap::new(), process_stats: Default::default(), far: Default::default(), coming: Default::default(), loaded: None, speeds: BTreeMap::new(), paces: BTreeMap::new(), applied_switches: None, applied_locks: None, withheld_locks: Vec::new(), applied_obstacles: None, applied_presence: None, presence_index: None, closing_doors: Vec::new(), locked_doors: Vec::new(), unseen_greets: Default::default(), lead_progress: BTreeMap::new(), talk_ended: BTreeMap::new(), restrained: Default::default(), woken: Default::default(), columns: BTreeMap::new(), script_moved: BTreeMap::new(), restored: BTreeMap::new(), restored_activity: BTreeMap::new(), stalled: BTreeMap::new() }
     }
 
     /// Give the AI what the assets say about furniture and skeletons ([`crate::furniture`]),
@@ -1968,10 +1969,14 @@ impl Ai {
         let reset = game.take_ai_reset(actor);
         if reset {
             self.restored.remove(&actor);
+            self.restored_activity.remove(&actor);
             let a = self.agents.get_mut(&actor).expect("listed");
             a.restarts = a.restarts.wrapping_add(1);
         }
         let current = game.current_package(actor);
+        if !reset && self.agents[&actor].package != current {
+            if let Some(package) = current { self.resume_activity(game, nav, actor, package); }
+        }
         if reset || self.agents[&actor].package != current {
             self.log(game, actor, AiEvent::Package { package: current });
             let a = self.agents.get_mut(&actor).expect("listed");
@@ -3028,6 +3033,63 @@ impl Ai {
             self.log(game, actor, AiEvent::Sandbox { doing: choice.doing, walk: 0.0 });
         }
         self.set_using(game, actor, choice.doing.furniture());
+    }
+
+    /// Restore package activity without firing its arrival/goal scripts a second
+    /// time. Navigation paths are rebuilt from the saved position against the
+    /// current graph; serialized triangle indices are not stable across loads.
+    pub fn resume_activity(&mut self, game: &mut Game, nav: &NavGraph, actor: FormId, package: FormId) -> bool {
+        let Some(saved) = self.restored_activity.get(&actor).cloned() else { return false };
+        if saved.package != package {
+            self.restored_activity.remove(&actor);
+            return false;
+        }
+        let Some(def) = game.package_def(&package) else { return false };
+        let goal = saved.goal.clone().into_goal();
+        if let Goal::Route(route) = &goal {
+            if saved.route_at >= route.points.len() { return false; }
+        }
+        let at = Place { space: self.agents[&actor].walker.space, pos: self.agents[&actor].walker.feet };
+        let mut sandbox = saved.sandbox.clone().map(|state| {
+            let mut sb = if let Some(radius) = guard_wander_radius(def) {
+                Sandbox::guard(game, actor, package, def, at, radius)
+            } else {
+                Sandbox::start(game, actor, package, def, &goal, at)
+            };
+            sb.restore_checkpoint(state);
+            sb
+        });
+        if saved.activity == Activity::Travelling {
+            let Some(to) = saved.destination else { return false };
+            let params = self.path_params(game, actor);
+            let a = self.agents.get_mut(&actor).expect("listed");
+            if a.walker.go_to(nav, to, &params).is_err() {
+                // Do not relocate an NPC merely because the graph is not ready.
+                // Retry when it first takes up the package in the live world.
+                return false;
+            }
+        } else if sandbox.as_ref().is_some_and(|s| s.pending.is_some()) {
+            // A pending sandbox walk without an active destination cannot resume.
+            sandbox = None;
+        }
+        let furniture = saved.using.filter(|&f| game.present(f) && self.taken.get(&f).is_none_or(|&a| a == actor));
+        let reserved = sandbox.as_ref().and_then(|s| s.pending.as_ref()).and_then(|c| c.doing.furniture()).or(furniture);
+        let a = self.agents.get_mut(&actor).expect("listed");
+        a.package = Some(package);
+        a.goal = Some(goal);
+        a.activity = saved.activity;
+        a.route_at = saved.route_at;
+        a.wait_until = saved.wait_until;
+        a.face_to = saved.face_to;
+        a.using = furniture;
+        a.sandbox = sandbox;
+        a.walker.speed = saved.speed;
+        a.trip_started = game.time;
+        a.trip_from = a.walker.travelled;
+        if let Some(f) = reserved { self.reserve(actor, f); }
+        self.restored_activity.remove(&actor);
+        self.restored.remove(&actor);
+        true
     }
 
     /// The package is new: work out its goal and set off.

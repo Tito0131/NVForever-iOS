@@ -178,9 +178,9 @@ pub fn add_save_hook(app: &mut App, h: SaveHook) {
 /// The callback must not mutate the live game. Errors refuse the save instead
 /// of writing an incomplete checkpoint.
 #[derive(Resource, Default)]
-pub struct SnapshotHooks(pub Vec<fn(&World, &mut fnv_game::game::GameSnapshot) -> Result<(), String>>);
+pub struct SnapshotHooks(pub Vec<fn(&World, &mut fnv_game::game::GameSnapshot, &mut EngineSnapshot) -> Result<(), String>>);
 
-pub fn add_snapshot_hook(app: &mut App, hook: fn(&World, &mut fnv_game::game::GameSnapshot) -> Result<(), String>) {
+pub fn add_snapshot_hook(app: &mut App, hook: fn(&World, &mut fnv_game::game::GameSnapshot, &mut EngineSnapshot) -> Result<(), String>) {
     app.init_resource::<SnapshotHooks>();
     app.world_mut().resource_mut::<SnapshotHooks>().0.push(hook);
 }
@@ -749,10 +749,10 @@ fn save_now(world: &mut World, r: &SaveRequest) -> Result<(), String> {
     }
     // SaveGame scripts ran above. A hook must not replace their teleports with
     // a stale physical body; hooks reconcile only the matching live actor.
+    let mut engine = engine_snapshot(world);
     if let Some(hooks) = world.get_resource::<SnapshotHooks>() {
-        for hook in &hooks.0 { hook(world, &mut game)?; }
+        for hook in &hooks.0 { hook(world, &mut game, &mut engine)?; }
     }
-    let engine = engine_snapshot(world);
     let mut header = header(world, r.kind, &game, &engine);
     // A co-op guest's save: its own game, with the character as it is now.
     let (game, engine) = match world.get_resource::<SoloBase>().and_then(|s| s.0.as_deref()) {

@@ -1430,6 +1430,9 @@ pub struct Residents {
     /// Every actor of the loaded cells.
     pub all: bool,
     started: bool,
+    /// Successfully elapsed rest hours not yet handed to the AI. Travel or a
+    /// missing world root can defer this system without losing the events.
+    pending_wait_hours: u32,
     warned: bool,
     startup: Vec<(bool, String)>,
     /// The residents drawn under the start's loading screen.
@@ -1744,7 +1747,7 @@ impl Residents {
             startup.push((true, format!("test aid {START_PLACE_AID}=0: the start's residents are drawn after its loading screen, {SPAWNS_PER_FRAME} a frame")));
         }
         let start = StartPlacing { on: under_screen, game_frames: 0, placed: 0, told: false };
-        Ok(Residents { own, core, remote: None, all, started: false, warned: false, startup, start })
+        Ok(Residents { own, core, remote: None, all, started: false, pending_wait_hours: 0, warned: false, startup, start })
     }
 
     /// The named references the cell streamer must leave to this module (with `all` it
@@ -3597,7 +3600,11 @@ pub fn drive(
     let _profile=crate::ios_platform::profiler::span(crate::ios_platform::profiler::NPC_AI);
     // Hours passed in the Wait menu since the last frame (`--play` only: without it
     // there is no menu and no such message).
-    let waited = hours.map_or(0, |mut h| h.read().count() as u32);
+    let elapsed = hours.map_or(0, |mut h| h.read().count() as u32);
+    res.pending_wait_hours = res.pending_wait_hours.saturating_add(elapsed);
+    // Only report the hours actually applied to the local AI in this frame to
+    // the drawing/furniture code below.
+    let mut waited = 0;
     let Ok(root) = root.single() else { return };
     // The frame's time, at most a whole frame of the virtual clock (as physics,
     // `nvf_play::phys::play_params`). It was capped at 0.1 s: below 10 frames a second the
@@ -3711,6 +3718,7 @@ pub fn drive(
             res.core.check_rooted(&world, &models.data, actor_world.as_deref());
             let remote = res.remote.as_ref();
             let core = &mut res.core;
+            let pending_wait_hours = &mut res.pending_wait_hours;
             let (phys, blocks) = (phys.as_deref_mut(), blocks.as_deref_mut());
             let (world_ref, streamer_ref) = (&*world, &*streamer);
             nvf_play::script::with_world(rt, sim, |rt| {
@@ -3740,8 +3748,15 @@ pub fn drive(
                 // A co-op guest: the host thinks for every actor (`Residents::remote`, None
                 // outside co-op).
                 match remote {
-                    Some(remote) => core.follow(&mut rt.game, remote, phys, blocks, now),
-                    None => core.think(&mut rt.game, false, restored, &nav, &world, &mut doors, phys, blocks, dt, now, waited),
+                    Some(remote) => {
+                        // The host simulates elapsed hours for a replication guest.
+                        *pending_wait_hours = 0;
+                        core.follow(&mut rt.game, remote, phys, blocks, now);
+                    }
+                    None => {
+                        waited = std::mem::take(pending_wait_hours);
+                        core.think(&mut rt.game, false, restored, &nav, &world, &mut doors, phys, blocks, dt, now, waited);
+                    }
                 }
                 drop(span);
                 starting.then(|| core.start_bodies(&rt.game))

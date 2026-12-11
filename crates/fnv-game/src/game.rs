@@ -1845,12 +1845,12 @@ pub struct Game<'a> {
     /// activation (`functions::furniture::get_used_item_activate`, #2349). Not saved.
     pub(crate) activate_walk: Option<FormId>,
     /// Actors' weapon uses (`crate::use_weapon`: UseWeapon, Use Weapon packages), and
-    /// the last number given to one. Not part of the saved state.
+    /// the last number given to one. Preserved with the simulation snapshot.
     pub weapon_uses: BTreeMap<FormId, crate::use_weapon::WeaponUse>,
     pub weapon_use_seq: u64,
     /// Speakers a script's StartConversation sent to walk up to the player before they
     /// talk, with the topic to start with ([`Game::walk_up_greet`]), for the AI to carry
-    /// out (`fnv_ai`). Not part of the saved state.
+    /// out (`fnv_ai`). Preserved with the simulation snapshot.
     pub walk_up_greets: BTreeMap<FormId, Option<FormId>>,
     /// The sounds scripts asked for (`crate::sound::SoundRequest`), for the engine to
     /// take. Not part of the saved state.
@@ -2540,6 +2540,12 @@ pub struct GameSnapshot {
     pub queued: Vec<QueuedBox>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub speech: Vec<Speech>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub weapon_uses: BTreeMap<FormId, crate::use_weapon::WeaponUse>,
+    #[serde(default)]
+    pub weapon_use_seq: u64,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub walk_up_greets: BTreeMap<FormId, Option<FormId>>,
     /// Live inventory explosives, on the saved `time` clock (pickpocket.md section 5).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub planted: Vec<crate::pickpocket::Planted>,
@@ -2739,6 +2745,18 @@ impl GameSnapshot {
         let dropped: BTreeSet<FormId> = self.sim.refs.iter().filter(|(_, r)| gone(r.base) || r.cell.is_some_and(&gone)).map(|(&id, _)| id).collect();
         self.sim.refs.retain(|id, _| !dropped.contains(id));
         n += dropped.len();
+        let missing = |id: FormId| gone(id) || dropped.contains(&id);
+        let before = self.weapon_uses.len();
+        self.weapon_uses.retain(|&actor, w| {
+            !missing(actor) && !missing(w.target) &&
+            !w.weapon.is_some_and(&missing) && !w.stand.is_some_and(&missing) &&
+            !w.target_here.is_some_and(&missing) &&
+            !matches!(w.source, crate::use_weapon::Source::Package(p) if missing(p))
+        });
+        n += before - self.weapon_uses.len();
+        let before = self.walk_up_greets.len();
+        self.walk_up_greets.retain(|&actor, topic| !missing(actor) && !topic.is_some_and(&missing));
+        n += before - self.walk_up_greets.len();
         let before = self.planted.len();
         self.planted.retain(|p| !gone(p.victim) && !dropped.contains(&p.victim) && !gone(p.item) && !p.blast.enchantment.is_some_and(&gone));
         n += before - self.planted.len();
@@ -8339,6 +8357,9 @@ impl<'a> Game<'a> {
             boxes: self.boxes.clone(),
             queued: self.queued.clone(),
             speech: self.speech.clone(),
+            weapon_uses: self.weapon_uses.iter().filter(|(id, _)| !self.coop_actors.contains_key(id)).map(|(&id, w)| (id, w.clone())).collect(),
+            weapon_use_seq: self.weapon_use_seq,
+            walk_up_greets: self.walk_up_greets.clone(),
             planted: self.pickpocket.planted.clone(),
             said: self.said.pairs.clone(),
             said_day: self.said_day.clone(),
@@ -8453,6 +8474,9 @@ impl<'a> Game<'a> {
         // An older snapshot has no `queued`: each box its own showing, buttons not known.
         g.align_queued();
         g.speech = s.speech.clone();
+        g.weapon_uses = s.weapon_uses.clone();
+        g.weapon_use_seq = s.weapon_use_seq.max(g.weapon_uses.values().map(|w| w.seq).max().unwrap_or(0));
+        g.walk_up_greets = s.walk_up_greets.clone();
         g.pickpocket.planted = s.planted.clone();
         // The live units in the restored inventories agree with the plants (#1640).
         g.reconcile_live_explosives();

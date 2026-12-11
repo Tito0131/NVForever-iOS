@@ -110,7 +110,7 @@ impl Allowed {
 }
 
 /// What a sandboxing actor is doing.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "doing", content = "object", rename_all = "snake_case")]
 pub enum Doing {
     /// Nothing in particular (nothing around to use, or between two things).
@@ -143,7 +143,7 @@ impl Doing {
 }
 
 /// When the current behaviour is over.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 enum Until {
     /// `Game::time`, seconds.
     Time(f64),
@@ -152,7 +152,7 @@ enum Until {
 }
 
 /// A behaviour chosen and what it takes.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Choice {
     pub doing: Doing,
     /// Where to go first, if anywhere.
@@ -209,7 +209,7 @@ const POINT_TRIES: usize = 8;
 pub const SOLE_OBJECT_AGAIN_AFTER: f64 = 60.0;
 
 /// An object there was no way to, the last time the actor tried.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 struct FailedObject {
     /// `Game::time` from which it may be chosen again.
     retry_at: f64,
@@ -268,6 +268,26 @@ pub struct Schedule {
     pub sleep: (f32, f32),
     pub meals: [(f32, f32); 3],
     pub energy: f32,
+}
+
+/// Live sandbox activity, not just the day's randomized timetable.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SandboxCheckpoint {
+    schedule: Schedule,
+    centre: Place,
+    // JSON cannot represent an infinite radius or negative infinite deadline.
+    radius: Option<f32>,
+    weights: [f32; 3],
+    last_object: Option<FormId>,
+    other_since: Option<f64>,
+    failed_objects: BTreeMap<FormId, FailedObject>,
+    doing: Doing,
+    until: Option<Until>,
+    pending: Option<Choice>,
+    chosen_at: f64,
+    got_up: bool,
+    interrupted: bool,
+    points: bool,
 }
 
 fn setting(game: &Game, name: &str, default: f32) -> f32 {
@@ -348,6 +368,35 @@ impl Sandbox {
         self.sleep = s.sleep;
         self.meals = s.meals;
         self.energy = s.energy;
+    }
+
+    pub fn checkpoint(&self) -> SandboxCheckpoint {
+        SandboxCheckpoint {
+            schedule: self.schedule(), centre: self.centre,
+            radius: self.radius.is_finite().then_some(self.radius),
+            weights: self.weights, last_object: self.last_object, other_since: self.other_since,
+            failed_objects: self.failed_objects.clone(), doing: self.doing,
+            until: match self.until { Until::Time(t) if !t.is_finite() => None, u => Some(u) },
+            pending: self.pending.clone(), chosen_at: self.chosen_at,
+            got_up: self.got_up, interrupted: self.interrupted, points: self.points,
+        }
+    }
+
+    pub fn restore_checkpoint(&mut self, s: SandboxCheckpoint) {
+        self.set_schedule(&s.schedule);
+        self.centre = s.centre;
+        self.radius = s.radius.unwrap_or(f32::INFINITY);
+        self.weights = s.weights;
+        self.last_object = s.last_object;
+        self.other_since = s.other_since;
+        self.failed_objects = s.failed_objects;
+        self.doing = s.doing;
+        self.until = s.until.unwrap_or(Until::Time(f64::NEG_INFINITY));
+        self.pending = s.pending;
+        self.chosen_at = s.chosen_at;
+        self.got_up = s.got_up;
+        self.interrupted = s.interrupted;
+        self.points = s.points;
     }
 
     /// The day's sleep window (start hour, hours) and meals, for reports and tests.

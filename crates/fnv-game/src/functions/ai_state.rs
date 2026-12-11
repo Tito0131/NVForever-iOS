@@ -315,7 +315,7 @@ pub fn stop_look(g: &mut Game, ctx: &Ctx, _a: &Args) -> Result<Value, String> {
 pub fn set_pack_duration(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, String> {
     let r = ctx.subject()?;
     let minutes = a.num(0)?.max(0.0);
-    let now = g.world.calendar().map(|c| c.days_passed as f64).unwrap_or(0.0);
+    let now = g.ai_calendar().map(|c| c.days_passed as f64).unwrap_or(0.0);
     if let Some(p) = g.extra.get(&r).and_then(|e| e.current_package) {
         let e = g.extra.entry(r).or_default();
         e.package_ends = Some((p, now + minutes / (24.0 * 60.0)));

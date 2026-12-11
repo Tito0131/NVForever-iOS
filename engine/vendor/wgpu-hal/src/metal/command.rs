@@ -573,6 +573,8 @@ impl crate::CommandEncoder for super::CommandEncoder {
         #[cfg(target_os = "ios")]
         debug_assert_eq!(self.platinum_attachment_actions, [0; 7]);
         #[cfg(target_os = "ios")]
+        debug_assert_eq!(self.platinum_draw_counts, [[0; 5]; 8]);
+        #[cfg(target_os = "ios")]
         self.platinum_has_native_work.store(false, atomic::Ordering::Relaxed);
         self.raw_cmd_buf = Some(raw);
 
@@ -593,6 +595,8 @@ impl crate::CommandEncoder for super::CommandEncoder {
         self.state.pending_timer_queries.clear();
         #[cfg(target_os = "ios")]
         super::platinum_gpu::attachments(core::mem::take(&mut self.platinum_attachment_actions));
+        #[cfg(target_os = "ios")]
+        { self.platinum_draw_counts = [[0; 5]; 8]; self.platinum_draw_role = 0; }
         let had_command_buffer = self.raw_cmd_buf.is_some();
         // Clear the Option first so the underlying `metal::CommandBuffer` is
         // dropped before we update the counter.
@@ -620,6 +624,8 @@ impl crate::CommandEncoder for super::CommandEncoder {
         #[cfg(target_os = "ios")]
         super::platinum_gpu::attachments(core::mem::take(&mut self.platinum_attachment_actions));
 
+        #[cfg(target_os = "ios")]
+        super::platinum_publish_draw_counts(core::mem::take(&mut self.platinum_draw_counts));
         Ok(super::CommandBuffer {
             raw: self.raw_cmd_buf.take().unwrap(),
             queue_shared: Arc::clone(&self.queue_shared),
@@ -1163,6 +1169,11 @@ impl crate::CommandEncoder for super::CommandEncoder {
             }
             self.state.render = Some(encoder);
         });
+        #[cfg(target_os = "ios")]
+        {
+            self.platinum_draw_role = super::platinum_draw_role(desc.label);
+            self.platinum_draw_counts[self.platinum_draw_role][0] += 1;
+        }
 
         Ok(())
     }
@@ -1615,6 +1626,12 @@ impl crate::CommandEncoder for super::CommandEncoder {
         first_instance: u32,
         instance_count: u32,
     ) {
+        #[cfg(target_os = "ios")]
+        {
+            let row = &mut self.platinum_draw_counts[self.platinum_draw_role];
+            row[1] += 1;
+            row[2] += u64::from(instance_count);
+        }
         let encoder = self.state.render.as_ref().unwrap();
         if first_instance != 0 {
             unsafe {
@@ -1654,6 +1671,12 @@ impl crate::CommandEncoder for super::CommandEncoder {
         first_instance: u32,
         instance_count: u32,
     ) {
+        #[cfg(target_os = "ios")]
+        {
+            let row = &mut self.platinum_draw_counts[self.platinum_draw_role];
+            row[1] += 1;
+            row[2] += u64::from(instance_count);
+        }
         let encoder = self.state.render.as_ref().unwrap();
         let index = self.state.index.as_ref().unwrap();
         let offset = (index.offset + index.stride * first_index as wgt::BufferAddress) as usize;
@@ -1700,6 +1723,8 @@ impl crate::CommandEncoder for super::CommandEncoder {
         group_count_y: u32,
         group_count_z: u32,
     ) {
+        #[cfg(target_os = "ios")]
+        { self.platinum_draw_counts[self.platinum_draw_role][4] += 1; }
         let encoder = self.state.render.as_ref().unwrap();
         let size = MTLSize {
             width: group_count_x as usize,
@@ -1719,6 +1744,8 @@ impl crate::CommandEncoder for super::CommandEncoder {
         mut offset: wgt::BufferAddress,
         draw_count: u32,
     ) {
+        #[cfg(target_os = "ios")]
+        { self.platinum_draw_counts[self.platinum_draw_role][3] += u64::from(draw_count); }
         let encoder = self.state.render.as_ref().unwrap();
         for _ in 0..draw_count {
             unsafe {
@@ -1738,6 +1765,8 @@ impl crate::CommandEncoder for super::CommandEncoder {
         mut offset: wgt::BufferAddress,
         draw_count: u32,
     ) {
+        #[cfg(target_os = "ios")]
+        { self.platinum_draw_counts[self.platinum_draw_role][3] += u64::from(draw_count); }
         let encoder = self.state.render.as_ref().unwrap();
         let index = self.state.index.as_ref().unwrap();
         for _ in 0..draw_count {
@@ -1761,6 +1790,8 @@ impl crate::CommandEncoder for super::CommandEncoder {
         mut offset: wgt::BufferAddress,
         draw_count: u32,
     ) {
+        #[cfg(target_os = "ios")]
+        { self.platinum_draw_counts[self.platinum_draw_role][4] += u64::from(draw_count); }
         let encoder = self.state.render.as_ref().unwrap();
         for _ in 0..draw_count {
             unsafe {

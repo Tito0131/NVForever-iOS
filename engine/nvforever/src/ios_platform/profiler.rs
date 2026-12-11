@@ -248,6 +248,12 @@ pub(super) fn report(line:&mut String, previous_swap:&mut Option<(u64,u64,u64,u6
     let _=writeln!(line,"native_metal_empty_graph_elided cumulative={} meaning=proven_no_native_recording_not_committed",wgpu::hal::metal::platinum_empty_graph_elided());
     let _=writeln!(line,"native_metal_commits cumulative_user={} wait={} empty_signal={} present={} idle={} meaning=actual_commit_calls_in_queue_paths",commits[0],commits[1],commits[2],commits[3],commits[4]);
     let _=writeln!(line,"native_metal_attachments enabled={} cumulative_render_pass_begins={} load={} clear={} dontcare={} store={} discard={} resolve={} meaning=attachment_actions_not_measured_bandwidth",super::metal_attachment_diagnostics(),attachments[0],attachments[1],attachments[2],attachments[3],attachments[4],attachments[5],attachments[6]);
+    // Native encoding totals, not GPU-executed nonempty draws. GPU culling
+    // may write zero-instance indirect arguments without removing commands.
+    let draw_counts=wgpu::hal::metal::platinum_native_draw_counts();
+    for (role,row) in ["unlabeled","shadow","prepass","main_opaque_3d_includes_fused","transmissive","main_transparent_3d","ui_2d","other"].into_iter().zip(draw_counts) {
+        let _=writeln!(line,"native_draw_census role={role} cumulative_passes={} direct_calls={} direct_instances={} indirect_calls={} mesh_task_calls={} meaning=finished_encoding_not_gpu_executed",row[0],row[1],row[2],row[3],row[4]);
+    }
     let presented=wgpu::hal::metal::platinum_present_timing();
     let _=writeln!(line,"native_present_intervals completed_pairs={} valid={} invalid={} sum_us={} max_us={} over_25ms={} over_33_34ms={} abandoned={} meaning=adjacent_drawable_presentedTime_samples",
         presented[0],presented[1],presented[2],presented[3],presented[4],presented[5],presented[6],presented[7]);

@@ -777,6 +777,10 @@ impl crate::Device for super::Device {
             platinum_has_native_work: core::sync::atomic::AtomicBool::new(false),
             #[cfg(target_os = "ios")]
             platinum_attachment_actions: [0; 7],
+            #[cfg(target_os = "ios")]
+            platinum_draw_counts: [[0; 5]; 8],
+            #[cfg(target_os = "ios")]
+            platinum_draw_role: 0,
             state: super::CommandState::default(),
             temp: super::Temp::default(),
             counters: Arc::clone(&self.counters),

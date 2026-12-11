@@ -1859,6 +1859,41 @@ struct CommandState {
     pending_timer_queries: Vec<(QuerySet, u32)>,
 }
 
+// Native command census: pass classes x (passes, direct calls, direct
+// instances, indirect calls, mesh task calls). Encoder-local counters avoid
+// an atomic operation on every draw. Discarded encoders are excluded.
+#[cfg(target_os = "ios")]
+static PLATINUM_DRAW_COUNTS: [[atomic::AtomicU64; 5]; 8] =
+    [const { [const { atomic::AtomicU64::new(0) }; 5] }; 8];
+
+#[cfg(target_os = "ios")]
+fn platinum_draw_role(label: Option<&str>) -> usize {
+    let Some(label) = label else { return 0; };
+    if label.contains("shadow") { 1 }
+    else if label.contains("prepass") || label.contains("pre_pass") { 2 }
+    else if label.contains("main_opaque_pass_3d") { 3 }
+    else if label.contains("transmiss") { 4 }
+    else if label.contains("main_transparent_pass_3d") { 5 }
+    else if label.starts_with("ui_") || label.contains("main_opaque_pass_2d") || label.contains("main_transparent_pass_2d") { 6 }
+    else { 7 }
+}
+
+#[cfg(target_os = "ios")]
+fn platinum_publish_draw_counts(counts: [[u64; 5]; 8]) {
+    for (totals, row) in PLATINUM_DRAW_COUNTS.iter().zip(counts) {
+        for (total, value) in totals.iter().zip(row) {
+            if value != 0 { total.fetch_add(value, atomic::Ordering::Relaxed); }
+        }
+    }
+}
+
+#[cfg(target_os = "ios")]
+pub fn platinum_native_draw_counts() -> [[u64; 5]; 8] {
+    core::array::from_fn(|r| core::array::from_fn(|c| {
+        PLATINUM_DRAW_COUNTS[r][c].load(atomic::Ordering::Relaxed)
+    }))
+}
+
 // Any state in this struct that may be dirty after an abandoned encoding must
 // be reset in `discard_encoding` for possible encoder reuse.
 pub struct CommandEncoder {
@@ -1871,6 +1906,10 @@ pub struct CommandEncoder {
     // rather than contending on shared atomics at every render pass.
     #[cfg(target_os = "ios")]
     platinum_attachment_actions: [u64; 7],
+    #[cfg(target_os = "ios")]
+    platinum_draw_counts: [[u64; 5]; 8],
+    #[cfg(target_os = "ios")]
+    platinum_draw_role: usize,
     state: CommandState,
     temp: Temp,
     counters: Arc<wgt::HalCounters>,

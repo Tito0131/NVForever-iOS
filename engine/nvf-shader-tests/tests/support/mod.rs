@@ -50,6 +50,13 @@ impl Compiler {
         Self::build(remove_invariance, false, false, false, false)
     }
 
+    /// The fused tone-mapping variant uses the same float16-in-float32
+    /// capability that wgpu derives from the adapter's downlevel flags.
+    pub fn with_float16_packing() -> Self {
+        Self::build_with_capabilities(&[], false, false, false, false,
+            naga::valid::Capabilities::default() | naga::valid::Capabilities::SHADER_FLOAT16_IN_FLOAT32)
+    }
+
     /// The production sources with the ambient occlusion's hook in `pbr_functions` as well,
     /// and nvf_assets' shaders (the NIF material) registered.
     pub fn with_ambient_occlusion_hook() -> Self {
@@ -87,8 +94,20 @@ impl Compiler {
         physical_pbr: bool,
         sss: bool,
     ) -> Self {
+        Self::build_with_capabilities(remove_invariance, ambient_occlusion_hook, reflection_gate,
+            physical_pbr, sss, naga::valid::Capabilities::default())
+    }
+
+    fn build_with_capabilities(
+        remove_invariance: &[&str],
+        ambient_occlusion_hook: bool,
+        reflection_gate: bool,
+        physical_pbr: bool,
+        sss: bool,
+        capabilities: naga::valid::Capabilities,
+    ) -> Self {
         let mut compiler = Self {
-            cache: ShaderCache::new((), |_, source, _| {
+            cache: ShaderCache::new((), move |_, source, _| {
                 let ShaderCacheSource::Wgsl(wgsl) = source else {
                     panic!("WESL must compose to WGSL");
                 };
@@ -96,7 +115,7 @@ impl Compiler {
                     .unwrap_or_else(|error| panic!("{}", error.emit_to_string(&wgsl)));
                 let info = naga::valid::Validator::new(
                     naga::valid::ValidationFlags::all(),
-                    naga::valid::Capabilities::default(),
+                    capabilities,
                 )
                 .validate(&module)
                 .unwrap_or_else(|error| panic!("{}", error.emit_to_string(&wgsl)));

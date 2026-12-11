@@ -16,7 +16,7 @@ use bevy_render::{
         binding_types::{sampler, texture_2d, texture_3d, uniform_buffer},
         *,
     },
-    renderer::RenderDevice,
+    renderer::{RenderAdapter, RenderDevice},
     texture::{FallbackImage, GpuImage},
     view::{ColorGrading, ExtractedView, ViewTarget, ViewUniform},
     GpuResourceAppExt, Render, RenderApp, RenderStartup, RenderSystems,
@@ -160,6 +160,7 @@ pub struct PlatinumPointGrade {
 pub struct TonemappingPipeline {
     texture_bind_group: BindGroupLayoutDescriptor,
     point_grade_layout: BindGroupLayoutDescriptor,
+    supports_point_grade: bool,
     sampler: Sampler,
     fullscreen_shader: FullscreenShader,
     fragment_shader: Handle<Shader>,
@@ -294,6 +295,7 @@ impl SpecializedRenderPipeline for TonemappingPipeline {
 pub fn init_tonemapping_pipeline(
     mut commands: Commands,
     render_device: Res<RenderDevice>,
+    render_adapter: Res<RenderAdapter>,
     fullscreen_shader: Res<FullscreenShader>,
     asset_server: Res<AssetServer>,
 ) {
@@ -323,6 +325,10 @@ pub fn init_tonemapping_pipeline(
     commands.insert_resource(TonemappingPipeline {
         texture_bind_group: tonemap_texture_bind_group,
         point_grade_layout,
+        // The fused pass preserves the original RGBA16Float rounding using
+        // pack/unpack builtins. Cache the adapter capability once at startup.
+        supports_point_grade: render_adapter.get_downlevel_capabilities().flags
+            .contains(DownlevelFlags::SHADER_F16_IN_F32),
         sampler,
         fullscreen_shader: fullscreen_shader.clone(),
         fragment_shader: load_embedded_asset!(asset_server.as_ref(), "tonemapping_frag.wesl"),
@@ -374,7 +380,7 @@ pub fn prepare_view_tonemapping_pipelines(
             fused_grade: false,
         };
         let pipeline = pipelines.specialize(&pipeline_cache, &upscaling_pipeline, key);
-        let fused = point_grade.is_some().then(|| pipelines.specialize(&pipeline_cache, &upscaling_pipeline, TonemappingPipelineKey { fused_grade: true, ..key }));
+        let fused = (upscaling_pipeline.supports_point_grade && point_grade.is_some()).then(|| pipelines.specialize(&pipeline_cache, &upscaling_pipeline, TonemappingPipelineKey { fused_grade: true, ..key }));
 
         commands
             .entity(entity)

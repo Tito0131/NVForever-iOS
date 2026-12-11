@@ -461,7 +461,8 @@ pub fn prepare_core_2d_depth_textures(
     let mut textures = <HashMap<_, _>>::default();
     #[cfg(target_os = "ios")]
     let target_counts = {
-        let mut counts = HashMap::default();
+        // Select bevy_platform's default hasher explicitly, just as the texture map above does.
+        let mut counts = <HashMap<_, usize>>::default();
         for (_, camera, _, _) in &views_2d {
             *counts.entry(camera.target.clone()).or_insert(0usize) += 1;
         }

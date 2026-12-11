@@ -135,6 +135,8 @@ pub const HOSTILE_DISTANCE: [f32; 2] = [2048.0, 1024.0];
 #[derive(Message, Clone, Copy, Debug)]
 pub struct HourPassed {
     pub sleep: bool,
+    /// Actual calendar immediately after this successfully elapsed hour.
+    pub calendar: fnv_sim::clock::Calendar,
 }
 
 /// A wait or a sleep ended (its hours all passed, or Cancel after at least one) with
@@ -788,7 +790,7 @@ impl Hours<'_, '_> {
         match self.sim.world.advance_hours(1.0) {
             Ok(c) => {
                 self.stats.hours += 1;
-                self.passed.write(HourPassed { sleep });
+                self.passed.write(HourPassed { sleep, calendar: c });
                 if let Some(rt) = self.script.as_mut().and_then(|s| s.rt.as_mut()) {
                     crate::script::with_world(rt, self.sim, |rt| crate::aid::hour_passed(rt, sleep, hour));
                 }

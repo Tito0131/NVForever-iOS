@@ -4792,6 +4792,43 @@ mod tests {
         assert!(residents.prefetch_world(id.0, None).is_none());
     }
 
+    #[test]
+    fn save_uses_live_npc_transform_even_without_a_loaded_physics_body() {
+        use super::{snapshot_positions, Clock, Residents, ACTIVITY_SAVE_HOOK};
+        use crate::outfits::tests::{actor_forms, empty_world_data, game, OTHER};
+        use fnv_nav::Space;
+        let forms: &'static fnv_sim::FormStore = Box::leak(Box::new(actor_forms(vec![])));
+        let refs: &'static fnv_sim::RefTable = Box::leak(Box::new(fnv_sim::RefTable::default()));
+        let mut world = fnv_sim::World::new(forms, refs, Default::default());
+        let original_cell = FormId(0x500);
+        let saved_cell = FormId(0x501);
+        let id = world.place(OTHER, Some(original_cell), [10.0, 20.0, 30.0], [0.0; 3], 1).unwrap();
+        let g = game(world);
+        let mut snapshot = g.snapshot();
+        let mut residents = Residents::build(&empty_world_data(), &[], Clock { hour: 22.0, days_passed: 5.0, rate: 0.0 }, 100.0, true).unwrap();
+        residents.core.ai.add(&g, id).unwrap();
+        let walker = &mut residents.core.ai.agents.get_mut(&id).unwrap().walker;
+        walker.space = Space::Interior(saved_cell.0);
+        walker.feet = [75.25, -44.0, 16.5];
+        walker.heading = 1.75;
+
+        let mut engine = nvf_play::save::EngineSnapshot::default();
+        engine.extra.insert(ACTIVITY_SAVE_HOOK.key.to_string(), serde_json::json!([]));
+        let mut ecs = bevy::prelude::World::new();
+        ecs.insert_resource(residents);
+        let sim = fnv_sim::World::restore(forms, refs, &snapshot.sim).unwrap();
+        ecs.insert_resource(nvf_play::sim::SimState { forms, refs, world: sim });
+        snapshot_positions(&ecs, &mut snapshot, &mut engine).unwrap();
+        let restored = fnv_sim::World::restore(forms, refs, &snapshot.sim).unwrap();
+        let saved = restored.peek(id).unwrap();
+        assert_eq!((saved.cell, saved.pos, saved.rot[2]), (Some(saved_cell), [75.25, -44.0, 16.5], 1.75));
+        let restored_game = game(restored);
+        let mut fresh = fnv_ai::Ai::new(fnv_ai::AiConfig::default());
+        fresh.add(&restored_game, id).unwrap();
+        let walker = &fresh.agents[&id].walker;
+        assert_eq!((walker.space, walker.feet, walker.heading), (Space::Interior(saved_cell.0), [75.25, -44.0, 16.5], 1.75));
+    }
+
     /// Under the start's screen each resident not handed to the AI is drawn where
     /// `fnv_ai::Ai::add` puts its walker when the first frame of play hands it over (where
     /// the game has it, facing its way), whether the game has it in the world or not; one

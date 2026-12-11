@@ -37,7 +37,7 @@ pub const STEP_SAMPLE: f32 = 8.0;
 pub const STEP_IN: f32 = 16.0;
 
 /// A worldspace or an interior cell (load-order FormIDs).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, serde::Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
 pub enum Space {
     World(u32),
     Interior(u32),

@@ -893,6 +893,7 @@ pub struct Ai {
     /// ([`crate::progress`]).
     pub(crate) restored: BTreeMap<FormId, crate::progress::Progress>,
     pub(crate) restored_activity: BTreeMap<FormId, crate::progress::ActivityCheckpoint>,
+    resume_retry: BTreeMap<FormId, (f64, f64)>,
     /// Restrained actors, whose package begins again once they are released
     /// ([`Ai::begin_in_place`]).
     restrained: std::collections::BTreeSet<FormId>,
@@ -1066,7 +1067,7 @@ fn hdist(a: [f32; 3], b: [f32; 3]) -> f32 {
 
 impl Ai {
     pub fn new(cfg: AiConfig) -> Ai {
-        Ai { cfg, agents: BTreeMap::new(), events: Vec::new(), taken: BTreeMap::new(), furniture: Default::default(), social: Default::default(), low: BTreeMap::new(), process_stats: Default::default(), far: Default::default(), coming: Default::default(), loaded: None, speeds: BTreeMap::new(), paces: BTreeMap::new(), applied_switches: None, applied_locks: None, withheld_locks: Vec::new(), applied_obstacles: None, applied_presence: None, presence_index: None, closing_doors: Vec::new(), locked_doors: Vec::new(), unseen_greets: Default::default(), lead_progress: BTreeMap::new(), talk_ended: BTreeMap::new(), restrained: Default::default(), woken: Default::default(), columns: BTreeMap::new(), script_moved: BTreeMap::new(), restored: BTreeMap::new(), restored_activity: BTreeMap::new(), stalled: BTreeMap::new() }
+        Ai { cfg, agents: BTreeMap::new(), events: Vec::new(), taken: BTreeMap::new(), furniture: Default::default(), social: Default::default(), low: BTreeMap::new(), process_stats: Default::default(), far: Default::default(), coming: Default::default(), loaded: None, speeds: BTreeMap::new(), paces: BTreeMap::new(), applied_switches: None, applied_locks: None, withheld_locks: Vec::new(), applied_obstacles: None, applied_presence: None, presence_index: None, closing_doors: Vec::new(), locked_doors: Vec::new(), unseen_greets: Default::default(), lead_progress: BTreeMap::new(), talk_ended: BTreeMap::new(), restrained: Default::default(), woken: Default::default(), columns: BTreeMap::new(), script_moved: BTreeMap::new(), restored: BTreeMap::new(), restored_activity: BTreeMap::new(), resume_retry: BTreeMap::new(), stalled: BTreeMap::new() }
     }
 
     /// Give the AI what the assets say about furniture and skeletons ([`crate::furniture`]),
@@ -1542,6 +1543,10 @@ impl Ai {
     pub fn moved_by_scripts(&mut self, game: &mut Game) -> Vec<(FormId, bool)> {
         let mut out = Vec::new();
         for r in game.take_teleported() {
+            // A load-time script can legitimately supersede the saved location.
+            self.restored_activity.remove(&r);
+            self.restored.remove(&r);
+            self.resume_retry.remove(&r);
             let ours = self.agents.contains_key(&r);
             if ours {
                 self.relocate(game, r);
@@ -2050,12 +2055,30 @@ impl Ai {
         if reset {
             self.restored.remove(&actor);
             self.restored_activity.remove(&actor);
+            self.resume_retry.remove(&actor);
             let a = self.agents.get_mut(&actor).expect("listed");
             a.restarts = a.restarts.wrapping_add(1);
         }
         let current = game.current_package(actor);
         if !reset && self.agents[&actor].package != current {
-            if let Some(package) = current { self.resume_activity(game, nav, actor, package); }
+            if let Some(package) = current.filter(|p| self.restored_activity.get(&actor).is_some_and(|s| s.package == *p)) {
+                let (first, next) = self.resume_retry.get(&actor).copied().unwrap_or((game.time, game.time));
+                if game.time < next { return; }
+                if !self.resume_activity(game, nav, actor, package) {
+                    // The graph may still be arriving. Keep the saved feet and
+                    // retry at most once a game second, rather than immediately
+                    // beginning the package (which can relocate an unseen NPC).
+                    if game.time - first < 5.0 {
+                        self.resume_retry.insert(actor, (first, game.time + 1.0));
+                        return;
+                    }
+                    self.restored_activity.remove(&actor);
+                    self.resume_retry.remove(&actor);
+                }
+            } else {
+                self.restored_activity.remove(&actor);
+                self.resume_retry.remove(&actor);
+            }
         }
         if reset || self.agents[&actor].package != current {
             self.log(game, actor, AiEvent::Package { package: current });
@@ -3121,7 +3144,7 @@ impl Ai {
     pub fn resume_loaded_activities(&mut self, game: &mut Game, nav: &NavGraph) {
         let ready: Vec<_> = self.restored_activity.iter().filter_map(|(&actor, saved)| {
             (self.agents.contains_key(&actor)
-                && game.extra.get(&actor).and_then(|e| e.current_package) == Some(saved.package))
+                && game.extra.get(&actor).is_some_and(|e| !e.ai_reset && !e.dead && e.current_package == Some(saved.package)))
                 .then_some((actor, saved.package))
         }).collect();
         for (actor, package) in ready {
@@ -3183,6 +3206,7 @@ impl Ai {
         if let Some(f) = reserved { self.reserve(actor, f); }
         if let Some(runtime) = saved.runtime { self.restore_agent_checkpoint(actor, runtime); }
         self.restored_activity.remove(&actor);
+        self.resume_retry.remove(&actor);
         self.restored.remove(&actor);
         self.publish_phase(game, actor);
         true

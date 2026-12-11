@@ -7,6 +7,7 @@ use bevy_ecs::{
 use bevy_image::ToExtents;
 use bevy_platform::collections::HashMap;
 use bevy_render::{
+    erased_render_asset::ErasedRenderAssets,
     camera::ExtractedCamera,
     render_phase::{ViewBinnedRenderPhases, ViewSortedRenderPhases},
     render_resource::{
@@ -18,13 +19,26 @@ use bevy_render::{
     view::ExtractedView,
 };
 
-use crate::{ScreenSpaceTransmission, Transmissive3d};
+use crate::{PreparedMaterial, RenderMaterialInstances, ScreenSpaceTransmission, Transmissive3d};
 
 #[derive(Component)]
 pub struct ViewTransmissionTexture {
     pub texture: Texture,
     pub view: TextureView,
     pub sampler: Sampler,
+    /// A transparent shader needs the opaque copy but no transmissive item reads it.
+    pub late_copy_only: bool,
+}
+
+// These counts are per view, not GPU execution timings.
+static COPY_PLAN: [core::sync::atomic::AtomicU64; 3] =
+    [const { core::sync::atomic::AtomicU64::new(0) }; 3];
+pub fn platinum_transmission_totals() -> [u64; 3] {
+    core::array::from_fn(|i| COPY_PLAN[i].load(core::sync::atomic::Ordering::Relaxed))
+}
+
+fn copy_plan(steps: usize, real_reader: bool, late_reader: bool) -> (bool, bool) {
+    (steps > 0 && (real_reader || late_reader), steps > 0 && !real_reader && late_reader)
 }
 
 pub fn prepare_core_3d_transmission_textures(
@@ -36,15 +50,19 @@ pub fn prepare_core_3d_transmission_textures(
     alpha_mask_3d_phases: Res<ViewBinnedRenderPhases<AlphaMask3d>>,
     transmissive_3d_phases: Res<ViewSortedRenderPhases<Transmissive3d>>,
     transparent_3d_phases: Res<ViewSortedRenderPhases<Transparent3d>>,
+    render_materials: Res<ErasedRenderAssets<PreparedMaterial>>,
+    render_material_instances: Res<RenderMaterialInstances>,
     views_3d: Query<(
         Entity,
         &ExtractedCamera,
         &ScreenSpaceTransmission,
         &ExtractedView,
+        Option<&ViewTransmissionTexture>,
     )>,
 ) {
     let mut textures = <HashMap<_, _>>::default();
-    for (entity, camera, transmission, view) in &views_3d {
+    let demand_enabled = crate::platinum_demand_transmission_enabled();
+    for (entity, camera, transmission, view, old) in &views_3d {
         if !opaque_3d_phases.contains_key(&view.retained_view_entity)
             || !alpha_mask_3d_phases.contains_key(&view.retained_view_entity)
             || !transparent_3d_phases.contains_key(&view.retained_view_entity)
@@ -61,13 +79,29 @@ pub fn prepare_core_3d_transmission_textures(
             continue;
         };
 
-        // Don't prepare a transmission texture if the number of steps is set to 0
-        if transmission.steps == 0 {
-            continue;
-        }
-
         // Sorted before PrepareResources: items reading the copy follow those contributing to it.
-        if transmissive_3d_phase.items.last().is_none_or(|(_, item)| item.before_copy) {
+        let real_reader = transmissive_3d_phase.items.last().is_some_and(|(_, item)| !item.before_copy);
+        // Use the actual retained phase, not just newly queued meshes. A missing
+        // material is conservatively a reader. No second whole-scene visibility scan.
+        let late_reader = demand_enabled && transmission.steps > 0 && !real_reader
+            && transparent_3d_phases.get(&view.retained_view_entity).is_some_and(|phase| {
+                phase.items.values().any(|item| {
+                    render_material_instances.instances.get(&item.entity.1)
+                        .and_then(|instance| render_materials.get(instance.asset_id))
+                        .is_none_or(|material| material.reads_transmission_in_transparent_pass)
+                })
+            });
+        let (needed, late_copy_only) = copy_plan(transmission.steps, real_reader, late_reader);
+        if demand_enabled {
+            let slot = if !needed { 0 } else if late_copy_only { 1 } else { 2 };
+            COPY_PLAN[slot].fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        }
+        if !needed {
+            // Drop the previous frame's stale component, so a reused view
+            // cannot accidentally keep requesting a scene copy.
+            if demand_enabled && old.is_some() {
+                commands.entity(entity).remove::<ViewTransmissionTexture>();
+            }
             continue;
         }
 
@@ -113,6 +147,20 @@ pub fn prepare_core_3d_transmission_textures(
             texture: cached_texture.texture,
             view: cached_texture.default_view,
             sampler,
+            late_copy_only,
         });
+    }
+}
+
+#[cfg(test)]
+mod demand_tests {
+    use super::*;
+    #[test]
+    fn copies_only_when_the_current_view_has_a_reader() {
+        assert_eq!(copy_plan(1, false, false), (false, false));
+        assert_eq!(copy_plan(1, false, true), (true, true));
+        assert_eq!(copy_plan(1, true, false), (true, false));
+        assert_eq!(copy_plan(1, true, true), (true, false));
+        assert_eq!(copy_plan(0, true, true), (false, false));
     }
 }

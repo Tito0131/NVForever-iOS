@@ -58,7 +58,7 @@ use fnv_sim::FormId;
 use serde::Serialize;
 
 /// Where a weapon use came from.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, serde::Deserialize)]
 pub enum Source {
     /// The `UseWeapon` function.
     Script,
@@ -71,7 +71,7 @@ pub enum Source {
 /// `wbObjectTypeEnum` labels 21-23 differently — `package::object_type_name` keeps
 /// xEdit's labels and object type 23 ("Weapons: None", used by 32 of 52 vanilla Use
 /// Weapon packages) stays unmapped until confirmed in the original]).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, serde::Deserialize)]
 pub enum WeaponType {
     /// Object type 21 (e.g. `CitInitiatePracticeMeleeB0x24`, `LittleBusterUnarmedPractice8x4`): fists or an unarmed weapon.
     Unarmed,
@@ -80,7 +80,7 @@ pub enum WeaponType {
 }
 
 /// One actor's weapon use (module notes).
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, serde::Deserialize)]
 pub struct WeaponUse {
     pub source: Source,
     /// A number of its own, so that a use given again is seen as new.

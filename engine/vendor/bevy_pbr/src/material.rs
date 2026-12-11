@@ -188,6 +188,13 @@ pub trait Material: Asset + AsBindGroup + Clone + Sized {
         false
     }
 
+    /// Whether a transparent-phase shader needs the earlier opaque-scene copy.
+    /// Unlike reads_view_transmission_texture, this does not change draw order.
+    /// Unknown custom materials are conservative; audited materials may opt out.
+    fn reads_transmission_in_transparent_pass(&self) -> bool {
+        true
+    }
+
     /// Blend into the scene before copying it for screen-space transmission.
     /// Used for marks on opaque receivers behind a refractive surface.
     #[inline]
@@ -1958,6 +1965,7 @@ pub struct ShadowsDepthOnlyDrawFunction;
 
 /// Data prepared for a [`Material`] instance.
 pub struct PreparedMaterial {
+    pub reads_transmission_in_transparent_pass: bool,
     pub binding: MaterialBindingId,
     pub properties: Arc<MaterialProperties>,
 }
@@ -2184,6 +2192,7 @@ where
         let material_key = ErasedMaterialKey::new(bind_group_data);
 
         Ok(PreparedMaterial {
+            reads_transmission_in_transparent_pass: material.reads_transmission_in_transparent_pass(),
             binding,
             properties: Arc::new(MaterialProperties {
                 alpha_mode,

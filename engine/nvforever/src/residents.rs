@@ -1436,6 +1436,7 @@ pub struct Residents {
     session_epoch: u64,
     loaded_progress: Option<Vec<fnv_ai::progress::Progress>>,
     loaded_activities: Option<Vec<fnv_ai::progress::ActivityCheckpoint>>,
+    loaded_social: Option<fnv_ai::social::SocialCheckpoint>,
     warned: bool,
     startup: Vec<(bool, String)>,
     /// The residents drawn under the start's loading screen.
@@ -1686,7 +1687,7 @@ impl Residents {
             startup.push((true, format!("test aid {START_PLACE_AID}=0: the start's residents are drawn after its loading screen, {SPAWNS_PER_FRAME} a frame")));
         }
         let start = StartPlacing { on: under_screen, game_frames: 0, placed: 0, told: false };
-        Ok(Residents { own, core, remote: None, all, started: false, pending_wait_hours: Vec::new(), session_epoch: 0, loaded_progress: None, loaded_activities: None, warned: false, startup, start })
+        Ok(Residents { own, core, remote: None, all, started: false, pending_wait_hours: Vec::new(), session_epoch: 0, loaded_progress: None, loaded_activities: None, loaded_social: None, warned: false, startup, start })
     }
 
     /// The named references the cell streamer must leave to this module (with `all` it
@@ -3342,6 +3343,21 @@ pub const ACTIVITY_SAVE_HOOK: nvf_play::save::SaveHook = nvf_play::save::SaveHoo
     }),
 };
 
+pub const SOCIAL_SAVE_HOOK: nvf_play::save::SaveHook = nvf_play::save::SaveHook {
+    key: "ai_social_v1",
+    save: |w| serde_json::to_value(w.get_resource::<Residents>()?.core.ai.social_checkpoint()).ok(),
+    load: |w, v| {
+        let Some(mut r) = w.get_resource_mut::<Residents>() else { return };
+        match serde_json::from_value::<fnv_ai::social::SocialCheckpoint>(v.clone()) {
+            Ok(saved) => r.loaded_social = Some(saved),
+            Err(e) => warn!("load: NPC social checkpoint could not be read: {e}"),
+        }
+    },
+    // The generic save remapper handles typed FormID strings, including map
+    // keys, before this hook is called. No raw numeric reference IDs here.
+    remap: None,
+};
+
 pub fn log_startup(mut res: ResMut<Residents>) {
     for (ok, line) in std::mem::take(&mut res.startup) {
         if ok {
@@ -3732,6 +3748,7 @@ pub fn drive(
     }
     if let Some(progress) = res.loaded_progress.take() { res.core.ai.restore(progress); }
     if let Some(activities) = res.loaded_activities.take() { res.core.ai.restore_activities(activities); }
+    if let Some(social) = res.loaded_social.take() { res.core.ai.restore_social_checkpoint(social); }
     if let Some(mut hours) = hours {
         let mut read = hours.read();
         if !restored_session { res.pending_wait_hours.extend(read.by_ref().map(|hour| hour.calendar)); }

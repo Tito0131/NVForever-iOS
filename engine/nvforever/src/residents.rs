@@ -2680,15 +2680,19 @@ impl Core {
         };
         held.extend(panicking.iter().copied());
         self.prepare(game, restored);
+        // HourPassed is emitted only for a successful clock advance. Consume it
+        // independently of the current menu: the final hour, cancellation and
+        // scripted wake/travel can close SleepWaitMenu before this system runs.
+        // Joining first also covers residents loaded immediately before the rest.
+        if waited > 0 {
+            self.join(game);
+            self.pass_hours(game, nav, world, waited, phys.as_deref_mut(), &held, now);
+        }
         // A menu, a conversation or a loading screen holds the game: nobody moves.
         self.held_now = game.menu.is_some() || game.loading || game.dialogue.is_some();
         if self.held_now {
             for b in phys.iter_mut().flat_map(|p| p.npcs.values_mut()) {
                 b.velocity = [0.0, 0.0];
-            }
-            // Hours passed in the Wait menu: the residents go on with their days.
-            if waited > 0 && game.menu == Some(nvf_play::script::MENU_SLEEP_WAIT) && !self.ai.agents.is_empty() {
-                self.pass_hours(game, nav, world, waited, phys.as_deref_mut(), &held, now);
             }
             // Who started the conversation with its Dialogue package goes on turning
             // to the player.

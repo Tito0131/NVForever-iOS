@@ -27,7 +27,7 @@ pub struct Compiled {
 }
 
 pub struct Compiler {
-    cache: ShaderCache<Compiled, ()>,
+    cache: ShaderCache<Compiled, naga::valid::Capabilities>,
     shaders: HashMap<String, AssetId<Shader>>,
     assets: Assets<Shader>,
     /// `pbr_functions` also takes the ambient occlusion's hook (nvforever ssao_lighting.rs),
@@ -107,7 +107,7 @@ impl Compiler {
         capabilities: naga::valid::Capabilities,
     ) -> Self {
         let mut compiler = Self {
-            cache: ShaderCache::new((), move |_, source, _| {
+            cache: ShaderCache::new(capabilities, |capabilities, source, _| {
                 let ShaderCacheSource::Wgsl(wgsl) = source else {
                     panic!("WESL must compose to WGSL");
                 };
@@ -115,7 +115,7 @@ impl Compiler {
                     .unwrap_or_else(|error| panic!("{}", error.emit_to_string(&wgsl)));
                 let info = naga::valid::Validator::new(
                     naga::valid::ValidationFlags::all(),
-                    capabilities,
+                    *capabilities,
                 )
                 .validate(&module)
                 .unwrap_or_else(|error| panic!("{}", error.emit_to_string(&wgsl)));

@@ -97,11 +97,26 @@ impl<'a> Game<'a> {
         }
     }
 
+    /// Read the AI's scheduling clock. Replaying a queued rest hour must not write
+    /// the actual clock globals, rewind the world, or restock merchants again.
+    pub fn ai_calendar(&self) -> Option<fnv_sim::clock::Calendar> {
+        self.rest_ai_calendar.or_else(|| self.world.calendar().ok())
+    }
+
+    /// Run NPC scheduling against one elapsed hour, restoring the normal clock
+    /// afterwards. Script global reads/writes still access the real game clock.
+    pub fn with_rest_ai_calendar<T>(&mut self, calendar: fnv_sim::clock::Calendar, run: impl FnOnce(&mut Self) -> T) -> T {
+        let previous = self.rest_ai_calendar.replace(calendar);
+        let result = run(self);
+        self.rest_ai_calendar = previous;
+        result
+    }
+
     /// The time schedules are checked against: GameHour and the calendar day (the
     /// weekday as GetDayOfWeek counts it). `None` when the load order has no time
     /// globals; schedules are then not applied.
     pub fn package_clock(&self) -> Option<Clock> {
-        let c = self.world.calendar().ok()?;
+        let c = self.ai_calendar()?;
         let (year, month, day) = (c.year as i64, (c.month as i64).clamp(0, 11), (c.day as i64).max(1));
         let dow = functions::misc::weekday(year, month + 1, day);
         let today = Day { day_of_week: dow as u8, month: month as u8, day: day as u8 };
@@ -165,7 +180,7 @@ impl<'a> Game<'a> {
         if def.uses_linked_ref() && self.linked_ref(actor).is_none() {
             return PackageCheck::NoLinkedRef;
         }
-        let now = self.world.calendar().map(|c| c.days_passed).unwrap_or(0.0);
+        let now = self.ai_calendar().map(|c| c.days_passed).unwrap_or(0.0);
         if self.extra.get(&actor).and_then(|e| e.package_blocked.get(&package)).is_some_and(|until| now < *until) {
             return PackageCheck::Unreachable;
         }
@@ -218,7 +233,7 @@ impl<'a> Game<'a> {
     ///   no package of his list applies, and Lucas Simms' script (Fallout 3's and TTW's
     ///   alike) has Burke shoot him only once Burke's GetSitting reads 0; issue #2235].
     pub fn select_package(&mut self, actor: FormId) -> Option<FormId> {
-        let now = self.world.calendar().map(|c| c.days_passed as f64).unwrap_or(0.0);
+        let now = self.ai_calendar().map(|c| c.days_passed as f64).unwrap_or(0.0);
         if let Some(e) = self.extra.get_mut(&actor) {
             // A script package whose goal was met is removed at the next choice
             // [documented: GECK wiki AddScriptPackage, "takes precedence over all other
@@ -284,7 +299,7 @@ impl<'a> Game<'a> {
         e.package_goal_met = false;
         e.package_relocated = false;
         if let Some(p) = package.filter(|p| self.package_def(p).is_some_and(|d| d.has(flags::ONCE_PER_DAY))) {
-            let now = self.world.calendar().map(|c| c.days_passed).unwrap_or(0.0);
+            let now = self.ai_calendar().map(|c| c.days_passed).unwrap_or(0.0);
             self.extra.entry(actor).or_default().package_chosen_at.insert(p, now);
         }
         // Before the begin script runs, so that a SetPackDuration there replaces it.
@@ -430,7 +445,7 @@ impl<'a> Game<'a> {
     /// (the next valid package of its list) [hypothesis: the game's behaviour is not
     /// documented; an actor standing still for ever would be the alternative].
     pub fn block_package(&mut self, actor: FormId, package: FormId, hours: f32) -> Option<FormId> {
-        let now = self.world.calendar().map(|c| c.days_passed).unwrap_or(0.0);
+        let now = self.ai_calendar().map(|c| c.days_passed).unwrap_or(0.0);
         let e = self.extra.entry(actor).or_default();
         e.package_blocked.retain(|_, until| *until > now);
         e.package_blocked.insert(package, now + hours / 24.0);
@@ -497,7 +512,7 @@ impl<'a> Game<'a> {
         if def.schedule.hour >= 0 || def.schedule.duration == 0 {
             return;
         }
-        let now = self.world.calendar().map(|c| c.days_passed as f64).unwrap_or(0.0);
+        let now = self.ai_calendar().map(|c| c.days_passed as f64).unwrap_or(0.0);
         let e = self.extra.entry(actor).or_default();
         e.package_ends = Some((p, now + def.schedule.duration as f64 / 24.0));
         e.package_ends_by_schedule = true;
@@ -521,7 +536,7 @@ impl<'a> Game<'a> {
         if self.extra.index.package_ends.is_empty() {
             return;
         }
-        let now = self.world.calendar().map(|c| c.days_passed as f64).unwrap_or(0.0);
+        let now = self.ai_calendar().map(|c| c.days_passed as f64).unwrap_or(0.0);
         let mut due = Vec::new();
         let mut stale = Vec::new();
         for &a in &self.extra.index.package_ends {

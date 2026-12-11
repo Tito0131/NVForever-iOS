@@ -1406,13 +1406,29 @@ impl<'a> World<'a> {
         }
     }
 
-    /// Whether `id` is a merchant container that restocks: an actor names it in XMRC and
-    /// its base has the Respawns flag (including session `SetContainerRespawns` overrides).
+    /// Whether `id` is an authored or relocated GRA merchant container that restocks.
+    /// Its base must have the Respawns flag (including session overrides).
     /// [observed in game: Primm's merchant box 0x0017409C, whose base lacks the flag, never
     /// refilled in 7 days of daily reads (`bl_primm_restock`); Ringo's 0x001629C0, with the
     /// flag, did; docs/spec-notes/simulation.md §3]
-    fn restocks(&self, id: FormId, base: FormId) -> bool {
-        self.placed.is_merchant_container(id) && self.container_respawns(base)
+    fn restocks(&self, id: FormId, state: &RefState, gra_staging: Option<FormId>) -> bool {
+        self.container_respawns(state.base) && (self.placed.is_merchant_container(id)
+            || (self.relocated_gra_stock(id, state, gra_staging) && self.is_enabled(id).unwrap_or(false)))
+    }
+
+    /// GRA supplemental containers originate in the DLC's vendor staging cell.
+    /// Only recognize them after relocation and assignment to an actor. Read
+    /// saved reference state directly so restocking also works after a load,
+    /// without replaying the initialization quest or adding any stock by hand.
+    fn relocated_gra_stock(&self, id: FormId, state: &RefState, staging: Option<FormId>) -> bool {
+        let Some(staging) = staging else { return false };
+        if state.cell.is_none() || state.cell == Some(staging)
+            || !self.placed.get(id).is_some_and(|p| p.cell == Some(staging)) {
+            return false;
+        }
+        let Some(owner) = state.extra.owner else { return false };
+        matches!(self.forms.sig(owner).as_ref(), Some(b"NPC_" | b"CREA" | b"LVLN" | b"LVLC"))
+            || self.placed.get(owner).is_some_and(|p| matches!(&p.sig, b"ACHR" | b"ACRE"))
     }
 
     /// Merchant restocks at the midnights in (`from`, `to`] (GameDaysPassed crossing a
@@ -1432,12 +1448,16 @@ impl<'a> World<'a> {
         let Some(day) = (first..=last).rev().take(7).find(|&d| is_merchant_restock_day(d)) else {
             return Ok(());
         };
+        // The existing calendar cadence is shared for now; the exact per-vendor
+        // cadence is not established for GRA. The authored Respawns flag is
+        // mandatory, especially for separate non-respawning unique stock.
+        let gra_staging = self.placed.cell_by_edid("NVDLC05VendorChestsCell");
         let due: Vec<(FormId, FormId)> = self
             .sorted_refs
             .iter()
             .filter_map(|&id| {
                 let s = &self.refs[&id];
-                (!s.deleted() && self.restocks(id, s.base)).then_some((id, s.base))
+                (!s.deleted() && self.restocks(id, s, gra_staging)).then_some((id, s.base))
             })
             .collect();
         for (id, base) in due {
@@ -2526,7 +2546,10 @@ impl<'a> World<'a> {
             .flatten()
             .copied()
             .filter(|id| include_merchants || !self.placed.is_merchant_container(*id))
-            .filter(|id| self.refs.get(id).is_some_and(|s| self.container_respawns(s.base)))
+            // The authored cell index also contains references moved away by
+            // scripts. Never discard their live location/inventory on expiry of
+            // the original cell (notably GRA's vendor staging cell).
+            .filter(|id| self.refs.get(id).is_some_and(|s| s.cell == Some(cell) && self.container_respawns(s.base)))
             .collect();
         for id in &reset {
             if let Some(t) = self.touched.as_mut() {
@@ -3271,6 +3294,17 @@ mod merchant_cell_reset_tests {
             forms.edids.insert(name.to_ascii_lowercase(), id);
             forms.globals.insert(id, value);
         }
+        let staging = FormId(0x201);
+        let supplemental = FormId(0x304);
+        let unique = FormId(0x305);
+        let unique_base = FormId(0x101);
+        let owner = FormId(0x401);
+        forms.sigs.insert(owner, *b"NPC_");
+        forms.bases.insert(unique_base, BaseForm {
+            id: unique_base, sig: *b"CONT", edid: None, name: None, script: None,
+            prompt: None, voice_filter: false,
+            data: BaseData::Container(Container { respawns: false, entries: Vec::new() }),
+        });
         let mut placed = RefTable::default();
         for id in [merchant, ordinary] {
             placed.refs.insert(id, PlacedRef {
@@ -3287,7 +3321,23 @@ mod merchant_cell_reset_tests {
         }
         placed.by_cell.insert(cell, vec![merchant, ordinary]);
         placed.merchant_containers.insert(merchant, vec![FormId(0x303)]);
+        placed.cell_edids.insert("nvdlc05vendorchestscell".into(), staging);
+        for (id, stock_base) in [(supplemental, base), (unique, unique_base)] {
+            let mut p = placed.refs[&ordinary].clone();
+            p.id = id;
+            p.base = stock_base;
+            p.cell = Some(staging);
+            p.stored_in = Some(staging);
+            placed.refs.insert(id, p);
+        }
+        placed.by_cell.insert(staging, vec![supplemental, unique]);
         let mut world = World::new(&forms, &placed, SimConfig::default());
+        for id in [supplemental, unique] {
+            let s = world.get(id).unwrap();
+            s.cell = Some(cell);
+            s.extra.owner = Some(owner);
+            s.inventory.as_mut().unwrap().add(sold_item, 2);
+        }
         for id in [merchant, ordinary] {
             world.get(id).unwrap().inventory.as_mut().unwrap().add(sold_item, 2);
         }
@@ -3300,5 +3350,26 @@ mod merchant_cell_reset_tests {
         // An explicit ResetInterior keeps its previous behavior.
         assert_eq!(world.reset_containers(cell), vec![merchant, ordinary]);
         assert_eq!(world.get(merchant).unwrap().inventory.as_ref().unwrap().count(sold_item), 0);
+
+        // A timed or explicit reset of the original staging cell must not
+        // teleport the relocated chests back or restore their old contents.
+        world.set_cell_detached_at(staging, 6.0);
+        assert!(world.attach_cell_with_never_resets(staging, false).unwrap().is_empty());
+        assert!(world.reset_containers(staging).is_empty());
+        assert_eq!(world.get(supplemental).unwrap().cell, Some(cell));
+        assert_eq!(world.get(supplemental).unwrap().inventory.as_ref().unwrap().count(sold_item), 2);
+        // Restock after a save/load, with no barter visit or script replay.
+        let snapshot = world.snapshot();
+        let mut restored = World::restore(&forms, &placed, &snapshot).unwrap();
+        restored.restock_merchants(13.9, 14.1).unwrap();
+        let stock = restored.get(supplemental).unwrap();
+        assert_eq!(stock.cell, Some(cell));
+        assert_eq!(stock.extra.owner, Some(owner));
+        assert_eq!(stock.last_restock, Some(14.0));
+        assert_eq!(stock.inventory.as_ref().unwrap().count(sold_item), 0);
+        let stock = restored.get(unique).unwrap();
+        assert_eq!(stock.cell, Some(cell));
+        assert_eq!(stock.last_restock, None);
+        assert_eq!(stock.inventory.as_ref().unwrap().count(sold_item), 2);
     }
 }

@@ -166,7 +166,7 @@ const GUN_ANIM_TYPES: std::ops::RangeInclusive<i64> = 3..=9;
 const STARTERS: [PackageType; 4] = [PackageType::Sandbox, PackageType::Guard, PackageType::Eat, PackageType::Patrol];
 
 /// Where an actor is with a random conversation ([`crate::Agent::chat`]).
-#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, serde::Deserialize)]
 #[serde(tag = "chat", rename_all = "snake_case")]
 pub enum Chat {
     /// Walking up to `partner`, since `since` (`Game::time`).

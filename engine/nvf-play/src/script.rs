@@ -3386,6 +3386,36 @@ mod restore_tests {
         with_world(&mut rt, &mut sim, |rt| assert_eq!(rt.game.world.peek(ACTOR).unwrap().pos, there));
     }
 
+    /// Loading A after the actor moved in B must restore the saved cell,
+    /// coordinates and heading, then survive a second save/load unchanged.
+    #[test]
+    fn repeated_live_load_keeps_the_saved_reference_transform() {
+        let (mut rt, mut sim, mut saved) = in_fade();
+        saved.fade_moves.clear();
+        let position = [15.25, -82.5, 102.125];
+        let rotation = [0.0, 0.0, 1.25];
+        {
+            let s = sim.world.get(ACTOR).unwrap();
+            s.cell = Some(MARKER_CELL);
+            s.pos = position;
+            s.rot = rotation;
+        }
+        saved.sim = sim.world.snapshot();
+        {
+            let s = sim.world.get(ACTOR).unwrap();
+            s.cell = Some(FormId(0x302));
+            s.pos = [999.0, 999.0, 999.0];
+            s.rot = [0.0; 3];
+        }
+        for expected_epoch in 1..=2 {
+            rt.restore_save(&mut sim, saved.clone()).unwrap();
+            let s = sim.world.peek(ACTOR).unwrap();
+            assert_eq!((s.cell, s.pos, s.rot), (Some(MARKER_CELL), position, rotation));
+            assert_eq!(rt.committed_session_epoch(), expected_epoch);
+            saved = with_world(&mut rt, &mut sim, |rt| rt.game.snapshot());
+        }
+    }
+
     /// #1590: a refused restore touches neither world.
     #[test]
     fn a_refused_restore_leaves_the_played_world_as_it_was() {

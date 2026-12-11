@@ -16,7 +16,15 @@ use bevy_render::{
 };
 pub use node::{begin_deferred_resolve, end_deferred_resolve, main_transmissive_pass_3d};
 pub use phase::Transmissive3d;
-pub use texture::ViewTransmissionTexture;
+pub use texture::{ViewTransmissionTexture, platinum_transmission_totals};
+
+/// Independent rollback to the legacy always-present zero-area anchor.
+pub fn platinum_demand_transmission_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| cfg!(target_os = "ios")
+        && std::env::var_os("NVF_PLATINUM_DEMAND_TRANSMISSION").as_deref()
+            != Some(std::ffi::OsStr::new("0")))
+}
 
 use texture::prepare_core_3d_transmission_textures;
 

@@ -1432,7 +1432,7 @@ pub struct Residents {
     started: bool,
     /// Successfully elapsed rest hours not yet handed to the AI. Travel or a
     /// missing world root can defer this system without losing the events.
-    pending_wait_hours: u32,
+    pending_wait_hours: Vec<clock::Calendar>,
     warned: bool,
     startup: Vec<(bool, String)>,
     /// The residents drawn under the start's loading screen.
@@ -1747,7 +1747,7 @@ impl Residents {
             startup.push((true, format!("test aid {START_PLACE_AID}=0: the start's residents are drawn after its loading screen, {SPAWNS_PER_FRAME} a frame")));
         }
         let start = StartPlacing { on: under_screen, game_frames: 0, placed: 0, told: false };
-        Ok(Residents { own, core, remote: None, all, started: false, pending_wait_hours: 0, warned: false, startup, start })
+        Ok(Residents { own, core, remote: None, all, started: false, pending_wait_hours: Vec::new(), warned: false, startup, start })
     }
 
     /// The named references the cell streamer must leave to this module (with `all` it
@@ -2642,7 +2642,7 @@ impl Core {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn think(&mut self, game: &mut Game, own: bool, restored: bool, nav: &NavState, world: &WorldData, doors: &mut nvf_play::doors::Doors, mut phys: Option<&mut PhysState>, mut blocks: Option<&mut ActorBlocks>, dt: f32, now: f32, waited: u32) {
+    fn think(&mut self, game: &mut Game, own: bool, restored: bool, nav: &NavState, world: &WorldData, doors: &mut nvf_play::doors::Doors, mut phys: Option<&mut PhysState>, mut blocks: Option<&mut ActorBlocks>, dt: f32, now: f32, waited: &[clock::Calendar]) {
         crate::profile::ai_count(crate::profile::AiCount::Think, 1);
         // Who a walker pushed since the last frame, and (below) who may be pushed in
         // the next: nobody while the game is held.
@@ -2687,7 +2687,7 @@ impl Core {
         // independently of the current menu: the final hour, cancellation and
         // scripted wake/travel can close SleepWaitMenu before this system runs.
         // Joining first also covers residents loaded immediately before the rest.
-        if waited > 0 {
+        if !waited.is_empty() {
             self.join(game);
             self.pass_hours(game, nav, world, waited, phys.as_deref_mut(), &held, now);
         }
@@ -2971,15 +2971,17 @@ impl Core {
     /// navmesh (`fnv_ai::Ai::pass_time`). Nobody is left to the character controller:
     /// each goes on from where this put it.
     #[allow(clippy::too_many_arguments)]
-    fn pass_hours(&mut self, game: &mut Game, nav: &NavState, world: &WorldData, hours: u32, phys: Option<&mut PhysState>, held: &HashSet<u32>, now: f32) {
+    fn pass_hours(&mut self, game: &mut Game, nav: &NavState, world: &WorldData, hours: &[clock::Calendar], phys: Option<&mut PhysState>, held: &HashSet<u32>, now: f32) {
         let scale = game.world.forms.global_by_edid(clock::TIME_SCALE).map(|(id, authored)| game.world.global(id).unwrap_or(authored)).filter(|s| *s > 0.0).unwrap_or(30.0);
-        for _ in 0..hours {
-            game.choose_packages_now();
-            let walked = self.ai.pass_time(game, &nav.graph, 3600.0 / scale, WAITED_STEP);
-            self.waited[0] += 1;
-            self.waited[1] += walked;
-            info!("ai [{}] an hour passed in the wait menu: {walked} of {} residents walked", clock_text(game), self.ai.agents.len());
-            self.tell(game, world);
+        for &calendar in hours {
+            game.with_rest_ai_calendar(calendar, |game| {
+                game.choose_packages_now();
+                let walked = self.ai.pass_time(game, &nav.graph, 3600.0 / scale, WAITED_STEP);
+                self.waited[0] += 1;
+                self.waited[1] += walked;
+                info!("ai [day {:.3} hour {:.3}] an hour passed in the wait menu: {walked} of {} residents walked", calendar.days_passed, calendar.hour, self.ai.agents.len());
+                self.tell(game, world);
+            });
         }
         if let Some(p) = phys {
             let ids: Vec<u32> = p.npcs.keys().copied().collect();
@@ -3600,8 +3602,9 @@ pub fn drive(
     let _profile=crate::ios_platform::profiler::span(crate::ios_platform::profiler::NPC_AI);
     // Hours passed in the Wait menu since the last frame (`--play` only: without it
     // there is no menu and no such message).
-    let elapsed = hours.map_or(0, |mut h| h.read().count() as u32);
-    res.pending_wait_hours = res.pending_wait_hours.saturating_add(elapsed);
+    if let Some(mut hours) = hours {
+        res.pending_wait_hours.extend(hours.read().map(|hour| hour.calendar));
+    }
     // Only report the hours actually applied to the local AI in this frame to
     // the drawing/furniture code below.
     let mut waited = 0;
@@ -3699,7 +3702,7 @@ pub fn drive(
             res.core.arrive(game, &nav, &world, &streamer, None);
             res.core.switch_navmeshes(game, &mut nav);
             let _span = info_span!("ai::think").entered();
-            res.core.think(game, true, false, &nav, &world, &mut doors, None, None, dt, now, 0);
+            res.core.think(game, true, false, &nav, &world, &mut doors, None, None, dt, now, &[]);
             // Without `--play` there is no start's screen.
             None
         }
@@ -3750,12 +3753,13 @@ pub fn drive(
                 match remote {
                     Some(remote) => {
                         // The host simulates elapsed hours for a replication guest.
-                        *pending_wait_hours = 0;
+                        pending_wait_hours.clear();
                         core.follow(&mut rt.game, remote, phys, blocks, now);
                     }
                     None => {
-                        waited = std::mem::take(pending_wait_hours);
-                        core.think(&mut rt.game, false, restored, &nav, &world, &mut doors, phys, blocks, dt, now, waited);
+                        let pending = std::mem::take(pending_wait_hours);
+                        waited = pending.len();
+                        core.think(&mut rt.game, false, restored, &nav, &world, &mut doors, phys, blocks, dt, now, &pending);
                     }
                 }
                 drop(span);

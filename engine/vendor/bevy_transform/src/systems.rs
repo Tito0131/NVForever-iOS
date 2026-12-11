@@ -22,6 +22,31 @@ static PLATINUM_SPARSE_MARKS: core::sync::atomic::AtomicU64 = core::sync::atomic
 #[cfg(all(target_os = "ios", feature = "multi_threaded"))]
 static PLATINUM_DENSE_PASSES: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 
+// One parallel table scan, followed by a generation-aware, deduplicated
+// hierarchy walk. Avoid a producer/traversal/consumer channel pipeline for
+// moderate changes; reserve it for large streaming bursts.
+// Apple: https://developer.apple.com/videos/play/tech-talks/110147/
+#[cfg(all(target_os = "ios", feature = "multi_threaded"))]
+fn platinum_batched_dirty_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("NVF_PLATINUM_BATCHED_DIRTY_TREES")
+        .as_deref() == Some(std::ffi::OsStr::new("1")))
+}
+#[cfg(all(target_os = "ios", feature = "multi_threaded"))]
+const PLATINUM_BATCHED_DIRTY_LIMIT: usize = 4096;
+#[cfg(all(target_os = "ios", feature = "multi_threaded"))]
+static PLATINUM_BATCHED_DIRTY_PASSES: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+#[cfg(all(target_os = "ios", feature = "multi_threaded"))]
+static PLATINUM_BATCHED_DIRTY_MARKS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+/// Counts channel-free dirty-tree passes and unique marks.
+#[cfg(all(target_os = "ios", feature = "multi_threaded"))]
+pub fn platinum_batched_dirty_totals() -> (bool,u64,u64) {
+    use core::sync::atomic::Ordering::Relaxed;
+    (platinum_batched_dirty_enabled(), PLATINUM_BATCHED_DIRTY_PASSES.load(Relaxed), PLATINUM_BATCHED_DIRTY_MARKS.load(Relaxed))
+}
+#[cfg(all(target_os = "ios", not(feature = "multi_threaded")))]
+pub fn platinum_batched_dirty_totals() -> (bool,u64,u64) { (false,0,0) }
+
 /// Cumulative scheduling-path counts, not measured CPU savings.
 #[cfg(all(target_os = "ios", feature = "multi_threaded"))]
 pub fn platinum_transform_totals() -> (bool, u64, u64, u64) {
@@ -184,6 +209,8 @@ pub fn mark_dirty_trees(
     mut sparse_entities: Local<alloc::vec::Vec<Entity>>,
     #[cfg(all(target_os = "ios", feature = "multi_threaded"))]
     mut sparse_visited: Local<bevy_ecs::entity::EntityHashSet>,
+    #[cfg(all(target_os = "ios", feature = "multi_threaded"))]
+    mut batched_entities: Local<bevy_utils::Parallel<alloc::vec::Vec<Entity>>>,
     // Cached allocations for multi-threaded parallel implementation
     #[cfg(feature = "multi_threaded")] mut shared_bitset: Local<
         alloc::vec::Vec<core::sync::atomic::AtomicU64>,
@@ -257,6 +284,42 @@ pub fn mark_dirty_trees(
             return;
         }
         sparse_entities.clear();
+        if platinum_batched_dirty_enabled() && orphan_count <= PLATINUM_BATCHED_DIRTY_LIMIT {
+            // Changed<> scans are table scans; use the existing task pool once.
+            // The buffers are thread-local, so collection requires no channel
+            // sends or shared atomic operation for individual entities.
+            changed.par_iter().for_each_init(
+                || batched_entities.borrow_local_mut(),
+                |outbox, entity| outbox.push(entity),
+            );
+            let count = batched_entities.iter_mut().map(|batch| batch.len()).sum::<usize>();
+            if count <= PLATINUM_BATCHED_DIRTY_LIMIT.saturating_sub(orphan_count) {
+                sparse_visited.clear();
+                let mut marks = 0u64;
+                // Process current full Entity identities, including generations.
+                // Every changed leaf and orphan propagates up its ancestor chain.
+                // Shared ancestors are marked exactly once per invocation.
+                for mut entity in batched_entities.iter_mut().flat_map(|batch| batch.drain(..)).chain(orphaned.read()) {
+                    loop {
+                        if !sparse_visited.insert(entity) { break; }
+                        if let Ok(mut tree) = transforms.get_mut(entity) {
+                            tree.set_changed();
+                            marks += 1;
+                        }
+                        match parents.get(entity).ok().map(ChildOf::parent) {
+                            Some(parent) => entity = parent,
+                            None => break,
+                        }
+                    }
+                }
+                PLATINUM_BATCHED_DIRTY_PASSES.fetch_add(1, Relaxed);
+                PLATINUM_BATCHED_DIRTY_MARKS.fetch_add(marks, Relaxed);
+                return;
+            }
+            // Streaming burst: preserve all removal events for the existing
+            // parallel traversal. Keep allocation capacity for reuse.
+            for batch in batched_entities.iter_mut() { batch.clear(); }
+        }
         PLATINUM_DENSE_PASSES.fetch_add(1, Relaxed);
     }
 

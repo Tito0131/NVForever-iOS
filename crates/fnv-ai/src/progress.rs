@@ -18,9 +18,10 @@
 //! Dialogue package's phase, errands (save-load.md §3.3: rebuilt from the packages)
 //! [design].
 
-use crate::carry::Ai;
+use crate::carry::{Activity, Ai};
 use crate::goal::Goal;
-use crate::sandbox::Schedule;
+use crate::sandbox::{Schedule, SandboxCheckpoint};
+use fnv_nav::{Place, Space};
 use fnv_sim::FormId;
 use serde::{Deserialize, Serialize};
 
@@ -36,7 +37,80 @@ pub struct Progress {
     pub sandbox: Option<Schedule>,
 }
 
+/// The stable part of a package's live goal. Unsupported script/errand/combat
+/// behaviours fall back to the ordinary package reconstruction, not a guessed state.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum SavedGoal {
+    Here,
+    Near { place: Place, radius: f32, reference: Option<FormId> },
+    Inside { space: Space, at: Place },
+    Route(crate::goal::Route),
+}
+impl SavedGoal {
+    fn capture(goal: &Goal) -> Option<Self> {
+        match goal {
+            Goal::Here => Some(Self::Here),
+            Goal::Near { place, radius, reference } if radius.is_finite() => Some(Self::Near { place: *place, radius: *radius, reference: *reference }),
+            Goal::Inside { space, at } => Some(Self::Inside { space: *space, at: *at }),
+            Goal::Route(route) => Some(Self::Route(route.clone())),
+            _ => None,
+        }
+    }
+    pub(crate) fn into_goal(self) -> Goal {
+        match self {
+            Self::Here => Goal::Here,
+            Self::Near { place, radius, reference } => Goal::Near { place, radius, reference },
+            Self::Inside { space, at } => Goal::Inside { space, at },
+            Self::Route(route) => Goal::Route(route),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ActivityCheckpoint {
+    pub actor: FormId,
+    pub package: FormId,
+    pub goal: SavedGoal,
+    pub activity: Activity,
+    pub destination: Option<Place>,
+    pub route_at: usize,
+    pub wait_until: Option<f64>,
+    pub using: Option<FormId>,
+    pub face_to: Option<f32>,
+    pub speed: f32,
+    pub sandbox: Option<SandboxCheckpoint>,
+}
+
 impl Ai {
+    pub fn activity_checkpoints(&self) -> Vec<ActivityCheckpoint> {
+        let mut saved = self.restored_activity.clone();
+        for (&actor, a) in &self.agents {
+            let Some(package) = a.package else { continue };
+            // These transient overrides have their own state machines; do not
+            // mislabel their current walk as ordinary package activity.
+            let goal = a.goal.as_ref().and_then(SavedGoal::capture);
+            if a.chat.is_some() || a.search.is_some() || a.errand.is_some() || a.talk.is_some()
+                || a.weapon_order.is_some() || a.backing.is_some() || a.walk_up.is_some()
+                || a.walker.air.is_some() || a.activity == Activity::None || goal.is_none() {
+                saved.remove(&actor);
+                continue;
+            }
+            let destination = a.walker.trip.as_ref().map(|t| t.to).or_else(|| a.walker.follower.as_ref().and_then(|f| f.destination()));
+            if a.activity == Activity::Travelling && destination.is_none() { continue; }
+            saved.insert(actor, ActivityCheckpoint {
+                actor, package, goal: goal.expect("checked"), activity: a.activity, destination,
+                route_at: a.route_at, wait_until: a.wait_until, using: a.using,
+                face_to: a.face_to, speed: a.walker.speed,
+                sandbox: a.sandbox.as_ref().map(|s| s.checkpoint()),
+            });
+        }
+        saved.into_values().collect()
+    }
+
+    pub fn restore_activities(&mut self, saved: Vec<ActivityCheckpoint>) {
+        self.restored_activity = saved.into_iter().map(|p| (p.actor, p)).collect();
+    }
+
     /// The progress of every actor that has some to keep, for a save.
     pub fn progress(&self) -> Vec<Progress> {
         // Saving again before visiting a previously saved actor must not erase

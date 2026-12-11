@@ -45,6 +45,8 @@ pub enum SavedGoal {
     Near { place: Place, radius: f32, reference: Option<FormId> },
     Inside { space: Space, at: Place },
     Route(crate::goal::Route),
+    Complex(Box<Goal>),
+    Resolve,
 }
 impl SavedGoal {
     fn capture(goal: &Goal) -> Option<Self> {
@@ -53,16 +55,33 @@ impl SavedGoal {
             Goal::Near { place, radius, reference } if radius.is_finite() => Some(Self::Near { place: *place, radius: *radius, reference: *reference }),
             Goal::Inside { space, at } => Some(Self::Inside { space: *space, at: *at }),
             Goal::Route(route) => Some(Self::Route(route.clone())),
-            _ => None,
+            g if checkpointable(g) => Some(Self::Complex(Box::new(g.clone()))),
+            _ => Some(Self::Resolve),
         }
     }
-    pub(crate) fn into_goal(self) -> Goal {
-        match self {
+    pub(crate) fn into_goal(self) -> Option<Goal> {
+        Some(match self {
             Self::Here => Goal::Here,
             Self::Near { place, radius, reference } => Goal::Near { place, radius, reference },
             Self::Inside { space, at } => Goal::Inside { space, at },
             Self::Route(route) => Goal::Route(route),
-        }
+            Self::Complex(goal) => *goal,
+            Self::Resolve => return None,
+        })
+    }
+}
+
+fn checkpointable(goal: &Goal) -> bool {
+    match goal {
+        Goal::Missing(_) | Goal::NotCarriedOut(_) => false,
+        Goal::Near { radius, .. } => radius.is_finite(),
+        Goal::Talk(t) => checkpointable(&t.wait),
+        Goal::Escort(e) => checkpointable(&e.to),
+        Goal::Find(f) => checkpointable(&f.search),
+        Goal::UseAt(u) => checkpointable(&u.at),
+        Goal::Ambush(a) => checkpointable(&a.wait),
+        Goal::Flee(f) => f.to.as_deref().is_none_or(checkpointable),
+        _ => true,
     }
 }
 
@@ -79,6 +98,8 @@ pub struct ActivityCheckpoint {
     pub face_to: Option<f32>,
     pub speed: f32,
     pub sandbox: Option<SandboxCheckpoint>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runtime: Option<crate::carry::AgentCheckpoint>,
 }
 
 impl Ai {
@@ -86,12 +107,10 @@ impl Ai {
         let mut saved = self.restored_activity.clone();
         for (&actor, a) in &self.agents {
             let Some(package) = a.package else { continue };
-            // These transient overrides have their own state machines; do not
-            // mislabel their current walk as ordinary package activity.
             let goal = a.goal.as_ref().and_then(SavedGoal::capture);
-            if a.chat.is_some() || a.search.is_some() || a.errand.is_some() || a.talk.is_some()
-                || a.weapon_order.is_some() || a.backing.is_some() || a.walk_up.is_some()
-                || a.walker.air.is_some() || a.activity == Activity::None || goal.is_none() {
+            // A script's weapon command and in-air physics have separate
+            // runtime owners; they still require their own save integration.
+            if a.weapon_order.is_some() || a.walker.air.is_some() || a.activity == Activity::None || goal.is_none() {
                 saved.remove(&actor);
                 continue;
             }
@@ -105,6 +124,7 @@ impl Ai {
                 route_at: a.route_at, wait_until: a.wait_until, using: a.using,
                 face_to: a.face_to, speed: a.walker.speed,
                 sandbox: a.sandbox.as_ref().map(|s| s.checkpoint()),
+                runtime: Some(self.checkpoint_agent(actor)),
             });
         }
         saved.into_values().collect()
@@ -182,7 +202,7 @@ mod tests {
         let saved = ActivityCheckpoint {
             actor, package, goal: SavedGoal::Near { place: to, radius: 32.0, reference: Some(FormId(0x302)) },
             activity: Activity::There, destination: None, route_at: 0, wait_until: Some(128.0),
-            using: Some(FormId(0x302)), face_to: Some(1.25), speed: 100.0, sandbox: None,
+            using: Some(FormId(0x302)), face_to: Some(1.25), speed: 100.0, sandbox: None, runtime: None,
         };
         let json = serde_json::to_vec(&vec![saved.clone()]).unwrap();
         let mut ai = Ai::new(crate::AiConfig::default());

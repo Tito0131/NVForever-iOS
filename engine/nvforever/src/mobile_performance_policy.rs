@@ -299,18 +299,20 @@ impl ThermalWorkload {
         let frame_budget=1000.0/f64::from(cap.clamp(20,60));
         let high=self.cpu_cores.is_some_and(|v|v>=1.25)
             || self.graph_ms.is_some_and(|v|v>=frame_budget*0.70);
-        let low=self.cpu_cores.is_some_and(|v|v<=1.05)
-            && self.graph_ms.is_some_and(|v|v<=frame_budget*0.55);
+        let complete=self.cpu_cores.is_some() && self.graph_ms.is_some();
+        let low=self.cpu_cores.is_none_or(|v|v<=1.05)
+            && self.graph_ms.is_none_or(|v|v<=frame_budget*0.55);
         if high {
             self.high_windows=self.high_windows.saturating_add(1);
             self.low_windows=0;
         } else {
             self.high_windows=0;
-            // A missing or middle-band sample cannot count as low pressure.
+            // With only one valid signal, require twice as many quiet windows.
+            // A middle-band sample cannot count as low pressure.
             self.low_windows=if low {self.low_windows.saturating_add(1)} else {0};
         }
         if self.high_windows>=3 {self.pressure_active=true;}
-        if self.low_windows>=2 {self.pressure_active=false;}
+        if self.low_windows>=if complete {2} else {4} {self.pressure_active=false;}
         if self.pressure_active {
             // Telemetry alone may only trim discretionary work at 60 FPS.
             // Serious/Critical and timed Fair remain the only cap triggers.
@@ -392,6 +394,10 @@ mod tests {
         assert_eq!(p.rank,0);
         p.observe_pressure(None,Some(15.0),60,1);
         assert_eq!(p.rank,2);assert_eq!(p.cap(60),60);
+        for _ in 0..3 {p.observe_pressure(None,Some(7.0),60,0);}
+        assert!(p.pressure_active);
+        p.observe_pressure(None,Some(7.0),60,0);
+        assert!(!p.pressure_active);
         p.interrupt();assert_eq!(p.rank,2);assert!(!p.pressure_active);
     }
     #[test]

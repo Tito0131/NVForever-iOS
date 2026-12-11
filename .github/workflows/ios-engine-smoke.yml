@@ -317,6 +317,53 @@ jobs:
           path: build/Platinum-Engine-0.0.38-build-${{ github.run_number }}-${{ github.run_attempt }}.ipa
           if-no-files-found: error
 
+      # Produce an independently signed comparison IPA using the exact same
+      # native executable. Keep the ordinary sideload artifact unchanged.
+      - name: Package Apple Sustained Execution comparison IPA
+        shell: bash
+        run: |
+          set -euo pipefail
+          APP="build/sustained/Payload/Mojave.app"
+          ENTITLEMENTS="build/sustained-execution.entitlements"
+          mkdir -p "$(dirname "$APP")"
+          ditto build/Payload/Mojave.app "$APP"
+          python3 - <<'PY'
+          import pathlib, plistlib
+          pathlib.Path('build/sustained-execution.entitlements').write_bytes(
+              plistlib.dumps({'com.apple.developer.sustained-execution': True}))
+          PY
+          plutil -lint "$ENTITLEMENTS"
+          codesign --force --sign - --entitlements "$ENTITLEMENTS" --generate-entitlement-der "$APP"
+          codesign --verify --strict --verbose=2 "$APP"
+          codesign -d --entitlements :- "$APP" > build/sustained-execution-signed.plist
+          python3 - <<'PY'
+          import pathlib, plistlib
+          p = pathlib.Path('build')
+          requested = plistlib.loads((p / 'sustained-execution.entitlements').read_bytes())
+          signed = plistlib.loads((p / 'sustained-execution-signed.plist').read_bytes())
+          assert requested == {'com.apple.developer.sustained-execution': True}
+          assert signed == requested, signed
+          original = (p / 'Payload/Mojave.app/Info.plist').read_bytes()
+          comparison = (p / 'sustained/Payload/Mojave.app/Info.plist').read_bytes()
+          assert original == comparison
+          assert plistlib.loads(comparison)['LSApplicationCategoryType'] == 'public.app-category.games'
+          print('Sustained Execution entitlement verified in ad-hoc signature; final device provisioning remains required.')
+          PY
+          IPA="Platinum-Engine-0.0.38-Sustained-Execution-build-${GITHUB_RUN_NUMBER}-${GITHUB_RUN_ATTEMPT}.ipa"
+          (
+            cd build/sustained
+            ditto -c -k --keepParent Payload "../$IPA"
+          )
+          unzip -t "build/$IPA"
+          shasum -a 256 "build/$IPA" | tee build/sustained-ipa-sha256.txt
+
+      - name: Upload Sustained Execution comparison IPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: Platinum-Engine-0.0.38-Sustained-Execution-build-${{ github.run_number }}-${{ github.run_attempt }}
+          path: build/Platinum-Engine-0.0.38-Sustained-Execution-build-${{ github.run_number }}-${{ github.run_attempt }}.ipa
+          if-no-files-found: error
+
       - name: Upload diagnostics
         if: always()
         uses: actions/upload-artifact@v4
@@ -335,5 +382,8 @@ jobs:
             ios-policy-tests.txt
             ios-executable-mach-o.txt
             build/ipa-sha256.txt
+            build/sustained-execution.entitlements
+            build/sustained-execution-signed.plist
+            build/sustained-ipa-sha256.txt
             engine/target/cargo-timings/cargo-timing*.html
           if-no-files-found: warn

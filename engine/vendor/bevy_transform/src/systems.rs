@@ -290,7 +290,12 @@ pub fn mark_dirty_trees(
             // sends or shared atomic operation for individual entities.
             changed.par_iter().for_each_init(
                 || batched_entities.borrow_local_mut(),
-                |outbox, entity| outbox.push(entity),
+                |outbox, entity| {
+                    // One extra entry is a sentinel for the large-burst
+                    // fallback. Bound scratch memory per scan worker even
+                    // during whole-world loads.
+                    if outbox.len() <= PLATINUM_BATCHED_DIRTY_LIMIT { outbox.push(entity); }
+                },
             );
             let count = batched_entities.iter_mut().map(|batch| batch.len()).sum::<usize>();
             if count <= PLATINUM_BATCHED_DIRTY_LIMIT.saturating_sub(orphan_count) {

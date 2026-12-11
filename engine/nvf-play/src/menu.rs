@@ -1290,6 +1290,19 @@ fn apply_input(
             let quantity_before=m.quantity;
             let folder_before = m.folder;
             let a = m.apply(&mut sim.world, cmd);
+            // Companion trading previously moved the items but never invoked
+            // the equipment review used by scripted AddItem. Run that same
+            // event-aware path once per successful transfer, not per frame.
+            if let Mode::Container(actor) = m.mode {
+                if m.steal.is_none() && (!a.given.is_empty() || !a.taken.is_empty()) {
+                    if let Some(rt) = script.as_mut().and_then(|s| s.rt.as_mut()).filter(|rt| rt.game.is_teammate(actor)) {
+                        crate::script::with_world(rt, &mut sim, |rt| fnv_game::functions::review_equipment(&mut rt.game, actor));
+                        if let Err(e) = m.refresh(&mut sim.world) {
+                            info!("menu: companion equipment refresh failed: {e}");
+                        }
+                    }
+                }
+            }
             let refreshed_rows = a.changed
                 || m.folder != folder_before
                 || matches!(

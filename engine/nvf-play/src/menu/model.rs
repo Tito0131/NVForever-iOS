@@ -1074,7 +1074,8 @@ pub struct Applied {
     /// Power armour the player has no training for was refused: the runtime shows the
     /// game's message (`fnv_game::functions::refuse_power_armor`).
     pub power_armor_refused: bool,
-    /// Pickpocketing: items the player put into the victim's pocket, with their counts.
+    /// Items actually transferred from the player to the container or actor, with counts.
+    /// Also used by the pickpocket event path.
     pub given: Vec<(FormId, i32)>,
     /// Pickpocketing: the roll for this item failed, the victim noticed (the menu closes).
     pub caught: Option<FormId>,
@@ -2432,7 +2433,9 @@ impl MenuModel {
                 let rows: Vec<Row> = self.lists[Side::Player as usize].rows.iter().filter(|r| r.folder.is_none() && !r.equipped && !r.quest).cloned().collect();
                 let mut n: i64 = 0;
                 for r in &rows {
-                    n += world.transfer_at(PLAYER, c, r.item, r.count, r.pick())? as i64;
+                    let moved = world.transfer_at(PLAYER, c, r.item, r.count, r.pick())?;
+                    if moved > 0 { out.given.push((r.item, moved)); }
+                    n += i64::from(moved);
                 }
                 out.changed = n > 0;
                 Ok(if n == 0 { "Nothing to store".into() } else { format!("Stored everything ({n} items)") })
@@ -2478,7 +2481,7 @@ impl MenuModel {
                 if self.focus == Side::Container && n > 0 {
                     out.taken.push((r.item, n));
                 }
-                if self.focus == Side::Player && n > 0 && self.steal.is_some() {
+                if self.focus == Side::Player && n > 0 {
                     out.given.push((r.item, n));
                 }
                 let verb = if self.focus == Side::Container { "Took" } else { "Stored" };

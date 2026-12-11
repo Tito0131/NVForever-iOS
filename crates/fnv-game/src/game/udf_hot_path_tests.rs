@@ -259,3 +259,36 @@ fn multi_cell_getrefs_cached_loaded_type_array_and_followers_match_semantics() {
     assert_eq!(eval_num(&mut g, r#"SetFunctionValue (SetUIFloatAlt "TestHUD/List/*:1/x" 99)"#), 1.0);
     assert_eq!(eval_num(&mut g, r#"SetFunctionValue (GetUIFloatAlt "TestHUD/List/Row:1/x")"#), 99.0);
 }
+
+#[test]
+fn queued_rest_hours_use_their_own_ai_calendar_without_rewinding_world() {
+    use fnv_sim::clock::{self, Calendar};
+
+    let mut fixture = fixture();
+    for (n, (edid, value)) in [
+        (clock::GAME_YEAR, 2281.0), (clock::GAME_MONTH, 9.0),
+        (clock::GAME_DAY, 24.0), (clock::GAME_HOUR, 8.0),
+        (clock::GAME_DAYS_PASSED, 14.333333),
+    ].into_iter().enumerate() {
+        let id = FormId(0x9900 + n as u32);
+        fixture.forms.edids.insert(edid.to_ascii_lowercase(), id);
+        fixture.forms.globals.insert(id, value);
+    }
+    let mut game = game(&fixture);
+    let live = game.world.calendar().unwrap();
+    let first = Calendar { day: 23.0, hour: 23.0, days_passed: 13.958333, ..live };
+    let second = Calendar { hour: 0.0, days_passed: 14.0, ..live };
+    assert_eq!(game.ai_calendar(), Some(live));
+
+    for calendar in [first, second, live] {
+        game.with_rest_ai_calendar(calendar, |game| {
+            assert_eq!(game.ai_calendar(), Some(calendar));
+            let package = game.package_clock().unwrap();
+            assert_eq!(package.hour, calendar.hour as f64);
+            assert_eq!(package.today.day, calendar.day as u8);
+            assert_eq!(game.world.calendar().unwrap(), live);
+        });
+        assert_eq!(game.ai_calendar(), Some(live));
+        assert_eq!(game.world.calendar().unwrap(), live);
+    }
+}

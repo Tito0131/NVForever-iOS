@@ -93,9 +93,8 @@ impl Ai {
         for (&actor, a) in &self.agents {
             let Some(package) = a.package else { continue };
             let goal = a.goal.as_ref().and_then(SavedGoal::capture);
-            // A script's weapon command and in-air physics have separate
-            // runtime owners; they still require their own save integration.
-            if a.weapon_order.is_some() || a.walker.air.is_some() || a.activity == Activity::None || goal.is_none() {
+            // In-air physics still has a separate runtime owner.
+            if a.walker.air.is_some() || a.activity == Activity::None || goal.is_none() {
                 saved.remove(&actor);
                 continue;
             }

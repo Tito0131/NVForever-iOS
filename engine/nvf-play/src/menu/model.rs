@@ -1150,7 +1150,14 @@ pub fn owned_stock(world: &World<'_>, merchant: FormId, primary: FormId) -> Vec<
         },
     };
     let Some(cell) = cell else { return Vec::new() };
-    placed.by_cell.get(&cell).into_iter().flatten().copied().filter(|&id| {
+    // GRA's initialization quest relocates authored merchant chests from a
+    // staging cell. The placement index alone cannot see those references.
+    // Merge the incremental live-cell bucket with authored candidates.
+    let mut candidates = placed.by_cell.get(&cell).cloned().unwrap_or_default();
+    world.changed_in_cell(cell, &mut candidates);
+    candidates.sort_unstable();
+    candidates.dedup();
+    candidates.into_iter().filter(|&id| {
         if id == primary || id == merchant || placed.is_merchant_container(id) {
             return false;
         }

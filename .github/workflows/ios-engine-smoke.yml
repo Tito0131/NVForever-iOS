@@ -124,6 +124,44 @@ jobs:
           rustc --edition=2021 --test .github/scripts/platinum-ios-policy-tests.rs -o "$TEST_DIR/policies"
           "$TEST_DIR/policies" --nocapture | tee ios-policy-tests.txt
 
+      # Keep host-only validation in the same job, before expensive native
+      # code generation. Host debug artifacts must never enter the iOS cache.
+      - name: Restore host shader and texture validation dependencies
+        id: host-validation-cache
+        if: ${{ !inputs.clean_validation }}
+        uses: actions/cache/restore@v4
+        with:
+          path: engine/target/platinum-host-validation
+          key: platinum-host-validation-v1-${{ runner.os }}-${{ runner.arch }}-rust1.100.1-xcode26.3-${{ hashFiles('engine/Cargo.lock', 'Cargo.lock') }}
+
+      - name: Compile production SGSR2 shaders on host
+        id: host-shaders
+        working-directory: engine
+        shell: bash
+        env:
+          CARGO_TARGET_DIR: ${{ github.workspace }}/engine/target/platinum-host-validation
+        run: |
+          set -euo pipefail
+          cargo test --locked -p nvf-shader-tests --test sgsr2 2>&1 | tee ../ios-shader-tests.log
+
+      - name: Validate actual reduced DDS texture allocations
+        id: host-textures
+        working-directory: engine
+        shell: bash
+        env:
+          CARGO_TARGET_DIR: ${{ github.workspace }}/engine/target/platinum-host-validation
+        run: |
+          set -euo pipefail
+          cargo test --locked -p nvf-assets --lib mobile_detail_omits_real_mip_bytes_without_changing_format_or_alpha 2>&1 | tee ../ios-dds-tests.log
+
+      - name: Save host validation dependencies
+        if: ${{ !cancelled() && !inputs.clean_validation && steps.host-validation-cache.outcome == 'success' && steps.host-validation-cache.outputs.cache-hit != 'true' && (steps.host-shaders.outcome == 'success' || steps.host-shaders.outcome == 'failure') }}
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: engine/target/platinum-host-validation
+          key: platinum-host-validation-v1-${{ runner.os }}-${{ runner.arch }}-rust1.100.1-xcode26.3-${{ hashFiles('engine/Cargo.lock', 'Cargo.lock') }}
+
       - name: Restore optimized iOS artifacts
         id: native-cache
         if: ${{ !inputs.clean_validation }}
@@ -384,6 +422,8 @@ jobs:
             ios-selected-cpu-cfg.txt
             ios-cpu-probe-mach-o.txt
             ios-policy-tests.txt
+            ios-shader-tests.log
+            ios-dds-tests.log
             ios-executable-mach-o.txt
             build/ipa-sha256.txt
             build/sustained-execution.entitlements

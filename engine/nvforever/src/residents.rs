@@ -2707,6 +2707,13 @@ impl Core {
             self.join(game);
             self.pass_hours(game, nav, world, waited, phys.as_deref_mut(), &held, now);
         }
+        // On the first restored frame, publish and draw the saved position and
+        // activity before any new AI movement, even if the loading cover ended
+        // in the same frame. Subsequent frames advance normally.
+        if preparing_restore {
+            self.held_now = true;
+            return;
+        }
         // A menu, a conversation or a loading screen holds the game: nobody moves.
         self.held_now = game.menu.is_some() || game.loading || game.dialogue.is_some();
         if self.held_now {
@@ -3295,31 +3302,35 @@ pub fn snapshot_positions(w: &bevy::prelude::World, game: &mut fnv_game::game::G
             && game.sim.refs.get(&saved.actor).is_none_or(|s| !s.deleted())
     });
     engine.extra.insert(ACTIVITY_SAVE_HOOK.key.to_string(), serde_json::to_value(&activities).map_err(|e| e.to_string())?);
-    let Some(phys) = w.get_resource::<PhysState>() else { return Ok(()) };
-    // Only active physical bodies need reconciling. Offscreen NPCs already
-    // publish their positions to the simulation as they walk.
-    for (&id, body) in &phys.npcs {
-        let actor = FormId(id);
-        if actor == FormId::PLAYER_REF || res.core.on_furniture.contains(&id)
+    let phys = w.get_resource::<PhysState>();
+    // The resident walker owns the live logical transform, including for NPCs
+    // outside the streamed area. Do not depend on whether a physics body exists
+    // or whether that walker already published its final frame to the simulation.
+    for (&actor, a) in &res.core.ai.agents {
+        if actor == FormId::PLAYER_REF || res.core.on_furniture.contains(&actor.0)
             || teleported.is_some_and(|ids| ids.contains(&actor)) { continue; }
-        let Some(a) = res.core.ai.agents.get(&actor) else { continue };
-        if a.using.is_some() || !in_loaded_space(&a.walker, phys) { continue; }
         let Some(saved) = game.sim.refs.get_mut(&actor) else { continue };
-        if saved.deleted() || saved.pos != a.walker.feet { continue; }
-        let before = fnv_nav::Place { space: a.walker.space, pos: a.walker.feet };
-        if fnv_ai::goal::cell_of_place(sim.refs, &before) != saved.cell { continue; }
-        let feet = body.ch.feet;
-        if !feet.iter().all(|v| v.is_finite()) {
-            return Err(format!("NPC {actor} has an invalid physical position"));
+        if saved.deleted() || a.using.is_some() { continue; }
+        let mut feet = a.walker.feet;
+        // A current body in the same space is more precise than its last AI
+        // sample. Reject stale bodies left at a previous position.
+        if let Some(p) = phys.filter(|p| in_loaded_space(&a.walker, p)) {
+            if let Some(body) = p.npcs.get(&actor.0) {
+                let at = body.ch.feet;
+                let displacement = (at[0] - feet[0]).hypot(at[1] - feet[1]);
+                if displacement <= 128.0 && (at[2] - feet[2]).abs() <= 128.0 {
+                    feet = at;
+                }
+            }
         }
-        // Reject a stale body far from its walker (teleports, unfinished
-        // collision hand-offs). Never derive a new position from a stale body.
-        let displacement = (feet[0] - saved.pos[0]).hypot(feet[1] - saved.pos[1]);
-        if displacement > 128.0 || (feet[2] - saved.pos[2]).abs() > 128.0 { continue; }
+        if !feet.iter().all(|v| v.is_finite()) || !a.walker.heading.is_finite() {
+            return Err(format!("NPC {actor} has an invalid live transform"));
+        }
         let place = fnv_nav::Place { space: a.walker.space, pos: feet };
         if let Some(cell) = fnv_ai::goal::cell_of_place(sim.refs, &place) {
             saved.cell = Some(cell);
             saved.pos = feet;
+            saved.rot[2] = a.walker.heading;
         }
     }
     Ok(())
@@ -3754,6 +3765,10 @@ pub fn drive(
         if !restored_session { res.pending_wait_hours.extend(read.by_ref().map(|hour| hour.calendar)); }
         else { let _ = read.count(); }
     }
+    // Do not read old-session visual components or movement messages in the
+    // same frame that queues their despawn. The restored walkers will join
+    // the freshly streamed world on the next frame.
+    if restored_session { return; }
     // Only report the hours actually applied to the local AI in this frame to
     // the drawing/furniture code below.
     let mut waited = 0;

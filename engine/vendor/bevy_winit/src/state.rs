@@ -540,6 +540,23 @@ impl ApplicationHandler<WinitUserEvent> for WinitAppRunnerState {
 
 impl WinitAppRunnerState {
     fn redraw_requested(&mut self, event_loop: &ActiveEventLoop) {
+        #[cfg(target_os = "ios")]
+        let native_display = winit::platform::ios::platinum_display_step(
+            self.lifecycle == AppLifecycle::Running
+                && self.startup_forced_updates == 0
+                && self.app.plugins_state() == PluginsState::Cleaned,
+        );
+        #[cfg(target_os = "ios")]
+        if let Some((admit, deadline)) = native_display {
+            if !admit {
+                // Touch and other events remain buffered until the next display
+                // tick. Do not schedule a second reactive timer or self-redraw.
+                event_loop.set_control_flow(ControlFlow::WaitUntil(deadline));
+                return;
+            }
+            self.wait_elapsed = true;
+            self.ran_update_since_last_redraw = false;
+        }
         let mut redraw_message_cursor = MessageCursor::<RequestRedraw>::default();
         let mut close_message_cursor = MessageCursor::<WindowCloseRequested>::default();
 
@@ -696,6 +713,22 @@ impl WinitAppRunnerState {
             self.update_mode = update_mode;
         }
 
+        #[cfg(target_os = "ios")]
+        if let Some((_, deadline)) = native_display {
+            // The native link owns the next wake. A finite watchdog restores
+            // the ordinary path if the link stops delivering callbacks.
+            // The engine may have changed its thermal cap during this update:
+            // in that case re-enter the established timer scheduling immediately.
+            if winit::platform::ios::platinum_display_owns_frame() {
+                self.redraw_requested = false;
+                event_loop.set_control_flow(ControlFlow::WaitUntil(deadline));
+                if let Some(app_exit) = self.app.should_exit() {
+                    self.app_exit = Some(app_exit);
+                    event_loop.exit();
+                }
+                return;
+            }
+        }
         match update_mode {
             UpdateMode::Continuous => {
                 // per winit's docs on [Window::is_visible](https://docs.rs/winit/latest/winit/window/struct.Window.html#method.is_visible),

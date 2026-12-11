@@ -90,6 +90,18 @@ pub fn platinum_lifecycle_stamp() -> u64 {
     crate::platform_impl::platinum_lifecycle_stamp()
 }
 
+/// Set whether the existing engine cap permits native 60 Hz admission.
+pub fn platinum_display_request(on: bool) { crate::platform_impl::platinum_display_request(on); }
+/// Whether this particular frame was admitted by the native display source.
+pub fn platinum_display_owns_frame() -> bool { crate::platform_impl::platinum_display_owns_frame() }
+/// Native callbacks, admitted frames and watchdog fallbacks, cumulative.
+pub fn platinum_display_totals() -> (u64,u64,u64) { crate::platform_impl::platinum_display_totals() }
+/// Main-thread event-loop gate. None selects the established timer path;
+/// otherwise the bool admits one frame and the instant is a watchdog deadline.
+pub fn platinum_display_step(eligible: bool) -> Option<(bool, std::time::Instant)> {
+    crate::platform_impl::platinum_display_step(eligible)
+}
+
 /// Additional methods on [`EventLoop`] that are specific to iOS.
 pub trait EventLoopExtIOS {
     /// Returns the [`Idiom`] (phone/tablet/tv/etc) for the current device.

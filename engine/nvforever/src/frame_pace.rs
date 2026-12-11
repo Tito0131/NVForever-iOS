@@ -253,6 +253,11 @@ fn pace_log_frame_start(mut log: ResMut<PaceLog>) {
 pub(crate) fn after_hand_off(world: &mut World) {
     pace_log(world);
     #[cfg(target_os="ios")]
+    if winit::platform::ios::platinum_display_owns_frame() {
+        if let Some(mut clock)=world.get_resource_mut::<CapClock>() { clock.0=None; }
+        return;
+    }
+    #[cfg(target_os="ios")]
     if world.get_resource::<bevy::render::pipelined_rendering::PlatinumFrameAdmission>()
         .is_some_and(|p|p.active()) {
         // The actual handoff was already paced; do not sleep a second time.
@@ -279,6 +284,11 @@ pub(crate) fn configure_handoff_pacing(world: &mut World) {
         let requested=crate::mobile_performance::runtime_cap(world,pace.cap);
         effective_cap(requested,world.get_resource::<Refresh>().map_or(0,|r|r.vrr_cap))
     });
+    // Native timing owns only 60 FPS frames. Manual 30 FPS, thermal 45/30,
+    // startup and lost display-link callbacks use the existing safety path.
+    let native_requested = cap == 60 && crate::ios_platform::native_display_pacing_requested();
+    winit::platform::ios::platinum_display_request(native_requested);
+    let cap = if winit::platform::ios::platinum_display_owns_frame() { 0 } else { cap };
     if cap!=0 || world.contains_resource::<PlatinumFrameAdmission>() {
         world.init_resource::<PlatinumFrameAdmission>();
         world.resource_mut::<PlatinumFrameAdmission>().set_cap(cap);

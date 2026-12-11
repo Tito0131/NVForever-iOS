@@ -1,6 +1,8 @@
 #![allow(clippy::let_unit_value)]
 
 mod app_state;
+mod platinum_display_link;
+pub(crate) use self::platinum_display_link::{request as platinum_display_request, owns_frame as platinum_display_owns_frame, totals as platinum_display_totals, step as platinum_display_step};
 mod event_loop;
 mod monitor;
 mod notification_center;

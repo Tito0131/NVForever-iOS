@@ -721,6 +721,9 @@ fn inventory_sources(_data: &GameData, sim: &SimState, game: &Game<'_>) -> std::
 }
 
 impl Runtime {
+    /// Changes only when a validated save replaces the simulation.
+    pub fn committed_session_epoch(&self) -> u64 { self.session_epoch }
+
     fn new(
         data: &'static GameData,
         sim: &mut SimState,

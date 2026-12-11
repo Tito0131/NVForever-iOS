@@ -37,6 +37,8 @@ on:
       - 'engine/Cargo.lock'
       - 'engine/nvforever/src/**'
       - 'engine/nvf-play/**'
+      - 'engine/nvf-shader-tests/**'
+      - 'engine/nvf-assets/**'
       - 'crates/**'
       - 'vendor/**'
 

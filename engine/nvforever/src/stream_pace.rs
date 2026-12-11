@@ -107,6 +107,7 @@ impl Mode {
 pub struct StreamPace {
     mode: Mode,
     mobile_budget: bool,
+    thermal_rank: u8,
     scale: f32,
     /// What the jobs may take together this frame; `None`: no shared allowance.
     allowance: Option<Duration>,
@@ -144,7 +145,7 @@ impl Default for StreamPace {
 
 impl StreamPace {
     pub fn new(mode: Mode) -> Self {
-        Self { mode, mobile_budget: false, scale: 1.0, share: FRAME_SHARE, allowance: None, held_back: AtomicBool::new(false), capped: 0, own: [0.0; WINDOW], raw: [0.0; WINDOW], next: 0, filled: 0, spent: AtomicU64::new(0), frames: 0, scaled: 0, scale_sum: 0.0, least: 1.0 }
+        Self { mode, mobile_budget: false, thermal_rank: 0, scale: 1.0, share: FRAME_SHARE, allowance: None, held_back: AtomicBool::new(false), capped: 0, own: [0.0; WINDOW], raw: [0.0; WINDOW], next: 0, filled: 0, spent: AtomicU64::new(0), frames: 0, scaled: 0, scale_sum: 0.0, least: 1.0 }
     }
 
     pub(crate) fn mobile_budget_enabled(&self) -> bool {
@@ -154,6 +155,10 @@ impl StreamPace {
     #[cfg(target_os = "ios")]
     pub(crate) fn mobile_budget_diagnostics(&self) -> (bool, u64, u64) {
         (self.mobile_budget, self.capped, self.frames)
+    }
+
+    fn thermal_allowance(&self)->Duration {
+        match self.thermal_rank { 0=>MOBILE_FRAME_ALLOWANCE,1=>Duration::from_millis(4),2=>Duration::from_millis(3),_=>Duration::from_millis(2) }
     }
 
     /// What is left of the frame's shared allowance (`None`: there is none).
@@ -215,7 +220,7 @@ impl StreamPace {
             self.held_back.store(false, Ordering::Relaxed);
             // A suspension or long hitch immediately following a loading
             // screen must not leave foreground streaming unconstrained.
-            if self.mobile_budget { self.allowance = Some(MOBILE_FRAME_ALLOWANCE); }
+            if self.mobile_budget { self.allowance = Some(self.thermal_allowance()); }
             return;
         }
         self.own[self.next] = (frame - spent).max(0.0);
@@ -232,8 +237,8 @@ impl StreamPace {
         // (13 ms) and would hold jobs back that were whole before.
         self.allowance = (self.mode == Mode::Shared && paced && self.scale < 1.0).then(|| Duration::from_secs_f32(own * self.share));
         if self.mobile_budget {
-            self.allowance = Some(self.allowance.map_or(MOBILE_FRAME_ALLOWANCE,
-                |normal| normal.min(MOBILE_FRAME_ALLOWANCE)));
+            let thermal=self.thermal_allowance();
+            self.allowance = Some(self.allowance.map_or(thermal, |normal| normal.min(thermal)));
         }
         self.frames += 1;
         self.scaled += u64::from(self.scale < 1.0);
@@ -273,7 +278,11 @@ impl Drop for Spending<'_> {
 }
 
 /// `First`: the pace for this frame, from the frame before.
-pub fn follow(time: Res<Time<Real>>, mut pace: ResMut<StreamPace>, loading: Option<Res<nvf_play::loading::Loading>>) {
+pub fn follow(time: Res<Time<Real>>, mut pace: ResMut<StreamPace>, loading: Option<Res<nvf_play::loading::Loading>>,
+    #[cfg(target_os="ios")] thermal: Option<Res<crate::mobile_performance::ThermalRuntime>>,
+) {
+    #[cfg(target_os="ios")]
+    { pace.thermal_rank=thermal.as_deref().map_or(0,|t|t.workload_rank()); }
     let held = loading.is_some_and(|l| l.unseen_frames());
     pace.frame(time.delta_secs(), held);
 }

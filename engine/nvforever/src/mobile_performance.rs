@@ -11,7 +11,7 @@ pub(crate) const PRESET_KEY: &str = "mobile-performance";
 mod policy;
 use policy::{Level, Policy, Sample};
 #[cfg(target_os="ios")]
-use policy::Sustained;
+use policy::{Sustained,ThermalWorkload};
 
 pub(crate) const RESOLUTION_KEY: &str = "mobile-resolution";
 const CUSTOM: &str = "Custom";
@@ -532,6 +532,10 @@ pub(crate) struct ThermalRuntime {
     #[cfg(target_os="ios")]
     sustained: Sustained,
     #[cfg(target_os="ios")]
+    workload: ThermalWorkload,
+    #[cfg(target_os="ios")]
+    thermal_notification_seen: u64,
+    #[cfg(target_os="ios")]
     automatic_cap: bool,
     #[cfg(target_os = "ios")]
     ios_critical: bool,
@@ -561,6 +565,10 @@ impl Default for ThermalRuntime {
             #[cfg(target_os="ios")]
             sustained: Sustained::default(),
             #[cfg(target_os="ios")]
+            workload: ThermalWorkload::default(),
+            #[cfg(target_os="ios")]
+            thermal_notification_seen: 0,
+            #[cfg(target_os="ios")]
             automatic_cap: false,
             #[cfg(target_os = "ios")]
             ios_critical: false,
@@ -579,6 +587,8 @@ pub(crate) fn quiet_menu_enabled() -> bool {
 }
 
 impl ThermalRuntime {
+    #[cfg(target_os="ios")]
+    pub(crate) fn workload_rank(&self)->u8 { self.workload.rank }
     #[cfg(target_os = "ios")]
     pub(crate) fn quiet_menu_allowed(&self) -> bool {
         !self.suspended && !crate::ios_platform::benchmark_active()
@@ -596,7 +606,7 @@ impl ThermalRuntime {
         #[cfg(not(target_os="ios"))]
         let cap=self.policy.cap(requested);
         #[cfg(target_os="ios")]
-        let cap=self.policy.ios_cap(requested);
+        let cap=self.workload.cap(self.policy.ios_cap(requested));
         #[cfg(target_os="ios")]
         {
             let ceiling=if self.ios_critical {20} else if self.ios_menu_saving {30} else {0};
@@ -606,8 +616,8 @@ impl ThermalRuntime {
     }
     #[cfg(target_os="ios")]
     pub(crate) fn thermal_diagnostics(&self)->String {
-        format!("sustained_workload rank={} measured_update_fps={:?} fair_ms={} automatic_cap={}\nthermal_policy level={:?} menu_power_saving={} critical_cap={} adaptive_rank={} resolution_policy={} observed_state_ms_nominal_fair_serious_critical={:?} observed_transitions={} quiet_menu_enabled={} quiet_menu_transitions={}",
-            self.sustained.rank,self.sustained.fps,self.sustained.fair_ms,self.automatic_cap,self.policy.level,self.ios_menu_saving,self.ios_critical,if self.resolution_auto { self.resolution_policy.fsr_rank(0).max(self.sustained.rank) } else {0},if self.resolution_auto{"automatic"}else{"manual"},self.ios_thermal_ms,self.ios_thermal_transitions,quiet_menu_enabled(),self.ios_quiet_transitions)
+        format!("thermal_workload independent_rank={} fair_ms={} serious_ms={} notifications={}\nsustained_workload rank={} measured_update_fps={:?} fair_ms={} automatic_cap={}\nthermal_policy level={:?} menu_power_saving={} critical_cap={} adaptive_rank={} resolution_policy={} observed_state_ms_nominal_fair_serious_critical={:?} observed_transitions={} quiet_menu_enabled={} quiet_menu_transitions={}",
+            self.workload.rank,self.workload.fair_ms,self.workload.serious_ms,self.thermal_notification_seen,self.sustained.rank,self.sustained.fps,self.sustained.fair_ms,self.automatic_cap,self.policy.level,self.ios_menu_saving,self.ios_critical,if self.resolution_auto { self.resolution_policy.fsr_rank(0).max(self.sustained.rank) } else {0},if self.resolution_auto{"automatic"}else{"manual"},self.ios_thermal_ms,self.ios_thermal_transitions,quiet_menu_enabled(),self.ios_quiet_transitions)
     }
     pub(crate) fn render_request(
         &self,
@@ -693,7 +703,7 @@ fn thermal_update(
     if boundary {
         runtime.policy = Policy::default();
         #[cfg(target_os="ios")]
-        { runtime.resolution_policy = Policy::default(); runtime.sustained=Sustained::default(); }
+        { runtime.resolution_policy = Policy::default(); runtime.sustained=Sustained::default(); runtime.workload.interrupt(); }
         runtime.sample = None;
         #[cfg(any(target_os = "android", target_os = "ios"))]
         {
@@ -713,7 +723,12 @@ fn thermal_update(
         runtime.last_poll = Some(elapsed);
     }
     #[cfg(target_os = "ios")]
-    if !runtime.suspended && runtime.last_poll.is_none_or(|last| elapsed.saturating_sub(last).as_secs() >= 2) {
+    let thermal_notifications=crate::ios_platform::thermal_notification_generation();
+    #[cfg(target_os = "ios")]
+    if !runtime.suspended && (thermal_notifications!=runtime.thermal_notification_seen || runtime.last_poll.is_none_or(|last| elapsed.saturating_sub(last).as_secs() >= 2)) {
+        // Read the actual state after a native notification. A bounded poll
+        // remains the fallback if registration or notification delivery fails.
+        runtime.thermal_notification_seen=thermal_notifications;
         // Account only for bounded foreground polling intervals. Do not infer
         // thermal residency across suspension or long stalls.
         let next=crate::ios_platform::thermal_state().map(|state| Sample { active: true, status: policy::ios_status(state), headroom_milli: -1, age_ms: 0 });
@@ -762,6 +777,13 @@ fn thermal_update(
     #[cfg(target_os="ios")]
     {
         let consent = runtime.resolution_auto;
+        let previous_workload=runtime.workload.rank;
+        let enabled=runtime.automatic_cap || settings.automatic;
+        let now=elapsed.as_millis().try_into().unwrap_or(u64::MAX);
+        runtime.workload.update(now,enabled,sample.filter(|s|s.usable()).map(|s|s.status));
+        if previous_workload!=runtime.workload.rank {
+            info!("native thermal workload: rank {} -> {}, resolution_auto={consent}",previous_workload,runtime.workload.rank);
+        }
         runtime.resolution_policy.update(
             elapsed.as_millis().try_into().unwrap_or(u64::MAX),
             consent,
@@ -824,6 +846,8 @@ fn thermal_status(world: &World) -> String {
     if runtime.ios_critical { return format!("Critical - {} FPS", runtime_cap(world, world.resource::<FramePace>().cap)); }
     #[cfg(target_os="ios")]
     if runtime.policy.level == Level::Hot { return format!("Serious heat - {} FPS", runtime_cap(world, world.resource::<FramePace>().cap)); }
+    #[cfg(target_os="ios")]
+    if runtime.workload.rank>0 { return format!("Thermal workload stage {} - {} FPS",runtime.workload.rank,runtime_cap(world,world.resource::<FramePace>().cap)); }
     if !settings.automatic && !settings.resolution_auto {
         #[cfg(target_os="ios")]
         if runtime.automatic_cap { return "Manual resolution - heat protection on".into(); }

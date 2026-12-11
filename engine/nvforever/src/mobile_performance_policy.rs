@@ -256,6 +256,62 @@ impl Sustained {
     }
 }
 
+// Independent workload controller for fixed AND automatic resolution.
+// Fair is a signal to reduce discretionary work now, not a temperature
+// reading. Durations are engineering defaults, not Apple thresholds.
+#[cfg(any(target_os="ios",test))]
+#[derive(Clone, Debug, Default)]
+pub(super) struct ThermalWorkload {
+    pub rank: u8,
+    pub fair_ms: u64,
+    pub serious_ms: u64,
+    last: Option<(u64,i32)>,
+    cool_since: Option<u64>,
+}
+#[cfg(any(target_os="ios",test))]
+impl ThermalWorkload {
+    // Retain the safety level across backgrounding or missing feedback.
+    // No unobserved time may count toward escalation or cooling.
+    pub fn interrupt(&mut self) {
+        self.last=None;
+        self.cool_since=None;
+        self.fair_ms=0;
+        self.serious_ms=0;
+    }
+    pub fn update(&mut self, now:u64, enabled:bool, status:Option<i32>) {
+        if !enabled { *self=Self::default(); return; }
+        let Some(status)=status else { self.interrupt(); return; };
+        let previous=self.last;
+        let gap=previous.filter(|(last,s)|*s==status && now>=*last && now-*last<=5000)
+            .map_or(0,|(last,_)|now-last);
+        if previous.is_none_or(|(last,s)|s!=status || now<last || now-last>5000) {
+            self.cool_since=None;
+            self.fair_ms=0;
+            self.serious_ms=0;
+        }
+        self.last=Some((now,status));
+        if status==1 { self.fair_ms=self.fair_ms.saturating_add(gap); }
+        if status>=3 { self.serious_ms=self.serious_ms.saturating_add(gap); }
+        let floor=if status>=6 || self.serious_ms>=60_000 {4}
+            else if status>=3 || self.fair_ms>=120_000 {3}
+            else if self.fair_ms>=30_000 {2}
+            else if status==1 {1}
+            else {0};
+        if floor>self.rank { self.rank=floor; self.cool_since=None; }
+        if status==0 && self.rank>0 {
+            let since=*self.cool_since.get_or_insert(now);
+            if now.saturating_sub(since)>=120_000 {
+                self.rank-=1;
+                self.cool_since=Some(now);
+            }
+        } else { self.cool_since=None; }
+    }
+    pub fn cap(&self, requested:u32)->u32 {
+        let ceiling=match self.rank { 4..=>30,3=>45,_=>return requested };
+        if requested==0 {ceiling} else {requested.min(ceiling)}
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -266,6 +322,27 @@ mod tests {
             headroom_milli: headroom,
             age_ms: 0,
         })
+    }
+    #[test]
+    fn fixed_resolution_workload_escalates_before_serious_and_recovers_only_on_nominal() {
+        let mut p=ThermalWorkload::default();
+        for t in (0..=120_000).step_by(2000) {
+            p.update(t,true,Some(1));
+            if t==0 {assert_eq!(p.rank,1);}
+            if t==30_000 {assert_eq!(p.rank,2);assert_eq!(p.cap(60),60);}
+        }
+        assert_eq!(p.rank,3);assert_eq!(p.cap(60),45);
+        for t in (122_000..=182_000).step_by(2000) {p.update(t,true,Some(3));}
+        assert_eq!(p.rank,4);assert_eq!(p.cap(60),30);
+        for t in (184_000..=400_000).step_by(2000) {p.update(t,true,Some(1));}
+        assert_eq!(p.rank,4,"fair is not cooling evidence");
+        for t in (402_000..=522_000).step_by(2000) {p.update(t,true,Some(0));}
+        assert_eq!(p.rank,3);assert_eq!(p.cap(20),20);
+        p.interrupt();
+        p.update(1_000_000,true,Some(0));
+        assert_eq!(p.rank,3,"suspension cannot restore workload");
+        p.update(1_002_000,true,None);
+        assert_eq!(p.rank,3,"feedback loss cannot restore workload");
     }
     #[test]
     fn sustainable_cap_applies_before_heat_and_preserves_lower_limits() {

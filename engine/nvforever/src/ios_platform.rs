@@ -309,6 +309,53 @@ pub(crate) fn apply_worker_qos(role: &str, qos: WorkerQos) {
     else { bevy::log::warn!("native iOS worker QoS: {role} {qos:?} failed ({result}); OS scheduling retained"); }
 }
 
+// Apple's public notification is delivered on an unspecified thread.
+// The callback only increments an atomic; the main update reads Foundation.
+static THERMAL_NOTIFICATION_GENERATION:std::sync::atomic::AtomicU64=std::sync::atomic::AtomicU64::new(0);
+unsafe extern "C" fn thermal_changed(_target:*mut std::ffi::c_void,_selector:*mut std::ffi::c_void,_notification:*mut std::ffi::c_void) {
+    THERMAL_NOTIFICATION_GENERATION.fetch_add(1,std::sync::atomic::Ordering::Relaxed);
+}
+pub(crate) fn thermal_notification_generation()->u64 {
+    static REGISTERED:std::sync::OnceLock<bool>=std::sync::OnceLock::new();
+    let _=REGISTERED.get_or_init(register_thermal_notification);
+    THERMAL_NOTIFICATION_GENERATION.load(std::sync::atomic::Ordering::Relaxed)
+}
+fn register_thermal_notification()->bool {
+    use std::ffi::{c_char,c_void};
+    type Obj=*mut c_void;
+    #[link(name="Foundation",kind="framework")]
+    extern "C" { static NSProcessInfoThermalStateDidChangeNotification:Obj; }
+    #[link(name="objc")]
+    extern "C" {
+        fn objc_allocateClassPair(superclass:Obj,name:*const c_char,extra:usize)->Obj;
+        fn objc_registerClassPair(cls:Obj);
+        fn objc_disposeClassPair(cls:Obj);
+        fn class_addMethod(cls:Obj,selector:Obj,imp:unsafe extern "C" fn(),types:*const c_char)->bool;
+    }
+    // Apple requires reading thermalState before observer registration.
+    if thermal_state().is_none() {return false;}
+    unsafe {
+        let superclass=objc_getClass(c"NSObject".as_ptr());
+        let center_class=objc_getClass(c"NSNotificationCenter".as_ptr());
+        if superclass.is_null() || center_class.is_null() {return false;}
+        let center=objc_msgSend(center_class,sel_registerName(c"defaultCenter".as_ptr())) as Obj;
+        let name=NSProcessInfoThermalStateDidChangeNotification;
+        if center.is_null() || name.is_null() {return false;}
+        let cls=objc_allocateClassPair(superclass,c"PlatinumThermalObserver".as_ptr(),0);
+        if cls.is_null() {return false;}
+        let sel=sel_registerName(c"platinumThermalChanged:".as_ptr());
+        let imp=std::mem::transmute::<unsafe extern "C" fn(Obj,Obj,Obj),unsafe extern "C" fn()>(thermal_changed);
+        if !class_addMethod(cls,sel,imp,c"v@:@".as_ptr()) {objc_disposeClassPair(cls);return false;}
+        objc_registerClassPair(cls);
+        let target=objc_msgSend(cls,sel_registerName(c"new".as_ptr())) as Obj;
+        if target.is_null() {return false;}
+        let add:unsafe extern "C" fn(Obj,Obj,Obj,Obj,Obj,Obj)=std::mem::transmute(objc_msgSend as *const ());
+        // Process-lifetime observer: retain the single object from new.
+        // No timers, threads, blocks or engine calls in the callback.
+        add(center,sel_registerName(c"addObserver:selector:name:object:".as_ptr()),target,sel,name,std::ptr::null_mut());
+        true
+    }
+}
 pub(crate) fn thermal_state() -> Option<usize> {
     unsafe {
         let class = objc_getClass(c"NSProcessInfo".as_ptr());

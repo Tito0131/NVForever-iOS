@@ -320,6 +320,7 @@ pub(crate) fn hold_cascades(
     mut kept: Local<EntityHashMap<Kept>>,
     mut frame: Local<u64>,
     mut said: Local<Option<bool>>,
+    #[cfg(target_os="ios")] thermal: Option<Res<crate::mobile_performance::ThermalRuntime>>,
 ) {
     *frame = frame.wrapping_add(1);
     if let Some(share) = share.as_mut().filter(|s| s.0.is_some()) {
@@ -331,6 +332,18 @@ pub(crate) fn hold_cascades(
         &STAGGERED_SCHEDULE
     } else {
         &[]
+    };
+    // Preserve selected cascade layout, shadow resolution and all casters.
+    // Only temporal refresh changes; existing held-matrix/map validation
+    // still forces fresh draws when layout or camera ownership changes.
+    #[cfg(target_os="ios")]
+    let schedule: &[(u32,u32)] = {
+        let rank=thermal.as_deref().map_or(0,|t|t.workload_rank());
+        if schedule.is_empty() || rank==0 {schedule}
+        else if on.0 && rank==1 {&[(2,0),(2,1),(8,3)]}
+        else if on.0 {&[(2,0),(4,1),(8,3)]}
+        else if rank==1 {&[(1,0),(2,1),(8,2),(8,6)]}
+        else {&[(2,0),(4,1),(8,2),(8,6)]}
     };
     // The water mirror shares the main camera's maps (module notes) when it has the same
     // shadowed lights: then the renderer gives each light the same layers in both views.

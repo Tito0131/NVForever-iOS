@@ -256,6 +256,53 @@ impl Default for Social {
     }
 }
 
+/// The ambient social scheduler has its own clock and random stream. A save
+/// must not restart either; otherwise NPCs greet or interrupt each other again
+/// and choose different conversations immediately after a load.
+#[derive(Debug, Clone, PartialEq, Serialize, serde::Deserialize)]
+pub struct SocialCheckpoint {
+    next_try: Option<f64>,
+    next_chat: BTreeMap<FormId, f64>,
+    greeted: BTreeSet<FormId>,
+    next_idle_line: f64,
+    quiet: BTreeMap<FormId, f64>,
+    rng: u64,
+    next_chatter: Option<f64>,
+    next_comment: f64,
+    observed: BTreeMap<FormId, f64>,
+    fleeing: BTreeMap<FormId, f64>,
+    player_was: (bool, bool),
+}
+
+impl Ai {
+    pub fn social_checkpoint(&self) -> SocialCheckpoint {
+        let s = &self.social;
+        SocialCheckpoint {
+            next_try: s.next_try, next_chat: s.next_chat.clone(),
+            greeted: s.greeted.clone(), next_idle_line: s.next_idle_line,
+            quiet: s.quiet.clone(), rng: s.rng.0, next_chatter: s.next_chatter,
+            next_comment: s.next_comment, observed: s.observed.clone(),
+            fleeing: s.fleeing.clone(), player_was: s.player_was,
+        }
+    }
+
+    pub fn restore_social_checkpoint(&mut self, saved: SocialCheckpoint) {
+        let s = &mut self.social;
+        s.next_try = saved.next_try;
+        s.next_chat = saved.next_chat;
+        s.greeted = saved.greeted;
+        s.next_idle_line = saved.next_idle_line;
+        s.quiet = saved.quiet;
+        s.rng = Rng(saved.rng);
+        s.next_chatter = saved.next_chatter;
+        s.next_comment = saved.next_comment;
+        s.observed = saved.observed;
+        s.fleeing = saved.fleeing;
+        s.player_was = saved.player_was;
+        s.looks.clear();
+    }
+}
+
 /// Whether a package allows a Fallout behaviour (`fallout::HELLOS_TO_PLAYER`,
 /// `fallout::RANDOM_CONVERSATIONS`): see the module notes.
 pub fn allows(def: &PackageDef, behaviour: u16) -> bool {
@@ -959,5 +1006,27 @@ mod tests {
         // No Conversation counts for Sandbox and Wander only.
         assert!(!chats(&def(PackageType::Sandbox, 0, 0, type_flags::NO_CONVERSATION)));
         assert!(chats(&def(PackageType::Guard, 0, 0, type_flags::NO_CONVERSATION)));
+    }
+}
+
+#[cfg(test)]
+mod save_checkpoint_tests {
+    use super::*;
+    #[test]
+    fn social_clock_and_random_stream_survive_serialization() {
+        let actor = FormId(0x100);
+        let mut ai = Ai::new(crate::AiConfig::default());
+        ai.social.next_try = Some(42.0);
+        ai.social.next_chat.insert(actor, 75.0);
+        ai.social.greeted.insert(actor);
+        ai.social.next_idle_line = 50.0;
+        ai.social.rng.next();
+        let saved = ai.social_checkpoint();
+        let bytes = serde_json::to_vec(&saved).unwrap();
+        let next = ai.social.rng.next();
+        let mut fresh = Ai::new(crate::AiConfig::default());
+        fresh.restore_social_checkpoint(serde_json::from_slice(&bytes).unwrap());
+        assert_eq!(fresh.social_checkpoint(), saved);
+        assert_eq!(fresh.social.rng.next(), next);
     }
 }

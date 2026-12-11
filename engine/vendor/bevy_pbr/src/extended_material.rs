@@ -46,6 +46,12 @@ pub trait MaterialExtension: Asset + AsBindGroup + Clone + Sized {
         None
     }
 
+    /// Additional scene-copy dependency of the extension's transparent shader.
+    /// Unknown extensions keep the copy, rather than risking missing effects.
+    fn reads_transmission_in_transparent_pass(&self, _alpha_mode: AlphaMode) -> bool {
+        true
+    }
+
     /// Blend into the picture sampled by transmissive materials.
     fn render_before_transmission(&self) -> bool {
         false
@@ -261,6 +267,11 @@ impl<B: Material, E: MaterialExtension> Material for ExtendedMaterial<B, E> {
 
     fn reads_view_transmission_texture(&self) -> bool {
         B::reads_view_transmission_texture(&self.base)
+    }
+
+    fn reads_transmission_in_transparent_pass(&self) -> bool {
+        self.base.reads_transmission_in_transparent_pass()
+            || self.extension.reads_transmission_in_transparent_pass(self.alpha_mode())
     }
 
     fn render_before_transmission(&self) -> bool {

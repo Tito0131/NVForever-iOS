@@ -1448,6 +1448,11 @@ impl Material for StandardMaterial {
         self.uses_screen_space_specular_transmission()
     }
 
+    fn reads_transmission_in_transparent_pass(&self) -> bool {
+        // StandardMaterial's refraction already uses the transmissive phase.
+        false
+    }
+
     fn prepass_fragment_shader() -> ShaderRef {
         shader_ref(bevy_asset::embedded_path!("render/pbr_prepass.wesl"))
     }

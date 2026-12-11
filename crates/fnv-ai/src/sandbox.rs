@@ -315,7 +315,7 @@ impl Sandbox {
 
     /// Roll the day's sleep and meal times (when the package starts, then once a day).
     fn roll(&mut self, game: &Game) {
-        let Ok(c) = game.world.calendar() else { return };
+        let Some(c) = game.ai_calendar() else { return };
         let day = c.days_passed.floor() as i32;
         if day == self.day {
             return;
@@ -365,7 +365,7 @@ impl Sandbox {
     pub fn due(&self, game: &Game) -> bool {
         match self.until {
             Until::Time(t) => game.time >= t,
-            Until::Day(d) => game.world.calendar().map_or(true, |c| c.days_passed >= d),
+            Until::Day(d) => game.ai_calendar().map_or(true, |c| c.days_passed >= d),
         }
     }
 
@@ -459,7 +459,7 @@ impl Sandbox {
         self.interrupted = false;
         self.roll(game);
         self.chosen_at = game.time;
-        let cal = game.world.calendar().ok();
+        let cal = game.ai_calendar();
         let (hour, days) = cal.map_or((12.0, 0.0), |c| (c.hour, c.days_passed));
         let data = game.data;
         let refs = game.world.placed;

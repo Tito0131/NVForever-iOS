@@ -1435,6 +1435,7 @@ pub struct Residents {
     pending_wait_hours: Vec<clock::Calendar>,
     session_epoch: u64,
     loaded_progress: Option<Vec<fnv_ai::progress::Progress>>,
+    loaded_activities: Option<Vec<fnv_ai::progress::ActivityCheckpoint>>,
     warned: bool,
     startup: Vec<(bool, String)>,
     /// The residents drawn under the start's loading screen.
@@ -1685,7 +1686,7 @@ impl Residents {
             startup.push((true, format!("test aid {START_PLACE_AID}=0: the start's residents are drawn after its loading screen, {SPAWNS_PER_FRAME} a frame")));
         }
         let start = StartPlacing { on: under_screen, game_frames: 0, placed: 0, told: false };
-        Ok(Residents { own, core, remote: None, all, started: false, pending_wait_hours: Vec::new(), session_epoch: 0, loaded_progress: None, warned: false, startup, start })
+        Ok(Residents { own, core, remote: None, all, started: false, pending_wait_hours: Vec::new(), session_epoch: 0, loaded_progress: None, loaded_activities: None, warned: false, startup, start })
     }
 
     /// The named references the cell streamer must leave to this module (with `all` it
@@ -2690,7 +2691,13 @@ impl Core {
             actors.into_iter().filter(|&a| game.has_planted_explosive(a)).map(|a| a.0).collect()
         };
         held.extend(panicking.iter().copied());
+        let preparing_restore = restored && !self.prepared;
         self.prepare(game, restored);
+        if preparing_restore {
+            self.join(game);
+            self.ai.resume_loaded_activities(game, &nav.graph);
+            self.note(game, None, &held, now);
+        }
         // HourPassed is emitted only for a successful clock advance. Consume it
         // independently of the current menu: the final hour, cancellation and
         // scripted wake/travel can close SleepWaitMenu before this system runs.
@@ -3263,6 +3270,28 @@ pub const SAVE_HOOK: nvf_play::save::SaveHook = nvf_play::save::SaveHook {
     }),
 };
 
+/// A distinct optional save section preserves activity without changing the
+/// legacy ai_progress schema. Paths are replanned against the current navmesh.
+/// On load-order changes, fall back to remapped legacy package progress rather
+/// than trusting nested worldspace, furniture and route FormIDs from another order.
+pub const ACTIVITY_SAVE_HOOK: nvf_play::save::SaveHook = nvf_play::save::SaveHook {
+    key: "ai_activity_v1",
+    save: |w| serde_json::to_value(w.get_resource::<Residents>()?.core.ai.activity_checkpoints()).ok(),
+    load: |w, v| {
+        let Some(mut r) = w.get_resource_mut::<Residents>() else { return };
+        match serde_json::from_value::<Vec<fnv_ai::progress::ActivityCheckpoint>>(v.clone()) {
+            Ok(saved) => {
+                info!("load: live activity of {} residents kept", saved.len());
+                r.loaded_activities = Some(saved);
+            }
+            Err(e) => warn!("load: resident activities could not be read: {e}"),
+        }
+    },
+    remap: Some(|v, _| {
+        if let Some(a) = v.as_array_mut() { a.clear(); }
+    }),
+};
+
 pub fn log_startup(mut res: ResMut<Residents>) {
     for (ok, line) in std::mem::take(&mut res.startup) {
         if ok {
@@ -3653,6 +3682,7 @@ pub fn drive(
         }
     }
     if let Some(progress) = res.loaded_progress.take() { res.core.ai.restore(progress); }
+    if let Some(activities) = res.loaded_activities.take() { res.core.ai.restore_activities(activities); }
     if let Some(mut hours) = hours {
         let mut read = hours.read();
         if !restored_session { res.pending_wait_hours.extend(read.by_ref().map(|hour| hour.calendar)); }
@@ -3785,7 +3815,7 @@ pub fn drive(
                 if all {
                     core.take_placed_elsewhere(&rt.game);
                     // Restored dynamic actors already have authoritative saved positions.
-                    if !restored_session {
+                    if core.prepared || !rt.restored_from_save {
                         if let Some(p) = phys.as_deref_mut() {
                             core.spread_created(&mut rt.game, p);
                         }

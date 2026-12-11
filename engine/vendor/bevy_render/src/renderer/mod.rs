@@ -142,18 +142,18 @@ pub fn render_system(
             && !crate::gpu_readback::has_pending_readbacks(world);
         let (mut output_writers, mut writer) = (0usize, None);
         for sorted in &world.resource::<crate::camera::SortedCameras>().0 {
-            if let Some(camera) = world.get::<ExtractedCamera>(sorted.entity) {
-                if let Some(NormalizedRenderTarget::Window(target)) = &camera.target {
-                    output_writers += 1;
-                    writer = Some(target.entity());
-                }
+            // SortedCameras already carries the normalized target. Avoid
+            // repeating the ECS lookup for each camera on every frame.
+            if let Some(NormalizedRenderTarget::Window(target)) = &sorted.target {
+                output_writers += 1;
+                writer = Some(target.entity());
             }
         }
         if let Ok((_, mut windows, _, _)) = present_state.get_mut(world) {
             let one_window = windows.iter().count() == 1;
             for (entity, mut window, surface) in &mut windows {
                 let eligible = allowed && one_window && output_writers == 1
-                    && writer == Some(entity.entity()) && surface.is_some() && window.late_copy_ready();
+                    && writer.is_some_and(|writer| writer == entity) && surface.is_some() && window.late_copy_ready();
                 window.platinum_allow_late_direct(eligible);
             }
         }

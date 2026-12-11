@@ -606,7 +606,9 @@ impl ThermalRuntime {
         #[cfg(not(target_os="ios"))]
         let cap=self.policy.cap(requested);
         #[cfg(target_os="ios")]
-        let cap=self.workload.cap(self.policy.ios_cap(requested));
+        // One iOS workload ceiling owns hysteresis. The legacy Policy
+        // remains for status/Android but must not apply a second cap.
+        let cap=self.workload.cap(requested);
         #[cfg(target_os="ios")]
         {
             let ceiling=if self.ios_critical {20} else if self.ios_menu_saving {30} else {0};
@@ -679,11 +681,18 @@ pub(crate) fn runtime_cap(world: &World, requested: u32) -> u32 {
 #[derive(Default)]
 struct ThermalProbe {
     previous: Option<(u64,Option<f64>,[u64;8])>,
+    context: Option<(u32,i32)>,
 }
 #[cfg(target_os="ios")]
 impl ThermalProbe {
-    fn reset(&mut self) {self.previous=None;}
-    fn sample(&mut self, now:u64)->Option<(Option<f64>,Option<f64>)> {
+    fn reset(&mut self) {self.previous=None;self.context=None;}
+    fn sample(&mut self, now:u64, cap:u32, status:i32)->Option<(Option<f64>,Option<f64>)> {
+        // A changed cap or OS state starts a new measurement window.
+        // Do not compare mixed-cadence or mixed-thermal-state observations.
+        if self.context!=Some((cap,status)) {
+            self.previous=None;
+            self.context=Some((cap,status));
+        }
         if self.previous.as_ref().is_some_and(|(t,_,_)|now.saturating_sub(*t)<5000) {return None;}
         let cpu=crate::ios_platform::process_cpu_seconds();
         let (gpu,_pending)=wgpu::hal::metal::platinum_graph_spans();
@@ -800,8 +809,13 @@ fn thermal_update(
         // input and camera hold/restore have been resolved.
         // Critical OS feedback always enforces the emergency ceiling, even in
         // manual or benchmark mode. Serious uses hysteresis in ordinary gameplay.
-        runtime.ios_critical=!runtime.suspended
-            && runtime.sample.is_some_and(|s|s.status>=6);
+        // Missing feedback, backgrounding and focus loss cannot release an
+        // already-active emergency ceiling. Only a fresh reading can.
+        if !runtime.suspended {
+            if let Some(sample)=runtime.sample.filter(|s|s.usable()) {
+                runtime.ios_critical=sample.status>=6;
+            }
+        }
     }
     let sample = if runtime.suspended {
         None
@@ -812,22 +826,28 @@ fn thermal_update(
     {
         let consent = runtime.resolution_auto;
         let previous_workload=runtime.workload.rank;
-        let enabled=runtime.automatic_cap || settings.automatic;
+        // Safety is independent of saved preferences and benchmark mode.
+        // Discretionary telemetry changes are isolated from benchmark runs
+        // when the automatic setting was explicitly turned off.
+        let enabled=true;
+        let discretionary=runtime.automatic_cap || settings.automatic;
         let now=elapsed.as_millis().try_into().unwrap_or(u64::MAX);
         let gameplay=play.as_ref().is_some_and(|s|*s.get()==nvf_play::PlayState::Playing)
             && !loading.as_ref().is_some_and(|loading|loading.active())
             && !pipboy.as_ref().is_some_and(|p|p.opening());
         let status=sample.filter(|s|s.usable()).map(|s|s.status);
-        if enabled && !boundary && !runtime.suspended && gameplay && status.is_some() {
-            if let Some((cpu,gpu))=thermal_probe.sample(now) {
-                let cap=runtime.effective_cap(pace.as_ref().map_or(60,|p|p.cap));
-                runtime.workload.observe_pressure(cpu,gpu,cap,status.unwrap());
+        runtime.workload.update(now,enabled,status);
+        if discretionary && !boundary && !runtime.suspended && gameplay && status.is_some() {
+            let cap=runtime.effective_cap(pace.as_ref().map_or(60,|p|p.cap));
+            let status=status.unwrap();
+            if thermal_probe.context!=Some((cap,status)) {runtime.workload.clear_pressure();}
+            if let Some((cpu,gpu))=thermal_probe.sample(now,cap,status) {
+                runtime.workload.observe_pressure(cpu,gpu,cap,status);
             }
         } else {
             thermal_probe.reset();
             runtime.workload.clear_pressure();
         }
-        runtime.workload.update(now,enabled,status);
         if previous_workload!=runtime.workload.rank {
             info!("native thermal workload: rank {} -> {}, resolution_auto={consent}",previous_workload,runtime.workload.rank);
         }
@@ -844,7 +864,8 @@ fn thermal_update(
             _=>0,
         });
         let enabled=consent && support.as_ref().is_some_and(|s|s.0);
-        let cap=pace.as_ref().map_or(60,|p|p.cap);
+        // Intentional thermal throttling is not a missed resolution budget.
+        let cap=runtime.effective_cap(pace.as_ref().map_or(60,|p|p.cap));
         runtime.sustained.update(elapsed.as_millis().try_into().unwrap_or(u64::MAX),
             time.delta_secs_f64()*1000.0,enabled,gameplay,sample.map(|s|s.status),baseline,cap);
     }

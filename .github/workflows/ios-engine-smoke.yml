@@ -320,6 +320,8 @@ jobs:
       # Produce an independently signed comparison IPA using the exact same
       # native executable. Keep the ordinary sideload artifact unchanged.
       - name: Package Apple Sustained Execution comparison IPA
+        id: sustained-package
+        continue-on-error: true
         shell: bash
         run: |
           set -euo pipefail
@@ -358,6 +360,8 @@ jobs:
           shasum -a 256 "build/$IPA" | tee build/sustained-ipa-sha256.txt
 
       - name: Upload Sustained Execution comparison IPA
+        if: ${{ steps.sustained-package.outcome == 'success' }}
+        continue-on-error: true
         uses: actions/upload-artifact@v4
         with:
           name: Platinum-Engine-0.0.38-Sustained-Execution-build-${{ github.run_number }}-${{ github.run_attempt }}

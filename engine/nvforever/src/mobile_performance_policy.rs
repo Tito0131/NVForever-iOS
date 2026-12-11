@@ -153,9 +153,9 @@ impl Policy {
             requested.min(temporary)
         }
     }
-    // iOS retains the selected cap unless Serious/Hot. Recovery to Warm
-    // after a full cool minute restores it. Critical is a separate ceiling.
-    #[cfg(any(target_os="ios", test))]
+    // Legacy iOS cap retained for policy replay tests. Runtime iOS now
+    // uses ThermalWorkload as its single thermal pacing authority.
+    #[cfg(test)]
     pub fn ios_cap(&self, requested: u32) -> u32 {
         if self.level != Level::Hot { return requested; }
         if requested == 0 { 45 } else { requested.min(45) }

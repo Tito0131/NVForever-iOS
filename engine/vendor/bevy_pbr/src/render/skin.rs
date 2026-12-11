@@ -98,6 +98,40 @@ pub struct SkinUniforms {
     // Recompute only when a removal may invalidate the maximum.
     live_joint_end: usize,
     live_joint_end_dirty: bool,
+    // Each physical buffer accumulates changes since its last upload.
+    // The ranges swap with the buffers, preserving two-frame history.
+    pending_current: DirtyJoints,
+    pending_previous: DirtyJoints,
+}
+
+#[derive(Default, Debug, PartialEq, Eq)]
+struct DirtyJoints(Option<core::ops::Range<usize>>);
+impl DirtyJoints {
+    fn mark(&mut self, index: usize) {
+        match &mut self.0 {
+            Some(range) => { range.start = range.start.min(index); range.end = range.end.max(index + 1); }
+            None => self.0 = Some(index..index + 1),
+        }
+    }
+    fn take(&mut self, live_end: usize) -> Option<core::ops::Range<usize>> {
+        let range = self.0.take()?;
+        let end = range.end.min(live_end);
+        (range.start < end).then_some(range.start..end)
+    }
+}
+fn platinum_dirty_skin_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| cfg!(target_os = "ios")
+        && std::env::var_os("NVF_PLATINUM_DIRTY_SKIN").as_deref() == Some(std::ffi::OsStr::new("1")))
+}
+#[cfg(target_os = "ios")]
+static DIRTY_SKIN_BYTES_SKIPPED: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+#[cfg(target_os = "ios")]
+static DIRTY_SKIN_WRITES_SKIPPED: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+#[cfg(target_os = "ios")]
+pub fn platinum_dirty_skin_totals() -> (bool,u64,u64) {
+    use core::sync::atomic::Ordering::Relaxed;
+    (platinum_dirty_skin_enabled(), DIRTY_SKIN_BYTES_SKIPPED.load(Relaxed), DIRTY_SKIN_WRITES_SKIPPED.load(Relaxed))
 }
 
 fn platinum_skin_extent_enabled() -> bool {
@@ -170,12 +204,26 @@ pub fn skin_uniforms_from_world(device: Res<RenderDevice>, mut commands: Command
         idle_without_joints: false,
         live_joint_end: 0,
         live_joint_end_dirty: false,
+        pending_current: DirtyJoints::default(),
+        pending_previous: DirtyJoints::default(),
     };
 
     commands.insert_resource(res);
 }
 
 impl SkinUniforms {
+    // Compare actual matrices, not merely change ticks. New allocations
+    // must mark both physical buffers even when their bytes are identical:
+    // one may still contain data belonging to a previous allocation.
+    fn stage_joint(&mut self, index: usize, value: Mat4, force: bool) {
+        let changed = force || self.current_staging_buffer[index] != value;
+        self.current_staging_buffer[index] = value;
+        if changed && platinum_dirty_skin_enabled() {
+            self.pending_current.mark(index);
+            self.pending_previous.mark(index);
+        }
+    }
+
     /// Returns the current offset in joints of the skin in the buffer.
     pub fn skin_index(&self, skin: MainEntity) -> Option<u32> {
         self.skin_uniform_info
@@ -251,6 +299,7 @@ pub fn prepare_skins(
 
     // Swap current and previous buffers.
     mem::swap(&mut uniform.current_buffer, &mut uniform.prev_buffer);
+    mem::swap(&mut uniform.pending_current, &mut uniform.pending_previous);
 
     // Resize the buffers if necessary. Include extra space equal to `MAX_JOINTS`
     // because we need to be able to bind a full uniform buffer's worth of data
@@ -301,13 +350,31 @@ pub fn prepare_skins(
             bytemuck::must_cast_slice(&uniform.current_staging_buffer[..upload_len]));
     }
 
-    // Write the data from `uniform.current_staging_buffer` into
-    // `uniform.current_buffer`.
-    render_queue.write_buffer(
-        &uniform.current_buffer,
-        0,
-        bytemuck::must_cast_slice(&uniform.current_staging_buffer[..upload_len]),
-    );
+    // A physical buffer was last updated two frames ago. The accumulated
+    // dirty span includes both intervening frames, not just this frame.
+    // Full initialization remains mandatory on resize and idle recovery.
+    let dirty = platinum_dirty_skin_enabled();
+    if dirty && !recreated && !resumed {
+        let range = uniform.pending_current.take(upload_len);
+        let written = range.as_ref().map_or(0, |r| r.len());
+        if let Some(range) = range {
+            render_queue.write_buffer(&uniform.current_buffer,
+                (range.start * size_of::<Mat4>()) as u64,
+                bytemuck::must_cast_slice(&uniform.current_staging_buffer[range]));
+        }
+        #[cfg(target_os = "ios")]
+        {
+            use core::sync::atomic::Ordering::Relaxed;
+            DIRTY_SKIN_BYTES_SKIPPED.fetch_add(((upload_len - written) * size_of::<Mat4>()) as u64, Relaxed);
+            if written == 0 { DIRTY_SKIN_WRITES_SKIPPED.fetch_add(1, Relaxed); }
+        }
+    } else {
+        render_queue.write_buffer(&uniform.current_buffer, 0,
+            bytemuck::must_cast_slice(&uniform.current_staging_buffer[..upload_len]));
+        // Both buffers were fully initialized above on resize/resumption.
+        uniform.pending_current = DirtyJoints::default();
+        if recreated || resumed { uniform.pending_previous = DirtyJoints::default(); }
+    }
 
     #[cfg(target_os = "ios")]
     if upload_len < full_len {
@@ -501,8 +568,17 @@ fn extract_joints_for_skin(
         };
 
         let joint_matrix = joint_transform.affine() * *skinned_mesh_inverse_bindpose;
-        skin_uniforms.current_staging_buffer[skin_uniform_info.offset() as usize + joint_index] =
-            joint_matrix;
+        let buffer_index = skin_uniform_info.offset() as usize + joint_index;
+        // This helper mutates staging/history only; copy the offset before
+        // using it so the map lookup does not overlap the mutable borrow.
+        if platinum_dirty_skin_enabled() {
+            let changed = skin_uniforms.current_staging_buffer[buffer_index] != joint_matrix;
+            if changed {
+                skin_uniforms.pending_current.mark(buffer_index);
+                skin_uniforms.pending_previous.mark(buffer_index);
+            }
+        }
+        skin_uniforms.current_staging_buffer[buffer_index] = joint_matrix;
     }
 }
 
@@ -563,7 +639,7 @@ fn add_skin(
                 .current_staging_buffer
                 .resize(buffer_index + 1, Mat4::IDENTITY);
         }
-        skin_uniforms.current_staging_buffer[buffer_index] = joint_matrix;
+        skin_uniforms.stage_joint(buffer_index, joint_matrix, true);
     }
 
     // Record the number of joints.
@@ -613,5 +689,32 @@ pub fn no_automatic_skin_batching(
 
     for entity in &query {
         commands.entity(entity).try_insert(NoAutomaticBatching);
+    }
+}
+
+#[cfg(test)]
+mod platinum_dirty_joint_tests {
+    use super::*;
+    #[test]
+    fn physical_history_keeps_changes_across_two_swaps() {
+        let (mut current, mut previous) = (DirtyJoints::default(), DirtyJoints::default());
+        current.mark(5); previous.mark(5);
+        mem::swap(&mut current,&mut previous);
+        assert_eq!(current.take(20),Some(5..6));
+        current.mark(12); previous.mark(12);
+        mem::swap(&mut current,&mut previous);
+        assert_eq!(current.take(20),Some(5..13));
+        mem::swap(&mut current,&mut previous);
+        assert_eq!(current.take(20),Some(12..13));
+        mem::swap(&mut current,&mut previous);
+        assert_eq!(current.take(20),None);
+    }
+    #[test]
+    fn removed_tail_is_clipped_without_invalid_upload() {
+        let mut range=DirtyJoints::default();
+        range.mark(3); range.mark(80);
+        assert_eq!(range.take(20),Some(3..20));
+        range.mark(80);
+        assert_eq!(range.take(20),None);
     }
 }

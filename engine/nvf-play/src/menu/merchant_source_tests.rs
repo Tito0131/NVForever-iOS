@@ -243,3 +243,52 @@ fn a_container_or_barter_request_puts_the_live_pipboy_down_and_opens() {
     assert_eq!(menu.mode, Mode::Barter(FormId(0x301)));
     assert!(!app.world().resource::<LiveMenu>().0, "the barter is not the live menu");
 }
+
+#[test]
+fn supplemental_stock_merges_matching_units_and_debits_real_sources_across_restore() {
+    let bytes = fixture();
+    let plugins = [Plugin::parse(&bytes, "SupplementalStock.esm".into()).unwrap()];
+    let mut script = crate::script::ScriptState::over_plugins(&plugins);
+    let rt = script.rt.as_mut().unwrap();
+    let world = &mut rt.game.world;
+    let merchant = FormId(0x301);
+    let primary = FormId(0x310);
+    let supplemental = FormId(0x311);
+    let money = FormId(0x901);
+    let shared = FormId(0x902);
+    let unique = FormId(0x903);
+    let player = FormId::PLAYER_REF;
+    assert!(model::owned_stock(world, merchant, primary).is_empty());
+    world.get(supplemental).unwrap().extra.owner = Some(FormId(0x801));
+    world.add_item(supplemental, shared, 2).unwrap();
+    world.add_item(player, money, 100).unwrap();
+    assert_eq!(model::owned_stock(world, merchant, primary), vec![supplemental]);
+    assert!(model::owned_stock(world, merchant, supplemental).is_empty(), "never count primary twice");
+    assert!(model::owned_stock(world, FormId(0x303), primary).is_empty(), "not another actor's stock");
+
+    let mut menu = MenuModel::open_barter(world, merchant, primary, money, 50.0, 0).unwrap();
+    let rows = &menu.list(Side::Container).rows;
+    assert_eq!(rows.iter().filter(|r| r.item == shared).count(), 1);
+    assert_eq!(rows.iter().find(|r| r.item == shared).unwrap().count, 3);
+    assert_eq!(rows.iter().find(|r| r.item == unique).unwrap().count, 1);
+    let index = rows.iter().position(|r| r.item == shared).unwrap();
+    menu.apply(world, Command::Hover(Side::Container, index));
+    menu.apply(world, Command::Stack);
+    assert!(menu.apply(world, Command::Accept).changed);
+    assert_eq!(world.item_count(primary, shared).unwrap(), 0);
+    assert_eq!(world.item_count(supplemental, shared).unwrap(), 0);
+    assert_eq!(world.item_count(player, shared).unwrap(), 3);
+
+    let index = menu.list(Side::Container).rows.iter().position(|r| r.item == unique).unwrap();
+    menu.apply(world, Command::Hover(Side::Container, index));
+    menu.apply(world, Command::Stack);
+    assert!(menu.apply(world, Command::Accept).changed);
+    assert_eq!(world.item_count(supplemental, unique).unwrap(), 0);
+    assert_eq!(world.item_count(player, unique).unwrap(), 1);
+
+    let snapshot = world.snapshot();
+    let mut restored = fnv_sim::World::restore(world.forms, world.placed, &snapshot).unwrap();
+    let reopened = MenuModel::open_barter(&mut restored, merchant, primary, money, 50.0, 0).unwrap();
+    assert!(!reopened.list(Side::Container).rows.iter().any(|r| r.item == shared || r.item == unique));
+    assert_eq!(restored.item_count(player, unique).unwrap(), 1);
+}

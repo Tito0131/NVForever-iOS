@@ -56,7 +56,7 @@ pub enum Goal {
 }
 
 /// A patrol route.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Route {
     /// The patrol points in order (the reference, where it is).
     pub points: Vec<(FormId, Place)>,

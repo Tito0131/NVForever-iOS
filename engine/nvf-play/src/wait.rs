@@ -253,7 +253,7 @@ impl Plugin for WaitPlugin {
             // Before the scripts, as the running clock is (`crate::sim`): a frame's
             // scripts all see the hour that passed in it.
             .add_systems(Update, pass_hours.run_if(in_state(PlayState::Menu)).before(PlaySet::Scripts))
-            .add_systems(Update, pass_behind_screen.run_if(in_state(PlayState::Loading)).run_if(|m: Res<WaitMenu>| m.is_open()))
+            .add_systems(Update, pass_behind_screen.run_if(in_state(PlayState::Loading)).run_if(|m: Res<WaitMenu>| m.is_open()).before(PlaySet::Scripts))
             .add_systems(
                 Update,
                 (

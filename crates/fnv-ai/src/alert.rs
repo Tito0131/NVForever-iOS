@@ -252,7 +252,7 @@ pub fn keeps_way(to: [f32; 3], since: f64, at: [f32; 3], away: f32, stop: f32, n
 }
 
 /// A chased target's speed on the ground as its chaser measures it ([`Search::Closing`]).
-#[derive(Debug, Clone, Copy, PartialEq, Default, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, serde::Deserialize)]
 pub struct Drift {
     /// Units/s.
     pub speed: [f32; 2],
@@ -304,7 +304,7 @@ pub fn lead(at: [f32; 3], drift: [f32; 2]) -> [f32; 3] {
 }
 
 /// Where an actor in a combat state is ([`crate::Agent::search`]).
-#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, serde::Deserialize)]
 #[serde(tag = "search", rename_all = "snake_case")]
 pub enum Search {
     /// Walking to a point to search, since `since` (`Game::time`): a search centred on

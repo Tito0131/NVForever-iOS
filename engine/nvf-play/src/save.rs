@@ -174,6 +174,17 @@ pub fn add_save_hook(app: &mut App, h: SaveHook) {
     app.world_mut().resource_mut::<SaveHooks>().0.push(h);
 }
 
+/// Reconcile the owned simulation snapshot with the engine at the save boundary.
+/// The callback must not mutate the live game. Errors refuse the save instead
+/// of writing an incomplete checkpoint.
+#[derive(Resource, Default)]
+pub struct SnapshotHooks(pub Vec<fn(&World, &mut fnv_game::game::GameSnapshot) -> Result<(), String>>);
+
+pub fn add_snapshot_hook(app: &mut App, hook: fn(&World, &mut fnv_game::game::GameSnapshot) -> Result<(), String>) {
+    app.init_resource::<SnapshotHooks>();
+    app.world_mut().resource_mut::<SnapshotHooks>().0.push(hook);
+}
+
 /// The engine's own part of a save (design §3.4).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct EngineSnapshot {
@@ -735,6 +746,11 @@ fn save_now(world: &mut World, r: &SaveRequest) -> Result<(), String> {
     // Test aid: this save reads as one from a later version (smoke `save-refused-load`).
     if std::env::var("NVF_PLAY_TEST_SAVE_UNKNOWN_FORMAT").is_ok_and(|n| n == name) {
         game.format = "fnv.game.state/2".into();
+    }
+    // SaveGame scripts ran above. A hook must not replace their teleports with
+    // a stale physical body; hooks reconcile only the matching live actor.
+    if let Some(hooks) = world.get_resource::<SnapshotHooks>() {
+        for hook in &hooks.0 { hook(world, &mut game)?; }
     }
     let engine = engine_snapshot(world);
     let mut header = header(world, r.kind, &game, &engine);

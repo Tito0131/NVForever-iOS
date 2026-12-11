@@ -980,6 +980,13 @@ fn terrain_layer_def(descriptor: &mut RenderPipelineDescriptor) {
 }
 
 impl MaterialExtension for NifSurface {
+    fn reads_transmission_in_transparent_pass(&self, alpha_mode: AlphaMode) -> bool {
+        // nif_material.wesl samples the opaque scene for display-space additive
+        // blending (not ADD_LINEAR) and REFRACT. Ordinary alpha blending and
+        // multiply effects use the destination blend instead.
+        self.refract || (matches!(alpha_mode, AlphaMode::Add) && !self.add_linear)
+    }
+
     fn fragment_shader() -> ShaderRef {
         "embedded://nvf_assets/nif_material.wesl".into()
     }
@@ -1458,7 +1465,7 @@ impl Plugin for NifMaterialPlugin {
         app.register_required_components::<Camera3d, bevy::pbr::ScreenSpaceTransmission>();
         app.add_plugins(MaterialPlugin::<NifMaterial>::default())
             .init_resource::<BlendedCutouts>()
-            .add_systems(Startup, spawn_transmission_anchor)
+            .add_systems(Startup, spawn_transmission_anchor.run_if(|| !bevy::pbr::platinum_demand_transmission_enabled()))
             .add_systems(Update, respecialize_on_hdr_switch)
             .add_systems(PostUpdate, (apply_blended_cutouts.in_set(BlendedCutoutSystems), see_through_casts_no_shadow.in_set(SeeThroughShadowSystems)));
         // The authored materials' debug switches are read once, at the start, and the run's
@@ -1501,7 +1508,7 @@ pub fn see_through_shadow_system() -> bevy::ecs::schedule::ScheduleConfigs<bevy:
     see_through_casts_no_shadow.in_set(SeeThroughShadowSystems)
 }
 
-/// Keeps Bevy's copy of the opaque frame (the view transmission texture) in every 3D
+/// Legacy fallback: keeps Bevy's copy of the opaque frame (the view transmission texture) in every 3D
 /// view, for additive shapes to read what lies behind them ([`add_display`]). Bevy makes
 /// the copy only for a view with something in its transmissive phase (an opaque material
 /// that reads the texture: water, refracting shapes); without it the shader reads a white
@@ -2291,6 +2298,19 @@ mod tests {
         assert_eq!(display_emissive(1.0), 1.0);
         assert!((display_emissive(2.0) - 2f32.powf(2.2)).abs() < 1e-6);
         assert_eq!(display_emissive(-1.0), 0.0);
+    }
+
+    #[test]
+    fn scene_copy_demand_matches_nif_transparent_shader() {
+        let mut surface = NifSurface::default();
+        assert!(surface.reads_transmission_in_transparent_pass(AlphaMode::Add));
+        for alpha in [AlphaMode::Opaque, AlphaMode::Blend, AlphaMode::Premultiplied, AlphaMode::Multiply, AlphaMode::Mask(0.5)] {
+            assert!(!surface.reads_transmission_in_transparent_pass(alpha));
+        }
+        surface.add_linear = true;
+        assert!(!surface.reads_transmission_in_transparent_pass(AlphaMode::Add));
+        surface.refract = true;
+        assert!(surface.reads_transmission_in_transparent_pass(AlphaMode::Blend));
     }
 
     #[test]

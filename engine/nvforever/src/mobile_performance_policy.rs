@@ -361,7 +361,7 @@ impl ThermalWorkload {
         } else { self.cool_since=None; }
     }
     pub fn cap(&self, requested:u32)->u32 {
-        let ceiling=match self.rank { 4..=>30,3=>45,_=>return requested };
+        let ceiling = match self.rank { 4.. => 30, 3 => 45, _ => return requested };
         if requested==0 {ceiling} else {requested.min(ceiling)}
     }
 }

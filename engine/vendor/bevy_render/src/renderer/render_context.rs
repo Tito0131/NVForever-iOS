@@ -207,7 +207,9 @@ static SHARED_REUSES: core::sync::atomic::AtomicU64 = core::sync::atomic::Atomic
 #[cfg(target_os = "ios")]
 static SHARED_SEALS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 
-/// Opt-in until native compatibility and sustained frame pacing are measured.
+/// Ordered recording is selected at startup by the device profile or the
+/// explicit benchmark override. Keep full encoder tracing on its separate
+/// path so pass attribution cannot be mistaken for shared-buffer timing.
 #[cfg(target_os = "ios")]
 pub fn platinum_shared_camera_enabled() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();

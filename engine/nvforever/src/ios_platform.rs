@@ -12,7 +12,7 @@ const BUILD_ID: &str = match option_env!("MOJAVE_BUILD_ID") { Some(id)=>id, None
 // Never changes saved graphics settings or overrides the thermal safety cap.
 #[derive(serde::Deserialize,Default)]
 #[serde(default,deny_unknown_fields)]
-struct Benchmark { drawable_latency:Option<u32>, fixed_resolution:bool, preserve_output_resolution:bool, frame_cap:Option<u32>, late_drawable:Option<bool>, graph_backpressure:Option<bool>, handoff_pacing:Option<bool>, native_display_pacing:Option<bool>, render_idle_park:Option<bool>, merge_late_flush:Option<bool>, baseline_cpu_pools:bool, parallel_update:bool, full_render_diagnostics:bool, gpu_occlusion:Option<bool>, taa_resource_reuse:Option<bool>, indexed_first_person_culling:Option<bool>, blur_resource_reuse:Option<bool>, stream_scratch_reuse:Option<bool>, metal_attachment_diagnostics:Option<bool>, platinum_shadow:bool, platinum_asset_capture:bool, platinum_preview:bool, platinum_resident_draw:bool, platinum_gpu_preview:bool, platinum_phase4_live:bool, platinum_gameplay_renderer:Option<bool>, shared_camera_encoder:Option<bool>, batch_encoder_finish:Option<bool>, empty_graph_elision:Option<bool>, fused_main_pass:Option<bool>, transient_2d_depth:Option<bool>, final_prepass_only:Option<bool>, indirect_consumer_scope:Option<bool>, persistent_hiz:Option<bool>, rigid_residency:Option<bool>, sgsr_fused_depth:Option<bool>, sgsr_skip_depth_expansion:Option<bool>, full_output_grade_fusion:Option<bool>, late_direct_output:Option<bool>, sgsr_marked_alpha:Option<bool>, sparse_transforms:Option<bool>, visibility_reuse:Option<bool>, shadow_candidate_reuse:Option<bool>, transform_worker_park:Option<bool>, indexed_game_sync:Option<bool>, idle_skin:Option<bool>, idle_buffer_jobs:Option<bool>, quiet_menu:Option<bool>, idle_mesh_bindings:Option<bool>, bounded_depth_tail:Option<bool>, skin_extent:Option<bool> }
+struct Benchmark { drawable_latency:Option<u32>, fixed_resolution:bool, preserve_output_resolution:bool, frame_cap:Option<u32>, late_drawable:Option<bool>, graph_backpressure:Option<bool>, handoff_pacing:Option<bool>, native_display_pacing:Option<bool>, completion_gpu_poll:Option<bool>, render_idle_park:Option<bool>, merge_late_flush:Option<bool>, baseline_cpu_pools:bool, parallel_update:bool, full_render_diagnostics:bool, gpu_occlusion:Option<bool>, taa_resource_reuse:Option<bool>, indexed_first_person_culling:Option<bool>, blur_resource_reuse:Option<bool>, stream_scratch_reuse:Option<bool>, metal_attachment_diagnostics:Option<bool>, platinum_shadow:bool, platinum_asset_capture:bool, platinum_preview:bool, platinum_resident_draw:bool, platinum_gpu_preview:bool, platinum_phase4_live:bool, platinum_gameplay_renderer:Option<bool>, shared_camera_encoder:Option<bool>, batch_encoder_finish:Option<bool>, empty_graph_elision:Option<bool>, fused_main_pass:Option<bool>, transient_2d_depth:Option<bool>, final_prepass_only:Option<bool>, indirect_consumer_scope:Option<bool>, persistent_hiz:Option<bool>, rigid_residency:Option<bool>, sgsr_fused_depth:Option<bool>, sgsr_skip_depth_expansion:Option<bool>, full_output_grade_fusion:Option<bool>, late_direct_output:Option<bool>, sgsr_marked_alpha:Option<bool>, sparse_transforms:Option<bool>, visibility_reuse:Option<bool>, shadow_candidate_reuse:Option<bool>, transform_worker_park:Option<bool>, indexed_game_sync:Option<bool>, idle_skin:Option<bool>, idle_buffer_jobs:Option<bool>, quiet_menu:Option<bool>, idle_mesh_bindings:Option<bool>, bounded_depth_tail:Option<bool>, skin_extent:Option<bool> }
 static BENCHMARK: std::sync::OnceLock<Benchmark> = std::sync::OnceLock::new();
 // fixed_resolution remains accepted for older benchmark files; benchmarks hold the selected resolution.
 pub(crate) fn benchmark_parallel_update()->bool { BENCHMARK.get().is_some_and(|b|b.parallel_update) }
@@ -40,6 +40,9 @@ pub(crate) fn handoff_pacing_enabled()->bool {
 pub(crate) fn native_display_pacing_requested()->bool {
     handoff_pacing_enabled() && BENCHMARK.get().and_then(|b|b.native_display_pacing).unwrap_or(false)
 }
+pub(crate) fn completion_driven_gpu_poll()->bool {
+    BENCHMARK.get().and_then(|b|b.completion_gpu_poll).unwrap_or(true)
+}
 pub(crate) fn platinum_gameplay_renderer_enabled()->bool { BENCHMARK.get().and_then(|b|b.platinum_gameplay_renderer).unwrap_or(true) }
 pub(crate) fn platinum_shadow_enabled()->bool { BENCHMARK.get().is_some_and(|b|b.platinum_shadow) }
 pub(crate) fn platinum_asset_capture_enabled()->bool { BENCHMARK.get().is_some_and(|b|b.platinum_asset_capture) }
@@ -66,7 +69,10 @@ fn benchmark_setup(doc:&Path)->String {
     std::env::set_var("NVF_IOS_CPU_DIAGNOSTIC_STRIDE","4");
     std::env::set_var("NVF_IOS_METAL_ATTACHMENT_DIAGNOSTICS","0");
     std::env::set_var("NVF_PLATINUM_GAMEPLAY_RENDERER","1");
-    std::env::set_var("NVF_PLATINUM_SHARED_CAMERA_ENCODER","0");
+    // A19 comparison: ordered camera recording reduces actual Metal
+    // submissions, not just CPU encoder-finish tasks. Older devices retain
+    // their established path; benchmark overrides are applied below.
+    std::env::set_var("NVF_PLATINUM_SHARED_CAMERA_ENCODER",if direct_default {"1"} else {"0"});
     std::env::set_var("NVF_PLATINUM_BATCH_FINISH","1");
     std::env::set_var("NVF_PLATINUM_EMPTY_GRAPH_ELISION","1");
     std::env::set_var("NVF_PLATINUM_FUSED_MAIN_PASS","1");
@@ -116,7 +122,7 @@ fn benchmark_setup(doc:&Path)->String {
     let phase4_live=b.platinum_shadow&&b.platinum_asset_capture&&b.platinum_phase4_live&&!b.platinum_preview&&!b.platinum_gpu_preview&&!b.platinum_resident_draw;
     let gameplay=b.platinum_gameplay_renderer.unwrap_or(true);
     std::env::set_var("NVF_PLATINUM_GAMEPLAY_RENDERER",if gameplay{"1"}else{"0"});
-    std::env::set_var("NVF_PLATINUM_SHARED_CAMERA_ENCODER",if b.shared_camera_encoder.unwrap_or(false){"1"}else{"0"});
+    std::env::set_var("NVF_PLATINUM_SHARED_CAMERA_ENCODER",if b.shared_camera_encoder.unwrap_or(direct_default && gameplay && !b.baseline_cpu_pools && !b.full_render_diagnostics){"1"}else{"0"});
     std::env::set_var("NVF_PLATINUM_BATCH_FINISH",if b.batch_encoder_finish.unwrap_or(true){"1"}else{"0"});
     std::env::set_var("NVF_PLATINUM_EMPTY_GRAPH_ELISION",if b.empty_graph_elision.unwrap_or(true){"1"}else{"0"});
     std::env::set_var("NVF_PLATINUM_FUSED_MAIN_PASS",if b.fused_main_pass.unwrap_or(true){"1"}else{"0"});
@@ -535,6 +541,7 @@ pub(crate) fn sample_performance(
     let _=writeln!(line,"tile_memory_2d transient_requested={transient_2d} cumulative_fused_passes={fused_2d} cumulative_depthless_passes={depthless_2d}");
     let _=writeln!(line,"handoff_pacing_enabled={} cumulative_admission_waits={} render_idle_park_requested={} full_render_diagnostics={full_diagnostics}",handoff_pacing_enabled(),bevy::render::pipelined_rendering::platinum_admission_waits(),std::env::var_os("NVF_PLATINUM_RENDER_IDLE_PARK").as_deref()==Some(std::ffi::OsStr::new("1")));
     let _=writeln!(line,"render_idle_park cumulative_waits={}",bevy::render::pipelined_rendering::platinum_idle_park_waits());
+    let _=writeln!(line,"native_gpu_cleanup completion_driven_requested={} cumulative_completion_wakes={} cumulative_polls={} watchdog_busy_ms=16 watchdog_idle_ms=32",a19_profile()&&platinum_gameplay_renderer_enabled()&&completion_driven_gpu_poll(),wgpu::hal::metal::platinum_completion_wake_count(),crate::gpu_poll::completion_poll_count());
     let (callbacks,admitted,fallbacks)=winit::platform::ios::platinum_display_totals();
     let _=writeln!(line,"native_display_link requested={} cumulative_callbacks={callbacks} cumulative_admitted={admitted} cumulative_watchdog_fallbacks={fallbacks} target_hz=60",native_display_pacing_requested());
     let _=writeln!(line,"late_flush_merge cumulative_merged={} requested={}",bevy::render::renderer::platinum_merged_finalizations(),std::env::var_os("NVF_PLATINUM_MERGE_LATE_FLUSH").as_deref()==Some(std::ffi::OsStr::new("1")));

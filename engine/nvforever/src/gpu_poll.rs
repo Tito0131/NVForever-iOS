@@ -52,6 +52,25 @@ pub(crate) fn quiet() -> RwLockWriteGuard<'static, ()> {
 /// How long the thread sleeps between polls.
 const PERIOD: Duration = Duration::from_millis(1);
 const IDLE_MAX:Duration=Duration::from_millis(4);
+// Native completions are the primary wake source on iOS. A bounded watchdog
+// still services map_async and submissions racing their registration, even
+// when there is no new GPU completion. Never wait for the whole device.
+const COMPLETION_BUSY_WATCHDOG:Duration=Duration::from_millis(16);
+const COMPLETION_IDLE_WATCHDOG:Duration=Duration::from_millis(32);
+
+fn completion_poll_delay(empty: bool) -> Duration {
+    if empty { COMPLETION_IDLE_WATCHDOG } else { COMPLETION_BUSY_WATCHDOG }
+}
+#[cfg(target_os="ios")]
+static COMPLETION_POLLS: std::sync::atomic::AtomicU64=std::sync::atomic::AtomicU64::new(0);
+#[cfg(target_os="ios")]
+pub(crate) fn completion_poll_count()->u64 { COMPLETION_POLLS.load(Ordering::Relaxed) }
+#[cfg(target_os="ios")]
+struct CompletionRegistration;
+#[cfg(target_os="ios")]
+impl Drop for CompletionRegistration {
+    fn drop(&mut self) { wgpu::hal::metal::platinum_set_completion_poller(None); }
+}
 
 fn next_poll_delay(adaptive:bool,empty:bool,last:Duration)->Duration {
     if adaptive&&empty {last.saturating_mul(2).min(IDLE_MAX)}else{PERIOD}
@@ -77,7 +96,11 @@ fn start_poll(device: Res<RenderDevice>, mut started: Local<bool>) {
     let adaptive=crate::ios_platform::a19_profile()&&crate::ios_platform::platinum_gameplay_renderer_enabled();
     #[cfg(not(target_os="ios"))]
     let adaptive=false;
-    let spawned = Poller::spawn_with_idle(adaptive, move || {
+    #[cfg(target_os="ios")]
+    let completion_driven=adaptive && crate::ios_platform::completion_driven_gpu_poll();
+    #[cfg(not(target_os="ios"))]
+    let completion_driven=false;
+    let spawned = Poller::spawn_with_policy(adaptive, completion_driven, move || {
         let _gate = GATE.read().unwrap_or_else(PoisonError::into_inner);
         device.poll(wgpu::PollType::Poll)
             .map(|status|status.is_queue_empty()).map_err(|e| e.to_string())
@@ -112,18 +135,30 @@ impl Poller {
         Self::spawn_with_idle(false, move ||poll().map(|_|false))
     }
 
-    fn spawn_with_idle(adaptive:bool,mut poll: impl FnMut() -> Result<bool, String> + Send + 'static) -> std::io::Result<Self> {
+    #[cfg(test)]
+    fn spawn_with_idle(adaptive:bool,poll: impl FnMut() -> Result<bool, String> + Send + 'static) -> std::io::Result<Self> {
+        Self::spawn_with_policy(adaptive,false,poll)
+    }
+
+    fn spawn_with_policy(adaptive:bool,completion_driven:bool,mut poll: impl FnMut() -> Result<bool, String> + Send + 'static) -> std::io::Result<Self> {
         let stop = Arc::new(AtomicBool::new(false));
         let stopping = Arc::clone(&stop);
         let thread = std::thread::Builder::new().name("gpu poll".into()).spawn(move || {
+            #[cfg(target_os="ios")]
+            let _registration=if completion_driven {
+                wgpu::hal::metal::platinum_set_completion_poller(Some(std::thread::current()));
+                Some(CompletionRegistration)
+            } else { None };
             let mut delay=PERIOD;
             while !stopping.load(Ordering::Acquire) {
                 std::thread::park_timeout(delay);
                 if stopping.load(Ordering::Acquire) {
                     break;
                 }
+                #[cfg(target_os="ios")]
+                if completion_driven { COMPLETION_POLLS.fetch_add(1,Ordering::Relaxed); }
                 match poll() {
-                    Ok(empty)=>{delay=next_poll_delay(adaptive,empty,delay);}
+                    Ok(empty)=>{delay=if completion_driven { completion_poll_delay(empty) } else { next_poll_delay(adaptive,empty,delay) };}
                     Err(e)=>{warn!("gpu poll: stopped, {e}");return;}
                 }
             }
@@ -166,6 +201,14 @@ mod tests {
         assert_eq!(next_poll_delay(true,true,IDLE_MAX),IDLE_MAX);
         assert_eq!(next_poll_delay(true,false,IDLE_MAX),PERIOD);
         assert_eq!(next_poll_delay(false,true,IDLE_MAX),PERIOD);
+    }
+
+    #[test]
+    fn completion_watchdog_services_busy_and_idle_without_millisecond_polling() {
+        use super::{completion_poll_delay, PERIOD};
+        assert_eq!(completion_poll_delay(false), Duration::from_millis(16));
+        assert_eq!(completion_poll_delay(true), Duration::from_millis(32));
+        assert!(completion_poll_delay(false) > PERIOD);
     }
 
     #[test]

@@ -1106,6 +1106,32 @@ pub fn platinum_gpu_labels() -> ([u64; 4], Vec<(String, [u64; 5])>, u64) {
     platinum_gpu::labels()
 }
 
+// Wake the existing wgpu cleanup worker from the *existing* completion
+// handler. No additional Metal event, command buffer, or callback is needed.
+// A parked thread's unpark token coalesces multiple completed submissions.
+#[cfg(target_os = "ios")]
+static PLATINUM_COMPLETION_POLLER: Mutex<Option<std::thread::Thread>> = Mutex::new(None);
+#[cfg(target_os = "ios")]
+static PLATINUM_COMPLETION_WAKE_COUNT: atomic::AtomicU64 = atomic::AtomicU64::new(0);
+
+/// Register or remove the engine-owned cleanup worker. The watchdog in the
+/// worker remains responsible for non-submit work and shutdown.
+#[cfg(target_os = "ios")]
+pub fn platinum_set_completion_poller(worker: Option<std::thread::Thread>) {
+    *PLATINUM_COMPLETION_POLLER.lock() = worker;
+}
+#[cfg(target_os = "ios")]
+pub fn platinum_completion_wake_count() -> u64 {
+    PLATINUM_COMPLETION_WAKE_COUNT.load(atomic::Ordering::Relaxed)
+}
+#[cfg(target_os = "ios")]
+fn platinum_wake_completion_poller() {
+    if let Some(worker) = PLATINUM_COMPLETION_POLLER.lock().as_ref() {
+        PLATINUM_COMPLETION_WAKE_COUNT.fetch_add(1, atomic::Ordering::Relaxed);
+        worker.unpark();
+    }
+}
+
 impl crate::Queue for Queue {
     type A = Api;
 
@@ -1208,6 +1234,8 @@ impl crate::Queue for Queue {
                     fence_sync.1.notify_all();
                     #[cfg(target_os = "ios")]
                     if tracked_graph { platinum_gpu::finish_graph_submission(); }
+                    #[cfg(target_os = "ios")]
+                    platinum_wake_completion_poller();
                 });
 
                 let raw = match command_buffers.last() {

@@ -40,11 +40,15 @@ pub fn begin_deferred_resolve(
     if let Some(contract) = world.get::<bevy_core_pipeline::PlatinumLateSpatial>(view_entity) {
         contract.permit_main_fusion(false);
         if let Some(phase) = transmissive_phases.get(&extracted_view.retained_view_entity) {
-            if phase.items.is_empty() {
+            // A transparent reader needs a snapshot between opaque/decals
+            // and transparent draws. Keep those passes separate in that case.
+            let late_copy = world.get::<ViewTransmissionTexture>(view_entity).is_some_and(|t| t.late_copy_only);
+            if phase.items.is_empty() && !late_copy {
                 contract.permit_main_fusion(true);
             }
             #[cfg(target_os = "ios")]
             if !phase.items.is_empty()
+                && !late_copy
                 && phase.items.values().all(|item| item.before_copy)
                 && world.get::<ScreenSpaceTransmission>(view_entity).is_some()
                 && world.get::<ExtractedCamera>(view_entity)
@@ -125,9 +129,15 @@ pub fn main_transmissive_pass_3d(
         return;
     };
 
-    // Acquiring attachment descriptors consumes first-use clear state even
-    // when no render pass is recorded. Do not touch the target on empty views.
-    if transmissive_phase.items.is_empty() { return; }
+    let late_copy = transmission.filter(|t| t.late_copy_only);
+    // No dummy draw. A view with only late readers takes the same snapshot
+    // after opaque drawing, with no transmissive render pass at all.
+    if transmissive_phase.items.is_empty() {
+        if let (Some(copy), Some(size)) = (late_copy, camera.physical_target_size) {
+            copy_scene_for_transmission(&mut ctx, target, copy, size);
+        }
+        return;
+    }
 
     let Some(physical_target_size) = camera.physical_target_size else {
         return;
@@ -164,7 +174,11 @@ pub fn main_transmissive_pass_3d(
                 if let Err(err) = transmissive_phase.render_range(&mut pass, world, view_entity, 0..first_reader) {
                     error!("Error rendering the scene before transmission {err:?}");
                 }
+                drop(pass);
                 if first_reader == transmissive_phase.items.len() {
+                    if let Some(copy) = late_copy {
+                        copy_scene_for_transmission(&mut ctx, target, copy, physical_target_size);
+                    }
                     return;
                 }
             }
@@ -174,29 +188,7 @@ pub fn main_transmissive_pass_3d(
             // `transmissive_phase.items` are depth sorted, so we split them into N = `steps`
             // ranges, rendering them back-to-front in multiple steps, allowing multiple levels of transparency.
             for range in split_range(first_reader..transmissive_phase.items.len(), steps) {
-                if target.resolve_deferred() {
-                    // NVForever one resolve: the main texture's samples have not been
-                    // resolved (`begin_deferred_resolve`); a pass that draws nothing
-                    // resolves them into the transmission texture, which takes the
-                    // place of upstream's resolve and copy.
-                    let mut attachment = target.get_color_attachment();
-                    attachment.resolve_target = Some(&transmission.view);
-                    drop(ctx.command_encoder().begin_render_pass(&RenderPassDescriptor {
-                        label: Some("resolve_to_transmission_texture"),
-                        color_attachments: &[Some(attachment)],
-                        depth_stencil_attachment: None,
-                        timestamp_writes: None,
-                        occlusion_query_set: None,
-                        multiview_mask: None,
-                    }));
-                } else {
-                    // Copy the main texture to the transmission texture
-                    ctx.command_encoder().copy_texture_to_texture(
-                        target.main_texture().as_image_copy(),
-                        transmission.texture.as_image_copy(),
-                        physical_target_size.to_extents(),
-                    );
-                }
+                copy_scene_for_transmission(&mut ctx, target, transmission, physical_target_size);
 
                 let mut render_pass = ctx.begin_tracked_render_pass(render_pass_descriptor.clone());
                 let pass_span =
@@ -234,6 +226,33 @@ pub fn main_transmissive_pass_3d(
 
             pass_span.end(&mut render_pass);
         }
+    }
+}
+
+/// Preserve the established resolve/copy semantics, without drawing an anchor.
+fn copy_scene_for_transmission(
+    ctx: &mut RenderContext,
+    target: &ViewTarget,
+    transmission: &ViewTransmissionTexture,
+    physical_target_size: bevy_math::UVec2,
+) {
+    if target.resolve_deferred() {
+        let mut attachment = target.get_color_attachment();
+        attachment.resolve_target = Some(&transmission.view);
+        drop(ctx.command_encoder().begin_render_pass(&RenderPassDescriptor {
+            label: Some("resolve_to_transmission_texture"),
+            color_attachments: &[Some(attachment)],
+            depth_stencil_attachment: None,
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        }));
+    } else {
+        ctx.command_encoder().copy_texture_to_texture(
+            target.main_texture().as_image_copy(),
+            transmission.texture.as_image_copy(),
+            physical_target_size.to_extents(),
+        );
     }
 }
 

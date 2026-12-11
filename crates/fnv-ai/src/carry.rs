@@ -743,6 +743,8 @@ pub struct Agent {
 /// which the simulation snapshot restores; no wall-clock time is involved.
 #[derive(Debug, Clone, PartialEq, Serialize, serde::Deserialize)]
 pub struct AgentCheckpoint {
+    #[serde(default)]
+    weapon_order: Option<u64>,
     talk: Option<Talking>,
     chat: Option<crate::social::Chat>,
     search: Option<crate::alert::Search>,
@@ -772,6 +774,7 @@ impl Ai {
     pub(crate) fn checkpoint_agent(&self, actor: FormId) -> AgentCheckpoint {
         let a = &self.agents[&actor];
         AgentCheckpoint {
+            weapon_order: a.weapon_order,
             talk: a.talk, chat: a.chat, search: a.search, errand: a.errand.clone(),
             following: a.following, held_seat: a.held_seat, pushed_at: a.pushed_at,
             no_way_to: a.no_way_to, backing: a.backing, walk_up: a.walk_up,
@@ -786,6 +789,7 @@ impl Ai {
 
     fn restore_agent_checkpoint(&mut self, actor: FormId, s: AgentCheckpoint) {
         let a = self.agents.get_mut(&actor).expect("listed");
+        a.weapon_order = s.weapon_order;
         a.talk = s.talk;
         a.chat = s.chat;
         a.search = s.search;

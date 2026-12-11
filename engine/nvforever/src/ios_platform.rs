@@ -76,12 +76,12 @@ fn benchmark_setup(doc:&Path)->String {
     std::env::set_var("NVF_PLATINUM_BATCH_FINISH","1");
     std::env::set_var("NVF_PLATINUM_EMPTY_GRAPH_ELISION","1");
     std::env::set_var("NVF_PLATINUM_FUSED_MAIN_PASS","1");
-    std::env::set_var("NVF_PLATINUM_TRANSIENT_2D","0");
+    std::env::set_var("NVF_PLATINUM_TRANSIENT_2D",if direct_default {"1"} else {"0"});
     std::env::set_var("NVF_PLATINUM_FINAL_PREPASS_ONLY","1");
     std::env::set_var("NVF_PLATINUM_INDIRECT_SCOPE","1");
     std::env::set_var("NVF_PLATINUM_PERSISTENT_HIZ","1");
     std::env::set_var("NVF_PLATINUM_RIGID_RESIDENCY","1");
-    std::env::set_var("NVF_PLATINUM_SGSR_FUSED_DEPTH","0");
+    std::env::set_var("NVF_PLATINUM_SGSR_FUSED_DEPTH",if direct_default {"1"} else {"0"});
     std::env::set_var("NVF_PLATINUM_SGSR_SKIP_EXPANSION","1");
     std::env::set_var("NVF_PLATINUM_FULL_GRADE","1");
     // Preserve late drawable acquisition but render the final replace pass
@@ -128,12 +128,12 @@ fn benchmark_setup(doc:&Path)->String {
     std::env::set_var("NVF_PLATINUM_BATCH_FINISH",if b.batch_encoder_finish.unwrap_or(true){"1"}else{"0"});
     std::env::set_var("NVF_PLATINUM_EMPTY_GRAPH_ELISION",if b.empty_graph_elision.unwrap_or(true){"1"}else{"0"});
     std::env::set_var("NVF_PLATINUM_FUSED_MAIN_PASS",if b.fused_main_pass.unwrap_or(true){"1"}else{"0"});
-    std::env::set_var("NVF_PLATINUM_TRANSIENT_2D",if b.transient_2d_depth.unwrap_or(false){"1"}else{"0"});
+    std::env::set_var("NVF_PLATINUM_TRANSIENT_2D",if b.transient_2d_depth.unwrap_or(direct_default && gameplay && !b.full_render_diagnostics){"1"}else{"0"});
     std::env::set_var("NVF_PLATINUM_FINAL_PREPASS_ONLY",if b.final_prepass_only.unwrap_or(true){"1"}else{"0"});
     std::env::set_var("NVF_PLATINUM_INDIRECT_SCOPE",if b.indirect_consumer_scope.unwrap_or(true){"1"}else{"0"});
     std::env::set_var("NVF_PLATINUM_PERSISTENT_HIZ",if b.persistent_hiz.unwrap_or(true){"1"}else{"0"});
     std::env::set_var("NVF_PLATINUM_RIGID_RESIDENCY",if b.rigid_residency.unwrap_or(true){"1"}else{"0"});
-    std::env::set_var("NVF_PLATINUM_SGSR_FUSED_DEPTH",if b.sgsr_fused_depth.unwrap_or(false){"1"}else{"0"});
+    std::env::set_var("NVF_PLATINUM_SGSR_FUSED_DEPTH",if b.sgsr_fused_depth.unwrap_or(direct_default && gameplay && !b.full_render_diagnostics){"1"}else{"0"});
     std::env::set_var("NVF_PLATINUM_SGSR_SKIP_EXPANSION",if b.sgsr_skip_depth_expansion.unwrap_or(true){"1"}else{"0"});
     std::env::set_var("NVF_PLATINUM_FULL_GRADE",if b.full_output_grade_fusion.unwrap_or(true){"1"}else{"0"});
     std::env::set_var("NVF_PLATINUM_LATE_DIRECT",if b.late_direct_output.unwrap_or(direct_default && gameplay && !b.full_render_diagnostics){"1"}else{"0"});
@@ -531,6 +531,7 @@ pub(crate) fn sample_performance(
     let _=writeln!(line,"image_late_direct enabled={late_direct} cumulative_presents={direct_presents} cumulative_logical_copy_bytes_skipped={direct_copy_bytes} cumulative_materialized_fallbacks={direct_fallbacks}");
     let _=writeln!(line,"image_full_output_grade enabled={} cumulative_fused_draws={}",crate::upscaler::sgsr2::platinum_full_grade_enabled(),bevy::core_pipeline::tonemapping::platinum_full_grade_draws());
     let (sgsr_fused, sgsr_skip_expand, sgsr_fused_frames, sgsr_expand_skips, sgsr_copy_bytes)=crate::upscaler::sgsr2::depth_pipeline_totals();
+    let _=writeln!(line,"image_sgsr_corrected_attachment cumulative_logical_depth_output_bytes_skipped={}",crate::upscaler::sgsr2::fused_depth_payload());
     let _=writeln!(line,"image_sgsr_depth fused_enabled={sgsr_fused} expansion_elision_enabled={sgsr_skip_expand} cumulative_corrected_passes_skipped={sgsr_fused_frames} cumulative_expansions_skipped={sgsr_expand_skips} cumulative_logical_copy_bytes_skipped={sgsr_copy_bytes}");
     let (rigid_residency, rigid_inputs, rigid_bounds, empty_mesh_tasks)=bevy::pbr::platinum_rigid_residency_totals();
     let _=writeln!(line,"geometry_residency enabled={rigid_residency} cumulative_identical_rigid_inputs_retained={rigid_inputs} cumulative_identical_bounds_retained={rigid_bounds} cumulative_empty_worker_jobs_skipped={empty_mesh_tasks}");

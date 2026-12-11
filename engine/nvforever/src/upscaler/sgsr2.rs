@@ -518,6 +518,8 @@ pub(crate) fn sgsr2_pass(
     let fused_depth = platinum_fused_depth_enabled() && pipelines.2.is_some()
         && raw_depth.format() == wgpu::TextureFormat::Depth32Float
         && raw_depth.sample_count() == 1
+        && raw_depth.usage().contains(wgpu::TextureUsages::TEXTURE_BINDING)
+        && render_size.x > 0 && render_size.y > 0
         && raw_depth.width() >= render_size.x && raw_depth.height() >= render_size.y
         && view.viewport.x == 0 && view.viewport.y == 0;
     let flags = u32::from(reset) | (u32::from(same_camera) << 1);
@@ -555,7 +557,12 @@ pub(crate) fn sgsr2_pass(
     let span = diagnostics.time_span(encoder, "nvf_sgsr_2");
     let depth_view: &wgpu::TextureView = if fused_depth {
         #[cfg(target_os = "ios")]
-        FUSED_DEPTH_FRAMES.fetch_add(1, Ordering::Relaxed);
+        {
+            FUSED_DEPTH_FRAMES.fetch_add(1, Ordering::Relaxed);
+            // One eliminated Depth32Float output per render pixel. This
+            // is logical attachment payload, not measured DRAM traffic.
+            FUSED_DEPTH_BYTES.fetch_add(u64::from(render_size.x) * u64::from(render_size.y) * 4, Ordering::Relaxed);
+        }
         &depth.texture.default_view
     } else {
         common.corrected_depth(device, encoder, prepared, &depth.texture.texture);
@@ -706,6 +713,10 @@ static FUSED_DEPTH_FRAMES: std::sync::atomic::AtomicU64 = std::sync::atomic::Ato
 static DEPTH_EXPANSIONS_SKIPPED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 #[cfg(target_os = "ios")]
 static DEPTH_EXPANSION_BYTES_SKIPPED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+#[cfg(target_os = "ios")]
+static FUSED_DEPTH_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+#[cfg(target_os = "ios")]
+pub(crate) fn fused_depth_payload() -> u64 { FUSED_DEPTH_BYTES.load(Ordering::Relaxed) }
 #[cfg(target_os = "ios")]
 pub(crate) fn depth_pipeline_totals() -> (bool, bool, u64, u64, u64) {
     (platinum_fused_depth_enabled(), platinum_depth_expansion_elision_enabled(),

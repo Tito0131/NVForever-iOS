@@ -45,8 +45,9 @@ use bevy_render::{
 
 pub const CORE_2D_DEPTH_FORMAT: TextureFormat = TextureFormat::Depth32Float;
 
-// Opt in while the game-specific UI and auxiliary 2D consumers are audited.
-// The two main 2D phases must be recorded in one pass when this usage is set.
+// Apple tile memory is only valid for a single pass. Restrict the native
+// allocation to standard Core2d views with an unshared render target.
+// https://developer.apple.com/documentation/metal/choosing-a-resource-storage-mode-for-apple-gpus
 #[cfg(target_os = "ios")]
 fn platinum_transient_2d_enabled() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -458,6 +459,14 @@ pub fn prepare_core_2d_depth_textures(
     views_2d: Query<(Entity, &ExtractedCamera, &ExtractedView, &Msaa), (With<Camera2d>,)>,
 ) {
     let mut textures = <HashMap<_, _>>::default();
+    #[cfg(target_os = "ios")]
+    let target_counts = {
+        let mut counts = HashMap::default();
+        for (_, camera, _, _) in &views_2d {
+            *counts.entry(camera.target.clone()).or_insert(0usize) += 1;
+        }
+        counts
+    };
     for (view, camera, extracted_view, msaa) in &views_2d {
         if !opaque_2d_phases.contains_key(&extracted_view.retained_view_entity)
             || !transparent_2d_phases.contains_key(&extracted_view.retained_view_entity)
@@ -474,9 +483,15 @@ pub fn prepare_core_2d_depth_textures(
         // Use a separate cache key so an ordinary view cannot inherit a
         // transient texture from another camera sharing the same target.
         #[cfg(target_os = "ios")]
-        let transient = platinum_transient_2d_enabled()
-            && msaa.samples() == 1
-            && alpha_mask_2d_phases.contains_key(&extracted_view.retained_view_entity);
+        let transient = {
+            use bevy_ecs::schedule::ScheduleLabel;
+            platinum_transient_2d_enabled()
+                && camera.schedule == Core2d.intern()
+                && camera.target.is_some()
+                && target_counts.get(&camera.target) == Some(&1)
+                && msaa.samples() == 1
+                && alpha_mask_2d_phases.contains_key(&extracted_view.retained_view_entity)
+        };
         #[cfg(not(target_os = "ios"))]
         let transient = false;
         let usage = TextureUsages::RENDER_ATTACHMENT;

@@ -62,7 +62,17 @@ pub fn main_opaque_pass_2d(
         super::PLATINUM_2D_DEPTHLESS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
         None
     } else {
-        Some(depth.get_attachment(if transient { StoreOp::Discard } else { StoreOp::Store }))
+        if transient {
+            // Memoryless depth has no contents outside this pass. Force
+            // clear/discard rather than depending on shared first-use flags.
+            let mut attachment = depth.get_attachment(StoreOp::Discard);
+            if let Some(ops) = attachment.depth_ops.as_mut() {
+                ops.load = bevy_render::render_resource::LoadOp::Clear(0.0);
+            }
+            Some(attachment)
+        } else {
+            Some(depth.get_attachment(StoreOp::Store))
+        }
     };
     #[cfg(not(target_os = "ios"))]
     let depth_stencil_attachment = Some(depth.get_attachment(StoreOp::Store));

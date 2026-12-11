@@ -585,7 +585,7 @@ pub(crate) fn sgsr2_pass(
         && target.main_texture().width() >= render_size.x
         && target.main_texture().height() >= render_size.y
         && view.viewport.x == 0 && view.viewport.y == 0
-        && target.main_texture_view() != target.main_texture_other_view());
+        && target.main_texture().id() != target.main_texture_other().id());
     if let Some(marked) = marked {
         marked.dispatch(device, encoder, output_size, "sgsr2_upscale_marked",
             &sgsr.params, views, Some(target.main_texture_view()), &common.sampler,
@@ -640,9 +640,10 @@ pub(crate) fn sgsr2_pass(
         && target.main_texture().format() == wgpu::TextureFormat::Rgba16Float
         && full_output && !prepared.camera.screen_mark
         && grade.is_some_and(|g| g.platinum_pointwise_frame())
-        && let Some(path) = late.filter(|path| path.eligible)
     {
-        path.arm_full_grade();
+        if let Some(path) = late.filter(|path| path.eligible) {
+            path.arm_full_grade();
+        }
     }
 }
 

@@ -2479,7 +2479,7 @@ impl<'a> World<'a> {
 
     /// The engine loads `cell` again. If it stayed unloaded for at least
     /// `respawn_hours`, the containers in it whose base has the Respawns flag go back
-    /// to their authored state: their next use rolls new contents, and anything left in
+    /// to their authored state (except merchant stock): their next use rolls new contents, and anything left in
     /// them is lost. [hypothesis: the cell-reset behaviour commonly described for this
     /// engine generation; other references are not reset yet] Returns the containers
     /// reset.
@@ -2505,13 +2505,19 @@ impl<'a> World<'a> {
         if never_resets {
             return Ok(Vec::new());
         }
-        Ok(self.reset_containers(cell))
+        // Merchant stock follows its own calendar restock path. A timed cell
+        // reload must not reroll that stock or discard its restock timestamp.
+        Ok(self.reset_cell_containers(cell, false))
     }
 
-    /// The containers of `cell` whose base has the Respawns flag go back to their
-    /// authored state now, as [`World::attach_cell`] does after the respawn delay (a
-    /// script's ResetInterior). Returns the containers reset.
+    /// An explicit scripted reset (ResetInterior) may also reset merchant containers.
     pub fn reset_containers(&mut self, cell: FormId) -> Vec<FormId> {
+        self.reset_cell_containers(cell, true)
+    }
+
+    /// Reset authored respawning containers, separating normal cell expiry from
+    /// explicit script requests. Returns the containers reset.
+    fn reset_cell_containers(&mut self, cell: FormId, include_merchants: bool) -> Vec<FormId> {
         let reset: Vec<FormId> = self
             .placed
             .by_cell
@@ -2519,6 +2525,7 @@ impl<'a> World<'a> {
             .into_iter()
             .flatten()
             .copied()
+            .filter(|id| include_merchants || !self.placed.is_merchant_container(*id))
             .filter(|id| self.refs.get(id).is_some_and(|s| self.container_respawns(s.base)))
             .collect();
         for id in &reset {
@@ -3236,3 +3243,62 @@ impl<'a> World<'a> {
 #[cfg(test)]
 #[path = "non_actor_created_tests.rs"]
 mod non_actor_created_tests;
+
+#[cfg(test)]
+mod merchant_cell_reset_tests {
+    use super::*;
+    use crate::forms::{BaseForm, Container};
+
+    #[test]
+    fn timed_cell_reload_preserves_merchant_inventory_but_resets_ordinary_container() {
+        let base = FormId(0x100);
+        let cell = FormId(0x200);
+        let merchant = FormId(0x301);
+        let ordinary = FormId(0x302);
+        let sold_item = FormId(0x400);
+        let mut forms = FormStore::default();
+        forms.bases.insert(base, BaseForm {
+            id: base, sig: *b"CONT", edid: None, name: None, script: None,
+            prompt: None, voice_filter: false,
+            data: BaseData::Container(Container { respawns: true, entries: Vec::new() }),
+        });
+        for (n, (name, value)) in [
+            (clock::GAME_YEAR, 2281.0), (clock::GAME_MONTH, 9.0),
+            (clock::GAME_DAY, 20.0), (clock::GAME_HOUR, 12.0),
+            (clock::GAME_DAYS_PASSED, 10.5),
+        ].into_iter().enumerate() {
+            let id = FormId(0x500 + n as u32);
+            forms.edids.insert(name.to_ascii_lowercase(), id);
+            forms.globals.insert(id, value);
+        }
+        let mut placed = RefTable::default();
+        for id in [merchant, ordinary] {
+            placed.refs.insert(id, PlacedRef {
+                id, sig: *b"REFR", edid: None, base, cell: Some(cell),
+                stored_in: Some(cell), plugin: 0, flags: 0, in_persistent_group: false,
+                pos: [0.0; 3], rot: [0.0; 3], scale: None, count: None, ammo: None,
+                health: None, owner: None, lock: None, teleport: None, enable_parent: None,
+                linked: None, patrol_idle: None, patrol_topic: None, merchant_container: None,
+                marker_reputation: None, open_by_default: false, primitive: None,
+                activate_parents: Vec::new(), parent_activate_only: false, prompt: None,
+                radiation: None, radius: None, encounter_zone: None, level_modifier: None,
+                map_marker: None, radio: None,
+            });
+        }
+        placed.by_cell.insert(cell, vec![merchant, ordinary]);
+        placed.merchant_containers.insert(merchant, vec![FormId(0x303)]);
+        let mut world = World::new(&forms, &placed, SimConfig::default());
+        for id in [merchant, ordinary] {
+            world.get(id).unwrap().inventory.as_mut().unwrap().add(sold_item, 2);
+        }
+        world.get(merchant).unwrap().last_restock = Some(10.0);
+        world.set_cell_detached_at(cell, 6.0);
+        assert_eq!(world.attach_cell_with_never_resets(cell, false).unwrap(), vec![ordinary]);
+        assert_eq!(world.get(merchant).unwrap().last_restock, Some(10.0));
+        assert_eq!(world.get(merchant).unwrap().inventory.as_ref().unwrap().count(sold_item), 2);
+        assert_eq!(world.get(ordinary).unwrap().inventory.as_ref().unwrap().count(sold_item), 0);
+        // An explicit ResetInterior keeps its previous behavior.
+        assert_eq!(world.reset_containers(cell), vec![merchant, ordinary]);
+        assert_eq!(world.get(merchant).unwrap().inventory.as_ref().unwrap().count(sold_item), 0);
+    }
+}

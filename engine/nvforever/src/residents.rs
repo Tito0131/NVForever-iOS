@@ -1433,6 +1433,8 @@ pub struct Residents {
     /// Successfully elapsed rest hours not yet handed to the AI. Travel or a
     /// missing world root can defer this system without losing the events.
     pending_wait_hours: Vec<clock::Calendar>,
+    session_epoch: u64,
+    loaded_progress: Option<Vec<fnv_ai::progress::Progress>>,
     warned: bool,
     startup: Vec<(bool, String)>,
     /// The residents drawn under the start's loading screen.
@@ -1629,71 +1631,7 @@ impl Residents {
         let t0 = std::time::Instant::now();
         let refs: &'static RefTable = Box::leak(Box::new(RefTable::from_index(world.lo, world.schema, world.index)));
         let mut all = false;
-        let mut core = Core {
-            // Test aid: conversations between NPCs anywhere in the loaded area.
-            ai: Ai::new(AiConfig { walk_speed, chats_anywhere: std::env::var("NVF_PLAY_TEST_CHATS_ANYWHERE").is_ok_and(|v| v == "1"), find_buying: std::env::var("NVF_PLAY_TEST_FIND_BUYING").is_ok_and(|v| v == "1"), ..AiConfig::default() }),
-            sandbox_interrupt: sandbox_interrupt::Probe::from_env(refs),
-            guard_wander: guard_wander::Probe::from_env(refs),
-            list: Vec::new(),
-            known: HashSet::new(),
-            cells_seen: HashSet::new(),
-            far_seen: HashSet::new(),
-            far_persistent: HashMap::new(),
-            cells_seen_world: 0,
-            loaded_seen: BTreeSet::new(),
-            clock,
-            prepared: false,
-            saved_seats: HashMap::new(),
-            clock_text: String::new(),
-            counts: [0; 4],
-            unstuck: HashMap::new(),
-            skip_until: HashMap::new(),
-            hopped: HashMap::new(),
-            barred: HashMap::new(),
-            coasting: HashMap::new(),
-            skip_refusals: SkipRefusals::default(),
-            physics: [0; 4],
-            jumps: [0; 3],
-            seats: [0; 2],
-            sandbox: [0; 6],
-            talks: 0,
-            social: [0; 4],
-            no_room: HashMap::new(),
-            pushes: [0; 2],
-            pushed_units: 0.0,
-            pushing: HashMap::new(),
-            waited: [0; 2],
-            fastest_turn: (0.0, String::new()),
-            snaps: 0,
-            fight_moves: [0.0; 3],
-            cover_moves: [0.0; 2],
-            to_cover: HashSet::new(),
-            walk_frames: [0; 3],
-            standing_by: [0; 6],
-            held_now: false,
-            staggering: HashSet::new(),
-            posed: HashSet::new(),
-            drawing: HashSet::new(),
-            carried_off: HashSet::new(),
-            breaking: HashSet::new(),
-            travel: HashMap::new(),
-            carried: HashMap::new(),
-            carry_broken: HashSet::new(),
-            carries: [0; 2],
-            knocks: HashMap::new(),
-            knocks_over: Vec::new(),
-            knock_trace: std::env::var_os(nvf_play::MeleeKnockbackAid::ENV).is_some(),
-            knock_travel: HashMap::new(),
-            on_furniture: HashSet::new(),
-            knocked: (0, 0.0),
-            door_uses: Vec::new(),
-            aims: HashMap::new(),
-            use_aims: HashMap::new(),
-            trip: None,
-            loaded_at: HashMap::new(),
-            clock_hours: 0.0,
-            arrivals: [0; 3],
-        };
+        let mut core = Core::fresh(clock, AiConfig { walk_speed, chats_anywhere: std::env::var("NVF_PLAY_TEST_CHATS_ANYWHERE").is_ok_and(|v| v == "1"), find_buying: std::env::var("NVF_PLAY_TEST_FIND_BUYING").is_ok_and(|v| v == "1"), ..AiConfig::default() }, refs);
         for name in names.iter().flat_map(|n| n.split(',')).map(str::trim).filter(|n| !n.is_empty()) {
             if name.eq_ignore_ascii_case("all") {
                 all = true;
@@ -1747,7 +1685,7 @@ impl Residents {
             startup.push((true, format!("test aid {START_PLACE_AID}=0: the start's residents are drawn after its loading screen, {SPAWNS_PER_FRAME} a frame")));
         }
         let start = StartPlacing { on: under_screen, game_frames: 0, placed: 0, told: false };
-        Ok(Residents { own, core, remote: None, all, started: false, pending_wait_hours: Vec::new(), warned: false, startup, start })
+        Ok(Residents { own, core, remote: None, all, started: false, pending_wait_hours: Vec::new(), session_epoch: 0, loaded_progress: None, warned: false, startup, start })
     }
 
     /// The named references the cell streamer must leave to this module (with `all` it
@@ -1822,6 +1760,76 @@ fn held_by_talk(game: &Game, ai: &Ai, actor: FormId) -> bool {
 }
 
 impl Core {
+    /// Fresh per-world state; a live load must never carry old walkers, seat
+    /// reservations, motion, or low-process queues into the restored world.
+    fn fresh(clock: Clock, cfg: AiConfig, refs: &RefTable) -> Self {
+        Core {
+            // Test aid: conversations between NPCs anywhere in the loaded area.
+            ai: Ai::new(cfg),
+            sandbox_interrupt: sandbox_interrupt::Probe::from_env(refs),
+            guard_wander: guard_wander::Probe::from_env(refs),
+            list: Vec::new(),
+            known: HashSet::new(),
+            cells_seen: HashSet::new(),
+            far_seen: HashSet::new(),
+            far_persistent: HashMap::new(),
+            cells_seen_world: 0,
+            loaded_seen: BTreeSet::new(),
+            clock,
+            prepared: false,
+            saved_seats: HashMap::new(),
+            clock_text: String::new(),
+            counts: [0; 4],
+            unstuck: HashMap::new(),
+            skip_until: HashMap::new(),
+            hopped: HashMap::new(),
+            barred: HashMap::new(),
+            coasting: HashMap::new(),
+            skip_refusals: SkipRefusals::default(),
+            physics: [0; 4],
+            jumps: [0; 3],
+            seats: [0; 2],
+            sandbox: [0; 6],
+            talks: 0,
+            social: [0; 4],
+            no_room: HashMap::new(),
+            pushes: [0; 2],
+            pushed_units: 0.0,
+            pushing: HashMap::new(),
+            waited: [0; 2],
+            fastest_turn: (0.0, String::new()),
+            snaps: 0,
+            fight_moves: [0.0; 3],
+            cover_moves: [0.0; 2],
+            to_cover: HashSet::new(),
+            walk_frames: [0; 3],
+            standing_by: [0; 6],
+            held_now: false,
+            staggering: HashSet::new(),
+            posed: HashSet::new(),
+            drawing: HashSet::new(),
+            carried_off: HashSet::new(),
+            breaking: HashSet::new(),
+            travel: HashMap::new(),
+            carried: HashMap::new(),
+            carry_broken: HashSet::new(),
+            carries: [0; 2],
+            knocks: HashMap::new(),
+            knocks_over: Vec::new(),
+            knock_trace: std::env::var_os(nvf_play::MeleeKnockbackAid::ENV).is_some(),
+            knock_travel: HashMap::new(),
+            on_furniture: HashSet::new(),
+            knocked: (0, 0.0),
+            door_uses: Vec::new(),
+            aims: HashMap::new(),
+            use_aims: HashMap::new(),
+            trip: None,
+            loaded_at: HashMap::new(),
+            clock_hours: 0.0,
+            arrivals: [0; 3],
+        }
+    }
+
     /// Look up who of the listed creatures cannot walk ([`cannot_walk`], or flagged
     /// Immobile), before they are handed to the AI.
     fn check_rooted(&mut self, world: &WorldData, data: &nvf_assets::GameData, actors: Option<&ActorWorld>) {
@@ -3236,7 +3244,7 @@ pub const SAVE_HOOK: nvf_play::save::SaveHook = nvf_play::save::SaveHook {
         match serde_json::from_value::<Vec<fnv_ai::progress::Progress>>(v.clone()) {
             Ok(p) => {
                 info!("load: package progress of {} residents kept", p.len());
-                r.core.ai.restore(p);
+                r.loaded_progress = Some(p);
             }
             Err(e) => warn!("load: the residents' package progress could not be read: {e}"),
         }
@@ -3553,6 +3561,7 @@ type PlayState<'w> = (
     Option<ResMut<'w, nvf_play::sim::SimState>>,
     Option<ResMut<'w, PhysState>>,
     Option<ResMut<'w, ActorBlocks>>,
+    Option<Res<'w, nvf_play::save::PendingEngine>>,
 );
 
 /// Who is on furniture, the hours passed in the Wait menu, who plays a hit reaction, and
@@ -3594,7 +3603,7 @@ pub fn drive(
     roots: Query<(Entity, &RefVisual, &ChildOf)>,
     mut actors: Query<(&mut Transform, Option<&mut Locomotion>), Without<OnFurniture>>,
     mut doors: ResMut<nvf_play::doors::Doors>,
-    (script, mut sim, mut phys, mut blocks): PlayState,
+    (script, mut sim, mut phys, mut blocks, pending_engine): PlayState,
     (seated, hours, flinches, fighters, idle_holds, mut refusals, stances): Held,
     (mut door_fades, mut door_sounds, mut travel, mut knocks, trips, mut screen, asked): Moves,
 ) {
@@ -3602,8 +3611,52 @@ pub fn drive(
     let _profile=crate::ios_platform::profiler::span(crate::ios_platform::profiler::NPC_AI);
     // Hours passed in the Wait menu since the last frame (`--play` only: without it
     // there is no menu and no such message).
+    // Wait for the save's engine hooks before using its NPC progress.
+    if pending_engine.is_some() { return; }
+    let epoch = script.as_ref().and_then(|s| s.rt.as_ref()).map(|rt| rt.committed_session_epoch());
+    let restored_session = epoch.is_some_and(|epoch| epoch != res.session_epoch);
+    if restored_session {
+        if let Some(sim) = sim.as_deref() {
+            // Remove the old session's visual bodies, including ones whose
+            // entity was not yet recorded in a resident's root field.
+            for (entity, visual, _) in roots.iter() {
+                if res.core.known.contains(&visual.0) {
+                    commands.entity(entity).despawn();
+                }
+            }
+            if let Some(p) = phys.as_deref_mut() {
+                let ids: Vec<_> = p.npcs.keys().copied().collect();
+                for id in ids { p.remove_npc(id); }
+            }
+            if let Some(b) = blocks.as_deref_mut() { *b = Default::default(); }
+            door_fades.fade_in.clear();
+            let named: Vec<_> = res.core.list.iter().filter(|r| r.named && is_actor(sim.refs, r.actor))
+                .map(|r| (r.actor, r.label.clone())).collect();
+            let mut fresh = Core::fresh(res.core.clock, res.core.ai.cfg.clone(), sim.refs);
+            for (actor, name) in named { fresh.add(sim.refs, actor, Some(&name)); }
+            if res.all {
+                // Rejoin saved placed NPCs even outside the currently streamed
+                // cells, so their low-process schedules continue after reload.
+                for (actor, state) in sim.world.changed() {
+                    if !state.deleted() && is_actor(sim.refs, actor) {
+                        fresh.add(sim.refs, actor, None);
+                    }
+                }
+            }
+            res.core = fresh;
+            res.pending_wait_hours.clear();
+            res.started = false;
+            res.session_epoch = epoch.expect("restored session");
+            info!("ai: rebuilt residents for restored session {}", res.session_epoch);
+        } else {
+            return;
+        }
+    }
+    if let Some(progress) = res.loaded_progress.take() { res.core.ai.restore(progress); }
     if let Some(mut hours) = hours {
-        res.pending_wait_hours.extend(hours.read().map(|hour| hour.calendar));
+        let mut read = hours.read();
+        if !restored_session { res.pending_wait_hours.extend(read.by_ref().map(|hour| hour.calendar)); }
+        else { let _ = read.count(); }
     }
     // Only report the hours actually applied to the local AI in this frame to
     // the drawing/furniture code below.
@@ -3731,8 +3784,11 @@ pub fn drive(
                 drop(span);
                 if all {
                     core.take_placed_elsewhere(&rt.game);
-                    if let Some(p) = phys.as_deref_mut() {
-                        core.spread_created(&mut rt.game, p);
+                    // Restored dynamic actors already have authoritative saved positions.
+                    if !restored_session {
+                        if let Some(p) = phys.as_deref_mut() {
+                            core.spread_created(&mut rt.game, p);
+                        }
                     }
                     core.take_created(&rt.game);
                 }
@@ -3741,7 +3797,9 @@ pub fn drive(
                 drop(span);
                 let span = info_span!("ai::arrive").entered();
                 core.after_hour_jump(&mut rt.game, &nav, world_ref, streamer_ref, phys.as_deref_mut());
-                core.arrive(&mut rt.game, &nav, world_ref, streamer_ref, phys.as_deref_mut());
+                if !restored_session {
+                    core.arrive(&mut rt.game, &nav, world_ref, streamer_ref, phys.as_deref_mut());
+                }
                 drop(span);
                 let span = info_span!("ai::switch_navmeshes").entered();
                 core.switch_navmeshes(&mut rt.game, &mut nav);

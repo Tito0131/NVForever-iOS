@@ -13,7 +13,9 @@ fn group(label: [u8; 4], kind: i32, body: &[u8]) -> Vec<u8> {
 }
 fn top(sig: &[u8; 4], body: &[u8]) -> Vec<u8> { group(*sig, 0, body) }
 
-fn fixture() -> Vec<u8> {
+fn fixture() -> Vec<u8> { fixture_with_staging(false) }
+
+fn fixture_with_staging(remote_stock: bool) -> Vec<u8> {
     let inventory = |item: u32| sub(b"CNTO", [item.to_le_bytes(), 1i32.to_le_bytes()].concat());
     let actor = |sig, id| record(sig, id, &[inventory(0x901)]);
     let list = |sig, id, actor: u32| record(sig, id, &[
@@ -24,10 +26,16 @@ fn fixture() -> Vec<u8> {
         sub(b"EDID", z(&format!("Ref{id:X}"))), sub(b"NAME", base.to_le_bytes().to_vec()),
         sub(b"DATA", vec![0; 24]), sub(b"XMRC", 0x310u32.to_le_bytes().to_vec()),
     ]);
-    let refs = [placed(b"ACHR", 0x301, 0x801), placed(b"ACHR", 0x302, 0x811),
+    let mut refs = [placed(b"ACHR", 0x301, 0x801), placed(b"ACHR", 0x302, 0x811),
         placed(b"ACRE", 0x303, 0x802), placed(b"ACRE", 0x304, 0x812),
-        placed(b"REFR", 0x310, 0x820), placed(b"REFR", 0x311, 0x821)].concat();
-    let cell = [record(b"CELL", 0x200, &[sub(b"DATA", vec![1])]), group(0x200u32.to_le_bytes(), 6, &group(0x200u32.to_le_bytes(), 8, &refs))].concat();
+        placed(b"REFR", 0x310, 0x820)].concat();
+    let supplemental = placed(b"REFR", 0x311, 0x821);
+    if !remote_stock { refs.extend_from_slice(&supplemental); }
+    let mut cell = [record(b"CELL", 0x200, &[sub(b"DATA", vec![1])]), group(0x200u32.to_le_bytes(), 6, &group(0x200u32.to_le_bytes(), 8, &refs))].concat();
+    if remote_stock {
+        cell.extend_from_slice(&record(b"CELL", 0x201, &[sub(b"DATA", vec![1])]));
+        cell.extend_from_slice(&group(0x201u32.to_le_bytes(), 6, &group(0x201u32.to_le_bytes(), 8, &supplemental)));
+    }
     let item = |id: u32| record(b"MISC", id, &[sub(b"EDID", z(&format!("Item{id:X}"))), sub(b"FULL", z(&format!("Item {id:X}"))), sub(b"DATA", [5i32.to_le_bytes(), 1f32.to_le_bytes()].concat())]);
     [record(b"TES4", 0, &[sub(b"HEDR", [1.34f32.to_le_bytes(), 0i32.to_le_bytes(), 0x800u32.to_le_bytes()].concat())]),
         top(b"NPC_", &[actor(b"NPC_", FormId::PLAYER_BASE.0), actor(b"NPC_", 0x801)].concat()),
@@ -246,20 +254,24 @@ fn a_container_or_barter_request_puts_the_live_pipboy_down_and_opens() {
 
 #[test]
 fn supplemental_stock_merges_matching_units_and_debits_real_sources_across_restore() {
-    let bytes = fixture();
+    let bytes = fixture_with_staging(true);
     let plugins = [Plugin::parse(&bytes, "SupplementalStock.esm".into()).unwrap()];
     let mut script = crate::script::ScriptState::over_plugins(&plugins);
     let rt = script.rt.as_mut().unwrap();
-    let world = &mut rt.game.world;
     let merchant = FormId(0x301);
     let primary = FormId(0x310);
     let supplemental = FormId(0x311);
+    assert_eq!(rt.game.world.placed.get(supplemental).unwrap().cell, Some(FormId(0x201)));
+    assert!(model::owned_stock(&rt.game.world, merchant, primary).is_empty());
+    // Same script operations used by the DLC to relocate and assign a chest.
+    rt.game.run_query("Begin Function {}\nRef311.MoveTo Ref301\nRef311.SetOwnership Ref301\nEnd\n", Default::default()).unwrap();
+    let world = &mut rt.game.world;
+    assert_eq!(world.peek(supplemental).unwrap().cell, Some(FormId(0x200)));
+    assert_eq!(world.peek(supplemental).unwrap().extra.owner, Some(merchant));
     let money = FormId(0x901);
     let shared = FormId(0x902);
     let unique = FormId(0x903);
     let player = FormId::PLAYER_REF;
-    assert!(model::owned_stock(world, merchant, primary).is_empty());
-    world.get(supplemental).unwrap().extra.owner = Some(FormId(0x801));
     world.add_item(supplemental, shared, 2).unwrap();
     world.add_item(player, money, 100).unwrap();
     assert_eq!(model::owned_stock(world, merchant, primary), vec![supplemental]);
@@ -288,6 +300,7 @@ fn supplemental_stock_merges_matching_units_and_debits_real_sources_across_resto
 
     let snapshot = world.snapshot();
     let mut restored = fnv_sim::World::restore(world.forms, world.placed, &snapshot).unwrap();
+    assert_eq!(model::owned_stock(&restored, merchant, primary), vec![supplemental]);
     let reopened = MenuModel::open_barter(&mut restored, merchant, primary, money, 50.0, 0).unwrap();
     assert!(!reopened.list(Side::Container).rows.iter().any(|r| r.item == shared || r.item == unique));
     assert_eq!(restored.item_count(player, unique).unwrap(), 1);

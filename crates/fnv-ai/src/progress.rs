@@ -96,7 +96,10 @@ impl Ai {
                 continue;
             }
             let destination = a.walker.trip.as_ref().map(|t| t.to).or_else(|| a.walker.follower.as_ref().and_then(|f| f.destination()));
-            if a.activity == Activity::Travelling && destination.is_none() { continue; }
+            if a.activity == Activity::Travelling && destination.is_none() {
+                saved.remove(&actor);
+                continue;
+            }
             saved.insert(actor, ActivityCheckpoint {
                 actor, package, goal: goal.expect("checked"), activity: a.activity, destination,
                 route_at: a.route_at, wait_until: a.wait_until, using: a.using,
@@ -170,6 +173,22 @@ impl Ai {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn live_activity_checkpoint_round_trips_and_survives_resave_before_join() {
+        let actor = FormId(0x100);
+        let package = FormId(0x200);
+        let to = Place { space: Space::Interior(0x301), pos: [12.0, 34.0, 56.0] };
+        let saved = ActivityCheckpoint {
+            actor, package, goal: SavedGoal::Near { place: to, radius: 32.0, reference: Some(FormId(0x302)) },
+            activity: Activity::There, destination: None, route_at: 0, wait_until: Some(128.0),
+            using: Some(FormId(0x302)), face_to: Some(1.25), speed: 100.0, sandbox: None,
+        };
+        let json = serde_json::to_vec(&vec![saved.clone()]).unwrap();
+        let mut ai = Ai::new(crate::AiConfig::default());
+        ai.restore_activities(serde_json::from_slice(&json).unwrap());
+        assert_eq!(ai.activity_checkpoints(), vec![saved]);
+    }
 
     #[test]
     fn resaving_before_actor_joins_preserves_pending_patrol_progress() {

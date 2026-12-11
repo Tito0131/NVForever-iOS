@@ -495,7 +495,7 @@ pub enum AiEvent {
 }
 
 /// How far an actor is with its Dialogue package ([`goal::Talk`]).
-#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, serde::Deserialize)]
 #[serde(tag = "phase", rename_all = "snake_case")]
 pub enum Talking {
     /// On its way to the package's wait location.
@@ -737,6 +737,86 @@ pub struct Agent {
     /// Its package's Continue During Combat flag held it at its last update in a combat
     /// state (`crate::alert`): a change is logged.
     pub(crate) held: bool,
+}
+
+/// Non-navigation state of an active agent. Deadlines refer to Game::time,
+/// which the simulation snapshot restores; no wall-clock time is involved.
+#[derive(Debug, Clone, PartialEq, Serialize, serde::Deserialize)]
+pub struct AgentCheckpoint {
+    talk: Option<Talking>,
+    chat: Option<crate::social::Chat>,
+    search: Option<crate::alert::Search>,
+    errand: Option<crate::errand::Errand>,
+    following: Option<(Place, f64, Option<f32>)>,
+    held_seat: Option<FormId>,
+    pushed_at: Option<f64>,
+    no_way_to: Option<(FormId, f64, f64)>,
+    backing: Option<f64>,
+    walk_up: Option<(Place, f64)>,
+    walk_pace: Option<(f32, f32)>,
+    calm_at: Option<Place>,
+    held: bool,
+    asked_door: Option<(u32, Option<FormId>)>,
+    waiting_at: Option<u32>,
+    trip_started: f64,
+    trip_from: f32,
+    travelled: f32,
+    pace: f32,
+    turning: bool,
+    moving: bool,
+    process: crate::process::ProcessLevel,
+    owed: Option<f32>,
+}
+
+impl Ai {
+    pub(crate) fn checkpoint_agent(&self, actor: FormId) -> AgentCheckpoint {
+        let a = &self.agents[&actor];
+        AgentCheckpoint {
+            talk: a.talk, chat: a.chat, search: a.search, errand: a.errand.clone(),
+            following: a.following, held_seat: a.held_seat, pushed_at: a.pushed_at,
+            no_way_to: a.no_way_to, backing: a.backing, walk_up: a.walk_up,
+            walk_pace: a.walk_pace, calm_at: a.calm_at, held: a.held,
+            asked_door: a.asked_door, waiting_at: a.waiting_at,
+            trip_started: a.trip_started, trip_from: a.trip_from,
+            travelled: a.walker.travelled, pace: a.walker.pace,
+            turning: a.walker.turning, moving: a.walker.moving,
+            process: self.level(actor), owed: self.low.get(&actor).copied().flatten(),
+        }
+    }
+
+    fn restore_agent_checkpoint(&mut self, actor: FormId, s: AgentCheckpoint) {
+        let a = self.agents.get_mut(&actor).expect("listed");
+        a.talk = s.talk;
+        a.chat = s.chat;
+        a.search = s.search;
+        a.errand = s.errand;
+        a.following = s.following;
+        a.held_seat = s.held_seat;
+        a.pushed_at = s.pushed_at;
+        a.no_way_to = s.no_way_to;
+        a.backing = s.backing;
+        a.walk_up = s.walk_up;
+        a.walk_pace = s.walk_pace;
+        a.calm_at = s.calm_at;
+        a.held = s.held;
+        a.asked_door = s.asked_door;
+        a.waiting_at = s.waiting_at;
+        a.trip_started = s.trip_started;
+        a.trip_from = s.trip_from;
+        a.walker.travelled = s.travelled;
+        a.walker.pace = s.pace;
+        a.walker.turning = s.turning;
+        a.walker.moving = s.moving;
+        self.low.remove(&actor);
+        self.far.remove(&actor);
+        self.coming.remove(&actor);
+        match s.process {
+            crate::process::ProcessLevel::High => {}
+            crate::process::ProcessLevel::MidHigh => { self.low.insert(actor, s.owed); }
+            crate::process::ProcessLevel::Low => { self.low.insert(actor, s.owed); self.far.insert(actor); }
+            crate::process::ProcessLevel::Coming => { self.low.insert(actor, s.owed); self.coming.insert(actor); }
+        }
+    }
 }
 
 #[derive(Default)]
@@ -3059,7 +3139,7 @@ impl Ai {
             return false;
         }
         let Some(def) = game.package_def(&package) else { return false };
-        let goal = saved.goal.clone().into_goal();
+        let goal = saved.goal.clone().into_goal().unwrap_or_else(|| goal::resolve(game, nav, actor, def));
         if let Goal::Route(route) = &goal {
             if saved.route_at >= route.points.len() { return false; }
         }
@@ -3101,8 +3181,10 @@ impl Ai {
         a.trip_started = game.time;
         a.trip_from = a.walker.travelled;
         if let Some(f) = reserved { self.reserve(actor, f); }
+        if let Some(runtime) = saved.runtime { self.restore_agent_checkpoint(actor, runtime); }
         self.restored_activity.remove(&actor);
         self.restored.remove(&actor);
+        self.publish_phase(game, actor);
         true
     }
 

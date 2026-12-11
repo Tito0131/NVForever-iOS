@@ -221,4 +221,44 @@ aerial = read("engine/nvforever/src/aerial.rs")
 assert "nvf_haze(fog_params, view_to_world, view_world_position, distance, scattering)" in haze
 assert "nvf_aerial(fog_params, input_color, view_to_world, distance," in aerial
 
+# Sustained-efficiency integration guards: these deliberately check cross-
+# component contracts, not just whether a feature's implementation exists.
+thermal_runtime = read("engine/nvforever/src/mobile_performance.rs")
+assert "let cap=self.workload.cap(requested);" in thermal_runtime
+assert "self.workload.cap(self.policy.ios_cap(requested))" not in thermal_runtime
+assert "let cap=runtime.effective_cap(pace.as_ref().map_or(60,|p|p.cap));" in thermal_runtime
+assert "runtime.workload.update(now,enabled,status);" in thermal_runtime
+assert "thermal_notification_generation()" in thermal_runtime
+assert "runtime.workload.interrupt();" in thermal_runtime
+assert "self.context!=Some((cap,status))" in thermal_runtime
+assert "runtime.sample.filter(|s|s.usable())" in thermal_runtime
+assert "let enabled=true;" in thermal_runtime
+assert "NSProcessInfoThermalStateDidChangeNotification" in ios_source
+assert "THERMAL_NOTIFICATION_GENERATION.fetch_add" in ios_source
+
+# Transient attachments must be cleared and discarded in a single pass;
+# any other usage is invalid on memoryless Apple GPU storage.
+core2d = read("engine/vendor/bevy_core_pipeline/src/core_2d/mod.rs")
+opaque2d = read("engine/vendor/bevy_core_pipeline/src/core_2d/main_opaque_pass_2d_node.rs")
+transparent2d = read("engine/vendor/bevy_core_pipeline/src/core_2d/main_transparent_pass_2d_node.rs")
+assert "camera.schedule == Core2d.intern()" in core2d
+assert "target_counts.get(&camera.target) == Some(&1)" in core2d
+assert "TextureUsages::TRANSIENT_ATTACHMENT" in core2d
+assert "depth.get_attachment(StoreOp::Discard)" in opaque2d
+assert "LoadOp::Clear(0.0)" in opaque2d
+assert "platinum_transient_depth" in transparent2d
+
+renderer = read("engine/vendor/bevy_render/src/renderer/mod.rs")
+window = read("engine/vendor/bevy_render/src/view/window/mod.rs")
+assert "output_writers == 1" in renderer
+assert "platinum_materialize_late_blit(&mut encoder)" in renderer
+assert renderer.index("platinum_materialize_late_blit(&mut encoder)") < renderer.index("crate::view::screenshot::submit_screenshot_commands")
+assert "frame.texture.usage().contains(TextureUsages::RENDER_ATTACHMENT)" in window
+assert "platinum_wake_completion_poller();" in metal
+assert "pending_current" in read("engine/vendor/bevy_pbr/src/render/skin.rs")
+assert "mem::swap(&mut uniform.pending_current, &mut uniform.pending_previous);" in read("engine/vendor/bevy_pbr/src/render/skin.rs")
+assert "id: sustained-package" in workflow
+assert "steps.sustained-package.outcome == 'success'" in workflow
+assert workflow.index("Upload signed iOS IPA") < workflow.index("Package Apple Sustained Execution comparison IPA") if "Upload signed iOS IPA" in workflow else workflow.index("Package Apple Sustained Execution comparison IPA") > workflow.index("codesign --force --sign -")
+
 print(f"Platinum Engine {version}: profile, cache, packaging, shader, visibility, Metal, streaming and lifetime guards passed.")

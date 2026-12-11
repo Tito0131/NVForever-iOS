@@ -368,6 +368,22 @@ mod tests {
         })
     }
     #[test]
+    fn thermal_cap_is_monotonic_and_missing_feedback_never_releases_protection() {
+        let mut p=ThermalWorkload::default();
+        p.update(0,true,Some(6));
+        assert_eq!(p.rank,4);
+        for cap in [20,30,45,60] {assert_eq!(p.cap(cap),cap.min(30));}
+        p.update(2000,true,None);
+        assert_eq!(p.rank,4);
+        p.update(4000,true,Some(1));
+        assert_eq!(p.rank,4);
+        p.update(6000,true,Some(0));
+        p.update(200_000,true,Some(0));
+        assert_eq!(p.rank,4,"long unobserved interval is not cooling");
+        for now in (202_000..=320_000).step_by(2000) {p.update(now,true,Some(0));}
+        assert_eq!(p.rank,3);
+    }
+    #[test]
     fn measured_pressure_is_debounced_and_never_caps_nominal_fps() {
         let mut p=ThermalWorkload::default();
         for _ in 0..2 {p.observe_pressure(Some(1.4),Some(12.0),60,0);}

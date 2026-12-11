@@ -97,7 +97,7 @@ fn benchmark_setup(doc:&Path)->String {
     std::env::set_var("NVF_PLATINUM_IDLE_BUFFER_JOBS","1");
     std::env::set_var("NVF_PLATINUM_QUIET_MENU","1");
     std::env::set_var("NVF_PLATINUM_IDLE_MESH_BINDINGS","1");
-    std::env::set_var("NVF_PLATINUM_BOUNDED_DEPTH_TAIL","0");
+    std::env::set_var("NVF_PLATINUM_BOUNDED_DEPTH_TAIL",if direct_default {"1"} else {"0"});
     std::env::set_var("NVF_PLATINUM_SKIN_EXTENT","1");
     let path=doc.join("Mojave-Benchmark.json");
     if !path.exists(){return format!("benchmark=off drawable_latency=2 late_drawable_requested={default_late} gpu_occlusion_override=None taa_resource_reuse=true indexed_first_person_culling=true blur_resource_reuse=true stream_scratch_reuse=true metal_attachment_diagnostics=false cpu_only_render_publish_stride=4");}
@@ -147,7 +147,7 @@ fn benchmark_setup(doc:&Path)->String {
     std::env::set_var("NVF_PLATINUM_IDLE_BUFFER_JOBS",if b.idle_buffer_jobs.unwrap_or(true){"1"}else{"0"});
     std::env::set_var("NVF_PLATINUM_QUIET_MENU",if b.quiet_menu.unwrap_or(true){"1"}else{"0"});
     std::env::set_var("NVF_PLATINUM_IDLE_MESH_BINDINGS",if b.idle_mesh_bindings.unwrap_or(true){"1"}else{"0"});
-    std::env::set_var("NVF_PLATINUM_BOUNDED_DEPTH_TAIL",if b.bounded_depth_tail.unwrap_or(false){"1"}else{"0"});
+    std::env::set_var("NVF_PLATINUM_BOUNDED_DEPTH_TAIL",if b.bounded_depth_tail.unwrap_or(direct_default && gameplay && !b.full_render_diagnostics){"1"}else{"0"});
     std::env::set_var("NVF_PLATINUM_SKIN_EXTENT",if b.skin_extent.unwrap_or(true){"1"}else{"0"});
     let _=BENCHMARK.set(b);
     format!("{report} platinum_preview={preview} platinum_resident_draw={resident} platinum_gpu_preview={gpu_preview} platinum_phase4_live={phase4_live} platinum_gameplay_renderer={gameplay}")
@@ -542,6 +542,7 @@ pub(crate) fn sample_performance(
     let (final_prepass, depth_bytes, background_skips)=bevy::core_pipeline::prepass::node::platinum_prepass_elision_totals();
     let _=writeln!(line,"depth_prepass cumulative_early_snapshot_copies_skipped={} final_only_enabled={final_prepass} cumulative_logical_depth_copy_bytes_skipped={depth_bytes} cumulative_early_background_draws_skipped={background_skips}",bevy::core_pipeline::prepass::node::platinum_early_depth_copies_skipped());
     let _=writeln!(line,"tile_memory cumulative_fused_main_passes={} cumulative_fused_decal_passes={}",bevy::core_pipeline::core_3d::platinum_fused_main_passes(),bevy::core_pipeline::core_3d::platinum_fused_decal_passes());
+    let _=writeln!(line,"tile_main_fusion_admission cumulative={:?} order=[disabled,msaa,oit,prepass_contract,missing_scene_contract,scene_or_transmission_proof,missing_phase,empty,admitted]",bevy::core_pipeline::core_3d::platinum_fusion_admission_totals());
     let (transient_2d, fused_2d, depthless_2d)=bevy::core_pipeline::core_2d::platinum_tile_2d_totals();
     let _=writeln!(line,"tile_memory_2d transient_requested={transient_2d} cumulative_fused_passes={fused_2d} cumulative_depthless_passes={depthless_2d}");
     let _=writeln!(line,"handoff_pacing_enabled={} cumulative_admission_waits={} render_idle_park_requested={} full_render_diagnostics={full_diagnostics}",handoff_pacing_enabled(),bevy::render::pipelined_rendering::platinum_admission_waits(),std::env::var_os("NVF_PLATINUM_RENDER_IDLE_PARK").as_deref()==Some(std::ffi::OsStr::new("1")));

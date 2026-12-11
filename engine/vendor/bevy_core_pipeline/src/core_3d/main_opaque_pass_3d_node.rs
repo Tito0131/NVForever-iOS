@@ -39,6 +39,21 @@ pub fn platinum_fused_main_passes() -> u64 {
     PLATINUM_FUSED_MAIN_PASSES.load(core::sync::atomic::Ordering::Relaxed)
 }
 
+// Counters report the first failed admission gate, not estimates of GPU time.
+// [disabled, msaa, oit, deferred, missing contract, transmission/scene
+// proof, missing transparent phase, no work, admitted].
+#[cfg(target_os = "ios")]
+static PLATINUM_FUSION_ADMISSION: [core::sync::atomic::AtomicU64;9] =
+    [const { core::sync::atomic::AtomicU64::new(0) };9];
+#[cfg(target_os = "ios")]
+pub fn platinum_fusion_admission_totals() -> [u64;9] {
+    core::array::from_fn(|i| PLATINUM_FUSION_ADMISSION[i].load(core::sync::atomic::Ordering::Relaxed))
+}
+#[cfg(target_os = "ios")]
+fn note_admission(gate: usize) {
+    PLATINUM_FUSION_ADMISSION[gate].fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+}
+
 // A single native pass avoids a color/depth store-load boundary on tile GPUs.
 // Keep an independent fallback for diagnosis, evaluated once per process.
 #[cfg(target_os = "ios")]
@@ -145,18 +160,26 @@ pub fn main_opaque_pass_3d(
     // main-pass attachment. Deferred rendering and OIT remain excluded.
     // The standalone transparent system skips only work recorded here.
     #[cfg(target_os = "ios")]
-    if platinum_fusion_enabled()
-        && depth.texture().sample_count() == 1
-        && target.sampled_main_texture().is_none()
-        && Viewport::from_viewport_and_override(camera.viewport.as_ref(), resolution_override).is_some()
-        && world.get::<crate::oit::OrderIndependentTransparencySettings>(view_entity).is_none()
-        && world.get::<crate::prepass::ViewPrepassTextures>(view_entity).is_some_and(|prepass|
-            prepass.depth.is_some() && prepass.deferred.is_none())
-        && let Some(contract) = world.get::<crate::PlatinumLateSpatial>(view_entity)
-            .filter(|contract| contract.main_fusion_permitted())
-        && let Some(phases) = world.get_resource::<ViewSortedRenderPhases<Transparent3d>>()
-        && let Some(transparent_phase) = phases.get(&extracted_view.retained_view_entity)
-        && (!transparent_phase.items.is_empty() || contract.main_fusion_has_decals())
+    let admission = {
+        let contract = world.get::<crate::PlatinumLateSpatial>(view_entity);
+        let phase = world.get_resource::<ViewSortedRenderPhases<Transparent3d>>()
+            .and_then(|phases| phases.get(&extracted_view.retained_view_entity));
+        let gate = if !platinum_fusion_enabled() { 0 }
+        else if depth.texture().sample_count() != 1 || target.sampled_main_texture().is_some() { 1 }
+        else if world.get::<crate::oit::OrderIndependentTransparencySettings>(view_entity).is_some() { 2 }
+        else if !world.get::<crate::prepass::ViewPrepassTextures>(view_entity)
+            .is_some_and(|prepass| prepass.depth.is_some() && prepass.deferred.is_none()) { 3 }
+        else if contract.is_none() { 4 }
+        else if !contract.is_some_and(|contract| contract.main_fusion_permitted()) { 5 }
+        else if phase.is_none() { 6 }
+        else if phase.is_some_and(|p| p.items.is_empty())
+            && !contract.is_some_and(|c| c.main_fusion_has_decals()) { 7 }
+        else { 8 };
+        note_admission(gate);
+        if gate == 8 { contract.zip(phase) } else { None }
+    };
+    #[cfg(target_os = "ios")]
+    if let Some((contract, transparent_phase)) = admission
     {
         if contract.main_fusion_has_decals() {
             // This path is admitted only when every transmission item is a
@@ -170,6 +193,9 @@ pub fn main_opaque_pass_3d(
                 Viewport::from_viewport_and_override(camera.viewport.as_ref(), resolution_override)
             {
                 render_pass.set_camera_viewport(&viewport);
+            } else {
+                render_pass.wgpu_pass().set_viewport(0.0, 0.0, depth.texture().width() as f32,
+                    depth.texture().height() as f32, 0.0, 1.0);
             }
             if !world.get_resource::<crate::PlatinumDecalPhase>()
                 .is_some_and(|adapter| (adapter.0)(world, view_entity, &mut render_pass))
@@ -193,6 +219,11 @@ pub fn main_opaque_pass_3d(
             Viewport::from_viewport_and_override(camera.viewport.as_ref(), resolution_override)
         {
             render_pass.set_camera_viewport(&viewport);
+        } else {
+            // Full-target cameras have no explicit viewport. Restore the
+            // default state of a fresh render pass rather than rejecting them.
+            render_pass.wgpu_pass().set_viewport(0.0, 0.0, depth.texture().width() as f32,
+                depth.texture().height() as f32, 0.0, 1.0);
         }
         if !transparent_phase.items.is_empty() {
             if let Err(err) = transparent_phase.render(&mut render_pass, world, view_entity) {

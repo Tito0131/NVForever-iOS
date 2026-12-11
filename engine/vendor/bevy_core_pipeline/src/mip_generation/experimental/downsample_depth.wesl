@@ -303,7 +303,11 @@ fn downsample_mip_8(x: u32, y: u32, local_invocation_index: u32) {
             intermediate_memory[x * 2u + 0u][y * 2u + 1u],
             intermediate_memory[x * 2u + 1u][y * 2u + 1u],
         ));
-        textureStore(mip_9, vec2(x, y), vec4(v));
+        @if(PLATINUM_BOUNDED_DEPTH_TAIL) {
+            if all(vec2u(x, y) < textureDimensions(mip_9)) {
+                textureStore(mip_9, vec2(x, y), vec4(v));
+            }
+        } @else { textureStore(mip_9, vec2(x, y), vec4(v)); }
         intermediate_memory[x * 2u + y % 2u][y * 2u] = v;
     }
 }
@@ -316,7 +320,11 @@ fn downsample_mip_9(x: u32, y: u32, local_invocation_index: u32) {
             intermediate_memory[x * 4u + 0u + 1u][y * 4u + 2u],
             intermediate_memory[x * 4u + 2u + 1u][y * 4u + 2u],
         ));
-        textureStore(mip_10, vec2(x, y), vec4(v));
+        @if(PLATINUM_BOUNDED_DEPTH_TAIL) {
+            if all(vec2u(x, y) < textureDimensions(mip_10)) {
+                textureStore(mip_10, vec2(x, y), vec4(v));
+            }
+        } @else { textureStore(mip_10, vec2(x, y), vec4(v)); }
         intermediate_memory[x * 4u + y][y * 4u] = v;
     }
 }
@@ -329,7 +337,11 @@ fn downsample_mip_10(x: u32, y: u32, local_invocation_index: u32) {
             intermediate_memory[x * 8u + 0u + 1u + y * 2u][y * 8u + 4u],
             intermediate_memory[x * 8u + 4u + 1u + y * 2u][y * 8u + 4u],
         ));
-        textureStore(mip_11, vec2(x, y), vec4(v));
+        @if(PLATINUM_BOUNDED_DEPTH_TAIL) {
+            if all(vec2u(x, y) < textureDimensions(mip_11)) {
+                textureStore(mip_11, vec2(x, y), vec4(v));
+            }
+        } @else { textureStore(mip_11, vec2(x, y), vec4(v)); }
         intermediate_memory[x + y * 2u][0u] = v;
     }
 }

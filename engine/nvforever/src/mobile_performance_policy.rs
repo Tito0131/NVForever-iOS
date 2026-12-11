@@ -265,6 +265,11 @@ pub(super) struct ThermalWorkload {
     pub rank: u8,
     pub fair_ms: u64,
     pub serious_ms: u64,
+    pub high_windows: u8,
+    pub low_windows: u8,
+    pub pressure_active: bool,
+    pub cpu_cores: Option<f64>,
+    pub graph_ms: Option<f64>,
     last: Option<(u64,i32)>,
     cool_since: Option<u64>,
 }
@@ -277,6 +282,41 @@ impl ThermalWorkload {
         self.cool_since=None;
         self.fair_ms=0;
         self.serious_ms=0;
+        self.clear_pressure();
+    }
+    pub fn clear_pressure(&mut self) {
+        self.high_windows=0; self.low_windows=0; self.pressure_active=false;
+        self.cpu_cores=None; self.graph_ms=None;
+    }
+    // Five-second, foreground-only observations. Aggregate process CPU
+    // occupancy is not serial CPU frame time; the graph span is only a
+    // sampled submission, not whole-frame GPU time or utilization.
+    // These are calibration defaults, not Apple temperature limits.
+    pub fn observe_pressure(&mut self, cpu:Option<f64>, gpu:Option<f64>, cap:u32, status:i32) {
+        self.cpu_cores=cpu.filter(|v|v.is_finite() && *v>=0.0);
+        self.graph_ms=gpu.filter(|v|v.is_finite() && *v>0.0);
+        if self.cpu_cores.is_none() && self.graph_ms.is_none() {self.clear_pressure();return;}
+        let frame_budget=1000.0/f64::from(cap.clamp(20,60));
+        let high=self.cpu_cores.is_some_and(|v|v>=1.25)
+            || self.graph_ms.is_some_and(|v|v>=frame_budget*0.70);
+        let low=self.cpu_cores.is_some_and(|v|v<=1.05)
+            && self.graph_ms.is_some_and(|v|v<=frame_budget*0.55);
+        if high {
+            self.high_windows=self.high_windows.saturating_add(1);
+            self.low_windows=0;
+        } else {
+            self.high_windows=0;
+            // A missing or middle-band sample cannot count as low pressure.
+            self.low_windows=if low {self.low_windows.saturating_add(1)} else {0};
+        }
+        if self.high_windows>=3 {self.pressure_active=true;}
+        if self.low_windows>=2 {self.pressure_active=false;}
+        if self.pressure_active {
+            // Telemetry alone may only trim discretionary work at 60 FPS.
+            // Serious/Critical and timed Fair remain the only cap triggers.
+            let floor=if status==1 {2} else if status==0 {1} else {0};
+            if floor>self.rank {self.rank=floor;self.cool_since=None;}
+        }
     }
     pub fn update(&mut self, now:u64, enabled:bool, status:Option<i32>) {
         if !enabled { *self=Self::default(); return; }
@@ -298,7 +338,9 @@ impl ThermalWorkload {
             else if status==1 {1}
             else {0};
         if floor>self.rank { self.rank=floor; self.cool_since=None; }
-        if status==0 && self.rank>0 {
+        // At protective caps, OS Nominal still permits staged recovery;
+        // at 60 FPS, measured sustained pressure postpones restoring extras.
+        if status==0 && self.rank>0 && (self.rank>=3 || !self.pressure_active) {
             let since=*self.cool_since.get_or_insert(now);
             if now.saturating_sub(since)>=120_000 {
                 self.rank-=1;
@@ -322,6 +364,35 @@ mod tests {
             headroom_milli: headroom,
             age_ms: 0,
         })
+    }
+    #[test]
+    fn measured_pressure_is_debounced_and_never_caps_nominal_fps() {
+        let mut p=ThermalWorkload::default();
+        for _ in 0..2 {p.observe_pressure(Some(1.4),Some(12.0),60,0);}
+        assert_eq!(p.rank,0);
+        p.observe_pressure(Some(1.4),Some(12.0),60,0);
+        assert_eq!(p.rank,1);assert_eq!(p.cap(60),60);
+        for t in (0..=140_000).step_by(2000) {p.update(t,true,Some(0));}
+        assert_eq!(p.rank,1);
+        p.observe_pressure(Some(0.9),Some(8.0),60,0);
+        assert!(p.pressure_active);
+        p.observe_pressure(Some(0.9),Some(8.0),60,0);
+        assert!(!p.pressure_active);
+        for t in (142_000..=262_000).step_by(2000) {p.update(t,true,Some(0));}
+        assert_eq!(p.rank,0);
+        p.observe_pressure(None,None,60,0);
+        assert_eq!(p.high_windows,0);
+    }
+    #[test]
+    fn gpu_pressure_requires_valid_windows_and_fair_preserves_sixty() {
+        let mut p=ThermalWorkload::default();
+        p.observe_pressure(None,Some(15.0),60,1);
+        p.observe_pressure(None,None,60,1);
+        for _ in 0..2 {p.observe_pressure(None,Some(15.0),60,1);}
+        assert_eq!(p.rank,0);
+        p.observe_pressure(None,Some(15.0),60,1);
+        assert_eq!(p.rank,2);assert_eq!(p.cap(60),60);
+        p.interrupt();assert_eq!(p.rank,2);assert!(!p.pressure_active);
     }
     #[test]
     fn fixed_resolution_workload_escalates_before_serious_and_recovers_only_on_nominal() {

@@ -616,8 +616,8 @@ impl ThermalRuntime {
     }
     #[cfg(target_os="ios")]
     pub(crate) fn thermal_diagnostics(&self)->String {
-        format!("thermal_workload independent_rank={} fair_ms={} serious_ms={} notifications={}\nsustained_workload rank={} measured_update_fps={:?} fair_ms={} automatic_cap={}\nthermal_policy level={:?} menu_power_saving={} critical_cap={} adaptive_rank={} resolution_policy={} observed_state_ms_nominal_fair_serious_critical={:?} observed_transitions={} quiet_menu_enabled={} quiet_menu_transitions={}",
-            self.workload.rank,self.workload.fair_ms,self.workload.serious_ms,self.thermal_notification_seen,self.sustained.rank,self.sustained.fps,self.sustained.fair_ms,self.automatic_cap,self.policy.level,self.ios_menu_saving,self.ios_critical,if self.resolution_auto { self.resolution_policy.fsr_rank(0).max(self.sustained.rank) } else {0},if self.resolution_auto{"automatic"}else{"manual"},self.ios_thermal_ms,self.ios_thermal_transitions,quiet_menu_enabled(),self.ios_quiet_transitions)
+        format!("thermal_workload independent_rank={} fair_ms={} serious_ms={} notifications={} pressure_active={} high_windows={} low_windows={} sampled_cpu_cores={:?} sampled_graph_ms={:?}\nsustained_workload rank={} measured_update_fps={:?} fair_ms={} automatic_cap={}\nthermal_policy level={:?} menu_power_saving={} critical_cap={} adaptive_rank={} resolution_policy={} observed_state_ms_nominal_fair_serious_critical={:?} observed_transitions={} quiet_menu_enabled={} quiet_menu_transitions={}",
+            self.workload.rank,self.workload.fair_ms,self.workload.serious_ms,self.thermal_notification_seen,self.workload.pressure_active,self.workload.high_windows,self.workload.low_windows,self.workload.cpu_cores,self.workload.graph_ms,self.sustained.rank,self.sustained.fps,self.sustained.fair_ms,self.automatic_cap,self.policy.level,self.ios_menu_saving,self.ios_critical,if self.resolution_auto { self.resolution_policy.fsr_rank(0).max(self.sustained.rank) } else {0},if self.resolution_auto{"automatic"}else{"manual"},self.ios_thermal_ms,self.ios_thermal_transitions,quiet_menu_enabled(),self.ios_quiet_transitions)
     }
     pub(crate) fn render_request(
         &self,
@@ -673,6 +673,39 @@ pub(crate) fn runtime_cap(world: &World, requested: u32) -> u32 {
     requested
 }
 
+// Lightweight rolling window using existing Metal completion counters.
+// No additional native command buffers, callbacks, timers or worker threads.
+#[cfg(target_os="ios")]
+#[derive(Default)]
+struct ThermalProbe {
+    previous: Option<(u64,Option<f64>,[u64;8])>,
+}
+#[cfg(target_os="ios")]
+impl ThermalProbe {
+    fn reset(&mut self) {self.previous=None;}
+    fn sample(&mut self, now:u64)->Option<(Option<f64>,Option<f64>)> {
+        if self.previous.as_ref().is_some_and(|(t,_,_)|now.saturating_sub(*t)<5000) {return None;}
+        let cpu=crate::ios_platform::process_cpu_seconds();
+        let (gpu,_pending)=wgpu::hal::metal::platinum_graph_spans();
+        let (last,old_cpu,old_gpu)=self.previous.replace((now,cpu,gpu))?;
+        let elapsed=now.saturating_sub(last);
+        if !(5000..=7500).contains(&elapsed) {return Some((None,None));}
+        let cores=cpu.zip(old_cpu).and_then(|(new,old)|{
+            let v=(new-old)*1000.0/elapsed as f64;
+            (v.is_finite() && v>=0.0 && v<=32.0).then_some(v)
+        });
+        // Valid complete spans only. The rejected samples are never mixed
+        // into the duration, and sparse/low-quality windows are ignored.
+        let valid=gpu[1].saturating_sub(old_gpu[1]);
+        let rejected=gpu[2].saturating_sub(old_gpu[2]);
+        let span=gpu[3].checked_sub(old_gpu[3]);
+        let graph=span.filter(|_|valid>=3 && valid>=rejected)
+            .map(|us|us as f64/valid as f64/1000.0)
+            .filter(|ms|ms.is_finite() && *ms>0.0 && *ms<=250.0);
+        Some((cores,graph))
+    }
+}
+
 fn thermal_update(
     time: Res<Time<Real>>,
     settings: Res<ThermalSettings>,
@@ -685,6 +718,7 @@ fn thermal_update(
     #[cfg(target_os="ios")] support: Option<Res<crate::upscaler::sgsr2::Support>>,
     #[cfg(target_os="ios")] loading: Option<Res<nvf_play::loading::Loading>>,
     #[cfg(target_os="ios")] pipboy: Option<Res<nvf_play::pipboy::PipBoy>>,
+    #[cfg(target_os="ios")] mut thermal_probe: Local<ThermalProbe>,
 ) {
     let mut boundary = false;
     for event in lifecycle.read() {
@@ -780,7 +814,20 @@ fn thermal_update(
         let previous_workload=runtime.workload.rank;
         let enabled=runtime.automatic_cap || settings.automatic;
         let now=elapsed.as_millis().try_into().unwrap_or(u64::MAX);
-        runtime.workload.update(now,enabled,sample.filter(|s|s.usable()).map(|s|s.status));
+        let gameplay=play.as_ref().is_some_and(|s|*s.get()==nvf_play::PlayState::Playing)
+            && !loading.as_ref().is_some_and(|loading|loading.active())
+            && !pipboy.as_ref().is_some_and(|p|p.opening());
+        let status=sample.filter(|s|s.usable()).map(|s|s.status);
+        if enabled && !boundary && !runtime.suspended && gameplay && status.is_some() {
+            if let Some((cpu,gpu))=thermal_probe.sample(now) {
+                let cap=runtime.effective_cap(pace.as_ref().map_or(60,|p|p.cap));
+                runtime.workload.observe_pressure(cpu,gpu,cap,status.unwrap());
+            }
+        } else {
+            thermal_probe.reset();
+            runtime.workload.clear_pressure();
+        }
+        runtime.workload.update(now,enabled,status);
         if previous_workload!=runtime.workload.rank {
             info!("native thermal workload: rank {} -> {}, resolution_auto={consent}",previous_workload,runtime.workload.rank);
         }
@@ -797,8 +844,6 @@ fn thermal_update(
             _=>0,
         });
         let enabled=consent && support.as_ref().is_some_and(|s|s.0);
-        let gameplay=play.as_ref().is_some_and(|s|*s.get()==nvf_play::PlayState::Playing)
-            && !loading.as_ref().is_some_and(|loading|loading.active());
         let cap=pace.as_ref().map_or(60,|p|p.cap);
         runtime.sustained.update(elapsed.as_millis().try_into().unwrap_or(u64::MAX),
             time.delta_secs_f64()*1000.0,enabled,gameplay,sample.map(|s|s.status),baseline,cap);

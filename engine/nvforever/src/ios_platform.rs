@@ -367,6 +367,9 @@ pub(crate) fn thermal_state() -> Option<usize> {
     }
 }
 fn unix_ms() -> u128 { std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0,|d|d.as_millis()) }
+pub(crate) fn process_cpu_seconds()->Option<f64> {
+    cpu_seconds(libc::CLOCK_PROCESS_CPUTIME_ID)
+}
 fn cpu_seconds(clock:libc::clockid_t) -> Option<f64> {
     let mut t:libc::timespec=unsafe{std::mem::zeroed()};
     (unsafe { libc::clock_gettime(clock,&mut t) }==0 && (0..1_000_000_000).contains(&t.tv_nsec))

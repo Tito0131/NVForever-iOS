@@ -3274,6 +3274,38 @@ pub const SAVE_HOOK: nvf_play::save::SaveHook = nvf_play::save::SaveHook {
 /// legacy ai_progress schema. Paths are replanned against the current navmesh.
 /// On load-order changes, fall back to remapped legacy package progress rather
 /// than trusting nested worldspace, furniture and route FormIDs from another order.
+pub fn snapshot_positions(w: &bevy::prelude::World, game: &mut fnv_game::game::GameSnapshot) -> Result<(), String> {
+    let Some(res) = w.get_resource::<Residents>() else { return Ok(()) };
+    let Some(sim) = w.get_resource::<nvf_play::sim::SimState>() else { return Ok(()) };
+    let Some(phys) = w.get_resource::<PhysState>() else { return Ok(()) };
+    // Only active physical bodies need reconciling. Offscreen NPCs already
+    // publish their positions to the simulation as they walk.
+    for (&id, body) in &phys.npcs {
+        let actor = FormId(id);
+        if actor == FormId::PLAYER_REF || res.core.on_furniture.contains(&id) { continue; }
+        let Some(a) = res.core.ai.agents.get(&actor) else { continue };
+        if a.using.is_some() || !in_loaded_space(&a.walker, phys) { continue; }
+        let Some(saved) = game.sim.refs.get_mut(&actor) else { continue };
+        if saved.deleted() || saved.pos != a.walker.feet { continue; }
+        let before = fnv_nav::Place { space: a.walker.space, pos: a.walker.feet };
+        if fnv_ai::goal::cell_of_place(sim.refs, &before) != saved.cell { continue; }
+        let feet = body.ch.feet;
+        if !feet.iter().all(|v| v.is_finite()) {
+            return Err(format!("NPC {actor} has an invalid physical position"));
+        }
+        // Reject a stale body far from its walker (teleports, unfinished
+        // collision hand-offs). Never derive a new position from a stale body.
+        let displacement = (feet[0] - saved.pos[0]).hypot(feet[1] - saved.pos[1]);
+        if displacement > 128.0 || (feet[2] - saved.pos[2]).abs() > 128.0 { continue; }
+        let place = fnv_nav::Place { space: a.walker.space, pos: feet };
+        if let Some(cell) = fnv_ai::goal::cell_of_place(sim.refs, &place) {
+            saved.cell = Some(cell);
+            saved.pos = feet;
+        }
+    }
+    Ok(())
+}
+
 pub const ACTIVITY_SAVE_HOOK: nvf_play::save::SaveHook = nvf_play::save::SaveHook {
     key: "ai_activity_v1",
     save: |w| serde_json::to_value(w.get_resource::<Residents>()?.core.ai.activity_checkpoints()).ok(),
@@ -3654,8 +3686,7 @@ pub fn drive(
                 }
             }
             if let Some(p) = phys.as_deref_mut() {
-                let ids: Vec<_> = p.npcs.keys().copied().collect();
-                for id in ids { p.remove_npc(id); }
+                p.reset_npc_runtime();
             }
             if let Some(b) = blocks.as_deref_mut() { *b = Default::default(); }
             door_fades.fade_in.clear();
@@ -3714,10 +3745,11 @@ pub fn drive(
     // inner door, SCPT 0x00127959) asks in the scripts' pass, and its trip is sent only
     // after this system has run; the guard started its weapons check in that frame again
     // (#2835, pilot sweep 2026-11-18).
+    let restoring_save = screen.as_deref().is_some_and(|s| s.restoring_save());
     let asked = asked.is_some_and(|mut t| t.read().count() > 0);
     if trips.is_some_and(|mut t| t.read().count() > 0) || asked {
         let arriving = screen.is_some_and(|mut s| std::mem::take(&mut s.arriving));
-        if arriving {
+        if arriving && !restoring_save && !restored_session {
             res.core.begin_trip();
         }
         // The player is leaving: nobody thinks this frame (the loading screen holds the
@@ -3827,8 +3859,10 @@ pub fn drive(
                 drop(span);
                 let span = info_span!("ai::arrive").entered();
                 core.after_hour_jump(&mut rt.game, &nav, world_ref, streamer_ref, phys.as_deref_mut());
-                if !restored_session {
+                if !restoring_save && !restored_session {
                     core.arrive(&mut rt.game, &nav, world_ref, streamer_ref, phys.as_deref_mut());
+                } else {
+                    core.trip = None;
                 }
                 drop(span);
                 let span = info_span!("ai::switch_navmeshes").entered();

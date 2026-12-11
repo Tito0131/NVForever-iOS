@@ -39,15 +39,21 @@ pub struct Progress {
 impl Ai {
     /// The progress of every actor that has some to keep, for a save.
     pub fn progress(&self) -> Vec<Progress> {
-        self.agents
-            .iter()
-            .filter_map(|(&actor, a)| {
-                let package = a.package?;
-                let patrol_point = matches!(a.goal, Some(Goal::Route(_))).then_some(a.route_at);
-                let sandbox = a.sandbox.as_ref().map(|s| s.schedule());
-                (patrol_point.is_some() || sandbox.is_some()).then_some(Progress { actor, package, patrol_point, sandbox })
-            })
-            .collect()
+        // Saving again before visiting a previously saved actor must not erase
+        // its pending patrol/sandbox progress. Live initialized agents take
+        // precedence; actors not joined or not yet assigned a package retain it.
+        let mut progress = self.restored.clone();
+        for (&actor, a) in &self.agents {
+            let Some(package) = a.package else { continue };
+            let patrol_point = matches!(a.goal, Some(Goal::Route(_))).then_some(a.route_at);
+            let sandbox = a.sandbox.as_ref().map(|s| s.schedule());
+            if patrol_point.is_some() || sandbox.is_some() {
+                progress.insert(actor, Progress { actor, package, patrol_point, sandbox });
+            } else {
+                progress.remove(&actor);
+            }
+        }
+        progress.into_values().collect()
     }
 
     /// A loaded save's progress: kept until each actor takes up that package again.
@@ -84,5 +90,24 @@ impl Ai {
         if self.restored.get(&actor).is_some_and(|p| p.patrol_point.is_none() && p.sandbox.is_none()) {
             self.restored.remove(&actor);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resaving_before_actor_joins_preserves_pending_patrol_progress() {
+        let mut ai = Ai::new(crate::AiConfig::default());
+        let actor = FormId(0x100);
+        let package = FormId(0x200);
+        let saved = Progress { actor, package, patrol_point: Some(3), sandbox: None };
+        ai.restore(vec![saved.clone()]);
+        assert_eq!(ai.progress(), vec![saved.clone()]);
+        let mut reloaded = Ai::new(crate::AiConfig::default());
+        reloaded.restore(ai.progress());
+        assert_eq!(reloaded.restored_patrol(actor, package, 5), Some(3));
+        assert!(reloaded.progress().is_empty());
     }
 }

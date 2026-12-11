@@ -1135,6 +1135,61 @@ pub fn owned_loose(world: &World<'_>, merchant: FormId) -> Vec<FormId> {
         .collect()
 }
 
+/// Supplemental stock in containers directly owned by the merchant in its current
+/// cell. These are separate physical inventories, not additions to the primary
+/// chest. Do not include faction property, another merchant's explicit chest, or
+/// disabled/deleted references. Remote DLC staging chests are intentionally not
+/// inferred from their names; their scripts must transfer their stock as authored.
+pub fn owned_stock(world: &World<'_>, merchant: FormId, primary: FormId) -> Vec<FormId> {
+    let placed = world.placed;
+    let (cell, base) = match world.peek(merchant) {
+        Some(s) => (s.cell, s.base),
+        None => match placed.get(merchant) {
+            Some(p) => (p.cell, p.base),
+            None => return Vec::new(),
+        },
+    };
+    let Some(cell) = cell else { return Vec::new() };
+    placed.by_cell.get(&cell).into_iter().flatten().copied().filter(|&id| {
+        if id == primary || id == merchant || placed.is_merchant_container(id) {
+            return false;
+        }
+        let Some(p) = placed.get(id) else { return false };
+        let (actual_cell, item, gone, owner) = match world.peek(id) {
+            Some(s) => (s.cell, s.base, s.deleted(), s.extra.owner),
+            None => (p.cell, p.base, false, p.owner),
+        };
+        actual_cell == Some(cell) && !gone
+            && owner.is_some_and(|o| o == base || o == merchant)
+            && matches!(world.forms.get(item).map(|b| &b.data), Some(BaseData::Container(_)))
+            && world.is_enabled(id).unwrap_or(false)
+    }).collect()
+}
+
+/// Combine matching sale units without losing condition or weapon-mod identity.
+/// The underlying inventories remain separate and are debited at purchase time.
+fn add_owned_stock(world: &mut World<'_>, sources: &[FormId], l: &mut Listing) -> Result<(), SimError> {
+    if sources.is_empty() { return Ok(()) }
+    let mut positions: BTreeMap<Units, usize> = l.rows.iter().enumerate()
+        .filter(|(_, r)| !r.live).map(|(i, r)| (r.units(), i)).collect();
+    for &source in sources {
+        let extra = listing(world, source)?;
+        l.weight += extra.weight;
+        l.value += extra.value;
+        l.hidden += extra.hidden;
+        for row in extra.rows.into_iter().filter(|r| !r.live) {
+            let key = row.units();
+            if let Some(&i) = positions.get(&key) {
+                l.rows[i].count = l.rows[i].count.saturating_add(row.count);
+            } else {
+                positions.insert(key, l.rows.len());
+                l.rows.push(row);
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Add the merchant's owned loose items ([`owned_loose`]) to its column: one row per
 /// item, its units added to a row of the same units (stock or loose) if there is one
 /// [observed: Blake's eight loose beers are one row, observer follow-up to check 256].
@@ -1898,6 +1953,8 @@ impl MenuModel {
             let i = side as usize;
             let mut l = listing(world, t.holder(side))?;
             if side == Side::Container {
+                let sources = owned_stock(world, t.merchant, t.stock);
+                add_owned_stock(world, &sources, &mut l)?;
                 add_owned_loose(world, t.merchant, &mut l);
             }
             weights[i] = l.weight;
@@ -2613,9 +2670,14 @@ impl MenuModel {
         for (u, &n) in &t.offered[player] {
             world.transfer_at(PLAYER, t.stock, u.0, n, units_pick(u))?;
         }
+        let sources = owned_stock(world, t.merchant, t.stock);
         for (u, &n) in &t.offered[merchant] {
-            // From its stock first, then from its owned loose items (`owned_loose`).
-            let moved = world.transfer_at(t.stock, PLAYER, u.0, n, units_pick(u))?;
+            // Debit the same real inventories used to build the listing.
+            let mut moved = world.transfer_at(t.stock, PLAYER, u.0, n, units_pick(u))?;
+            for &source in &sources {
+                if moved >= n { break; }
+                moved += world.transfer_at(source, PLAYER, u.0, n - moved, units_pick(u))?;
+            }
             if moved < n && u.1.is_none() && u.2 == 0 {
                 buy_owned_loose(world, t.merchant, u.0, n - moved, &mut out.picked)?;
             }

@@ -2100,12 +2100,18 @@ impl PhysState {
         matches!(hit.owner, Owner::Terrain { .. }).then_some(lift)
     }
 
-    pub fn reset(&mut self, space: Space) {
+    /// Forget old NPC bodies and placement caches without unloading collision.
+    /// Used after a committed save restore, including a load in the same cell.
+    pub fn reset_npc_runtime(&mut self) {
         for id in self.npcs.keys().copied().collect::<Vec<_>>() {
             self.remove_npc(id);
         }
         self.standing.clear();
         self.left.clear();
+    }
+
+    pub fn reset(&mut self, space: Space) {
+        self.reset_npc_runtime();
         self.loader.clear();
         let all: Vec<PhysCell> = self.cells.keys().copied().collect();
         for c in all {

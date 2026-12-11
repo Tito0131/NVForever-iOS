@@ -3274,9 +3274,26 @@ pub const SAVE_HOOK: nvf_play::save::SaveHook = nvf_play::save::SaveHook {
 /// legacy ai_progress schema. Paths are replanned against the current navmesh.
 /// On load-order changes, fall back to remapped legacy package progress rather
 /// than trusting nested worldspace, furniture and route FormIDs from another order.
-pub fn snapshot_positions(w: &bevy::prelude::World, game: &mut fnv_game::game::GameSnapshot) -> Result<(), String> {
+pub fn snapshot_positions(w: &bevy::prelude::World, game: &mut fnv_game::game::GameSnapshot, engine: &mut nvf_play::save::EngineSnapshot) -> Result<(), String> {
     let Some(res) = w.get_resource::<Residents>() else { return Ok(()) };
     let Some(sim) = w.get_resource::<nvf_play::sim::SimState>() else { return Ok(()) };
+    // Validate the new activity section before the writer accepts the save.
+    // A serialization error must not silently omit every NPC's live activity.
+    let value = engine.extra.remove(ACTIVITY_SAVE_HOOK.key).ok_or("NPC activity checkpoint could not be encoded")?;
+    let mut activities: Vec<fnv_ai::progress::ActivityCheckpoint> = serde_json::from_value(value)
+        .map_err(|e| format!("NPC activity checkpoint could not be decoded: {e}"))?;
+    activities.retain(|saved| {
+        if game.extra.get(&saved.actor).and_then(|e| e.current_package) != Some(saved.package) {
+            return false;
+        }
+        let Some(a) = res.core.ai.agents.get(&saved.actor) else { return true };
+        // SaveGame event handlers may have moved an actor after the final AI
+        // update. Their real new location takes precedence over the old walk.
+        game.sim.refs.get(&saved.actor).is_none_or(|s| !s.deleted()
+            && s.pos == a.walker.feet
+            && s.cell == fnv_ai::goal::cell_of_place(sim.refs, &fnv_nav::Place { space: a.walker.space, pos: a.walker.feet }))
+    });
+    engine.extra.insert(ACTIVITY_SAVE_HOOK.key.to_string(), serde_json::to_value(&activities).map_err(|e| e.to_string())?);
     let Some(phys) = w.get_resource::<PhysState>() else { return Ok(()) };
     // Only active physical bodies need reconciling. Offscreen NPCs already
     // publish their positions to the simulation as they walk.

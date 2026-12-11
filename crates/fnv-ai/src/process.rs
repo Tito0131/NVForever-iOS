@@ -95,7 +95,7 @@ pub const FAR_PROCESS_SECONDS: f32 = 120.0;
 
 /// Where an actor is, for its process level (the engine tells, [`Ai::set_level`])
 /// [documented: GECK wiki (JIP) GetActorsByProcessingLevel].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, serde::Deserialize)]
 pub enum ProcessLevel {
     /// In the loaded interior, or the exterior cells loaded around the player.
     High,

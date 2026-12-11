@@ -1759,7 +1759,7 @@ impl Ai {
     }
 
     pub(crate) fn log(&mut self, game: &Game, actor: FormId, event: AiEvent) {
-        let c = game.world.calendar().ok();
+        let c = game.ai_calendar();
         self.events.push(Logged { time: game.time, days: c.map_or(0.0, |c| c.days_passed), hour: c.map_or(0.0, |c| c.hour), actor, event });
     }
 

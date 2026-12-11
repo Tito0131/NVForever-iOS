@@ -15,7 +15,7 @@ use fnv_nav::{NavGraph, Place, Space};
 use fnv_sim::{FormId, RefTable};
 
 /// What an actor has to do to be where its package wants it.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum Goal {
     /// Nothing to walk to: the package acts where the actor is ("near current
     /// location", or no location).
@@ -49,9 +49,11 @@ pub enum Goal {
     Flee(Flee),
     /// The package type or the location kind is not carried out yet: the actor stays
     /// where it is.
+    #[serde(skip)]
     NotCarriedOut(&'static str),
     /// The location names something that is not in the world: the package cannot be
     /// carried out at all.
+    #[serde(skip)]
     Missing(&'static str),
 }
 
@@ -68,7 +70,7 @@ pub struct Route {
 
 /// What a Dialogue package has its actor do [documented: GECK wiki, Dialogue Package]:
 /// go to the wait location, wait there for the target, go up to it and talk.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Talk {
     /// Whom the actor talks to (the package's target).
     pub target: FormId,
@@ -99,7 +101,7 @@ pub struct Talk {
 /// stands [documented: GECK wiki Category:Packages, "Follow/Escort/Accompany: Idles
 /// play while not moving but waiting for target to move"; hypothesis: that the
 /// target's count / distance is how near it keeps].
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Follow {
     pub target: FormId,
     /// Game units; [`STANDARD_FOLLOW_DISTANCE`] when the record has 0.
@@ -115,7 +117,7 @@ pub const STANDARD_FOLLOW_DISTANCE: f32 = 256.0;
 /// destination", "Follow/Escort/Accompany: Idles play while not moving but waiting for
 /// target to move"; hypothesis: that PKE2 is the distance at which it stops to wait;
 /// packages.md §3.1].
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Escort {
     pub target: FormId,
     /// [`Goal::Near`] or [`Goal::Inside`].
@@ -129,7 +131,7 @@ pub struct Escort {
 pub const STANDARD_ESCORT_DISTANCE: f32 = 200.0;
 
 /// What a Find or Use Item At package looks for.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Wanted {
     /// One placed reference.
     Reference(FormId),
@@ -146,10 +148,22 @@ pub enum Wanted {
 /// An area searched for objects: within `radius` of `centre` (the whole cell when the
 /// location is "in cell": radius infinite); `centre` `None`: around where the actor is
 /// when it searches.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Area {
     pub centre: Option<Place>,
+    #[serde(with = "area_radius")]
     pub radius: f32,
+}
+
+// Unbounded search areas are represented as null rather than a non-finite JSON number.
+mod area_radius {
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+    pub fn serialize<S: Serializer>(r: &f32, s: S) -> Result<S::Ok, S::Error> {
+        r.is_finite().then_some(*r).serialize(s)
+    }
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<f32, D::Error> {
+        Ok(Option::<f32>::deserialize(d)?.unwrap_or(f32::INFINITY))
+    }
 }
 
 impl Area {
@@ -174,7 +188,7 @@ pub const STANDARD_SEARCH_RADIUS: f32 = 512.0;
 /// take it (an item), harvest it (flora), use it (furniture), or go up to it; `count`
 /// of them (the target's count) [hypothesis for what is done with each kind;
 /// packages.md §3.1].
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Find {
     /// The search location as a place to go first ([`Goal::Here`] without one).
     pub search: Box<Goal>,
@@ -198,7 +212,7 @@ pub struct Find {
 /// to the fire location"]: go to the object the package names (or the nearest of its
 /// kind in the area) and use it: sit on furniture, stand at a marker facing its way, or
 /// use an item it carries [hypothesis for the kinds; packages.md §3.1].
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct UseAt {
     pub at: Box<Goal>,
     pub area: Area,
@@ -214,7 +228,7 @@ pub struct UseAt {
 /// (procedure WAIT_AMBUSH), not sneaking although the package says Hide While
 /// Ambushing, packages.md §4]: go to `wait`, wait there, and fight the first enemy in
 /// `trigger`.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Ambush {
     pub wait: Box<Goal>,
     pub trigger: Trigger,
@@ -232,7 +246,7 @@ pub struct Ambush {
 /// actor, when it is an enemy) to the package's location, or, without one, until it is
 /// `distance` from the threat; it does not fight [hypothesis for the threat and the
 /// distance; packages.md §3.1].
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Flee {
     pub from: Option<FormId>,
     /// Game units; [`flee_distance`] when the target names none.
@@ -264,7 +278,7 @@ pub const STANDARD_TALK_DISTANCE: f32 = 150.0;
 
 /// Where the target of a Dialogue package has to be for the actor to set off towards it
 /// [documented: GECK wiki, Dialogue Package, Trigger Location].
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum Trigger {
     /// The package has no trigger location: the actor goes up to the target at once.
     None,

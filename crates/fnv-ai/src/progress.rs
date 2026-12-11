@@ -1,22 +1,7 @@
-//! What of an actor's package progress a save keeps (docs/design/save-load.md §3.3, §5
-//! item 4). The package itself, and whether its goal is met, are the game's and saved with
-//! it (`fnv_game`); the AI starts a package again from where the actor stands after a
-//! load. Two things would show as a jump back:
-//!
-//! - **A patrol's point.** One that does not repeat starts at its first point, so a
-//!   patroller saved half-way walked back to the start [documented: GECK wiki, Patrol
-//!   Package, for the start]; a repeatable one starts at the nearest point. The save keeps
-//!   the point being walked to.
-//! - **A sandbox's day.** Its sleep and meal times are rolled from random numbers that
-//!   started again at a load, so a sandboxer could find itself due for bed at another hour
-//!   on the same day. The save keeps the day's times and where the numbers stand
-//!   ([`crate::sandbox::Schedule`]).
-//!
-//! Each is put back the first time the actor takes up the same package after the load; an
-//! actor whose package changed meanwhile starts it afresh [design]. Not kept: a wait at a
-//! patrol point (it waits its full time again), walks under way, furniture in use, a
-//! Dialogue package's phase, errands (save-load.md §3.3: rebuilt from the packages)
-//! [design].
+//! NPC save checkpoints. The simulation owns reference positions and game time;
+//! the resident AI owns live package goals, activity, deadlines and movement
+//! destinations. Legacy patrol/sandbox progress remains readable. Navigation
+//! paths are rebuilt from saved positions rather than serializing graph indices.
 
 use crate::carry::{Activity, Ai};
 use crate::goal::Goal;
@@ -193,6 +178,18 @@ impl Ai {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn complex_goal_preserves_the_original_target_and_unbounded_search_area() {
+        let goal = Goal::Find(crate::goal::Find {
+            search: Box::new(Goal::Here), area: crate::goal::Area::ANYWHERE,
+            wanted: crate::goal::Wanted::Reference(FormId(0x1234)),
+            count: 2, distance: 48.0, kill: false, steal: true, buy: false,
+        });
+        let captured = SavedGoal::capture(&goal).unwrap();
+        let decoded: SavedGoal = serde_json::from_slice(&serde_json::to_vec(&captured).unwrap()).unwrap();
+        assert_eq!(decoded.into_goal(), Some(goal));
+    }
 
     #[test]
     fn live_activity_checkpoint_round_trips_and_survives_resave_before_join() {

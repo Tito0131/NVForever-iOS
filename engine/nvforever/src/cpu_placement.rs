@@ -327,7 +327,14 @@ fn rayon_threads(pool_threads: Option<usize>, player_set: bool) -> Option<usize>
 }
 
 fn rayon_pool(threads: usize) -> rayon::ThreadPoolBuilder {
-    rayon::ThreadPoolBuilder::new().num_threads(threads).thread_name(|i| format!("nvf-rayon-{i}"))
+    let builder = rayon::ThreadPoolBuilder::new().num_threads(threads).thread_name(|i| format!("nvf-rayon-{i}"));
+    #[cfg(target_os="ios")]
+    let builder = if crate::ios_platform::a19_profile() {
+        // Rayon handles load-time work the player is waiting for; do not put
+        // it in background QoS and introduce a priority inversion at load.
+        builder.start_handler(|_| crate::ios_platform::apply_worker_qos("rayon", crate::ios_platform::WorkerQos::UserInitiated))
+    } else { builder };
+    builder
 }
 
 /// `[Settings] cpu-cache-placement` of the INI this run reads (`SettingsFile::for_run`).

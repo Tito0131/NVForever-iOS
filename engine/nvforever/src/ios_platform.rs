@@ -171,6 +171,8 @@ pub fn run() -> AppExit {
     let benchmark=benchmark_setup(&doc);
     let model=device_model().unwrap_or_else(||"unknown".into());
     let profile=if a19_profile() {"a19-compute-balanced"} else {"baseline"};
+    // Shared with the vendored render thread, before any worker starts.
+    std::env::set_var("NVF_IOS_NATIVE_WORKER_QOS", if a19_profile() {"1"} else {"0"});
     let log=doc.join("Mojave-Engine-Diagnostics.txt");
     let _=fs::write(&log,format!("Platinum Engine {VERSION}\nDiagnostics schema 3\nBuild identity: {BUILD_ID}\n{benchmark}\nShared NVForever runtime\nNative ARM64 / Metal\nGame data read-only\nSession start unix_ms={}\n", unix_ms()));
     // Record the build's declared target and the actual compile-time feature flags once.
@@ -183,7 +185,7 @@ pub fn run() -> AppExit {
             cfg!(target_feature = "neon"), cfg!(debug_assertions),
             std::thread::available_parallelism().ok().map(|n| n.get()));
         let pools=if a19_profile(){format!("io={A19_IO},async={A19_ASYNC},compute={A19_COMPUTE},rayon_default={A19_RAYON}")}else{"bevy_default".into()};
-        let _=writeln!(out,"hardware model={} runtime_cpu_profile={} requested_pools={} parallel_update_benchmark={} affinity=os_managed",model,profile,pools,benchmark_parallel_update());
+        let _=writeln!(out,"hardware model={} runtime_cpu_profile={} requested_pools={} parallel_update_benchmark={} affinity=os_managed native_worker_qos_requested={}",model,profile,pools,benchmark_parallel_update(),a19_profile());
     }
     // Before the engine creates worker threads. Keep the established iOS landscape adapter.
     std::env::set_var("MOJAVE_LANDSCAPE","1");
@@ -270,6 +272,26 @@ extern "C" {
     fn sel_registerName(name: *const std::ffi::c_char) -> *mut std::ffi::c_void;
     fn objc_msgSend(receiver: *mut std::ffi::c_void, selector: *mut std::ffi::c_void) -> usize;
 }
+// Apple's public pthread QoS API gives the scheduler workload intent, not
+// core affinity. Set it once from the worker itself. Only independent
+// diagnostic I/O is utility; mixed pools can service critical dependencies.
+// Apple: https://developer.apple.com/videos/play/tech-talks/110147/
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum WorkerQos { UserInitiated, Default, Utility }
+
+pub(crate) fn apply_worker_qos(role: &str, qos: WorkerQos) {
+    // Values from Darwin's public sys/qos.h (qos_class_t unsigned enum).
+    extern "C" { fn pthread_set_qos_class_self_np(qos_class: u32, relative_priority: std::ffi::c_int) -> std::ffi::c_int; }
+    let class = match qos {
+        WorkerQos::UserInitiated => 0x19,
+        WorkerQos::Default => 0x15,
+        WorkerQos::Utility => 0x11,
+    };
+    let result = unsafe { pthread_set_qos_class_self_np(class, 0) };
+    if result == 0 { bevy::log::info!("native iOS worker QoS: {role} {qos:?}"); }
+    else { bevy::log::warn!("native iOS worker QoS: {role} {qos:?} failed ({result}); OS scheduling retained"); }
+}
+
 pub(crate) fn thermal_state() -> Option<usize> {
     unsafe {
         let class = objc_getClass(c"NSProcessInfo".as_ptr());
@@ -320,6 +342,7 @@ pub(crate) fn append_diagnostics(line:String) {
         let doc=documents()?;
         let (tx,rx)=mpsc::sync_channel::<String>(4);
         std::thread::Builder::new().name("mojave-diagnostics".into()).spawn(move ||{
+            if a19_profile() { apply_worker_qos("diagnostics", WorkerQos::Utility); }
             use std::io::{Read,Seek,SeekFrom,Write};
             let mut offset=0u64;
             for mut report in rx {

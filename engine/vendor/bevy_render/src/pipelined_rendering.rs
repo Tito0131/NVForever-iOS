@@ -252,6 +252,16 @@ impl Plugin for PipelinedRenderingPlugin {
         std::thread::Builder::new()
             .name("Render thread".into())
             .spawn(move || {
+                #[cfg(target_os = "ios")]
+                if std::env::var_os("NVF_IOS_NATIVE_WORKER_QOS").as_deref() == Some(std::ffi::OsStr::new("1")) {
+                    // Public Darwin QoS: the render worker is deadline-sensitive
+                    // but not the UI event thread. Preserve ordinary OS scheduling
+                    // on failure and never pin it to a specific core.
+                    extern "C" { fn pthread_set_qos_class_self_np(qos_class: u32, relative_priority: std::ffi::c_int) -> std::ffi::c_int; }
+                    let result = unsafe { pthread_set_qos_class_self_np(0x19, 0) };
+                    if result == 0 { bevy_log::info!("native iOS worker QoS: render UserInitiated"); }
+                    else { bevy_log::warn!("native iOS worker QoS: render UserInitiated failed ({result})"); }
+                }
                 #[cfg(feature = "trace")]
                 let _span = bevy_log::info_span!("render thread").entered();
 

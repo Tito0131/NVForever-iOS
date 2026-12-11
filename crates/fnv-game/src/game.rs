@@ -1917,6 +1917,8 @@ pub struct Game<'a> {
     /// A script moved the clock by more than [`crate::ai::SCRIPT_HOUR_JUMP`] since the
     /// engine last took it ([`Game::take_hour_jump`], #2353). Not part of the saved state.
     pub hour_jump: Option<HourJump>,
+    /// Temporary AI scheduling clock for a previously elapsed rest hour. Never saved.
+    pub(crate) rest_ai_calendar: Option<fnv_sim::clock::Calendar>,
     /// Sleeping and waiting as scripts see and ask for them (`crate::rest`); the menu is
     /// the engine's. Not part of the saved state.
     pub rest: crate::rest::Rest,
@@ -3264,6 +3266,7 @@ impl<'a> Game<'a> {
             brought_along: BTreeSet::new(),
             package_door_notes: Vec::new(),
             hour_jump: None,
+            rest_ai_calendar: None,
             rest: Default::default(),
             detection: Default::default(),
             detection_round: None,

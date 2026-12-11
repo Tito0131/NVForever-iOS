@@ -180,6 +180,7 @@ pub(super) struct Sustained {
     pub fair_ms: u64,
     window_ms: f64,
     window_frames: u32,
+    last_target: Option<u32>,
     last_ms: Option<u64>,
     last_change: Option<u64>,
     cool_since: Option<u64>,
@@ -193,6 +194,15 @@ impl Sustained {
             return;
         }
         let status=status.unwrap();
+        let target=sustained_gameplay_cap(cap);
+        if self.last_target.replace(target)!=Some(target) {
+            // A deliberate change in the admission ceiling invalidates the
+            // old cadence window, not the observed thermal workload floor.
+            self.window_ms=0.0;
+            self.window_frames=0;
+            self.fps=None;
+            self.cool_since=None;
+        }
         let gap=self.last_ms.replace(now).map_or(0, |last| now.saturating_sub(last));
         if gap>5000 {
             self.fair_ms=0;
@@ -231,7 +241,7 @@ impl Sustained {
         self.fps=Some(fps);
         self.window_ms=0.0;
         self.window_frames=0;
-        let target=if cap==0 {60} else {cap.min(60)} as f32;
+        let target=target as f32;
         if fps<target*0.90 {
             self.cool_since=None;
             let effective=self.rank.max(baseline);
@@ -472,6 +482,19 @@ mod tests {
         }
         assert_eq!(p.rank,2);
         p.update(80000,16.0,false,true,Some(0),2,60);
+        assert_eq!(p.rank,0);
+    }
+    #[test]
+    fn sustained_does_not_mix_frame_cadence_across_cap_changes() {
+        let mut p=Sustained::default();
+        for i in 0..180 {p.update(i*25,25.0,true,true,Some(0),0,60);}
+        assert!(p.fps.is_none());
+        p.update(4500,1000.0/45.0,true,true,Some(0),0,45);
+        assert!(p.fps.is_none());
+        assert_eq!(p.rank,0);
+        assert_eq!(p.window_frames,1);
+        for i in 1..=230 {p.update(4500+i*22,1000.0/45.0,true,true,Some(0),0,45);}
+        assert!(p.fps.is_some_and(|fps|(fps-45.0).abs()<0.01));
         assert_eq!(p.rank,0);
     }
     #[test]

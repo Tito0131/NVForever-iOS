@@ -35,7 +35,7 @@ use fnv_sim::FormId;
 use serde::Serialize;
 
 /// How far an actor is with one of these packages.
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, serde::Deserialize)]
 #[serde(tag = "errand", rename_all = "snake_case")]
 pub enum Errand {
     /// Escort: on its way, or standing for the one it leads to come up.

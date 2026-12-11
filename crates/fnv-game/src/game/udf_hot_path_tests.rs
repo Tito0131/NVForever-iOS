@@ -292,3 +292,27 @@ fn queued_rest_hours_use_their_own_ai_calendar_without_rewinding_world() {
         assert_eq!(game.world.calendar().unwrap(), live);
     }
 }
+
+#[test]
+fn active_npc_script_orders_survive_a_save_round_trip() {
+    use crate::use_weapon::WeaponUse;
+    let fixture = fixture();
+    let mut game = game(&fixture);
+    let actor = FormId(0x1234);
+    let target = FormId(0x5678);
+    let mut order = WeaponUse::of_script(None, None, target, 7, false, false, false, false, None);
+    order.fired = 3;
+    order.left_in_volley = Some(4);
+    order.in_place = true;
+    game.give_weapon_use(actor, order);
+    game.walk_up_greets.insert(actor, Some(FormId(0x8765)));
+    let before = game.snapshot();
+    let after: crate::game::GameSnapshot = serde_json::from_slice(&serde_json::to_vec(&before).unwrap()).unwrap();
+    let world = World::restore(&fixture.forms, &fixture.refs, &after.sim).unwrap();
+    let mut restored = Game::restore(&fixture.data, world, game.cfg, &after).unwrap();
+    assert_eq!(restored.weapon_uses, game.weapon_uses);
+    assert_eq!(restored.walk_up_greets, game.walk_up_greets);
+    assert_eq!(restored.weapon_use_seq, game.weapon_use_seq);
+    restored.give_weapon_use(actor, WeaponUse::of_script(None, None, target, 2, false, false, false, false, None));
+    assert!(restored.weapon_use_seq > game.weapon_use_seq);
+}

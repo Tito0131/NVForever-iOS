@@ -137,7 +137,7 @@ impl Default for PathParams {
 }
 
 /// A position in a space.
-#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, serde::Deserialize)]
 pub struct Place {
     pub space: Space,
     pub pos: [f32; 3],

@@ -280,6 +280,7 @@ pub(super) struct ThermalWorkload {
     pub pressure_active: bool,
     pub cpu_cores: Option<f64>,
     pub graph_ms: Option<f64>,
+    fair_quiet_windows: u8,
     last: Option<(u64,i32)>,
     cool_since: Option<u64>,
 }
@@ -297,6 +298,7 @@ impl ThermalWorkload {
     pub fn clear_pressure(&mut self) {
         self.high_windows=0; self.low_windows=0; self.pressure_active=false;
         self.cpu_cores=None; self.graph_ms=None;
+        self.fair_quiet_windows=0;
     }
     // Five-second, foreground-only observations. Aggregate process CPU
     // occupancy is not serial CPU frame time; the graph span is only a
@@ -321,6 +323,11 @@ impl ThermalWorkload {
             // A middle-band sample cannot count as low pressure.
             self.low_windows=if low {self.low_windows.saturating_add(1)} else {0};
         }
+        // Only consecutive complete low-pressure samples at 60 FPS in Fair
+        // permit the bounded extension; missing or mixed signals fail closed.
+        self.fair_quiet_windows=if status==1 && cap==60 && complete && low && !high {
+            self.fair_quiet_windows.saturating_add(1)
+        } else {0};
         if self.high_windows>=3 {self.pressure_active=true;}
         if self.low_windows>=if complete {2} else {4} {self.pressure_active=false;}
         if self.pressure_active {
@@ -340,12 +347,16 @@ impl ThermalWorkload {
             self.cool_since=None;
             self.fair_ms=0;
             self.serious_ms=0;
+            self.fair_quiet_windows=0;
         }
         self.last=Some((now,status));
         if status==1 { self.fair_ms=self.fair_ms.saturating_add(gap); }
         if status>=3 { self.serious_ms=self.serious_ms.saturating_add(gap); }
+        // A low measured workload can defer the Fair-only cap, never cancel
+        // Serious/Critical protection. Five minutes is a hard Fair ceiling.
+        let fair_limit=if self.fair_quiet_windows>=2 && !self.pressure_active {300_000} else {120_000};
         let floor=if status>=6 || self.serious_ms>=60_000 {4}
-            else if status>=3 || self.fair_ms>=120_000 {3}
+            else if status>=3 || self.fair_ms>=fair_limit {3}
             else if self.fair_ms>=30_000 {2}
             else if status==1 {1}
             else {0};
@@ -446,6 +457,35 @@ mod tests {
         assert_eq!(p.rank,3,"suspension cannot restore workload");
         p.update(1_002_000,true,None);
         assert_eq!(p.rank,3,"feedback loss cannot restore workload");
+    }
+    #[test]
+    fn quiet_fair_extension_is_bounded_and_fails_closed() {
+        let mut p=ThermalWorkload::default();
+        p.update(0,true,Some(1));
+        for t in (2000..=300_000).step_by(2000) {
+            if t%10_000==0 {p.observe_pressure(Some(0.9),Some(8.0),60,1);}
+            p.update(t,true,Some(1));
+            if t>=120_000 && t<300_000 {assert_eq!(p.cap(60),60);}
+        }
+        assert_eq!(p.cap(60),45);
+        let mut q=ThermalWorkload::default();
+        q.update(0,true,Some(1));
+        for t in (2000..=120_000).step_by(2000) {
+            if t%10_000==0 {q.observe_pressure(Some(0.9),Some(8.0),60,1);}
+            q.update(t,true,Some(1));
+        }
+        assert_eq!(q.cap(60),60);
+        q.observe_pressure(Some(0.9),None,60,1);
+        q.update(122_000,true,Some(1));
+        assert_eq!(q.cap(60),45);
+        let mut s=ThermalWorkload::default();
+        s.update(0,true,Some(1));
+        s.observe_pressure(Some(0.9),Some(8.0),60,1);
+        s.observe_pressure(Some(0.9),Some(8.0),60,1);
+        s.update(2000,true,Some(3));
+        assert_eq!(s.cap(60),45);
+        s.update(4000,true,Some(6));
+        assert_eq!(s.cap(60),30);
     }
     #[test]
     fn sustainable_cap_applies_before_heat_and_preserves_lower_limits() {

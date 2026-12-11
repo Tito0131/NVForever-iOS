@@ -2038,6 +2038,7 @@ fn mobile_back(
     mut close: MessageWriter<nvf_play::menu::MenuInput>,
     active_menu: Option<Res<nvf_play::menu::ActiveMenu>>,
     container_tiles: Option<Res<nvf_play::tiles::container_menu::ContainerTiles>>,
+    barter_tiles: Option<Res<nvf_play::tiles::barter_menu::BarterTiles>>,
 ) {
     let (Ok(w),Ok((mut node,mut visible)))=(window.single(),button.single_mut()) else {return;};
     let safe=safe.as_deref().copied().unwrap_or_default();
@@ -2045,12 +2046,14 @@ fn mobile_back(
     let bounds=Rect::from_corners(Vec2::new(w.width()-right-82.0,top),Vec2::new(w.width()-right,top+44.0));
     if node.right!=Val::Px(right){node.right=Val::Px(right);} if node.top!=Val::Px(top){node.top=Val::Px(top);}
     if let Ok(mut glyph)=glyph.single_mut(){let color=nvf_play::interface::amber(255.0);if glyph.color!=color{glyph.color=color;}}
-    // The hand-built container menu already owns a labelled Back button.
-    // Retain the overlay for tiled containers and other menus without that button.
-    let container_owns_back=active_menu.as_deref().and_then(|m|m.0.as_ref()).is_some_and(|m|
-        matches!(m.mode,nvf_play::menu::model::Mode::Container(_)) && m.quantity.is_none())
-        && container_tiles.as_deref().is_none_or(|t|t.menu.is_none());
-    let show=state.mobile_item_menu && !container_owns_back && !state.suspended && w.focused && layout.editor.is_none();
+    // Mirror menu::draw's ownership: hand-built item menus provide their own
+    // labelled Back button. Tiled menus and quantity prompts retain the fallback.
+    let item_tiled=container_tiles.as_deref().is_some_and(|t|t.menu.is_some())
+        || barter_tiles.as_deref().is_some_and(|t|t.menu().is_some());
+    let item_owns_back=active_menu.as_deref().and_then(|m|m.0.as_ref()).is_some_and(|m|
+        matches!(m.mode,nvf_play::menu::model::Mode::Container(_) | nvf_play::menu::model::Mode::Barter(_)) && m.quantity.is_none())
+        && !item_tiled;
+    let show=state.mobile_item_menu && !item_owns_back && !state.suspended && w.focused && layout.editor.is_none();
     visible.set_if_neq(if show {Visibility::Inherited} else {Visibility::Hidden});
     if show && touches.iter_just_released().any(|t| bounds.contains(t.start_position()) && bounds.contains(t.position()) && t.position().distance(t.start_position())<18.0) {
         close.write(nvf_play::menu::MenuInput(nvf_play::menu::model::Command::Close));

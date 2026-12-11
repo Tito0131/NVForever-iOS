@@ -60,7 +60,7 @@ pub struct Strength {
 }
 
 /// Why the combat AI wants a fighter somewhere ([`Post`]).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PostKind {
     /// Behind cover, out of its target's sight: the run there from elsewhere, turned the

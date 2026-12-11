@@ -3282,16 +3282,16 @@ pub fn snapshot_positions(w: &bevy::prelude::World, game: &mut fnv_game::game::G
     let value = engine.extra.remove(ACTIVITY_SAVE_HOOK.key).ok_or("NPC activity checkpoint could not be encoded")?;
     let mut activities: Vec<fnv_ai::progress::ActivityCheckpoint> = serde_json::from_value(value)
         .map_err(|e| format!("NPC activity checkpoint could not be decoded: {e}"))?;
+    let teleported = w.get_resource::<nvf_play::script::ScriptState>()
+        .and_then(|s| s.rt.as_ref()).map(|rt| &rt.game.teleported);
     activities.retain(|saved| {
-        if game.extra.get(&saved.actor).and_then(|e| e.current_package) != Some(saved.package) {
-            return false;
-        }
-        let Some(a) = res.core.ai.agents.get(&saved.actor) else { return true };
-        // SaveGame event handlers may have moved an actor after the final AI
-        // update. Their real new location takes precedence over the old walk.
-        game.sim.refs.get(&saved.actor).is_none_or(|s| !s.deleted()
-            && s.pos == a.walker.feet
-            && s.cell == fnv_ai::goal::cell_of_place(sim.refs, &fnv_nav::Place { space: a.walker.space, pos: a.walker.feet }))
+        // SaveGame handlers can deliberately MoveTo an NPC after the last AI
+        // update. Use the actual script notification, not positional equality:
+        // sitting, physics interpolation and rotation may legitimately differ
+        // from the walker's feet without invalidating the saved behavior.
+        game.extra.get(&saved.actor).and_then(|e| e.current_package) == Some(saved.package)
+            && !teleported.is_some_and(|ids| ids.contains(&saved.actor))
+            && game.sim.refs.get(&saved.actor).is_none_or(|s| !s.deleted())
     });
     engine.extra.insert(ACTIVITY_SAVE_HOOK.key.to_string(), serde_json::to_value(&activities).map_err(|e| e.to_string())?);
     let Some(phys) = w.get_resource::<PhysState>() else { return Ok(()) };
@@ -3299,7 +3299,8 @@ pub fn snapshot_positions(w: &bevy::prelude::World, game: &mut fnv_game::game::G
     // publish their positions to the simulation as they walk.
     for (&id, body) in &phys.npcs {
         let actor = FormId(id);
-        if actor == FormId::PLAYER_REF || res.core.on_furniture.contains(&id) { continue; }
+        if actor == FormId::PLAYER_REF || res.core.on_furniture.contains(&id)
+            || teleported.is_some_and(|ids| ids.contains(&actor)) { continue; }
         let Some(a) = res.core.ai.agents.get(&actor) else { continue };
         if a.using.is_some() || !in_loaded_space(&a.walker, phys) { continue; }
         let Some(saved) = game.sim.refs.get_mut(&actor) else { continue };

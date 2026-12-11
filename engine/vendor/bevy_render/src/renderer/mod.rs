@@ -130,18 +130,30 @@ pub fn render_system(
     #[cfg(feature = "trace")]
     let _span = info_span!("main_render_schedule").entered();
 
-    // Admit only a single normal camera and a single late surface, with no
-    // screenshot or readback consumer of the stand-in. The output node
-    // independently checks exact attachment identity and replacement mode.
+    // A stand-in is a render attachment + copy source, never a sampled
+    // texture. Independent offscreen cameras do not write this window.
+    // Admit one window-output camera only, with no known readback consumer.
+    // The final node additionally checks exact attachment identity and
+    // full replacement (no viewport/blending). Multiple window writers
+    // retain normal composition and the copy path.
     #[cfg(target_os = "ios")]
     if crate::view::window::platinum_late_direct_enabled() {
-        let allowed = world.resource::<crate::camera::SortedCameras>().0.len() == 1
-            && !crate::view::screenshot::has_pending_screenshots(world)
+        let allowed = !crate::view::screenshot::has_pending_screenshots(world)
             && !crate::gpu_readback::has_pending_readbacks(world);
+        let (mut output_writers, mut writer) = (0usize, None);
+        for sorted in &world.resource::<crate::camera::SortedCameras>().0 {
+            if let Some(camera) = world.get::<ExtractedCamera>(sorted.entity) {
+                if let Some(NormalizedRenderTarget::Window(target)) = &camera.target {
+                    output_writers += 1;
+                    writer = Some(target.entity());
+                }
+            }
+        }
         if let Ok((_, mut windows, _, _)) = present_state.get_mut(world) {
             let one_window = windows.iter().count() == 1;
-            for (_, mut window, surface) in &mut windows {
-                let eligible = allowed && one_window && surface.is_some() && window.late_copy_ready();
+            for (entity, mut window, surface) in &mut windows {
+                let eligible = allowed && one_window && output_writers == 1
+                    && writer == Some(entity.entity()) && surface.is_some() && window.late_copy_ready();
                 window.platinum_allow_late_direct(eligible);
             }
         }

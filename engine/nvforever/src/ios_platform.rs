@@ -84,7 +84,9 @@ fn benchmark_setup(doc:&Path)->String {
     std::env::set_var("NVF_PLATINUM_SGSR_FUSED_DEPTH","0");
     std::env::set_var("NVF_PLATINUM_SGSR_SKIP_EXPANSION","1");
     std::env::set_var("NVF_PLATINUM_FULL_GRADE","1");
-    std::env::set_var("NVF_PLATINUM_LATE_DIRECT","0");
+    // Preserve late drawable acquisition but render the final replace pass
+    // directly to it whenever the graph proves a single output writer.
+    std::env::set_var("NVF_PLATINUM_LATE_DIRECT",if direct_default {"1"} else {"0"});
     std::env::set_var("NVF_PLATINUM_SGSR_MARKED_ALPHA","1");
     std::env::set_var("NVF_PLATINUM_SPARSE_TRANSFORMS","1");
     std::env::set_var("NVF_PLATINUM_VISIBILITY_REUSE","1");
@@ -134,7 +136,7 @@ fn benchmark_setup(doc:&Path)->String {
     std::env::set_var("NVF_PLATINUM_SGSR_FUSED_DEPTH",if b.sgsr_fused_depth.unwrap_or(false){"1"}else{"0"});
     std::env::set_var("NVF_PLATINUM_SGSR_SKIP_EXPANSION",if b.sgsr_skip_depth_expansion.unwrap_or(true){"1"}else{"0"});
     std::env::set_var("NVF_PLATINUM_FULL_GRADE",if b.full_output_grade_fusion.unwrap_or(true){"1"}else{"0"});
-    std::env::set_var("NVF_PLATINUM_LATE_DIRECT",if b.late_direct_output.unwrap_or(false){"1"}else{"0"});
+    std::env::set_var("NVF_PLATINUM_LATE_DIRECT",if b.late_direct_output.unwrap_or(direct_default && gameplay && !b.full_render_diagnostics){"1"}else{"0"});
     std::env::set_var("NVF_PLATINUM_SGSR_MARKED_ALPHA",if b.sgsr_marked_alpha.unwrap_or(true){"1"}else{"0"});
     std::env::set_var("NVF_PLATINUM_SPARSE_TRANSFORMS",if b.sparse_transforms.unwrap_or(true){"1"}else{"0"});
     std::env::set_var("NVF_PLATINUM_VISIBILITY_REUSE",if b.visibility_reuse.unwrap_or(true){"1"}else{"0"});
@@ -524,6 +526,8 @@ pub(crate) fn sample_performance(
     let _=writeln!(line,"cpu_transform enabled={sparse_transforms} cumulative_sparse_passes={sparse_passes} cumulative_unique_dirty_marks={sparse_marks} cumulative_dense_fallbacks={dense_passes}");
     let _=writeln!(line,"image_sgsr_marked_alpha enabled={} cumulative_restore_draws_skipped={}",crate::upscaler::sgsr2::platinum_marked_upscale_enabled(),crate::upscaler::sgsr2::marked_alpha_draws_skipped());
     let (late_direct, direct_presents, direct_copy_bytes, direct_fallbacks)=bevy::render::view::window::platinum_late_direct_totals();
+    let (direct_eligible,direct_deferred)=bevy::render::view::window::platinum_late_direct_admission_totals();
+    let _=writeln!(line,"image_late_direct_admission cumulative_eligible={direct_eligible} cumulative_deferred={direct_deferred}");
     let _=writeln!(line,"image_late_direct enabled={late_direct} cumulative_presents={direct_presents} cumulative_logical_copy_bytes_skipped={direct_copy_bytes} cumulative_materialized_fallbacks={direct_fallbacks}");
     let _=writeln!(line,"image_full_output_grade enabled={} cumulative_fused_draws={}",crate::upscaler::sgsr2::platinum_full_grade_enabled(),bevy::core_pipeline::tonemapping::platinum_full_grade_draws());
     let (sgsr_fused, sgsr_skip_expand, sgsr_fused_frames, sgsr_expand_skips, sgsr_copy_bytes)=crate::upscaler::sgsr2::depth_pipeline_totals();

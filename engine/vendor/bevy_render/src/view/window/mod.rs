@@ -383,6 +383,15 @@ static PLATINUM_LATE_DIRECT_BYTES: core::sync::atomic::AtomicU64 = core::sync::a
 #[cfg(target_os = "ios")]
 static PLATINUM_LATE_DIRECT_FALLBACKS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 #[cfg(target_os = "ios")]
+static PLATINUM_LATE_DIRECT_ELIGIBLE: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+#[cfg(target_os = "ios")]
+static PLATINUM_LATE_DIRECT_DEFERRED: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+#[cfg(target_os = "ios")]
+pub fn platinum_late_direct_admission_totals() -> (u64,u64) {
+    use core::sync::atomic::Ordering::Relaxed;
+    (PLATINUM_LATE_DIRECT_ELIGIBLE.load(Relaxed), PLATINUM_LATE_DIRECT_DEFERRED.load(Relaxed))
+}
+#[cfg(target_os = "ios")]
 pub fn platinum_late_direct_totals() -> (bool, u64, u64, u64) {
     use core::sync::atomic::Ordering::Relaxed;
     (platinum_late_direct_enabled(), PLATINUM_LATE_DIRECT_PRESENTS.load(Relaxed),
@@ -393,6 +402,7 @@ impl ExtractedWindow {
     #[cfg(target_os = "ios")]
     pub(crate) fn platinum_allow_late_direct(&mut self, allowed: bool) {
         self.late_direct_allowed = allowed;
+        if allowed { PLATINUM_LATE_DIRECT_ELIGIBLE.fetch_add(1, core::sync::atomic::Ordering::Relaxed); }
         *self.late_direct_blit.get_mut().unwrap_or_else(|e| e.into_inner()) = None;
     }
 
@@ -409,6 +419,7 @@ impl ExtractedWindow {
         let mut slot = self.late_direct_blit.lock().unwrap_or_else(|e| e.into_inner());
         if slot.is_some() { return false; }
         *slot = Some(PlatinumLateBlit { pipeline: pipeline.clone(), group: group.clone() });
+        PLATINUM_LATE_DIRECT_DEFERRED.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
         true
     }
 

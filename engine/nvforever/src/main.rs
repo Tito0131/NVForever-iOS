@@ -2836,6 +2836,7 @@ pub(crate) fn run_with_args(line: Vec<String>) -> AppExit {
             // Patrols and sandboxes go on after a load where the save had them.
             if play.is_some() {
                 nvf_play::save::add_save_hook(&mut app, residents::SAVE_HOOK);
+                nvf_play::save::add_save_hook(&mut app, residents::ACTIVITY_SAVE_HOOK);
             }
             // Load doors: bodies fade out and in, the doors sound (door_fade.rs).
             app.init_resource::<door_fade::DoorFades>()

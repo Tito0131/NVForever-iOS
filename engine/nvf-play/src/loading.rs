@@ -339,7 +339,7 @@ impl Loading {
         self.cover && self.trip.is_none() && self.start.is_none()
     }
 
-    pub(crate) fn restoring_save(&self) -> bool {
+    pub fn restoring_save(&self) -> bool {
         self.restored_trip && self.trip.is_some()
     }
 

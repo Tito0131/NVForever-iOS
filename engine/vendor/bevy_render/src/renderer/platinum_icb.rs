@@ -49,10 +49,13 @@ pub fn platinum_prepare_indexed_icbs(ctx: &mut RenderContext, batches: &[Platinu
     let mut encoder = ctx.render_device().create_command_encoder(&wgpu::CommandEncoderDescriptor {
         label: Some("platinum indexed ICB producer"),
     });
-    unsafe {
+    let prepared = unsafe {
         encoder.as_hal_mut::<wgpu::hal::api::Metal, _, _>(|raw| {
-            if let Some(raw) = raw { raw.platinum_prepare_indexed_icbs(&jobs); }
-        });
+            raw.map_or(0, |raw| raw.platinum_prepare_indexed_icbs(&jobs))
+        })
+    };
+    // Do not seal the existing graph or submit an empty fallback encoder.
+    if prepared != 0 {
+        ctx.add_command_buffer(encoder.finish());
     }
-    ctx.add_command_buffer(encoder.finish());
 }

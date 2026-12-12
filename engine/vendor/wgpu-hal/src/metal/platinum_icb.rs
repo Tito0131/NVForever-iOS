@@ -7,7 +7,7 @@ use objc2_foundation::{NSRange, NSString};
 use objc2_metal::{
     MTLArgumentEncoder, MTLBlitCommandEncoder, MTLCommandEncoder, MTLCompileOptions, MTLGPUFamily,
     MTLIndirectCommandBuffer, MTLIndirectCommandBufferDescriptor, MTLIndirectCommandType,
-    MTLResourceOptions, MTLFunction,
+    MTLResourceOptions, MTLFunction, MTLHazardTrackingMode,
 };
 use core::{ffi::c_void, ptr::NonNull};
 
@@ -61,7 +61,8 @@ static MAIN_EXECUTIONS: atomic::AtomicU64 = atomic::AtomicU64::new(0);
 static DEPTH_EXECUTIONS: atomic::AtomicU64 = atomic::AtomicU64::new(0);
 static OPTIMIZED_BATCHES: atomic::AtomicU64 = atomic::AtomicU64::new(0);
 // 0 = not suspended, 1 = indirect validation, 2 = main receipt failure,
-// 3 = native kernel creation failure, 4 = unsupported device/queue.
+// 3 = native kernel creation failure, 4 = unsupported device/queue,
+// 5 = repeated native preparation failure, 6 = HAL labels unavailable.
 static SUSPEND_REASON: atomic::AtomicU64 = atomic::AtomicU64::new(0);
 pub fn platinum_icb_audit_totals() -> [u64; 6] {
     use atomic::Ordering::Relaxed;
@@ -78,6 +79,14 @@ pub fn platinum_icb_suspend_for_indirect_validation() {
         SUSPEND_REASON.store(1, atomic::Ordering::Relaxed);
         SUSPENDED.store(true, atomic::Ordering::Relaxed);
         log::warn!("platinum native ICB unavailable with wgpu indirect validation; preserving normal validated draws");
+    }
+}
+
+pub fn platinum_icb_suspend_for_missing_labels() {
+    if platinum_icb_enabled() {
+        SUSPEND_REASON.store(6, atomic::Ordering::Relaxed);
+        SUSPENDED.store(true, atomic::Ordering::Relaxed);
+        log::warn!("platinum native ICB unavailable without HAL pass labels; preserving ordinary indirect draws");
     }
 }
 
@@ -145,6 +154,12 @@ impl PlatinumIcbJob {
             || offset / arg_stride + u64::from(count) > u64::from(u32::MAX) {
             return None;
         }
+        // Raw producer bypasses wgpu's usage tracker. Only use device
+        // resources with Metal's own hazard tracking, never untracked heaps.
+        if arguments.raw.hazardTrackingMode() != MTLHazardTrackingMode::Tracked
+            || indices.raw.hazardTrackingMode() != MTLHazardTrackingMode::Tracked {
+            return None;
+        }
         let index_elements = u32::try_from(indices.size / u64::from(stride)).ok()?;
         if index_elements == 0 { return None; }
         Some(Self {
@@ -204,7 +219,8 @@ impl Slot {
         let icb = unsafe { device.newIndirectCommandBufferWithDescriptor_maxCommandCount_options(
             &desc, capacity as usize, MTLResourceOptions::StorageModePrivate | MTLResourceOptions::HazardTrackingModeTracked,
         ) }?;
-        let argument_buffer = device.newBufferWithLength_options(encoder.encodedLength(), MTLResourceOptions::StorageModeShared)?;
+        let argument_buffer = device.newBufferWithLength_options(encoder.encodedLength(),
+            MTLResourceOptions::StorageModeShared | MTLResourceOptions::HazardTrackingModeTracked)?;
         unsafe {
             encoder.setArgumentBuffer_offset(Some(&argument_buffer), 0);
             encoder.setIndirectCommandBuffer_atIndex(Some(&icb), 0);
@@ -228,6 +244,8 @@ pub(super) struct Pool {
     previous_frame_compaction: bool,
     empty_consumer_frames: u8,
     main_prepared: u32,
+    main_attempted: bool,
+    empty_preparation_frames: u8,
     main_executed: u32,
     depth_prepared: u32,
     depth_executed: u32,
@@ -283,6 +301,9 @@ impl Device {
         // of the main bridge or continually re-enable a rejected depth path.
         DEPTH_ADMITTED.store(compaction_worth_trying(p.main_prepared, p.main_executed)
             && p.depth_empty_frames < MAX_EMPTY_CONSUMER_FRAMES, atomic::Ordering::Relaxed);
+        p.empty_preparation_frames = next_empty_consumer_frames(
+            p.empty_preparation_frames, p.main_attempted, p.main_prepared != 0);
+        p.main_attempted = false;
         p.main_prepared = 0;
         p.main_executed = 0;
         p.depth_prepared = 0;
@@ -299,6 +320,10 @@ impl Device {
             log::warn!("platinum native ICB suspended: {} main-prepared frames without any main execution; exact receipt misses={}, incompatible pipeline candidates={}; preserving ordinary indirect draws",
                 p.empty_consumer_frames, RECEIPT_MISSES.load(atomic::Ordering::Relaxed),
                 PIPELINE_REJECTIONS.load(atomic::Ordering::Relaxed));
+        } else if p.empty_preparation_frames >= MAX_EMPTY_CONSUMER_FRAMES {
+            SUSPEND_REASON.store(5, atomic::Ordering::Relaxed);
+            SUSPENDED.store(true, atomic::Ordering::Relaxed);
+            log::warn!("platinum native ICB suspended: repeated main preparation failure; preserving ordinary indirect draws");
         }
     }
 }
@@ -316,6 +341,7 @@ impl CommandEncoder {
             || self.state.blit.is_some() || self.state.acceleration_structure_builder.is_some()
         { return 0; }
         let mut pool = self.shared.platinum_icb.lock();
+        pool.main_attempted |= jobs.iter().any(|job| job.key.phase == PlatinumIcbPhase::Main);
         if !pool.attempted {
             pool.attempted = true;
             pool.kernel = Kernel::new(&self.shared);
@@ -530,6 +556,17 @@ mod tests {
         assert_eq!(frames, MAX_EMPTY_CONSUMER_FRAMES);
         assert_eq!(next_empty_consumer_frames(frames, false, false), frames);
         assert_eq!(next_empty_consumer_frames(frames, true, true), 0);
+    }
+
+    #[test]
+    fn repeated_native_preparation_failure_is_bounded_and_idle_is_neutral() {
+        let mut misses = 0;
+        for _ in 0..MAX_EMPTY_CONSUMER_FRAMES {
+            misses = next_empty_consumer_frames(misses, true, false);
+        }
+        assert_eq!(misses, MAX_EMPTY_CONSUMER_FRAMES);
+        assert_eq!(next_empty_consumer_frames(misses, false, false), misses);
+        assert_eq!(next_empty_consumer_frames(misses, true, true), 0);
     }
 
     #[test]

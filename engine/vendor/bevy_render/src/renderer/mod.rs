@@ -350,6 +350,10 @@ pub async fn initialize_renderer(
     if options.instance_flags.contains(wgpu::InstanceFlags::VALIDATION_INDIRECT_CALL) {
         wgpu::hal::metal::platinum_icb_suspend_for_indirect_validation();
     }
+    #[cfg(target_os = "ios")]
+    if options.instance_flags.contains(wgpu::InstanceFlags::DISCARD_HAL_LABELS) {
+        wgpu::hal::metal::platinum_icb_suspend_for_missing_labels();
+    }
     let instance_descriptor = wgpu::InstanceDescriptor {
         backends,
         flags: options.instance_flags,

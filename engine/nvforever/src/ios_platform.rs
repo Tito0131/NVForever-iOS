@@ -541,6 +541,8 @@ pub(crate) fn sample_performance(
         let (keys,reused)=cache.static_instance_stats();
         let _=writeln!(line,"static_instance_pool weak_keys={keys} cumulative_mesh_publications_avoided={reused} meaning=shared_geometry_not_measured_draw_savings");
     }
+    let [groups,hits,fine]=crate::rooms::hierarchy_totals();
+    let _=writeln!(line,"hierarchical_occlusion cumulative_clusters={groups} reused_cluster_decisions={hits} fine_mesh_tests={fine} meaning=cpu_occlusion_broad_phase_not_draw_count");
     let _=writeln!(line,"static_lod_batches cumulative_piece_publications_avoided={} meaning=merged_static_lod_pieces_not_measured_frame_draw_savings",crate::lod::static_lod_pieces_avoided());
     let _=writeln!(line,"graphics_requested_snapshot={:?} requested_drawable_latency={:?}",graphics.as_deref(),w.desired_maximum_frame_latency);
     // Once per existing five-second report. Requested flags do not prove

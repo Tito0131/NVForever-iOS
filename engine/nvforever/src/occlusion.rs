@@ -109,6 +109,22 @@ impl Shadow {
         !ps.is_empty() && ps.iter().all(|p| self.hides_point(*p))
     }
 
+    /// Conservative broad phase: if even the most inward corner is outside
+    /// any half-space, no subset of this box can be wholly occluded.
+    /// Unknown/non-finite values never reject a candidate.
+    pub(crate) fn might_hide_box(&self, min: Vec3, max: Vec3) -> bool {
+        let reaches = |(n, d): (Vec3, f32)| {
+            let p = Vec3::new(
+                if n.x >= 0.0 { max.x } else { min.x },
+                if n.y >= 0.0 { max.y } else { min.y },
+                if n.z >= 0.0 { max.z } else { min.z },
+            );
+            let value = n.dot(p);
+            !value.is_finite() || !d.is_finite() || value > d
+        };
+        reaches(self.far) && self.sides.iter().copied().all(reaches)
+    }
+
     /// Whether the world box `min`–`max` (game space) is wholly inside.
     pub fn hides_box(&self, min: Vec3, max: Vec3) -> bool {
         (0..8).all(|i| {

@@ -150,6 +150,7 @@ pub struct Rooms {
     pub portals: Vec<Portal>,
     /// Linked rooms (indices into `rooms`), each pair once (module notes).
     pub links: Vec<[usize; 2]>,
+    portal_graph: PortalGraph,
     /// The spaces in view this frame (`None` in it: the unbounded space); `None`: all.
     pub visible: Option<HashSet<Space>>,
     pub camera_room: Option<usize>,
@@ -335,6 +336,7 @@ fn load(mut rooms: ResMut<Rooms>, streamer: Option<Res<Streamer>>, world: Option
         rooms.rooms.clear();
         rooms.portals.clear();
         rooms.links.clear();
+        rooms.portal_graph = PortalGraph::default();
         rooms.planes.clear();
         rooms.plane_cells.clear();
         rooms.plane_grid.clear();
@@ -349,6 +351,7 @@ fn load(mut rooms: ResMut<Rooms>, streamer: Option<Res<Streamer>>, world: Option
             rooms.rooms = r;
             rooms.portals = p;
             rooms.links = l;
+            rooms.portal_graph = PortalGraph::new(&rooms.portals, &rooms.links);
             let planes = world.index.cells.get(&cell).map(|c| crate::occlusion::read(world, c.refs.iter().copied())).unwrap_or_default();
             if !planes.is_empty() {
                 info!("occlusion: {cell:08X}: {} planes", planes.len());
@@ -455,60 +458,149 @@ fn portal_rect(corners: &[Vec3], clip_from_game: &Mat4) -> Option<Rect2> {
     }
 }
 
-/// The spaces seen from `start` through the portals and linked rooms (module notes); a
-/// portal wholly in one of the planes' `shadows` is not followed (counted in `blocked`).
-pub fn visible_spaces(portals: &[Portal], links: &[[usize; 2]], start: Space, clip_from_game: &Mat4, shadows: &[Shadow], blocked: &mut usize) -> HashSet<Space> {
-    let hidden: Vec<bool> = portals.iter().map(|p| shadows.iter().any(|s| s.hides_points(&p.corners))).collect();
-    *blocked = hidden.iter().filter(|h| **h).count();
-    let mut seen: HashMap<Space, Rect2> = HashMap::from([(start, FULL)]);
-    let mut queue: VecDeque<(Space, Rect2)> = VecDeque::from([(start, FULL)]);
-    let mut steps = 0;
-    while let Some((space, rect)) = queue.pop_front() {
-        steps += 1;
-        if steps > MAX_STEPS {
-            break;
+/// Cell-lifetime adjacency; project each portal once, then visit only the
+/// edges incident on the currently visible space.
+#[derive(Default)]
+struct PortalGraph {
+    edges: HashMap<Space, Vec<(Space, Option<usize>)>>,
+}
+
+impl PortalGraph {
+    fn new(portals: &[Portal], links: &[[usize; 2]]) -> Self {
+        let mut graph = Self::default();
+        for (i, p) in portals.iter().enumerate() {
+            let [a,b] = p.rooms;
+            graph.edges.entry(a).or_default().push((b, Some(i)));
+            if a != b { graph.edges.entry(b).or_default().push((a, Some(i))); }
         }
-        // A linked room is seen through the same rectangle as this one.
-        if let Some(here) = space {
-            for l in links.iter().filter(|l| l.contains(&here)) {
-                let other = Some(if l[0] == here { l[1] } else { l[0] });
-                match seen.get_mut(&other) {
-                    Some(had) if covers(*had, rect) => {}
-                    Some(had) => {
-                        *had = union(*had, rect);
-                        queue.push_back((other, rect));
-                    }
-                    None => {
-                        seen.insert(other, rect);
-                        queue.push_back((other, rect));
-                    }
-                }
-            }
+        for &[a,b] in links {
+            graph.edges.entry(Some(a)).or_default().push((Some(b), None));
+            if a != b { graph.edges.entry(Some(b)).or_default().push((Some(a), None)); }
         }
-        for (p, _) in portals.iter().zip(&hidden).filter(|(_, h)| !**h) {
-            let other = if p.rooms[0] == space {
-                p.rooms[1]
-            } else if p.rooms[1] == space {
-                p.rooms[0]
-            } else {
-                continue;
-            };
-            let Some(pr) = portal_rect(&p.corners, clip_from_game) else { continue };
-            let Some(through) = cut(pr, rect) else { continue };
-            match seen.get_mut(&other) {
-                Some(had) if covers(*had, through) => {}
-                Some(had) => {
-                    *had = union(*had, through);
-                    queue.push_back((other, through));
-                }
-                None => {
-                    seen.insert(other, through);
-                    queue.push_back((other, through));
-                }
-            }
-        }
+        graph
     }
-    seen.into_keys().collect()
+
+    fn visible(&self, portals: &[Portal], start: Space, clip_from_game: &Mat4, shadows: &[Shadow], blocked: &mut usize) -> Option<HashSet<Space>> {
+        *blocked = 0;
+        let projected: Vec<Option<Rect2>> = portals.iter().map(|p| {
+            if shadows.iter().any(|s| s.hides_points(&p.corners)) {
+                *blocked += 1;
+                None
+            } else {
+                portal_rect(&p.corners, clip_from_game)
+            }
+        }).collect();
+        let mut seen = HashMap::from([(start, FULL)]);
+        let mut queue = VecDeque::from([start]);
+        let mut pending = HashSet::from([start]);
+        let mut steps = 0;
+        while let Some(space) = queue.pop_front() {
+            pending.remove(&space);
+            steps += 1;
+            // A malformed/cyclic graph must not hide an unexplored room.
+            if steps > MAX_STEPS { return None; }
+            let rect = seen[&space];
+            for &(other, portal) in self.edges.get(&space).into_iter().flatten() {
+                let through = match portal {
+                    None => rect,
+                    Some(i) => {
+                        let Some(pr) = projected.get(i).copied().flatten() else { continue; };
+                        let Some(through) = cut(pr, rect) else { continue; };
+                        through
+                    }
+                };
+                match seen.get_mut(&other) {
+                    Some(had) if covers(*had, through) => continue,
+                    Some(had) => *had = union(*had, through),
+                    None => { seen.insert(other, through); }
+                }
+                // Process the full union, not just the most recent rectangle:
+                // another path can widen the visibility of downstream portals.
+                if pending.insert(other) { queue.push_back(other); }
+            }
+        }
+        Some(seen.into_keys().collect())
+    }
+}
+
+/// Standalone entry point retained for tests and callers that do not own a cell.
+pub fn visible_spaces(portals: &[Portal], links: &[[usize; 2]], start: Space, clip_from_game: &Mat4, shadows: &[Shadow], blocked: &mut usize) -> HashSet<Space> {
+    let graph = PortalGraph::new(portals, links);
+    graph.visible(portals, start, clip_from_game, shadows, blocked)
+        .unwrap_or_else(|| graph.edges.keys().copied().chain([start, None]).collect())
+}
+
+// A fixed spatial cluster is conservative even when members move: admission
+// requires the complete current AABB to fit. Each frame tests a cluster once
+// against the current eye's occlusion volumes; mixed clusters use the original
+// per-mesh test. No GPU readback or extra scene traversal.
+const CLUSTER_SIDE: f32 = 1024.0;
+const CLUSTER_LIMIT: usize = 2048;
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ClusterVisibility { Hidden, Clear, Mixed }
+
+#[derive(Default)]
+struct ClusterFrame {
+    decisions: HashMap<[i32;3], ClusterVisibility>,
+    hits: u64,
+    fine_tests: u64,
+}
+
+fn containing_cluster(min: Vec3, max: Vec3) -> Option<([i32;3], Vec3, Vec3)> {
+    if !min.is_finite() || !max.is_finite() || !min.cmple(max).all() { return None; }
+    let grid = (min / CLUSTER_SIDE).floor();
+    // Restrict conversion to exactly representable cell coordinates.
+    if grid.abs().max_element() > 1_000_000.0 { return None; }
+    let key = [grid.x as i32, grid.y as i32, grid.z as i32];
+    let lo = grid * CLUSTER_SIDE;
+    let hi = lo + Vec3::splat(CLUSTER_SIDE);
+    (lo.cmple(min).all() && max.cmple(hi).all()).then_some((key, lo, hi))
+}
+
+impl ClusterFrame {
+    fn begin(&mut self) { self.decisions.clear(); self.hits = 0; self.fine_tests = 0; }
+    fn hidden(&mut self, shadows: &[Shadow], min: Vec3, max: Vec3, use_clusters: bool) -> bool {
+        if shadows.is_empty() { return false; }
+        if use_clusters {
+            if let Some((key, lo, hi)) = containing_cluster(min, max) {
+                let decision = if let Some(&old) = self.decisions.get(&key) {
+                    self.hits += 1;
+                    Some(old)
+                } else if self.decisions.len() < CLUSTER_LIMIT {
+                    let decision = if shadows.iter().any(|s| s.hides_box(lo, hi)) {
+                        ClusterVisibility::Hidden
+                    } else if shadows.iter().all(|s| !s.might_hide_box(lo, hi)) {
+                        ClusterVisibility::Clear
+                    } else { ClusterVisibility::Mixed };
+                    self.decisions.insert(key, decision);
+                    Some(decision)
+                } else { None };
+                match decision {
+                    Some(ClusterVisibility::Hidden) => return true,
+                    Some(ClusterVisibility::Clear) => return false,
+                    _ => {}
+                }
+            }
+        }
+        self.fine_tests += 1;
+        shadows.iter().any(|s| s.hides_box(min, max))
+    }
+}
+
+#[cfg(target_os = "ios")]
+fn clusters_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| crate::ios_platform::platinum_gameplay_renderer_enabled()
+        && std::env::var_os("NVF_HIERARCHICAL_OCCLUSION").as_deref() != Some(std::ffi::OsStr::new("0")))
+}
+#[cfg(not(target_os = "ios"))]
+fn clusters_enabled() -> bool { false }
+
+#[cfg(target_os = "ios")]
+static CLUSTER_TOTALS: [std::sync::atomic::AtomicU64;3] = [const { std::sync::atomic::AtomicU64::new(0) };3];
+#[cfg(target_os = "ios")]
+pub(crate) fn hierarchy_totals() -> [u64;3] {
+    CLUSTER_TOTALS.each_ref().map(|v| v.load(std::sync::atomic::Ordering::Relaxed))
 }
 
 #[allow(clippy::type_complexity)]
@@ -517,7 +609,9 @@ fn cull(
     time: Res<Time<Real>>,
     mut rooms: ResMut<Rooms>,
     camera: Query<(&Camera, &GlobalTransform), With<nvf_play::PlayerCamera>>,
-    mut meshes: Query<(Entity, &InRooms, &mut GameBounds, Ref<GlobalTransform>, &Aabb, Has<RoomHidden>, Option<&RenderLayers>)>,
+    mut meshes: Query<(Entity, &mut InRooms, &mut GameBounds, Ref<GlobalTransform>, Ref<Aabb>, Has<RoomHidden>, Option<&RenderLayers>)>,
+    mut clusters: Local<ClusterFrame>,
+    mut previous_cell: Local<Option<Option<u32>>>,
 ) {
     let rooms = &mut *rooms;
     if rooms.rooms.is_empty() && rooms.planes.is_empty() && rooms.hidden_now == 0 {
@@ -553,21 +647,27 @@ fn cull(
             // `game_to_bevy`; an interior's cell entity sits at the origin).
             let bevy_from_game = crate::world::game_to_bevy().to_matrix();
             let clip_from_game = c.clip_from_view() * gt.to_matrix().inverse() * bevy_from_game;
-            Some(visible_spaces(&rooms.portals, &rooms.links, Some(start), &clip_from_game, &shadows, &mut blocked))
+            rooms.portal_graph.visible(&rooms.portals, Some(start), &clip_from_game, &shadows, &mut blocked)
         }
         _ => None,
     };
     let mut hidden = 0usize;
     let mut by_planes = 0usize;
     let mut total = 0usize;
-    for (e, in_rooms, mut bounds, gt, aabb, was_hidden, layers) in &mut meshes {
+    clusters.begin();
+    let use_clusters = clusters_enabled() && shadows.len() >= 4;
+    let cell_changed = *previous_cell != Some(rooms.cell);
+    *previous_cell = Some(rooms.cell);
+    for (e, mut in_rooms, mut bounds, gt, aabb, was_hidden, layers) in &mut meshes {
         total += 1;
-        if gt.is_changed() {
-            let (min, max) = game_bounds(&gt, aabb);
+        if gt.is_changed() || aabb.is_changed() || cell_changed {
+            let (min, max) = game_bounds(&gt, &aabb);
             *bounds = GameBounds(min, max);
+            *in_rooms = InRooms::of(&rooms.rooms, min, max);
         }
-        let in_view = visible.as_ref().is_none_or(|v| in_rooms.seen_in(v));
-        let behind_plane = in_view && shadows.iter().any(|s| s.hides_box(bounds.0, bounds.1));
+        let valid = bounds.0.is_finite() && bounds.1.is_finite() && bounds.0.cmple(bounds.1).all();
+        let in_view = !valid || visible.as_ref().is_none_or(|v| in_rooms.seen_in(v));
+        let behind_plane = valid && in_view && clusters.hidden(&shadows, bounds.0, bounds.1, use_clusters);
         let show = in_view && !behind_plane;
         if !show {
             hidden += 1;
@@ -583,6 +683,12 @@ fn cull(
                 commands.entity(e).remove::<(RenderLayers, RoomHidden)>();
             }
             _ => {}
+        }
+    }
+    #[cfg(target_os = "ios")]
+    if use_clusters {
+        for (total,value) in CLUSTER_TOTALS.iter().zip([clusters.decisions.len() as u64, clusters.hits, clusters.fine_tests]) {
+            total.fetch_add(value, std::sync::atomic::Ordering::Relaxed);
         }
     }
     rooms.hidden_now = hidden;
@@ -646,6 +752,35 @@ mod tests {
 
     fn room(id: u32, center: [f32; 3], half: [f32; 3]) -> RoomBox {
         RoomBox { id, center: Vec3::from_array(center), rot: Mat3::IDENTITY, half: Vec3::from_array(half) }
+    }
+
+    #[test]
+    fn clustered_occlusion_matches_individual_tests_and_moving_bounds() {
+        let plane = Plane::new(1, Vec3::new(0.,0.,0.), Mat3::IDENTITY, Vec3::new(0.5,8192.,8192.));
+        let shadows = [plane.shadow_from(Vec3::new(-4096.,0.,0.)).unwrap()];
+        let mut frame = ClusterFrame::default();
+        for x in [-2048., 10., 1024., 2100.] {
+            for y in [-12000., 10., 100.] {
+                let lo = Vec3::new(x,y,10.);
+                let hi = lo + Vec3::splat(10.);
+                assert_eq!(frame.hidden(&shadows,lo,hi,true), shadows[0].hides_box(lo,hi));
+                assert_eq!(frame.hidden(&shadows,lo,hi,true), shadows[0].hides_box(lo,hi));
+            }
+        }
+        assert!(frame.hits > 0);
+        assert!(containing_cluster(Vec3::ZERO, Vec3::splat(2048.)).is_none());
+        frame.begin();
+        let reverse = [plane.shadow_from(Vec3::new(4096.,0.,0.)).unwrap()];
+        let lo = Vec3::new(1024.,10.,10.);
+        let hi = lo + Vec3::splat(10.);
+        assert_eq!(frame.hidden(&reverse,lo,hi,true), reverse[0].hides_box(lo,hi));
+    }
+
+    #[test]
+    fn graph_guard_fails_open_instead_of_hiding_unvisited_rooms() {
+        let links: Vec<_> = (0..MAX_STEPS+2).map(|i| [i,i+1]).collect();
+        let graph = PortalGraph::new(&[], &links);
+        assert!(graph.visible(&[], Some(0), &Mat4::IDENTITY, &[], &mut 0).is_none());
     }
 
     #[test]

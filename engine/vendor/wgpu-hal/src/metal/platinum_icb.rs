@@ -15,12 +15,21 @@ const MIN: u32 = 32;
 const MAX: u32 = 2048;
 const MAX_SLOTS: usize = 64;
 const MAX_CAPACITY: u32 = 16_384;
+// The bridge is experimental. Never keep submitting conversion work if the
+// actual Metal consumer consistently rejects every prepared batch.
+const MAX_EMPTY_CONSUMER_FRAMES: u8 = 8;
+static SUSPENDED: atomic::AtomicBool = atomic::AtomicBool::new(false);
+static RECEIPT_MISSES: atomic::AtomicU64 = atomic::AtomicU64::new(0);
+
+fn next_empty_consumer_frames(previous: u8, prepared: bool, executed: bool) -> u8 {
+    if executed { 0 } else if prepared { previous.saturating_add(1) } else { previous }
+}
 static TOTALS: [atomic::AtomicU64;6] = [const { atomic::AtomicU64::new(0) };6];
 fn add(i: usize, n: u64) { TOTALS[i].fetch_add(n, atomic::Ordering::Relaxed); }
 
 pub fn platinum_icb_enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
-    *ENABLED.get_or_init(|| std::env::var_os("NVF_PLATINUM_GAMEPLAY_RENDERER").as_deref()
+    !SUSPENDED.load(atomic::Ordering::Relaxed) && *ENABLED.get_or_init(|| std::env::var_os("NVF_PLATINUM_GAMEPLAY_RENDERER").as_deref()
         != Some(std::ffi::OsStr::new("0"))
         && std::env::var_os("NVF_PLATINUM_NATIVE_ICB").as_deref()
             == Some(std::ffi::OsStr::new("1")))
@@ -147,6 +156,9 @@ pub(super) struct Pool {
     slots: Vec<Slot>,
     pending: HashMap<Key, usize>,
     capacity: u32,
+    prepared_this_frame: bool,
+    executed_this_frame: bool,
+    empty_consumer_frames: u8,
 }
 // All Objective-C objects are Metal resources/pipelines; mutation of the
 // argument encoder and slot metadata is serialized by AdapterShared's Mutex.
@@ -160,8 +172,17 @@ impl Device {
         if !platinum_icb_enabled() { return; }
         let mut p = self.shared.platinum_icb.lock();
         add(5, p.pending.len() as u64);
+        p.empty_consumer_frames = next_empty_consumer_frames(
+            p.empty_consumer_frames, p.prepared_this_frame, p.executed_this_frame);
+        p.prepared_this_frame = false;
+        p.executed_this_frame = false;
         p.pending.clear();
         for s in &mut p.slots { s.used = false; }
+        if p.empty_consumer_frames >= MAX_EMPTY_CONSUMER_FRAMES {
+            SUSPENDED.store(true, atomic::Ordering::Relaxed);
+            log::warn!("platinum native ICB suspended: {} prepared frames without any accepted execution; exact receipt misses={}; preserving validated indirect draws",
+                p.empty_consumer_frames, RECEIPT_MISSES.load(atomic::Ordering::Relaxed));
+        }
     }
 }
 
@@ -247,6 +268,7 @@ impl CommandEncoder {
         }
         compute.endEncoding();
         add(0, prepared as u64);
+        pool.prepared_this_frame |= prepared != 0;
         prepared
     }
 
@@ -259,7 +281,10 @@ impl CommandEncoder {
             indices: index.buffer_ptr.as_ptr() as *const () as usize, offset, count, stride: index.stride as u32 };
         let icb = {
             let mut pool = self.shared.platinum_icb.lock();
-            let Some(i) = pool.pending.remove(&key) else { return false; };
+            let Some(i) = pool.pending.remove(&key) else {
+                RECEIPT_MISSES.fetch_add(1, atomic::Ordering::Relaxed);
+                return false;
+            };
             pool.slots[i].icb.clone()
         };
         // The ICB indirectly references the same index slab used by the
@@ -269,6 +294,7 @@ impl CommandEncoder {
             render.useResource_usage_stages(ProtocolObject::from_ref(index.buffer_ptr.as_ref()), MTLResourceUsage::Read, MTLRenderStages::Vertex);
             render.executeCommandsInBuffer_withRange(&icb, NSRange { location: 0, length: count as usize });
         }
+        self.shared.platinum_icb.lock().executed_this_frame = true;
         add(2, 1);
         add(3, u64::from(count - 1));
         true
@@ -278,6 +304,17 @@ impl CommandEncoder {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn unused_translation_is_bounded_and_idle_frames_are_neutral() {
+        let mut frames = 0;
+        for _ in 0..MAX_EMPTY_CONSUMER_FRAMES {
+            frames = next_empty_consumer_frames(frames, true, false);
+        }
+        assert_eq!(frames, MAX_EMPTY_CONSUMER_FRAMES);
+        assert_eq!(next_empty_consumer_frames(frames, false, false), frames);
+        assert_eq!(next_empty_consumer_frames(frames, true, true), 0);
+    }
+
     #[test]
     fn native_receipts_require_the_entire_draw_identity() {
         let a = Key { arguments: 1, indices: 2, offset: 20, count: 64, stride: 2 };

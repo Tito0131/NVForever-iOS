@@ -305,3 +305,28 @@ fn supplemental_stock_merges_matching_units_and_debits_real_sources_across_resto
     assert!(!reopened.list(Side::Container).rows.iter().any(|r| r.item == shared || r.item == unique));
     assert_eq!(restored.item_count(player, unique).unwrap(), 1);
 }
+
+#[test]
+fn stale_supplemental_offer_does_not_transfer_items_or_caps() {
+    let bytes = fixture_with_staging(true);
+    let plugins = [Plugin::parse(&bytes, "SupplementalStock.esm".into()).unwrap()];
+    let mut script = crate::script::ScriptState::over_plugins(&plugins);
+    let rt = script.rt.as_mut().unwrap();
+    rt.game.run_query("Begin Function {}\nRef311.MoveTo Ref301\nRef311.SetOwnership Ref301\nEnd\n", Default::default()).unwrap();
+    let world = &mut rt.game.world;
+    let (merchant, primary, supplemental) = (FormId(0x301), FormId(0x310), FormId(0x311));
+    let (money, shared, player) = (FormId(0x901), FormId(0x902), FormId::PLAYER_REF);
+    world.add_item(supplemental, shared, 2).unwrap();
+    world.add_item(player, money, 100).unwrap();
+    let mut menu = MenuModel::open_barter(world, merchant, primary, money, 50.0, 0).unwrap();
+    let index = menu.list(Side::Container).rows.iter().position(|r| r.item == shared).unwrap();
+    menu.apply(world, Command::Hover(Side::Container, index));
+    menu.apply(world, Command::Stack);
+    // A script changes the stock after the quote is displayed.
+    world.remove_item(supplemental, shared, 2).unwrap();
+    let before = world.item_count(player, money).unwrap();
+    menu.apply(world, Command::Accept);
+    assert_eq!(world.item_count(player, money).unwrap(), before);
+    assert_eq!(world.item_count(player, shared).unwrap(), 0);
+    assert_eq!(world.item_count(primary, shared).unwrap(), 1);
+}

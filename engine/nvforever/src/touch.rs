@@ -172,6 +172,7 @@ struct TouchState {
     ads_ready: bool,
     mobile_weapon: Option<u32>,
     mobile_melee: bool,
+    mobile_ammo_available: bool,
     mobile_item_menu: bool,
     prompt_contact: Option<(u64,nvf_play::reticle::MobileAction,Vec2,bool)>,
     scratch_keys: HashSet<KeyCode>,
@@ -235,8 +236,10 @@ const AMMO_CYCLE_BUTTON: usize = 24;
 fn ios_button_allowed(i:usize)->bool { !cfg!(target_os="ios") || BUTTONS[i].playing && i!=5 }
 fn ads_fire(i: usize) -> bool { cfg!(target_os = "ios") && i == ADS_FIRE_BUTTON }
 
-fn publish_mobile_combat(state: Res<TouchState>, mut intent: ResMut<nvf_play::control::MobileCombatIntent>) {
-    let next = if cfg!(target_os = "ios") && state.interactive_actions && !state.ui_capture {
+fn publish_mobile_combat(state: Res<TouchState>, mut intent: ResMut<nvf_play::control::MobileCombatIntent>,
+    paused: Option<Res<nvf_play::pause::Paused>>) {
+    let next = if cfg!(target_os = "ios") && state.interactive_actions && !state.ui_capture
+        && !paused.as_deref().is_some_and(|p| p.0) {
         nvf_play::control::MobileCombatIntent {
             weapon: state.mobile_weapon,
             repeat: state.mobile_melee && state.contacts.values().any(|c| matches!(c.role, Role::Button(ADS_FIRE_BUTTON))),
@@ -772,6 +775,8 @@ fn input(
     }
     state.mobile_weapon = weapon;
     state.mobile_melee = melee;
+    state.mobile_ammo_available = !melee && weapon.is_some()
+        && combat.is_some_and(|c| c.player_ammo().is_some());
     if lost_focus {
         clear_physical(&mut state);
     }
@@ -1288,11 +1293,19 @@ fn input(
                     let dragged = c.dragged || ((p-c.origin)*size).length() > 12.0;
                     if cfg!(target_os = "ios") && playing && interactive && !paused_now && !controller
                         && !state.ui_capture && !state.controls_hidden && layout.editor.is_none()
-                        && !state.mobile_melee && matches!(c.role, Role::Button(AMMO_CYCLE_BUTTON))
-                        && !dragged && layout.config.button_hit(t.position, size, AMMO_CYCLE_BUTTON, true)
+                        && state.mobile_ammo_available && !nvf_play::quick_loot::holds_input()
+                        && matches!(c.role, Role::Button(AMMO_CYCLE_BUTTON))
+                        && !dragged && layout.config.button_hit(t.position, size, AMMO_CYCLE_BUTTON, false)
                     {
-                        commands.queue(|world: &mut World| {
-                            world.write_message(nvf_play::weapon_wheel::TouchHotkey(nvf_play::hotkeys::AMMO_SWAP));
+                        let expected = state.mobile_weapon;
+                        commands.queue(move |world: &mut World| {
+                            if world.get_resource::<nvf_play::combat::Combat>().is_some_and(|c|
+                                c.player_weapon().map(|w| w.0) == expected
+                                && c.player_ammo().is_some() && !c.player_weapon_blocks())
+                                && !world.get_resource::<nvf_play::vats_mode::VatsMode>().is_some_and(|v| v.holds_input())
+                            {
+                                world.write_message(nvf_play::weapon_wheel::TouchHotkey(nvf_play::hotkeys::AMMO_SWAP));
+                            }
                         });
                     } else if matches!(c.role, Role::HideToggle) {
                         if interactive && !dragged && toggle_rect.contains(t.position) {
@@ -1394,7 +1407,7 @@ fn show_mobile_combat(state: Res<TouchState>, layout: Res<Layout>,
             if let Some(mut text) = text {
                 let label = if melee && ads_fire(i) { "Continuous Swing" }
                     else if melee && BUTTONS[i].control == Some(Control::Use) { "Swing" }
-                    else if melee && i == AMMO_CYCLE_BUTTON { "Unavailable" }
+                    else if !state.mobile_ammo_available && layout.editor.is_none() && i == AMMO_CYCLE_BUTTON { "Unavailable" }
                     else if ads_fire(i) || BUTTONS[i].control == Some(Control::Use) || i == AMMO_CYCLE_BUTTON { BUTTONS[i].text }
                     else { continue; };
                 if text.0 != label { text.0 = label.into(); }
@@ -1687,7 +1700,7 @@ fn show_labels(
                 _ => {}
             }
         }
-        let melee_ammo = state.mobile_melee && !editing && cfg!(target_os = "ios")
+        let melee_ammo = !state.mobile_ammo_available && !editing && cfg!(target_os = "ios")
             && (matches!(visual, TouchVisual::Button(i) if *i == AMMO_CYCLE_BUTTON)
                 || parent.and_then(|p| parents.get(p.parent()).ok()).is_some_and(|v| matches!(v, TouchVisual::Button(i) if *i == AMMO_CYCLE_BUTTON)));
         let action_alpha = if melee_ammo { 0.35 } else { 1.0 };

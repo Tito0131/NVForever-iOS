@@ -819,7 +819,7 @@ pub fn read_controls(
             || touch_switch.as_deref().is_some_and(|s| !s.allows_actions()) {
             *mobile = MobileCombatIntent::default();
         } else {
-            mobile.repeat &= input.virtual_action_allowed(Control::Use);
+            mobile.repeat &= input.virtual_action_allowed(Control::Use) && !crate::quick_loot::holds_input();
             if !c.weapon_out && mobile.repeat {
                 c.weapon_out = true;
                 mobile.repeat = false;

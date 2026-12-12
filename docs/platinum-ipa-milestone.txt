@@ -44,3 +44,9 @@ Build authorized by user: existing cached macos-15-intel native IPA workflow, Ru
 Build 357 corrected native IPA retry (2026-12-11)
 Source: dbb819b178d5301e1d457c1aaf5192e35ecafc55
 Fix: import iOS MTLRenderPipelineState protocol trait for supportIndirectCommandBuffers; no runtime optimization changes. Reuse verified successful host shader and texture validation from Build 357 only when the retry tree and prior run receipts match. Retain cached Intel runner, native ARM64 compilation, preflight, CPU target and policy validation, executable verification and packaging. User authorized retry while independent iOS check 368 remains in progress; compilation success not yet established.
+
+
+Validated optimized native IPA candidate (2026-12-11)
+Runtime source: d3653dc0459a876fe77617f68e0960f7ca634256
+Fast iOS Integration Check #371 (48925905675): completed successfully, including actual ARM64 game-entry-point type-check, policy, SGSR2 shader and DDS texture validation. Includes Metal trait import, owned NPC goal deserialization and chronological fast-travel calendar repair; all accumulated renderer and gameplay improvements retained.
+User authorized IPA launch after successful validation. Keep native macos-15-intel runner, existing native and host caches where valid, Xcode 26.3, Rust 1.100.1, ios-performance profile, apple-a11 ARM64 and iOS 16 minimum. Preserve normal Intel host validation when the strict prior-run receipt guard does not match; validation #371 ran on Apple Silicon. No successful optimized code generation, linking or on-device testing claimed yet.

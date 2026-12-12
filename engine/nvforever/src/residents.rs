@@ -3290,6 +3290,13 @@ pub fn snapshot_positions(w: &bevy::prelude::World, game: &mut fnv_game::game::G
     let value = engine.extra.remove(ACTIVITY_SAVE_HOOK.key).ok_or("NPC activity checkpoint could not be encoded")?;
     let mut activities: Vec<fnv_ai::progress::ActivityCheckpoint> = serde_json::from_value(value)
         .map_err(|e| format!("NPC activity checkpoint could not be decoded: {e}"))?;
+    // Social state must also round-trip; serde_json can encode a non-finite
+    // float as null without returning an encoding error.
+    let social = serde_json::to_value(res.core.ai.social_checkpoint())
+        .map_err(|e| format!("NPC social checkpoint could not be encoded: {e}"))?;
+    serde_json::from_value::<fnv_ai::social::SocialCheckpoint>(social.clone())
+        .map_err(|e| format!("NPC social checkpoint could not be decoded: {e}"))?;
+    engine.extra.insert(SOCIAL_SAVE_HOOK.key.to_string(), social);
     let teleported = w.get_resource::<nvf_play::script::ScriptState>()
         .and_then(|s| s.rt.as_ref()).map(|rt| &rt.game.teleported);
     activities.retain(|saved| {

@@ -172,9 +172,6 @@ struct TouchState {
     ads_ready: bool,
     mobile_weapon: Option<u32>,
     mobile_melee: bool,
-    mobile_ammo: bool,
-    mobile_reload_sent: bool,
-    mobile_intent: nvf_play::control::MobileCombatIntent,
     mobile_item_menu: bool,
     prompt_contact: Option<(u64,nvf_play::reticle::MobileAction,Vec2,bool)>,
     scratch_keys: HashSet<KeyCode>,
@@ -211,8 +208,6 @@ impl TouchState {
         self.look_owner = None;
         self.taps.clear();
         self.pulses.clear();
-        self.mobile_intent = Default::default();
-        self.mobile_reload_sent = false;
         self.interactive_actions = false;
     }
 }
@@ -236,29 +231,15 @@ const POV_BUTTON: usize = 20;
 const LIGHT_BUTTON: usize = 21;
 const WAIT_BUTTON: usize = 22;
 const GRAB_BUTTON: usize = 23;
+const AMMO_CYCLE_BUTTON: usize = 24;
 fn ios_button_allowed(i:usize)->bool { !cfg!(target_os="ios") || BUTTONS[i].playing && i!=5 }
-const MOBILE_AMMO_HOLD: f64 = 0.5;
-// None means canceled or already consumed; true means switch, false reload.
-fn ammo_release(elapsed: f64, dragged: bool, sent: bool) -> Option<bool> {
-    (!dragged && !sent && elapsed.is_finite() && elapsed >= 0.0).then_some(elapsed >= MOBILE_AMMO_HOLD)
-}
-#[test]
-fn mobile_reload_hold_boundary_is_single_and_cancel_safe() {
-    assert_eq!(ammo_release(0.49,false,false),Some(false));
-    assert_eq!(ammo_release(0.5,false,false),Some(true));
-    assert_eq!(ammo_release(2.0,false,true),None);
-    assert_eq!(ammo_release(1.0,true,false),None);
-    assert_eq!(ammo_release(f64::NAN,false,false),None);
-}
 fn ads_fire(i: usize) -> bool { cfg!(target_os = "ios") && i == ADS_FIRE_BUTTON }
-fn mobile_reload_button(i: usize) -> bool { BUTTONS[i].control == Some(Control::ReadyItem) }
 
 fn publish_mobile_combat(state: Res<TouchState>, mut intent: ResMut<nvf_play::control::MobileCombatIntent>) {
     let next = if cfg!(target_os = "ios") && state.interactive_actions && !state.ui_capture {
         nvf_play::control::MobileCombatIntent {
             weapon: state.mobile_weapon,
             repeat: state.mobile_melee && state.contacts.values().any(|c| matches!(c.role, Role::Button(ADS_FIRE_BUTTON))),
-            ..state.mobile_intent
         }
     } else { Default::default() };
     if *intent != next { *intent = next; }
@@ -441,6 +422,8 @@ const BUTTONS: &[ButtonSpec] = &[
     ButtonSpec { text: "Wait", x: 0.033, y: 0.155, control: Some(Control::Rest), key: None, playing: true },
     #[cfg(target_os = "ios")]
     ButtonSpec { text: "Grab", x: 0.187, y: 0.819, control: Some(Control::Grab), key: None, playing: true },
+    #[cfg(target_os = "ios")]
+    ButtonSpec { text: "Ammo Cycle", x: 0.111, y: 0.160, control: None, key: None, playing: true },
 ];
 /// Record only real hardware events, before Bevy consumes them. Touch never injects
 /// fake release messages into this stream; raw typing and rebinding stay physical.
@@ -589,8 +572,7 @@ fn sync_touch(state: &mut TouchState, bindings: Option<&Bindings>, pause: bool) 
                 if let Some(key) = b.key {
                     wanted_keys.insert(key);
                 }
-                if cfg!(target_os = "ios") && ((state.mobile_melee && ads_fire(i))
-                    || ((state.mobile_melee || state.mobile_ammo) && mobile_reload_button(i))) {
+                if cfg!(target_os = "ios") && state.mobile_melee && ads_fire(i) {
                     continue;
                 }
                 if ads_fire(i) {
@@ -695,7 +677,7 @@ fn input(
     vats.begin(state.hardware_intent, touches.is_empty());
     let modal_captures = modal.refresh();
     let previous_move = movement.clear_sample();
-    state.pulses.clear(); state.mobile_intent = Default::default(); state.interactive_actions = false; state.ui_capture = false;
+    state.pulses.clear(); state.interactive_actions = false; state.ui_capture = false;
     let options = movement.options();
     if state.movement_options != options { world_touch.cancel(); map.cancel(); state.cancel_touch(); state.movement_options = options; }
 
@@ -780,19 +762,16 @@ fn input(
         && !vats_mode.as_deref().is_some_and(|v| v.holds_input()));
     let weapon = combat.and_then(|c| c.player_weapon()).map(|w| w.0);
     let melee = combat.is_some_and(|c| c.player_weapon_blocks());
-    let ammo = combat.is_some_and(|c| c.player_ammo().is_some()) && !melee;
-    if (weapon, melee, ammo) != (state.mobile_weapon, state.mobile_melee, state.mobile_ammo) {
+    if (weapon, melee) != (state.mobile_weapon, state.mobile_melee) {
         // Preserve unrelated movement contacts. A combat contact never
         // changes its meaning mid-gesture when equipment or VATS changes.
         state.contacts.retain(|_, c| !matches!(c.role, Role::Button(i)
-            if ads_fire(i) || BUTTONS[i].control == Some(Control::Use) || mobile_reload_button(i)));
+            if ads_fire(i) || BUTTONS[i].control == Some(Control::Use) || i == AMMO_CYCLE_BUTTON));
         if state.look_owner.is_some_and(|id| !state.contacts.contains_key(&id)) { state.look_owner = None; }
-        state.mobile_reload_sent = false;
         state.aim_latched = false;
     }
     state.mobile_weapon = weapon;
     state.mobile_melee = melee;
-    state.mobile_ammo = ammo;
     if lost_focus {
         clear_physical(&mut state);
     }
@@ -1241,7 +1220,7 @@ fn input(
                         matches!(
                             (role, c.role),
                             (Role::Move, Role::Move) | (Role::Look, Role::Look) | (Role::Button(GRAB_BUTTON), Role::Button(GRAB_BUTTON))
-                        ) || (state.mobile_ammo && matches!((role,c.role), (Role::Button(i),Role::Button(j)) if mobile_reload_button(*i) && mobile_reload_button(j)))
+                        ) || matches!((role,c.role), (Role::Button(AMMO_CYCLE_BUTTON),Role::Button(AMMO_CYCLE_BUTTON)))
                     })
                 });
                 if let Some(role) = role {
@@ -1257,7 +1236,6 @@ fn input(
                         state.look_owner = Some(t.id);
                     }
                     if let Role::Button(i) = role {
-                        if state.mobile_ammo && mobile_reload_button(i) { state.mobile_reload_sent = false; }
                         if cfg!(target_os="ios") && i==LIGHT_BUTTON {
                             if let Some(light)=light.as_deref_mut() { light.toggle(); }
                         }
@@ -1308,15 +1286,15 @@ fn input(
                 if state.look_owner == Some(t.id) { state.look_owner = None; }
                 if let Some(c) = contact {
                     let dragged = c.dragged || ((p-c.origin)*size).length() > 12.0;
-                    if state.mobile_ammo && playing && interactive && !paused_now && !state.ui_capture
-                        && matches!(c.role, Role::Button(i) if mobile_reload_button(i)) {
-                        if let Some(swap) = ammo_release(movement.now() - c.started, dragged, state.mobile_reload_sent) {
-                            state.mobile_intent.swap |= swap;
-                            state.mobile_intent.reload |= !swap;
-                            state.mobile_reload_sent = true;
-                        }
-                    }
-                    if matches!(c.role, Role::HideToggle) {
+                    if cfg!(target_os = "ios") && playing && interactive && !paused_now && !controller
+                        && !state.ui_capture && !state.controls_hidden && layout.editor.is_none()
+                        && !state.mobile_melee && matches!(c.role, Role::Button(AMMO_CYCLE_BUTTON))
+                        && !dragged && layout.config.button_hit(t.position, size, AMMO_CYCLE_BUTTON, true)
+                    {
+                        commands.queue(|world: &mut World| {
+                            world.write_message(nvf_play::weapon_wheel::TouchHotkey(nvf_play::hotkeys::AMMO_SWAP));
+                        });
+                    } else if matches!(c.role, Role::HideToggle) {
                         if interactive && !dragged && toggle_rect.contains(t.position) {
                             state.controls_hidden = !state.controls_hidden;
                             if state.controls_hidden {
@@ -1370,12 +1348,6 @@ fn input(
             movement::axes((c.position-c.origin)*size, layout.config.diameter(Target::Stick, size)*0.5, layout.config.aiming.dead_zone));
         movement.publish(axes, previous_move);
     }
-    if state.mobile_ammo && state.interactive_actions && !state.ui_capture && !paused_now
-        && !state.mobile_reload_sent && state.contacts.values().any(|c| matches!(c.role, Role::Button(i)
-            if mobile_reload_button(i)) && ammo_release(movement.now() - c.started, c.dragged, false) == Some(true)) {
-        state.mobile_intent.swap = true;
-        state.mobile_reload_sent = true;
-    }
     sync_touch(&mut state, bindings.as_deref(), pause);
     held_sneak.active = state.hold_sneak && playing && interactive && !controller
         && layout.editor.is_none() && !state.ui_capture && state.contacts.values().any(|c| matches!(c.role, Role::Button(i) if BUTTONS[i].control == Some(Control::CrouchSneak)));
@@ -1422,13 +1394,13 @@ fn show_mobile_combat(state: Res<TouchState>, layout: Res<Layout>,
             if let Some(mut text) = text {
                 let label = if melee && ads_fire(i) { "Continuous Swing" }
                     else if melee && BUTTONS[i].control == Some(Control::Use) { "Swing" }
-                    else if melee && mobile_reload_button(i) { "Unavailable" }
-                    else if ads_fire(i) || BUTTONS[i].control == Some(Control::Use) || mobile_reload_button(i) { BUTTONS[i].text }
+                    else if melee && i == AMMO_CYCLE_BUTTON { "Unavailable" }
+                    else if ads_fire(i) || BUTTONS[i].control == Some(Control::Use) || i == AMMO_CYCLE_BUTTON { BUTTONS[i].text }
                     else { continue; };
                 if text.0 != label { text.0 = label.into(); }
             }
         }
-     }
+    }
 }
 
 fn perspective_caption(control:Option<Res<nvf_play::control::PlayerControl>>,mut labels:Query<(&PerspectiveCaption,&mut Text)>) {
@@ -1456,9 +1428,9 @@ fn labels(mut commands: Commands, mut images: ResMut<Assets<Image>>) {
                 TouchVisual::Button(i),
             ))
             .with_children(|p| {
-                let semantic = if i == gyro::BUTTON { icons::semantic_index("gyro") } else if ads_fire(i) { icons::semantic_index("aim") } else if cfg!(target_os = "ios") && (i == POV_BUTTON || i == LIGHT_BUTTON || i == WAIT_BUTTON || i == GRAB_BUTTON) { None } else { Some(i) };
+                let semantic = if i == gyro::BUTTON { icons::semantic_index("gyro") } else if ads_fire(i) { icons::semantic_index("aim") } else if cfg!(target_os = "ios") && (i == POV_BUTTON || i == LIGHT_BUTTON || i == WAIT_BUTTON || i == GRAB_BUTTON || i == AMMO_CYCLE_BUTTON) { None } else { Some(i) };
                 let mobile_art = if cfg!(target_os = "ios") {
-                    let kind = if ads_fire(i) {"ads-fire"} else if i == LIGHT_BUTTON {"light"} else if i == WAIT_BUTTON {"wait"} else {
+                    let kind = if ads_fire(i) {"ads-fire"} else if i == LIGHT_BUTTON {"light"} else if i == WAIT_BUTTON {"wait"} else if i == AMMO_CYCLE_BUTTON {"ammo-cycle"} else {
                         match b.control {
                             Some(Control::Use) => "fire",
                             Some(Control::Jump) => "jump",
@@ -1715,10 +1687,10 @@ fn show_labels(
                 _ => {}
             }
         }
-        let melee_reload = state.mobile_melee && !editing && cfg!(target_os = "ios")
-            && (matches!(visual, TouchVisual::Button(i) if mobile_reload_button(*i))
-                || parent.and_then(|p| parents.get(p.parent()).ok()).is_some_and(|v| matches!(v, TouchVisual::Button(i) if mobile_reload_button(*i))));
-        let action_alpha = if melee_reload { 0.35 } else { 1.0 };
+        let melee_ammo = state.mobile_melee && !editing && cfg!(target_os = "ios")
+            && (matches!(visual, TouchVisual::Button(i) if *i == AMMO_CYCLE_BUTTON)
+                || parent.and_then(|p| parents.get(p.parent()).ok()).is_some_and(|v| matches!(v, TouchVisual::Button(i) if *i == AMMO_CYCLE_BUTTON)));
+        let action_alpha = if melee_ammo { 0.35 } else { 1.0 };
         let mut rect = None;
         let visible = match *visual {
             TouchVisual::EditorShield=>editing,
@@ -1744,7 +1716,7 @@ fn show_labels(
                 if let Some(bg) = background.as_deref_mut() {
                     bg.0 = if vats_confirm && BUTTONS[i].text == "Fire" {
                         Color::srgba(0.07,0.85,0.19,0.10+0.32*pulse)
-                    } else if (pressed && !melee_reload) || selected {
+                    } else if (pressed && !melee_ammo) || selected {
                         color(palette.pressed, layout.config.opacity * action_alpha)
                     } else {
                         color(

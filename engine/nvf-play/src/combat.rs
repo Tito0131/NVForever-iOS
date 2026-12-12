@@ -3869,7 +3869,7 @@ pub(crate) fn fire(
     mut sounds: MessageWriter<PlaySound>,
     mut casings: MessageWriter<CasingFx>,
     mut loops: MessageWriter<LoopSound>,
-    (mut hud, mut vats, lens_sway, inertia, mut scaled, tweaks, mobile): (Option<ResMut<HudMessage>>, Option<ResMut<crate::vats_mode::VatsMode>>, Option<Res<crate::aim_zoom::LensSway>>, Option<Res<crate::inertia::MovementInertia>>, MessageWriter<ScaledSound>, Option<Res<crate::tweaks::TweakSettings>>, Option<Res<crate::control::MobileCombatIntent>>),
+    (mut hud, mut vats, lens_sway, inertia, mut scaled, tweaks): (Option<ResMut<HudMessage>>, Option<ResMut<crate::vats_mode::VatsMode>>, Option<Res<crate::aim_zoom::LensSway>>, Option<Res<crate::inertia::MovementInertia>>, MessageWriter<ScaledSound>, Option<Res<crate::tweaks::TweakSettings>>),
 ) {
     let keep_chosen = tweaks.as_deref().is_some_and(|t| t.keep_chosen_ammo);
     let dt = time.delta_secs();
@@ -3922,12 +3922,8 @@ pub(crate) fn fire(
     c.kick.recover(&c.tuning, dt);
     // Logged with this frame's crosshair cone, below.
     c.kick_just_settled |= !was_settled && c.kick.settled();
-    let mobile = mobile.as_deref().filter(|m| control.weapon_out && !control.wheel
-        && !c.melee && c.ammo.is_some() && m.weapon.is_some()
-        && m.weapon == c.weapon.map(|w| w.0)
-        && !vats.as_deref().is_some_and(|v| v.holds_input()));
-    let reload = std::mem::take(&mut control.reload) || mobile.is_some_and(|m| m.reload);
-    let swap = std::mem::take(&mut control.ammo_swap) || mobile.is_some_and(|m| m.swap);
+    let reload = std::mem::take(&mut control.reload);
+    let swap = std::mem::take(&mut control.ammo_swap);
     // The player's tweak: reloading a full magazine swaps the ammo [design:
     // docs/design/tweaks.md].
     let full_swap = reload && script.as_ref().and_then(|s| s.rt.as_ref()).is_some_and(|rt| rt.game.tweaks.full_reload_swaps_ammo);

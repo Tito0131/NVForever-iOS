@@ -139,8 +139,6 @@ impl Portrait {
 pub struct MobileCombatIntent {
     pub weapon: Option<u32>,
     pub repeat: bool,
-    pub reload: bool,
-    pub swap: bool,
 }
 
 /// What the player asks of their character besides moving.
@@ -822,19 +820,11 @@ pub fn read_controls(
             *mobile = MobileCombatIntent::default();
         } else {
             mobile.repeat &= input.virtual_action_allowed(Control::Use);
-            let reload_allowed = input.virtual_action_allowed(Control::ReadyItem)
-                && !campfire.as_deref().is_some_and(|s| s.took) && !crate::quick_loot::holds_input();
-            mobile.reload &= reload_allowed;
-            mobile.swap &= reload_allowed;
-            if !c.weapon_out && (mobile.repeat || mobile.reload || mobile.swap) {
-                if mobile.repeat || !tweaks.as_ref().is_some_and(|t| t.ready_does_not_draw) {
-                    c.weapon_out = true;
-                }
+            if !c.weapon_out && mobile.repeat {
+                c.weapon_out = true;
                 mobile.repeat = false;
-                mobile.reload = false;
-                mobile.swap = false;
             }
-            if c.weapon_out && (mobile.repeat || mobile.reload || mobile.swap) {
+            if c.weapon_out && mobile.repeat {
                 c.lowered = false;
             }
         }

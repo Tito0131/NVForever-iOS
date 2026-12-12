@@ -102,6 +102,8 @@ impl Default for Config {
             config.buttons[super::LIGHT_BUTTON].center=Vec2::new(0.172,0.375);
             config.buttons[super::WAIT_BUTTON].center=Vec2::new(0.088,0.215);
             ios_stock_spacing(&mut config.buttons,false,false);
+            let wait = config.buttons[super::WAIT_BUTTON].center;
+            config.buttons[super::AMMO_CYCLE_BUTTON].center = Vec2::new(wait.x + 0.078, wait.y);
             config.buttons[5].visible=false;
             config.stick.center = Vec2::new(0.133, 0.838);
             config.opacity = 0.35;
@@ -470,7 +472,14 @@ impl Config {
         if let Some(b) = v["southpaw"].as_bool() {
             c.southpaw = b;
         }
-        if cfg!(target_os="ios") {ios_stock_spacing(&mut c.buttons,true,c.southpaw);}
+        if cfg!(target_os="ios") {
+            ios_stock_spacing(&mut c.buttons,true,c.southpaw);
+            if v["buttons"].get("Ammo Cycle").is_none() {
+                let wait = c.buttons[super::WAIT_BUTTON].center;
+                c.buttons[super::AMMO_CYCLE_BUTTON].center =
+                    Vec2::new((wait.x + 0.078).clamp(0.04, 0.96), wait.y);
+            }
+        }
         if let Some(b) = v["hints"].as_bool() {
             c.hints = b;
         }

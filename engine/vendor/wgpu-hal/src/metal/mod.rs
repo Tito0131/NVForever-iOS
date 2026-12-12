@@ -27,7 +27,7 @@ mod device;
 #[cfg(target_os = "ios")]
 mod platinum_icb;
 #[cfg(target_os = "ios")]
-pub use platinum_icb::{platinum_icb_enabled, platinum_icb_totals, platinum_icb_suspend_for_indirect_validation, platinum_depth_icb_enabled, PlatinumIcbBuffer, PlatinumIcbJob, PlatinumIcbPhase};
+pub use platinum_icb::{platinum_icb_enabled, platinum_icb_totals, platinum_icb_audit_totals, platinum_icb_suspend_for_indirect_validation, platinum_depth_icb_enabled, PlatinumIcbBuffer, PlatinumIcbJob, PlatinumIcbPhase};
 mod library_from_metallib;
 mod surface;
 mod time;

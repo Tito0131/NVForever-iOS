@@ -57,12 +57,25 @@ static COMPACTION_LOGGED: atomic::AtomicBool = atomic::AtomicBool::new(false);
 static SUSPENDED: atomic::AtomicBool = atomic::AtomicBool::new(false);
 static RECEIPT_MISSES: atomic::AtomicU64 = atomic::AtomicU64::new(0);
 static PIPELINE_REJECTIONS: atomic::AtomicU64 = atomic::AtomicU64::new(0);
+static MAIN_EXECUTIONS: atomic::AtomicU64 = atomic::AtomicU64::new(0);
+static DEPTH_EXECUTIONS: atomic::AtomicU64 = atomic::AtomicU64::new(0);
+static OPTIMIZED_BATCHES: atomic::AtomicU64 = atomic::AtomicU64::new(0);
+// 0 = not suspended, 1 = indirect validation, 2 = main receipt failure,
+// 3 = native kernel creation failure.
+static SUSPEND_REASON: atomic::AtomicU64 = atomic::AtomicU64::new(0);
+pub fn platinum_icb_audit_totals() -> [u64; 6] {
+    use atomic::Ordering::Relaxed;
+    [SUSPEND_REASON.load(Relaxed), RECEIPT_MISSES.load(Relaxed),
+        PIPELINE_REJECTIONS.load(Relaxed), MAIN_EXECUTIONS.load(Relaxed),
+        DEPTH_EXECUTIONS.load(Relaxed), OPTIMIZED_BATCHES.load(Relaxed)]
+}
 
 // wgpu's optional indirect validation substitutes a different GPU argument
 // buffer. The native producer cannot see that buffer or its validated contents.
 // Keep validation intact, and avoid producing unusable commands in this mode.
 pub fn platinum_icb_suspend_for_indirect_validation() {
     if platinum_icb_enabled() {
+        SUSPEND_REASON.store(1, atomic::Ordering::Relaxed);
         SUSPENDED.store(true, atomic::Ordering::Relaxed);
         log::warn!("platinum native ICB unavailable with wgpu indirect validation; preserving normal validated draws");
     }
@@ -235,7 +248,7 @@ impl Device {
         let mut p = self.shared.platinum_icb.lock();
         add(5, p.pending.len() as u64);
         p.empty_consumer_frames = next_empty_consumer_frames(
-            p.empty_consumer_frames, p.prepared_this_frame != 0, p.executed_this_frame != 0);
+            p.empty_consumer_frames, p.main_prepared != 0, p.main_executed != 0);
         p.previous_frame_compaction = compaction_worth_trying(p.prepared_this_frame, p.executed_this_frame);
         p.depth_empty_frames = next_empty_consumer_frames(
             p.depth_empty_frames, p.depth_prepared != 0, p.depth_executed != 0);
@@ -254,8 +267,9 @@ impl Device {
         p.pending.clear();
         for s in &mut p.slots { s.used = false; }
         if p.empty_consumer_frames >= MAX_EMPTY_CONSUMER_FRAMES {
+            SUSPEND_REASON.store(2, atomic::Ordering::Relaxed);
             SUSPENDED.store(true, atomic::Ordering::Relaxed);
-            log::warn!("platinum native ICB suspended: {} prepared frames without any accepted execution; exact receipt misses={}, incompatible pipeline candidates={}; preserving ordinary indirect draws",
+            log::warn!("platinum native ICB suspended: {} main-prepared frames without any main execution; exact receipt misses={}, incompatible pipeline candidates={}; preserving ordinary indirect draws",
                 p.empty_consumer_frames, RECEIPT_MISSES.load(atomic::Ordering::Relaxed),
                 PIPELINE_REJECTIONS.load(atomic::Ordering::Relaxed));
         }
@@ -278,6 +292,11 @@ impl CommandEncoder {
         if !pool.attempted {
             pool.attempted = true;
             pool.kernel = Kernel::new(&self.shared);
+            if pool.kernel.is_none() {
+                SUSPEND_REASON.store(3, atomic::Ordering::Relaxed);
+                SUSPENDED.store(true, atomic::Ordering::Relaxed);
+                log::warn!("platinum native ICB suspended: kernel unavailable; preserving ordinary indirect draws");
+            }
         }
         let Some(kernel) = pool.kernel.as_ref() else { return 0; };
         let u16_pipeline = kernel.u16_pipeline.clone();
@@ -413,6 +432,7 @@ impl CommandEncoder {
                     slot.optimized = true;
                 }
                 blit.endEncoding();
+                OPTIMIZED_BATCHES.fetch_add(selected.len() as u64, atomic::Ordering::Relaxed);
                 if !COMPACTION_LOGGED.swap(true, atomic::Ordering::Relaxed) {
                     log::info!("platinum ICB compaction admitted after proven consumer: {} batches, {} arguments", prepared, prepared_arguments);
                 }
@@ -448,8 +468,13 @@ impl CommandEncoder {
         {
             let mut pool = self.shared.platinum_icb.lock();
             pool.executed_this_frame = pool.executed_this_frame.saturating_add(1);
-            if phase.is_depth() { pool.depth_executed += 1; }
-            else { pool.main_executed += 1; }
+            if phase.is_depth() {
+                pool.depth_executed += 1;
+                DEPTH_EXECUTIONS.fetch_add(1, atomic::Ordering::Relaxed);
+            } else {
+                pool.main_executed += 1;
+                MAIN_EXECUTIONS.fetch_add(1, atomic::Ordering::Relaxed);
+            }
         }
         add(2, 1);
         add(3, u64::from(count - 1));

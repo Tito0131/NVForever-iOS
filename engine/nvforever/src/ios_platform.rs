@@ -520,28 +520,38 @@ pub(crate) fn sample_performance(
     if let Some(runtime)=thermal_runtime.as_deref() {let _=writeln!(line,"{}",runtime.thermal_diagnostics());}
     let pitch_bounds=s.camera_forward_y_bounds.map(|(lo,hi)|(lo.asin().to_degrees(),hi.asin().to_degrees()));
     let _=writeln!(line,"camera_window pitch_degrees_min_max={pitch_bounds:?} skyward_frames={} camera_samples={} skyward_threshold_deg=60 meaning=main_camera_transform_samples",s.skyward_frames,s.camera_samples);
-    // One census per existing five-second report, not per frame. Reuse the set's
-    // capacity and bound the number of stored distinct pairs. These are candidate
-    // groups, not actual batches; pipeline, lighting, and phase constraints still apply.
-    s.visible_mesh_material_pairs.clear();
-    let (mut total,mut visible,mut blocked,mut candidates,mut overflow)=(0usize,0usize,0usize,0usize,false);
-    for (mesh,visibility,material,no_batch,skinned) in &meshes {
-        total+=1;
-        if !visibility.is_some_and(|v|v.get()) {continue;}
-        visible+=1;
-        if no_batch {blocked+=1;}
-        if let Some(material)=material.filter(|_|!no_batch && !skinned) {
-            candidates+=1;
-            let pair=(mesh.id(),material.id());
-            if s.visible_mesh_material_pairs.len()<8192 || s.visible_mesh_material_pairs.contains(&pair) {
-                s.visible_mesh_material_pairs.insert(pair);
-            } else {overflow=true;}
-        }
+    // Keep native draw and thermal windows at five seconds. The expensive
+    // full ECS geometry census runs every third report, or every report in
+    // explicit full diagnostics. Never present stale counts as fresh.
+    let mut skin_total=0usize;
+    let mut skin_visible=0usize;
+    for v in &skins {
+        skin_total+=1;
+        if v.is_some_and(|v|v.get()) {skin_visible+=1;}
     }
-    let _=writeln!(line,"effective_cap={effective:?} active_3d_cameras={} skinned_meshes={} view_visible_skinned_meshes={} mesh_entities={total} monitor_millihertz={:?} requested_sync={:?}",
-        cameras.iter().filter(|(c,_,_,_,_,_,_)|c.is_active).count(),skins.iter().count(),skins.iter().filter(|v|v.is_some_and(|v|v.get())).count(),refresh.as_ref().and_then(|r|r.millihertz),pace.as_ref().map(|p|p.sync));
-    let _=writeln!(line,"visibility_snapshot mesh_entities_visible_any_view={} main_camera_occlusion_component={:?} main_camera_taa_component={:?} meaning=ecs_visibility_not_gpu_draw_count",visible,world_camera.map(|(_,_,_,occlusion,_,_,_)|occlusion),world_camera.map(|(_,_,_,_,taa,_,_)|taa));
-    let _=writeln!(line,"geometry_census total_meshes={total} visible_no_automatic_batching={blocked} visible_unskinned_nif_batch_candidates={candidates} distinct_mesh_material_pairs={} pair_limit_reached={overflow} meaning=any_view_candidate_groups_not_actual_draws",s.visible_mesh_material_pairs.len());
+    let _=writeln!(line,"effective_cap={effective:?} active_3d_cameras={} skinned_meshes={} view_visible_skinned_meshes={} monitor_millihertz={:?} requested_sync={:?}",
+        cameras.iter().filter(|(c,_,_,_,_,_,_)|c.is_active).count(),skin_total,skin_visible,refresh.as_ref().and_then(|r|r.millihertz),pace.as_ref().map(|p|p.sync));
+    if full_diagnostics || s.samples%3==0 {
+        s.visible_mesh_material_pairs.clear();
+        let (mut total,mut visible,mut blocked,mut candidates,mut overflow)=(0usize,0usize,0usize,0usize,false);
+        for (mesh,visibility,material,no_batch,skinned) in &meshes {
+            total+=1;
+            if !visibility.is_some_and(|v|v.get()) {continue;}
+            visible+=1;
+            if no_batch {blocked+=1;}
+            if let Some(material)=material.filter(|_|!no_batch && !skinned) {
+                candidates+=1;
+                let pair=(mesh.id(),material.id());
+                if s.visible_mesh_material_pairs.len()<8192 || s.visible_mesh_material_pairs.contains(&pair) {
+                    s.visible_mesh_material_pairs.insert(pair);
+                } else {overflow=true;}
+            }
+        }
+        let _=writeln!(line,"visibility_snapshot mesh_entities_visible_any_view={} main_camera_occlusion_component={:?} main_camera_taa_component={:?} meaning=ecs_visibility_not_gpu_draw_count",visible,world_camera.map(|(_,_,_,occlusion,_,_,_)|occlusion),world_camera.map(|(_,_,_,_,taa,_,_)|taa));
+        let _=writeln!(line,"geometry_census total_meshes={total} visible_no_automatic_batching={blocked} visible_unskinned_nif_batch_candidates={candidates} distinct_mesh_material_pairs={} pair_limit_reached={overflow} meaning=any_view_candidate_groups_not_actual_draws",s.visible_mesh_material_pairs.len());
+    } else {
+        let _=writeln!(line,"geometry_census skipped=true interval_reports=3 meaning=native_draw_window_still_sampled");
+    }
     if let Some(cache)=model_cache.as_deref() {
         let (keys,reused)=cache.static_instance_stats();
         let _=writeln!(line,"static_instance_pool weak_keys={keys} cumulative_mesh_publications_avoided={reused} meaning=shared_geometry_not_measured_draw_savings");

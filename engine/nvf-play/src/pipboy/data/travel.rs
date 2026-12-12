@@ -453,12 +453,18 @@ pub fn depart(
         l.0 = true;
     }
     if t.hours > 0.0 {
-        match sim.world.advance_hours(t.hours) {
-            Ok(c) => info!("fast travel: {:.2} hours passed (GameHour {:.3}, GameDaysPassed {:.3})", t.hours, c.hour, c.days_passed),
+        let before = sim.world.calendar();
+        match before.and_then(|before| sim.world.advance_hours(t.hours).map(|after| (before, after))) {
+            Ok((before, after)) => {
+                info!("fast travel: {:.2} hours passed (GameHour {:.3}, GameDaysPassed {:.3})", t.hours, after.hour, after.days_passed);
+                // Preserve the single authoritative clock advance (including
+                // restocks), but give each elapsed whole hour its own date
+                // for NPC schedules. Never rewind the world clock.
+                for hour in 1..=t.hours.floor() as u32 {
+                    passed.write(HourPassed { sleep: false, calendar: before.advance(f64::from(hour)) });
+                }
+            }
             Err(e) => warn!("fast travel: the game clock cannot advance: {e}"),
-        }
-        for _ in 0..t.hours.floor() as u32 {
-            passed.write(HourPassed { sleep: false });
         }
     }
     let Some(rt) = script.as_mut().and_then(|s| s.rt.as_mut()) else { return };

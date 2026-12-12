@@ -30,11 +30,14 @@ pub fn platinum_prepare_indexed_icbs(ctx: &mut RenderContext, batches: &[Platinu
     if !platinum_icb_enabled() || batches.is_empty() { return; }
     let mut jobs = Vec::with_capacity(batches.len().min(PLATINUM_ICB_MAX_JOBS));
     for batch in batches.iter().take(PLATINUM_ICB_MAX_JOBS) {
-        // Native job takes retained Metal references while the guards are held.
-        // Drop both guards before starting raw command encoding.
-        let Some(a) = (unsafe { batch.arguments.as_hal::<wgpu::hal::api::Metal>() }) else { continue; };
-        let Some(i) = (unsafe { batch.indices.as_hal::<wgpu::hal::api::Metal>() }) else { continue; };
-        if let Some(job) = wgpu::hal::metal::PlatinumIcbJob::new(&a, &i, batch.offset, batch.count, batch.format) {
+        // Retain separately, dropping each wgpu resource guard before
+        // acquiring another. A pending writer must not deadlock nested reads.
+        let a = unsafe { batch.arguments.as_hal::<wgpu::hal::api::Metal>() }
+            .map(|raw| wgpu::hal::metal::PlatinumIcbBuffer::retain(&raw));
+        let i = unsafe { batch.indices.as_hal::<wgpu::hal::api::Metal>() }
+            .map(|raw| wgpu::hal::metal::PlatinumIcbBuffer::retain(&raw));
+        let (Some(a), Some(i)) = (a,i) else { continue; };
+        if let Some(job) = wgpu::hal::metal::PlatinumIcbJob::new(a, i, batch.offset, batch.count, batch.format) {
             jobs.push(job);
         }
     }

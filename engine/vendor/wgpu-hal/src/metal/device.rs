@@ -1764,15 +1764,14 @@ impl crate::Device for super::Device {
                 MetalGenericRenderPipelineDescriptor::Standard(d) => {
                     let result = self.shared.device.newRenderPipelineStateWithDescriptor_error(&d);
                     #[cfg(target_os = "ios")]
-                    if result.is_err() && super::platinum_icb_enabled() && d.supportIndirectCommandBuffers() {
+                    let result = if result.is_err() && super::platinum_icb_enabled() && d.supportIndirectCommandBuffers() {
                         // ICB compatibility must never prevent a normal pipeline from compiling.
                         d.setSupportIndirectCommandBuffers(false);
                         self.shared.device.newRenderPipelineStateWithDescriptor_error(&d)
                     } else {
                         result
-                    }
-                    #[cfg(not(target_os = "ios"))]
-                    { result }
+                    };
+                    result
                 },
                 MetalGenericRenderPipelineDescriptor::Mesh(d) => self
                     .shared

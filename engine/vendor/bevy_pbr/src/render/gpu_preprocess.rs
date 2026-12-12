@@ -1706,6 +1706,7 @@ pub fn main_build_indirect_parameters(
     );
     #[cfg(target_os = "ios")]
     if built && !view.invert_culling
+        && bevy_render::renderer::platinum_icb_enabled()
         && preprocess_pipelines.pipelines_are_loaded(&pipeline_cache, &icb_inputs.support)
     {
         icb_inputs.prepare(view.retained_view_entity,
@@ -1733,7 +1734,7 @@ impl PlatinumMainIcbInputs<'_> {
         groups: Option<&BuildIndirectParametersBindGroups>, metadata: &BuildIndirectParametersMetadata,
         ctx: &mut RenderContext)
     {
-        use bevy_render::renderer::{platinum_icb_enabled, PlatinumIndexedIcbBatch};
+        use bevy_render::renderer::platinum_icb_enabled;
         if !platinum_icb_enabled() || ctx.render_device().features().contains(WgpuFeatures::MULTI_DRAW_INDIRECT_COUNT) {
             return;
         }

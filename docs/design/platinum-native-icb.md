@@ -1,6 +1,6 @@
 # Native Metal indexed indirect command bridge
 
-Experimental iOS opt-in: NVF_PLATINUM_NATIVE_ICB=1. The standard wgpu draw path remains the default.
+Experimental iOS opt-in: set `"native_icb": true` in Documents/Mojave-Benchmark.json (maps to NVF_PLATINUM_NATIVE_ICB=1 at startup). The standard wgpu draw path remains the default. Preserve any other benchmark fields; set false or remove the key to roll back.
 
 Apple WWDC23 "Bring your game to Mac, Part 3: Render with Metal" recommends translating GPU-generated indirect draw arguments into ICBs with a small compute kernel between the argument producer and rendering consumer. The bridge follows that architecture, not CPU readback or a render-pass split.
 

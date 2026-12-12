@@ -7,7 +7,7 @@ use objc2_foundation::{NSRange, NSString};
 use objc2_metal::{
     MTLArgumentEncoder, MTLCommandEncoder, MTLCompileOptions, MTLGPUFamily,
     MTLIndirectCommandBuffer, MTLIndirectCommandBufferDescriptor, MTLIndirectCommandType,
-    MTLResourceOptions, MTLFunction, MTLRenderPipelineState,
+    MTLResourceOptions, MTLFunction,
 };
 use core::{ffi::c_void, ptr::NonNull};
 
@@ -35,8 +35,20 @@ struct Key {
     arguments: usize, indices: usize, offset: u64, count: u32, stride: u32,
 }
 
-fn address<T: ?Sized>(raw: &ProtocolObject<T>) -> usize {
-    (raw as *const ProtocolObject<T>) as *const () as usize
+fn address(raw: &ProtocolObject<dyn MTLBuffer>) -> usize {
+    (raw as *const ProtocolObject<dyn MTLBuffer>) as *const () as usize
+}
+
+/// Copy one native resource reference while its wgpu guard is held, so
+/// callers never recursively acquire the same device's resource lock.
+pub struct PlatinumIcbBuffer {
+    raw: Retained<ProtocolObject<dyn MTLBuffer>>,
+    size: u64,
+}
+impl PlatinumIcbBuffer {
+    pub fn retain(buffer: &Buffer) -> Self {
+        Self { raw: buffer.raw.clone(), size: buffer.size }
+    }
 }
 
 // Own the native objects across the wgpu as_hal guard's lifetime; the normal
@@ -50,7 +62,7 @@ pub struct PlatinumIcbJob {
 }
 
 impl PlatinumIcbJob {
-    pub fn new(arguments: &Buffer, indices: &Buffer, offset: u64, count: u32, format: wgt::IndexFormat) -> Option<Self> {
+    pub fn new(arguments: PlatinumIcbBuffer, indices: PlatinumIcbBuffer, offset: u64, count: u32, format: wgt::IndexFormat) -> Option<Self> {
         let stride = match format { wgt::IndexFormat::Uint16 => 2, wgt::IndexFormat::Uint32 => 4 };
         let arg_stride = core::mem::size_of::<wgt::DrawIndexedIndirectArgs>() as u64;
         if !(MIN..=MAX).contains(&count) || offset % arg_stride != 0
@@ -62,7 +74,7 @@ impl PlatinumIcbJob {
         if index_elements == 0 { return None; }
         Some(Self {
             key: Key { arguments: address(&*arguments.raw), indices: address(&*indices.raw), offset, count, stride },
-            arguments: arguments.raw.clone(), indices: indices.raw.clone(), index_elements,
+            arguments: arguments.raw, indices: indices.raw, index_elements,
         })
     }
 }
@@ -86,8 +98,14 @@ impl Kernel {
         };
         let f16 = library.newFunctionWithName(&NSString::from_str("platinum_icb_u16"))?;
         let f32 = library.newFunctionWithName(&NSString::from_str("platinum_icb_u32"))?;
-        let u16_pipeline = device.newComputePipelineStateWithFunction_error(&f16).ok()?;
-        let u32_pipeline = device.newComputePipelineStateWithFunction_error(&f32).ok()?;
+        let compile = |function: &ProtocolObject<dyn MTLFunction>| {
+            match device.newComputePipelineStateWithFunction_error(function) {
+                Ok(pipeline) => Some(pipeline),
+                Err(error) => { log::warn!("platinum native ICB pipeline unavailable: {error:?}"); None }
+            }
+        };
+        let u16_pipeline = compile(&f16)?;
+        let u32_pipeline = compile(&f32)?;
         let argument_encoder = unsafe { f16.newArgumentEncoderWithBufferIndex(0) };
         Some(Self { u16_pipeline, u32_pipeline, argument_encoder })
     }

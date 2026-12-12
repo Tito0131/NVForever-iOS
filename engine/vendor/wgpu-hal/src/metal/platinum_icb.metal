@@ -8,7 +8,7 @@ struct IcbArgument { command_buffer commands [[id(0)]]; };
 
 template<typename I>
 inline void translate(device const IcbArgument* icb, device const IndexedArgs* args,
-                      device const I* indices, constant uint4& limits, uint tid) {
+                      device I* indices, constant uint4& limits, uint tid) {
     if (tid >= limits.y) return;
     render_command cmd(icb->commands, tid);
     // Persistent slots must not retain any draw from an earlier frame.
@@ -23,13 +23,13 @@ inline void translate(device const IcbArgument* icb, device const IndexedArgs* a
 
 kernel void platinum_icb_u16(device const IcbArgument* icb [[buffer(0)]],
                              device const IndexedArgs* args [[buffer(1)]],
-                             device const ushort* indices [[buffer(2)]],
+                             device ushort* indices [[buffer(2)]],
                              constant uint4& limits [[buffer(3)]], uint tid [[thread_position_in_grid]]) {
     translate(icb, args, indices, limits, tid);
 }
 kernel void platinum_icb_u32(device const IcbArgument* icb [[buffer(0)]],
                              device const IndexedArgs* args [[buffer(1)]],
-                             device const uint* indices [[buffer(2)]],
+                             device uint* indices [[buffer(2)]],
                              constant uint4& limits [[buffer(3)]], uint tid [[thread_position_in_grid]]) {
     translate(icb, args, indices, limits, tid);
 }

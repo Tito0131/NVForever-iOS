@@ -1397,6 +1397,7 @@ fn platinum_early_mesh_steps(
     }
     // The old early indirect system used a global any-match condition, NOT
     // the current view's skip flag. Keep that behavior for hosted views.
+    bevy_render::renderer::platinum_icb_begin_phase(ctx.render_device(), bevy_render::renderer::PlatinumIcbPhase::EarlyDepth);
     if let Some(view) = view.filter(|_| !early_build_candidates.is_empty()) {
         let built = run_build_indirect_parameters(&mut ctx, view.retained_view_entity,
             build_indirect_params_bind_groups.as_deref(), &pipeline_cache,
@@ -1623,6 +1624,7 @@ fn platinum_late_mesh_steps(
     }
     // Preserve the old independent global run condition even if the current
     // view did not match the late preprocessing query.
+    bevy_render::renderer::platinum_icb_begin_phase(ctx.render_device(), bevy_render::renderer::PlatinumIcbPhase::LateDepth);
     if !late_build_candidates.is_empty()
         && (!platinum_indirect_scope_enabled() || late_views.get(entity).is_ok())
     {
@@ -1711,6 +1713,8 @@ pub fn main_build_indirect_parameters(
     #[cfg(target_os = "ios")] icb_inputs: PlatinumMainIcbInputs,
 ) {
     let view = current_view.into_inner();
+    #[cfg(target_os = "ios")]
+    bevy_render::renderer::platinum_icb_begin_phase(ctx.render_device(), bevy_render::renderer::PlatinumIcbPhase::Main);
     let built = run_build_indirect_parameters(
         &mut ctx,
         view.retained_view_entity,

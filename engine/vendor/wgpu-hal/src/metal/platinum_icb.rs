@@ -61,7 +61,7 @@ static MAIN_EXECUTIONS: atomic::AtomicU64 = atomic::AtomicU64::new(0);
 static DEPTH_EXECUTIONS: atomic::AtomicU64 = atomic::AtomicU64::new(0);
 static OPTIMIZED_BATCHES: atomic::AtomicU64 = atomic::AtomicU64::new(0);
 // 0 = not suspended, 1 = indirect validation, 2 = main receipt failure,
-// 3 = native kernel creation failure.
+// 3 = native kernel creation failure, 4 = unsupported device/queue.
 static SUSPEND_REASON: atomic::AtomicU64 = atomic::AtomicU64::new(0);
 pub fn platinum_icb_audit_totals() -> [u64; 6] {
     use atomic::Ordering::Relaxed;
@@ -240,11 +240,30 @@ pub(super) struct Pool {
 unsafe impl Send for Pool {}
 
 impl Device {
+    /// A new logical producer supersedes any unconsumed receipts for its
+    /// phase. Keep the underlying slot reserved for the frame: earlier
+    /// encoded GPU work can still reference it. Count retired receipts
+    /// here so frame-end accounting cannot count them twice.
+    pub fn platinum_icb_begin_phase(&self, phase: PlatinumIcbPhase) {
+        if !platinum_icb_enabled() { return; }
+        let mut pool = self.shared.platinum_icb.lock();
+        let before = pool.pending.len();
+        pool.pending.retain(|key, _| key.phase != phase);
+        add(5, (before - pool.pending.len()) as u64);
+    }
+
     /// Called once before this frame's camera graph starts. No GPU wait or
     /// CPU rewrite of resources still in flight; normal queue ordering and
     /// tracked ICB access serialize reset/write/read across frames.
     pub fn platinum_icb_begin_frame(&self) {
         if !platinum_icb_enabled() { return; }
+        if !self.shared.settings.retain_command_buffer_references
+            || !self.shared.device.supportsFamily(MTLGPUFamily::Apple7) {
+            SUSPEND_REASON.store(4, atomic::Ordering::Relaxed);
+            SUSPENDED.store(true, atomic::Ordering::Relaxed);
+            log::warn!("platinum native ICB suspended: unsupported device or queue retention");
+            return;
+        }
         let mut p = self.shared.platinum_icb.lock();
         add(5, p.pending.len() as u64);
         p.empty_consumer_frames = next_empty_consumer_frames(
@@ -514,5 +533,11 @@ mod tests {
         assert_ne!(a, Key { indices: 3, ..a });
         assert_ne!(a, Key { stride: 4, ..a });
         assert_ne!(a, Key { count: 63, ..a });
+        let mut pending = HashMap::new();
+        pending.insert(a, 0usize);
+        pending.insert(Key { phase: PlatinumIcbPhase::EarlyDepth, ..a }, 1);
+        pending.retain(|key, _| key.phase != PlatinumIcbPhase::Main);
+        assert!(!pending.contains_key(&a));
+        assert_eq!(pending.len(), 1);
     }
 }

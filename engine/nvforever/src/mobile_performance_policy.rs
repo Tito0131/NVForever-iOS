@@ -370,7 +370,15 @@ impl ThermalWorkload {
     }
     pub fn update(&mut self, now:u64, enabled:bool, status:Option<i32>) {
         if !enabled { *self=Self::default(); return; }
-        let Some(status)=status else { self.interrupt(); return; };
+        let Some(status)=status else {
+            // Unlike an explicit lifecycle boundary, a missing reading
+            // is not permission to clear confirmed pressure.
+            self.last=None;
+            self.fair_ms=0;
+            self.serious_ms=0;
+            self.restart_pressure_window();
+            return;
+        };
         let previous=self.last;
         let gap=previous.filter(|(last,s)|*s==status && now>=*last && now-*last<=5000)
             .map_or(0,|(last,_)|now-last);
@@ -454,6 +462,18 @@ mod tests {
         assert_eq!(p.rank,4,"long unobserved interval is not cooling");
         for now in (202_000..=320_000).step_by(2000) {p.update(now,true,Some(0));}
         assert_eq!(p.rank,3);
+    }
+    #[test]
+    fn missing_os_status_preserves_confirmed_pressure_but_not_stale_gpu_pacing() {
+        let mut p=ThermalWorkload::default();
+        for _ in 0..6 { p.observe_pressure(Some(1.4),Some(13.0),60,0); }
+        assert!(p.pace_graph(60,0));
+        p.update(1000,true,None);
+        assert!(p.pressure_active);
+        assert_eq!(p.rank,2);
+        assert!(!p.pace_graph(60,0));
+        for t in (2000..=140000).step_by(2000) { p.update(t,true,Some(0)); }
+        assert_eq!(p.rank,2);
     }
     #[test]
     fn missing_workload_samples_do_not_clear_confirmed_pressure() {

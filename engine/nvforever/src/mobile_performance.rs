@@ -847,7 +847,11 @@ fn thermal_update(
             wgpu::hal::metal::platinum_set_thermal_graph_pacing(runtime.workload.pace_graph(cap,status));
         } else {
             thermal_probe.reset();
-            runtime.workload.clear_pressure();
+            if discretionary && !boundary && !runtime.suspended && gameplay {
+                runtime.workload.restart_pressure_window();
+            } else {
+                runtime.workload.clear_pressure();
+            }
             wgpu::hal::metal::platinum_set_thermal_graph_pacing(false);
         }
         if previous_workload!=runtime.workload.rank {

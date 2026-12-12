@@ -28,6 +28,15 @@ pub fn platinum_icb_begin_frame(device: Res<RenderDevice>) {
     }
 }
 
+/// Invalidate a superseded producer before rebuilding indirect arguments,
+/// including when the new build has no eligible batches or fails.
+pub fn platinum_icb_begin_phase(device: &RenderDevice, phase: PlatinumIcbPhase) {
+    if !platinum_icb_enabled() || (phase != PlatinumIcbPhase::Main && !platinum_depth_icb_enabled()) { return; }
+    if let Some(raw) = unsafe { device.wgpu_device().as_hal::<wgpu::hal::api::Metal>() } {
+        raw.platinum_icb_begin_phase(phase);
+    }
+}
+
 pub fn platinum_prepare_indexed_icbs(ctx: &mut RenderContext, batches: &[PlatinumIndexedIcbBatch<'_>]) {
     if !platinum_icb_enabled() || batches.is_empty() { return; }
     let mut jobs = Vec::with_capacity(batches.len().min(PLATINUM_ICB_MAX_JOBS));

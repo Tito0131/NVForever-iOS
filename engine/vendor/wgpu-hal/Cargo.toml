@@ -430,6 +430,8 @@ features = [
     "std",
     "block2",
     "MTLAllocation",
+    "MTLArgumentEncoder",
+    "MTLIndirectCommandBuffer",
     "MTLBlitCommandEncoder",
     "MTLBlitPass",
     "MTLBuffer",

@@ -24,6 +24,10 @@ mod adapter;
 mod command;
 mod conv;
 mod device;
+#[cfg(target_os = "ios")]
+mod platinum_icb;
+#[cfg(target_os = "ios")]
+pub use platinum_icb::{platinum_icb_enabled, platinum_icb_totals, PlatinumIcbJob};
 mod library_from_metallib;
 mod surface;
 mod time;
@@ -400,6 +404,8 @@ struct AdapterShared {
     private_texture_format_caps: PrivateTextureFormatCapabilities,
     settings: Settings,
     presentation_timer: time::PresentationTimer,
+    #[cfg(target_os = "ios")]
+    platinum_icb: Mutex<platinum_icb::Pool>,
 }
 
 #[cfg(send_sync)]
@@ -422,6 +428,8 @@ impl AdapterShared {
             device,
             settings: Settings::default(),
             presentation_timer: time::PresentationTimer::new(),
+            #[cfg(target_os = "ios")]
+            platinum_icb: Mutex::new(platinum_icb::Pool::default()),
         }
     }
 
@@ -1827,6 +1835,8 @@ struct CommandState {
     raw_primitive_type: MTLPrimitiveType,
     #[cfg(target_os = "ios")]
     platinum_raster: command::PlatinumRasterState,
+    #[cfg(target_os = "ios")]
+    platinum_icb_pipeline: bool,
     index: Option<IndexState>,
     stage_infos: MultiStageData<PipelineStageInfo>,
 

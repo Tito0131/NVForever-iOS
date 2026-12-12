@@ -833,6 +833,12 @@ impl Plugin for GpuMeshPreprocessPlugin {
             )>),
         ).chain();
 
+        #[cfg(target_os = "ios")]
+        render_app.add_systems(
+            bevy_render::renderer::RenderGraph,
+            bevy_render::renderer::platinum_icb_begin_frame.in_set(bevy_render::renderer::RenderGraphSystems::Begin),
+        );
+
         render_app
             .init_gpu_resource::<BinUnpackingBindGroups>()
             .init_gpu_resource::<UniformAllocationBindGroups>()
@@ -1684,10 +1690,12 @@ pub fn main_build_indirect_parameters(
     indirect_parameters_buffers: Option<Res<IndirectParametersBuffers>>,
     build_indirect_parameters_uniform_indices: Res<BuildIndirectParametersMetadata>,
     mut ctx: RenderContext,
+    #[cfg(target_os = "ios")] icb_inputs: PlatinumMainIcbInputs,
 ) {
-    run_build_indirect_parameters(
+    let view = current_view.into_inner();
+    let built = run_build_indirect_parameters(
         &mut ctx,
-        current_view.into_inner().retained_view_entity,
+        view.retained_view_entity,
         build_indirect_params_bind_groups.as_deref(),
         &pipeline_cache,
         indirect_parameters_buffers.as_deref(),
@@ -1696,6 +1704,75 @@ pub fn main_build_indirect_parameters(
         IndirectBuildScope::CameraMain,
         "main_indirect_parameters_building",
     );
+    #[cfg(target_os = "ios")]
+    if built && !view.invert_culling
+        && preprocess_pipelines.pipelines_are_loaded(&pipeline_cache, &icb_inputs.support)
+    {
+        icb_inputs.prepare(view.retained_view_entity,
+            indirect_parameters_buffers.as_deref(),
+            build_indirect_params_bind_groups.as_deref(),
+            &build_indirect_parameters_uniform_indices, &mut ctx);
+    }
+    let _ = built;
+}
+
+#[cfg(target_os = "ios")]
+#[derive(bevy_ecs::system::SystemParam)]
+pub struct PlatinumMainIcbInputs<'w> {
+    opaque: Res<'w, bevy_render::render_phase::ViewBinnedRenderPhases<bevy_core_pipeline::core_3d::Opaque3d>>,
+    cutout: Res<'w, bevy_render::render_phase::ViewBinnedRenderPhases<bevy_core_pipeline::core_3d::AlphaMask3d>>,
+    meshes: Res<'w, bevy_render::render_asset::RenderAssets<bevy_render::mesh::RenderMesh>>,
+    instances: Res<'w, crate::RenderMeshInstances>,
+    allocator: Res<'w, bevy_render::mesh::allocator::MeshAllocator>,
+    support: Res<'w, GpuPreprocessingSupport>,
+}
+
+#[cfg(target_os = "ios")]
+impl PlatinumMainIcbInputs<'_> {
+    fn prepare(&self, view: RetainedViewEntity, buffers: Option<&IndirectParametersBuffers>,
+        groups: Option<&BuildIndirectParametersBindGroups>, metadata: &BuildIndirectParametersMetadata,
+        ctx: &mut RenderContext)
+    {
+        use bevy_render::renderer::{platinum_icb_enabled, PlatinumIndexedIcbBatch};
+        if !platinum_icb_enabled() || ctx.render_device().features().contains(WgpuFeatures::MULTI_DRAW_INDIRECT_COUNT) {
+            return;
+        }
+        let (Some(buffers), Some(groups), Some(metadata)) = (buffers, groups, metadata.get(&view)) else { return; };
+        let mut jobs = Vec::new();
+        self.collect(view, &self.opaque, buffers, groups, metadata, &mut jobs);
+        self.collect(view, &self.cutout, buffers, groups, metadata, &mut jobs);
+        bevy_render::renderer::platinum_prepare_indexed_icbs(ctx, &jobs);
+    }
+
+    fn collect<'a, P: bevy_render::render_phase::BinnedPhaseItem>(
+        &'a self, view: RetainedViewEntity,
+        phases: &bevy_render::render_phase::ViewBinnedRenderPhases<P>,
+        buffers: &'a IndirectParametersBuffers,
+        groups: &BuildIndirectParametersBindGroups,
+        metadata: &TypeIdHashMap<bevy_render::batching::gpu_preprocessing::PhaseBuildIndirectParametersMetadata>,
+        out: &mut Vec<bevy_render::renderer::PlatinumIndexedIcbBatch<'a>>,
+    ) {
+        use bevy_render::mesh::RenderMeshBufferInfo;
+        use bevy_render::renderer::{PlatinumIndexedIcbBatch, PLATINUM_ICB_MIN_BATCH, PLATINUM_ICB_MAX_BATCH, PLATINUM_ICB_MAX_JOBS};
+        let ty = core::any::TypeId::of::<P>();
+        let (Some(phase), Some(g), Some(m), Some(buffers)) =
+            (phases.get(&view), groups.get(&ty), metadata.get(&ty), buffers.get(&ty)) else { return; };
+        if g.build_indexed_indirect.is_none() || !m.indexed.iter().any(|m| m.batch_count > 0) { return; }
+        let Some(arguments) = buffers.indexed.data_buffer() else { return; };
+        for (entity, start, count) in phase.platinum_indexed_multidraw_batches(
+            PLATINUM_ICB_MIN_BATCH, PLATINUM_ICB_MAX_BATCH, PLATINUM_ICB_MAX_JOBS.saturating_sub(out.len()))
+        {
+            let Some(asset) = self.instances.mesh_asset_id(entity) else { continue; };
+            let Some(mesh) = self.meshes.get(asset) else { continue; };
+            if mesh.primitive_topology() != bevy_mesh::PrimitiveTopology::TriangleList { continue; }
+            let RenderMeshBufferInfo::Indexed { index_format, .. } = &mesh.buffer_info else { continue; };
+            let Some(indices) = self.allocator.mesh_index_slice(&asset) else { continue; };
+            out.push(PlatinumIndexedIcbBatch {
+                arguments, indices: indices.buffer, offset: u64::from(start) * core::mem::size_of::<IndirectParametersIndexed>() as u64,
+                count, format: *index_format,
+            });
+        }
+    }
 }
 
 /// Consumer scope for the indirect command build. Unknown/custom phases
@@ -1762,17 +1839,17 @@ pub(crate) fn run_build_indirect_parameters(
     preprocess_phase_pipelines: &PreprocessPhasePipelines,
     scope: IndirectBuildScope,
     label: &'static str,
-) {
+) -> bool {
     let Some(build_indirect_params_bind_groups) = build_indirect_params_bind_groups else {
-        return;
+        return false;
     };
     let Some(indirect_parameters_buffers) = indirect_parameters_buffers else {
-        return;
+        return false;
     };
     let Some(view_build_indirect_parameters_uniform_indices) =
         build_indirect_parameters_uniform_indices.get(&retained_view_entity)
     else {
-        return;
+        return false;
     };
 
     // Fetch all required pipelines before creating an encoder or compute pass.
@@ -1793,7 +1870,7 @@ pub(crate) fn run_build_indirect_parameters(
     )
     else {
         warn!("The build indirect parameters pipelines weren't ready");
-        return;
+        return false;
     };
 
     let (
@@ -1807,7 +1884,7 @@ pub(crate) fn run_build_indirect_parameters(
     )
     else {
         // This will happen while the pipeline is being compiled and is fine.
-        return;
+        return false;
     };
 
     // Counted multi-draw consumes the GPU-generated batch counter. The
@@ -1874,7 +1951,7 @@ pub(crate) fn run_build_indirect_parameters(
             && groups.build_non_indexed_indirect.is_some()
             && ((reset_batch_counts && buffers.batch_set_count(false) > 0) || indices.non_indexed.iter().any(|m| m.batch_count > 0)))
     }) {
-        return;
+        return false;
     }
     let mut compute_pass = ctx.command_encoder().begin_compute_pass(&ComputePassDescriptor {
         label: Some(label),
@@ -1984,6 +2061,7 @@ pub(crate) fn run_build_indirect_parameters(
             }
         }
     }
+    true
 }
 
 impl PreprocessPipelines {

@@ -1484,6 +1484,31 @@ where
             })
     }
 
+    /// The exact representative and indirect range that render_batchable_meshes
+    /// will draw for each indexed multi-draw set. Never inspect individual meshes.
+    #[cfg(target_os = "ios")]
+    pub fn platinum_indexed_multidraw_batches(&self, min_count: u32, max_count: u32, limit: usize)
+        -> Vec<(MainEntity, u32, u32)>
+    {
+        let BinnedRenderPhaseBatchSets::MultidrawIndirect(sets) = &self.batch_sets else {
+            return Vec::new();
+        };
+        self.multidrawable_meshes.keys()
+            .chain(self.batchable_meshes.keys().map(|(key, _)| key))
+            .zip(sets.iter())
+            .filter_map(|(key, set)| {
+                if !key.indexed() || set.batch_count < min_count || set.batch_count > max_count {
+                    return None;
+                }
+                let PhaseItemExtraIndex::IndirectParametersIndex { ref range, .. } = set.first_batch.extra_index else {
+                    return None;
+                };
+                let representative = set.first_batch.representative_entity.1;
+                (*representative != Entity::PLACEHOLDER).then_some((representative, range.start, set.batch_count))
+            })
+            .take(limit).collect()
+    }
+
     /// NVForever kept shadow phases (engine/vendor/README.md): whether the entity is binned.
     pub fn nvf_is_binned(&self, main_entity: MainEntity) -> bool {
         self.cached_entity_bin_keys.contains_key(&main_entity)

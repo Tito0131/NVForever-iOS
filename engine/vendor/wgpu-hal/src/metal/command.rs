@@ -69,6 +69,8 @@ impl Default for super::CommandState {
             raw_primitive_type: MTLPrimitiveType::Point,
             #[cfg(target_os = "ios")]
             platinum_raster: Default::default(),
+            #[cfg(target_os = "ios")]
+            platinum_icb_pipeline: false,
             index: None,
             stage_infos: Default::default(),
             storage_buffer_length_map: Default::default(),
@@ -344,6 +346,8 @@ impl super::CommandEncoder {
         #[cfg(target_os = "ios")]
         self.platinum_has_native_work.store(true, atomic::Ordering::Relaxed);
         self.state.reset();
+        #[cfg(target_os = "ios")]
+        { self.state.platinum_icb_pipeline = false; }
         self.leave_blit();
         self.leave_acceleration_structure_builder();
     }
@@ -1379,6 +1383,9 @@ impl crate::CommandEncoder for super::CommandEncoder {
 
     unsafe fn set_render_pipeline(&mut self, pipeline: &super::RenderPipeline) {
         self.state.raw_primitive_type = pipeline.raw_primitive_type;
+        #[cfg(target_os = "ios")]
+        { self.state.platinum_icb_pipeline = super::platinum_icb_enabled()
+            && pipeline.raw.supportIndirectCommandBuffers(); }
         match pipeline.vs_info {
             Some(ref info) => self.state.stage_infos.vs.assign_from(info),
             None => self.state.stage_infos.vs.clear(),
@@ -1765,6 +1772,15 @@ impl crate::CommandEncoder for super::CommandEncoder {
         mut offset: wgt::BufferAddress,
         draw_count: u32,
     ) {
+        #[cfg(target_os = "ios")]
+        if self.platinum_draw_role == 3 && self.state.platinum_icb_pipeline
+            && self.state.raw_primitive_type == MTLPrimitiveType::Triangle
+            && self.platinum_try_execute_icb(buffer, offset, draw_count)
+        {
+            // This is one native execute call, not draw_count individual API calls.
+            self.platinum_draw_counts[self.platinum_draw_role][3] += 1;
+            return;
+        }
         #[cfg(target_os = "ios")]
         { self.platinum_draw_counts[self.platinum_draw_role][3] += u64::from(draw_count); }
         let encoder = self.state.render.as_ref().unwrap();

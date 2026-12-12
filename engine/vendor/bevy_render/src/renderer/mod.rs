@@ -2,6 +2,10 @@
 pub mod raw_vulkan_init;
 mod render_context;
 mod render_device;
+#[cfg(target_os = "ios")]
+mod platinum_icb;
+#[cfg(target_os = "ios")]
+pub use platinum_icb::*;
 mod wgpu_wrapper;
 
 pub use render_context::{

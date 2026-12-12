@@ -1411,6 +1411,14 @@ impl crate::Device for super::Device {
                     // Vertex pipeline specific setup
 
                     let descriptor = MTLRenderPipelineDescriptor::new();
+                    #[cfg(target_os = "ios")]
+                    if super::platinum_icb_enabled()
+                        && self.shared.device.supportsFamily(objc2_metal::MTLGPUFamily::Apple7)
+                        && desc.primitive.topology == wgt::PrimitiveTopology::TriangleList
+                        && desc.multiview_mask.is_none()
+                    {
+                        descriptor.setSupportIndirectCommandBuffers(true);
+                    }
                     ts_info = None;
                     ms_info = None;
 
@@ -1753,10 +1761,19 @@ impl crate::Device for super::Device {
 
             // Create the pipeline from descriptor
             let raw = match descriptor {
-                MetalGenericRenderPipelineDescriptor::Standard(d) => self
-                    .shared
-                    .device
-                    .newRenderPipelineStateWithDescriptor_error(&d),
+                MetalGenericRenderPipelineDescriptor::Standard(d) => {
+                    let result = self.shared.device.newRenderPipelineStateWithDescriptor_error(&d);
+                    #[cfg(target_os = "ios")]
+                    if result.is_err() && super::platinum_icb_enabled() && d.supportIndirectCommandBuffers() {
+                        // ICB compatibility must never prevent a normal pipeline from compiling.
+                        d.setSupportIndirectCommandBuffers(false);
+                        self.shared.device.newRenderPipelineStateWithDescriptor_error(&d)
+                    } else {
+                        result
+                    }
+                    #[cfg(not(target_os = "ios"))]
+                    { result }
+                },
                 MetalGenericRenderPipelineDescriptor::Mesh(d) => self
                     .shared
                     .device

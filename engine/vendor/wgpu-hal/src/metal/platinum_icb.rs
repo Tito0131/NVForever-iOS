@@ -1,0 +1,256 @@
+//! Experimental native Metal translation of existing GPU-generated indexed
+//! indirect arguments. This path deliberately preserves wgpu render-pass and
+//! pipeline bindings. It does not expose MULTI_DRAW_INDIRECT_COUNT or change
+//! the existing fallback loop.
+use super::*;
+use objc2_foundation::{NSRange, NSString};
+use objc2_metal::{
+    MTLArgumentEncoder, MTLCommandEncoder, MTLCompileOptions, MTLGPUFamily,
+    MTLIndirectCommandBuffer, MTLIndirectCommandBufferDescriptor, MTLIndirectCommandType,
+    MTLResourceOptions, MTLFunction, MTLRenderPipelineState,
+};
+use core::{ffi::c_void, ptr::NonNull};
+
+const MIN: u32 = 32;
+const MAX: u32 = 2048;
+const MAX_SLOTS: usize = 64;
+const MAX_CAPACITY: u32 = 16_384;
+static TOTALS: [atomic::AtomicU64;6] = [const { atomic::AtomicU64::new(0) };6];
+fn add(i: usize, n: u64) { TOTALS[i].fetch_add(n, atomic::Ordering::Relaxed); }
+
+pub fn platinum_icb_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("NVF_PLATINUM_GAMEPLAY_RENDERER").as_deref()
+        != Some(std::ffi::OsStr::new("0"))
+        && std::env::var_os("NVF_PLATINUM_NATIVE_ICB").as_deref()
+            == Some(std::ffi::OsStr::new("1")))
+}
+
+pub fn platinum_icb_totals() -> (bool, [u64;6]) {
+    (platinum_icb_enabled(), core::array::from_fn(|i| TOTALS[i].load(atomic::Ordering::Relaxed)))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct Key {
+    arguments: usize, indices: usize, offset: u64, count: u32, stride: u32,
+}
+
+fn address<T: ?Sized>(raw: &ProtocolObject<T>) -> usize {
+    (raw as *const ProtocolObject<T>) as *const () as usize
+}
+
+// Own the native objects across the wgpu as_hal guard's lifetime; the normal
+// draw path also retains the same wgpu resources. Raw recording only uses the
+// same device's retained-reference queue and Metal-tracked resource hazards.
+pub struct PlatinumIcbJob {
+    key: Key,
+    arguments: Retained<ProtocolObject<dyn MTLBuffer>>,
+    indices: Retained<ProtocolObject<dyn MTLBuffer>>,
+    index_elements: u32,
+}
+
+impl PlatinumIcbJob {
+    pub fn new(arguments: &Buffer, indices: &Buffer, offset: u64, count: u32, format: wgt::IndexFormat) -> Option<Self> {
+        let stride = match format { wgt::IndexFormat::Uint16 => 2, wgt::IndexFormat::Uint32 => 4 };
+        let arg_stride = core::mem::size_of::<wgt::DrawIndexedIndirectArgs>() as u64;
+        if !(MIN..=MAX).contains(&count) || offset % arg_stride != 0
+            || offset.checked_add(u64::from(count) * arg_stride)? > arguments.size
+            || offset / arg_stride + u64::from(count) > u64::from(u32::MAX) {
+            return None;
+        }
+        let index_elements = u32::try_from(indices.size / u64::from(stride)).ok()?;
+        if index_elements == 0 { return None; }
+        Some(Self {
+            key: Key { arguments: address(&*arguments.raw), indices: address(&*indices.raw), offset, count, stride },
+            arguments: arguments.raw.clone(), indices: indices.raw.clone(), index_elements,
+        })
+    }
+}
+
+const SHADER: &str = include_str!("platinum_icb.metal");
+
+#[derive(Debug)]
+struct Kernel {
+    u16_pipeline: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
+    u32_pipeline: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
+    argument_encoder: Retained<ProtocolObject<dyn MTLArgumentEncoder>>,
+}
+impl Kernel {
+    fn new(shared: &AdapterShared) -> Option<Self> {
+        let device = &shared.device;
+        let options = MTLCompileOptions::new();
+        options.setLanguageVersion(shared.private_caps.msl_version);
+        let library = match device.newLibraryWithSource_options_error(&NSString::from_str(SHADER), Some(&options)) {
+            Ok(library) => library,
+            Err(error) => { log::warn!("platinum native ICB kernel unavailable: {error:?}"); return None; }
+        };
+        let f16 = library.newFunctionWithName(&NSString::from_str("platinum_icb_u16"))?;
+        let f32 = library.newFunctionWithName(&NSString::from_str("platinum_icb_u32"))?;
+        let u16_pipeline = device.newComputePipelineStateWithFunction_error(&f16).ok()?;
+        let u32_pipeline = device.newComputePipelineStateWithFunction_error(&f32).ok()?;
+        let argument_encoder = unsafe { f16.newArgumentEncoderWithBufferIndex(0) };
+        Some(Self { u16_pipeline, u32_pipeline, argument_encoder })
+    }
+}
+
+#[derive(Debug)]
+struct Slot {
+    icb: Retained<ProtocolObject<dyn MTLIndirectCommandBuffer>>,
+    argument_buffer: Retained<ProtocolObject<dyn MTLBuffer>>,
+    capacity: u32,
+    used: bool,
+}
+
+impl Slot {
+    fn new(device: &ProtocolObject<dyn MTLDevice>, encoder: &ProtocolObject<dyn MTLArgumentEncoder>, capacity: u32) -> Option<Self> {
+        let desc = MTLIndirectCommandBufferDescriptor::new();
+        desc.setCommandTypes(MTLIndirectCommandType::DrawIndexed);
+        desc.setInheritPipelineState(true);
+        desc.setInheritBuffers(true);
+        let icb = unsafe { device.newIndirectCommandBufferWithDescriptor_maxCommandCount_options(
+            &desc, capacity as usize, MTLResourceOptions::StorageModePrivate | MTLResourceOptions::HazardTrackingModeTracked,
+        ) }?;
+        let argument_buffer = device.newBufferWithLength_options(encoder.encodedLength(), MTLResourceOptions::StorageModeShared)?;
+        unsafe {
+            encoder.setArgumentBuffer_offset(Some(&argument_buffer), 0);
+            encoder.setIndirectCommandBuffer_atIndex(Some(&icb), 0);
+        }
+        Some(Self { icb, argument_buffer, capacity, used: true })
+    }
+}
+
+/// One device/queue, bounded persistent resources, exact one-shot frame receipts.
+/// The GPU overwrites/reset commands after prior frame work on the same queue;
+/// CPU argument-buffer bindings are written only at slot creation.
+#[derive(Debug, Default)]
+pub(super) struct Pool {
+    attempted: bool,
+    kernel: Option<Kernel>,
+    slots: Vec<Slot>,
+    pending: HashMap<Key, usize>,
+    capacity: u32,
+}
+// All Objective-C objects are Metal resources/pipelines; mutation of the
+// argument encoder and slot metadata is serialized by AdapterShared's Mutex.
+unsafe impl Send for Pool {}
+
+impl Device {
+    /// Called once before this frame's camera graph starts. No GPU wait or
+    /// CPU rewrite of resources still in flight; normal queue ordering and
+    /// tracked ICB access serialize reset/write/read across frames.
+    pub fn platinum_icb_begin_frame(&self) {
+        if !platinum_icb_enabled() { return; }
+        let mut p = self.shared.platinum_icb.lock();
+        add(5, p.pending.len() as u64);
+        p.pending.clear();
+        for s in &mut p.slots { s.used = false; }
+    }
+}
+
+impl CommandEncoder {
+    /// Record on a fresh raw-only wgpu command encoder, submitted after the
+    /// normal main indirect-argument producer and before the main render pass.
+    /// The caller must use the same queue, preserve graph order, and keep the
+    /// owning wgpu buffers valid for this frame.
+    pub unsafe fn platinum_prepare_indexed_icbs(&mut self, jobs: &[PlatinumIcbJob]) -> usize {
+        if !platinum_icb_enabled() || jobs.is_empty()
+            || !self.shared.settings.retain_command_buffer_references
+            || !self.shared.device.supportsFamily(MTLGPUFamily::Apple7)
+            || self.state.render.is_some() || self.state.compute.is_some()
+            || self.state.blit.is_some() || self.state.acceleration_structure_builder.is_some()
+        { return 0; }
+        let mut pool = self.shared.platinum_icb.lock();
+        if !pool.attempted {
+            pool.attempted = true;
+            pool.kernel = Kernel::new(&self.shared);
+        }
+        let Some(kernel) = pool.kernel.as_ref() else { return 0; };
+        let u16_pipeline = kernel.u16_pipeline.clone();
+        let u32_pipeline = kernel.u32_pipeline.clone();
+        let arg_encoder = kernel.argument_encoder.clone();
+        let Some(raw) = self.raw_command_buffer() else { return 0; };
+        let Some(compute) = raw.computeCommandEncoder() else { return 0; };
+        compute.setLabel(Some(&NSString::from_str("platinum native indexed ICB translation")));
+        let mut prepared = 0usize;
+        for job in jobs.iter().take(MAX_SLOTS) {
+            if pool.pending.contains_key(&job.key) { continue; }
+            let chosen = pool.slots.iter().enumerate()
+                .filter(|(_,s)| !s.used && s.capacity >= job.key.count)
+                .min_by_key(|(_,s)| s.capacity).map(|(i,_)| i);
+            let i = if let Some(i) = chosen {
+                pool.slots[i].used = true;
+                i
+            } else {
+                let capacity = job.key.count.next_power_of_two();
+                if pool.slots.len() >= MAX_SLOTS || pool.capacity.saturating_add(capacity) > MAX_CAPACITY { continue; }
+                let Some(slot) = Slot::new(&self.shared.device, &arg_encoder, capacity) else { continue; };
+                let i = pool.slots.len();
+                pool.slots.push(slot);
+                pool.capacity += capacity;
+                add(4, 1);
+                i
+            };
+            let slot = &pool.slots[i];
+            let pipeline = if job.key.stride == 2 { &u16_pipeline } else { &u32_pipeline };
+            compute.setComputePipelineState(pipeline);
+            compute.useResource_usage(ProtocolObject::from_ref(&*slot.icb), MTLResourceUsage::Write);
+            let params = [(job.key.offset / core::mem::size_of::<wgt::DrawIndexedIndirectArgs>() as u64) as u32,
+                job.key.count, job.index_elements, 0];
+            unsafe {
+                compute.setBuffer_offset_atIndex(Some(&slot.argument_buffer), 0, 0);
+                compute.setBuffer_offset_atIndex(Some(&job.arguments), 0, 1);
+                compute.setBuffer_offset_atIndex(Some(&job.indices), 0, 2);
+                compute.setBytes_length_atIndex(NonNull::new_unchecked(params.as_ptr() as *mut c_void),
+                    core::mem::size_of_val(&params), 3);
+                let width = job.key.count as usize;
+                compute.dispatchThreads_threadsPerThreadgroup(
+                    MTLSize { width, height: 1, depth: 1 },
+                    MTLSize { width: width.min(64), height: 1, depth: 1 },
+                );
+            }
+            pool.pending.insert(job.key, i);
+            prepared += 1;
+            add(1, u64::from(job.key.count));
+        }
+        compute.endEncoding();
+        add(0, prepared as u64);
+        prepared
+    }
+
+    pub(super) fn platinum_try_execute_icb(&self, buffer: &Buffer, offset: u64, count: u32) -> bool {
+        if !(MIN..=MAX).contains(&count) { return false; }
+        let Some(index) = self.state.index.as_ref() else { return false; };
+        let Some(render) = self.state.render.as_ref() else { return false; };
+        if index.offset != 0 || !matches!(index.stride, 2 | 4) { return false; }
+        let key = Key { arguments: address(&*buffer.raw),
+            indices: index.buffer_ptr.as_ptr() as *const () as usize, offset, count, stride: index.stride as u32 };
+        let icb = {
+            let mut pool = self.shared.platinum_icb.lock();
+            let Some(i) = pool.pending.remove(&key) else { return false; };
+            pool.slots[i].icb.clone()
+        };
+        // The ICB indirectly references the same index slab used by the
+        // ordinary draw. Explicit residency/hazards are required for ICBs.
+        unsafe {
+            render.useResource_usage_stages(ProtocolObject::from_ref(&*icb), MTLResourceUsage::Read, MTLRenderStages::Vertex | MTLRenderStages::Fragment);
+            render.useResource_usage_stages(ProtocolObject::from_ref(index.buffer_ptr.as_ref()), MTLResourceUsage::Read, MTLRenderStages::Vertex);
+            render.executeCommandsInBuffer_withRange(&icb, NSRange { location: 0, length: count as usize });
+        }
+        add(2, 1);
+        add(3, u64::from(count - 1));
+        true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn native_receipts_require_the_entire_draw_identity() {
+        let a = Key { arguments: 1, indices: 2, offset: 20, count: 64, stride: 2 };
+        assert_ne!(a, Key { offset: 40, ..a });
+        assert_ne!(a, Key { indices: 3, ..a });
+        assert_ne!(a, Key { stride: 4, ..a });
+        assert_ne!(a, Key { count: 63, ..a });
+    }
+}

@@ -545,6 +545,8 @@ pub(crate) fn sample_performance(
     let _=writeln!(line,"hierarchical_occlusion cumulative_clusters={groups} reused_cluster_decisions={hits} fine_mesh_tests={fine} meaning=cpu_occlusion_broad_phase_not_draw_count");
     let (duplicate,copy_only)=bevy::pbr::platinum_redundant_shadow_pass_totals();
     let _=writeln!(line,"redundant_shadow_passes cumulative_shared_cascade_passes_avoided={duplicate} cumulative_copy_only_passes_avoided={copy_only} meaning=recording_elision_not_gpu_timing");
+    let (persistent_scene,[reuse,instances,repacks])=bevy::render::batching::gpu_preprocessing::platinum_persistent_scene_totals();
+    let _=writeln!(line,"persistent_gpu_scene enabled={persistent_scene} cumulative_view_phase_reuses={reuse} cumulative_instance_records_not_repacked={instances} cumulative_repacks={repacks} meaning=cpu_scene_pack_reuse_not_native_draw_count");
     let _=writeln!(line,"static_lod_batches cumulative_piece_publications_avoided={} meaning=merged_static_lod_pieces_not_measured_frame_draw_savings",crate::lod::static_lod_pieces_avoided());
     let _=writeln!(line,"graphics_requested_snapshot={:?} requested_drawable_latency={:?}",graphics.as_deref(),w.desired_maximum_frame_latency);
     // Once per existing five-second report. Requested flags do not prove

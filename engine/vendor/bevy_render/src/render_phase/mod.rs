@@ -507,6 +507,16 @@ where
 
     /// The total number of mesh instances in the batch.
     pub(crate) instance_count: u32,
+    // Distinguish a recreated set even when its counts and keys are identical.
+    #[cfg(target_os = "ios")]
+    pub(crate) platinum_scene_revision: u64,
+}
+
+#[cfg(target_os = "ios")]
+fn platinum_next_scene_revision() -> u64 {
+    use core::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
 }
 
 impl<BPI> RenderMultidrawableBatchSet<BPI>
@@ -524,6 +534,8 @@ where
             indirect_parameters_offset_to_bin_index: vec![],
             binned_mesh_instance_index_to_entity: vec![],
             instance_count: 0,
+            #[cfg(target_os = "ios")]
+            platinum_scene_revision: platinum_next_scene_revision(),
         }
     }
 
@@ -598,6 +610,8 @@ where
             self.binned_mesh_instance_index_to_entity.len()
         );
         self.binned_mesh_instance_index_to_entity.push(main_entity);
+        #[cfg(target_os = "ios")]
+        { self.platinum_scene_revision = platinum_next_scene_revision(); }
     }
 
     /// Removes the given entity from the bin with the given key.
@@ -657,6 +671,8 @@ where
         self.instance_count -= 1;
 
         self.remove_bin_if_empty(bin_key, bin_index);
+        #[cfg(target_os = "ios")]
+        { self.platinum_scene_revision = platinum_next_scene_revision(); }
     }
 
     /// Allocates an indirect parameters slot for a new bin.

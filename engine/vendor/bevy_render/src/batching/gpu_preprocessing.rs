@@ -1389,6 +1389,34 @@ pub struct ViewPhaseSceneUnpackingBuffers {
     pub indexed: SceneUnpackingClassBuffers,
     /// The packed batch sets of non-indexed meshes.
     pub non_indexed: SceneUnpackingClassBuffers,
+    // Exact ordered producer revisions and output offsets from the last pack.
+    #[cfg(any(target_os = "ios", test))]
+    packed_identity: Vec<PackedSceneIdentity>,
+    #[cfg(target_os = "ios")]
+    pending_identity: Vec<PackedSceneIdentity>,
+}
+
+#[cfg(any(target_os = "ios", test))]
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct PackedSceneIdentity {
+    revision: u64,
+    indexed: bool,
+    job: GpuSceneUnpackingJob,
+}
+
+#[cfg(target_os = "ios")]
+fn platinum_persistent_scene_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("NVF_PLATINUM_GAMEPLAY_RENDERER").as_deref() != Some(std::ffi::OsStr::new("0"))
+        && std::env::var_os("NVF_PLATINUM_PERSISTENT_SCENE").as_deref() != Some(std::ffi::OsStr::new("0")))
+}
+#[cfg(target_os = "ios")]
+static PLATINUM_SCENE_REUSE: [core::sync::atomic::AtomicU64;3] =
+    [const { core::sync::atomic::AtomicU64::new(0) };3];
+
+#[cfg(target_os = "ios")]
+pub fn platinum_persistent_scene_totals() -> (bool, [u64;3]) {
+    (platinum_persistent_scene_enabled(), core::array::from_fn(|i| PLATINUM_SCENE_REUSE[i].load(Ordering::Relaxed)))
 }
 
 /// NVForever merged scene unpacking: one batch set's entry in
@@ -1450,6 +1478,9 @@ pub struct SceneUnpackingClassBuffers {
     /// Whether any batch set has more than one 256-bin chunk, so that the
     /// global scan and fan steps must run.
     pub multi_chunk: bool,
+    // Retain read-only GPU tables while making an unvisited view inactive.
+    #[cfg(any(target_os = "ios", test))]
+    active: bool,
 }
 
 impl Default for SceneUnpackingClassBuffers {
@@ -1470,6 +1501,8 @@ impl Default for SceneUnpackingClassBuffers {
             allocation_workgroup_jobs: storage("uniform allocation workgroup jobs"),
             fan,
             multi_chunk: false,
+            #[cfg(any(target_os = "ios", test))]
+            active: false,
         }
     }
 }
@@ -1486,10 +1519,20 @@ impl SceneUnpackingClassBuffers {
         self.allocation_workgroup_jobs.clear();
         self.fan.clear();
         self.multi_chunk = false;
+        #[cfg(any(target_os = "ios", test))]
+        { self.active = false; }
     }
+
+    #[cfg(any(target_os = "ios", test))]
+    fn deactivate(&mut self) { self.active = false; }
+
+    #[cfg(any(target_os = "ios", test))]
+    fn reactivate(&mut self) { self.active = !self.jobs.is_empty(); }
 
     /// Whether no batch set was packed.
     pub fn is_empty(&self) -> bool {
+        #[cfg(any(target_os = "ios", test))]
+        if !self.active { return true; }
         self.jobs.is_empty()
     }
 
@@ -1538,6 +1581,8 @@ impl SceneUnpackingClassBuffers {
         }
         self.multi_chunk |= allocation > 1;
         self.jobs.push(job);
+        #[cfg(any(target_os = "ios", test))]
+        { self.active = true; }
     }
 
     /// Uploads what changed. An empty packed buffer gets one zeroed entry, so
@@ -3134,9 +3179,8 @@ pub fn write_binned_instance_buffers<BPI, GFBD>(
             })
             .or_default();
 
-        // Clear out the packed batch sets (NVForever merged scene unpacking).
-        view_phase_bin_unpacking_buffers.indexed.clear();
-        view_phase_bin_unpacking_buffers.non_indexed.clear();
+        // The reset system deactivates cached tables before this frame.
+        // We clear/repack only after determining the complete current identity.
 
         // Our goal is to extract the output work item location and indirect
         // parameters info from the flat `batch_sets` list and to use it to
@@ -3174,33 +3218,51 @@ pub fn write_binned_instance_buffers<BPI, GFBD>(
             }
         }
 
-        // Now loop over all the batch sets in the phase. Look up the
-        // corresponding `BatchSetSceneUnpackingMetadata` and pack the batch
-        // set into its class's buffers (NVForever merged scene unpacking). The
-        // batch sets' own buffers are CPU staging only now and never uploaded.
-        for (batch_set_key, batch_set) in view_binned_render_phase.multidrawable_meshes.iter_mut() {
-            let Some(representative_entity) = batch_set.representative_entity() else {
-                continue;
-            };
-            let Some(scene_unpacking_metadata) =
-                representative_entity_to_batch_set_scene_unpacking_metadata
-                    .get(&representative_entity)
-            else {
-                continue;
-            };
-
-            let job = GpuSceneUnpackingJob {
-                base_output_work_item_index: scene_unpacking_metadata.base_output_work_item_index,
-                base_indirect_parameters_index: scene_unpacking_metadata
-                    .base_indirect_parameters_index,
-                batch_set_index: scene_unpacking_metadata.batch_set_index,
+        // Compute jobs from this frame's allocation offsets, not just the
+        // persistent mesh IDs. Buffer addresses are rebound by the existing
+        // bind-group cache. GPU outputs/scratch are still regenerated.
+        let job_for = |batch_set: &RenderMultidrawableBatchSet<BPI>| {
+            let representative = batch_set.representative_entity()?;
+            let metadata = representative_entity_to_batch_set_scene_unpacking_metadata.get(&representative)?;
+            Some(GpuSceneUnpackingJob {
+                base_output_work_item_index: metadata.base_output_work_item_index,
+                base_indirect_parameters_index: metadata.base_indirect_parameters_index,
+                batch_set_index: metadata.batch_set_index,
                 bin_count: batch_set.bin_count() as u32,
-                first_indirect_parameters_index: scene_unpacking_metadata
-                    .first_indirect_parameters_index,
-                first_output_mesh_uniform_index: scene_unpacking_metadata
-                    .first_output_mesh_uniform_index,
+                first_indirect_parameters_index: metadata.first_indirect_parameters_index,
+                first_output_mesh_uniform_index: metadata.first_output_mesh_uniform_index,
                 ..default()
-            };
+            })
+        };
+
+        #[cfg(target_os = "ios")]
+        let persistent = platinum_persistent_scene_enabled();
+        #[cfg(target_os = "ios")]
+        if persistent {
+            let saved = &mut *view_phase_bin_unpacking_buffers;
+            saved.pending_identity.clear();
+            saved.pending_identity.extend(view_binned_render_phase.multidrawable_meshes.iter().filter_map(|(key,set)| {
+                Some(PackedSceneIdentity { revision: set.platinum_scene_revision, indexed: key.indexed(), job: job_for(set)? })
+            }));
+            if saved.pending_identity == saved.packed_identity && !saved.pending_identity.is_empty() {
+                saved.indexed.reactivate();
+                saved.non_indexed.reactivate();
+                // Tables are GPU read-only; only scratch and indirect outputs
+                // are written by the compute shaders. No copy or comparison of
+                // the per-instance arrays is needed on this settled frame.
+                PLATINUM_SCENE_REUSE[0].fetch_add(1, Ordering::Relaxed);
+                PLATINUM_SCENE_REUSE[1].fetch_add(
+                    (saved.indexed.instances.len() + saved.non_indexed.instances.len()) as u64, Ordering::Relaxed);
+                continue;
+            }
+            core::mem::swap(&mut saved.pending_identity, &mut saved.packed_identity);
+            PLATINUM_SCENE_REUSE[2].fetch_add(1, Ordering::Relaxed);
+        }
+
+        view_phase_bin_unpacking_buffers.indexed.clear();
+        view_phase_bin_unpacking_buffers.non_indexed.clear();
+        for (batch_set_key, batch_set) in &view_binned_render_phase.multidrawable_meshes {
+            let Some(job) = job_for(batch_set) else { continue; };
             let class = if batch_set_key.indexed() {
                 &mut view_phase_bin_unpacking_buffers.indexed
             } else {
@@ -3236,6 +3298,12 @@ pub fn clear_scene_unpacking_buffers(mut scene_unpacking_buffers: ResMut<SceneUn
     scene_unpacking_buffers.bin_unpacking_metadata.clear();
     scene_unpacking_buffers.uniform_allocation_metadata.clear();
     for buffers in scene_unpacking_buffers.view_phase_buffers.values_mut() {
+        #[cfg(target_os = "ios")]
+        if platinum_persistent_scene_enabled() {
+            buffers.indexed.deactivate();
+            buffers.non_indexed.deactivate();
+            continue;
+        }
         buffers.indexed.clear();
         buffers.non_indexed.clear();
     }
@@ -3355,6 +3423,31 @@ mod tests {
     struct TestData(u32);
 
     impl_atomic_pod!(TestData, TestDataBlob);
+
+    #[test]
+    fn packed_scene_identity_requires_exact_revision_and_offsets() {
+        let a = PackedSceneIdentity { revision: 1, indexed: true, job: GpuSceneUnpackingJob { bin_count: 2, ..default() } };
+        assert_eq!(a, a);
+        assert_ne!(a, PackedSceneIdentity { revision: 2, ..a });
+        assert_ne!(a, PackedSceneIdentity { indexed: false, ..a });
+        assert_ne!(a, PackedSceneIdentity { job: GpuSceneUnpackingJob { first_output_mesh_uniform_index: 9, ..a.job }, ..a });
+    }
+
+    #[test]
+    fn parked_scene_tables_are_inactive_until_reactivated() {
+        let mut class = SceneUnpackingClassBuffers::default();
+        class.push(GpuSceneUnpackingJob { bin_count: 1, ..default() }, &[], &[], &[]);
+        assert!(!class.is_empty());
+        let count = class.allocation_workgroup_count();
+        class.deactivate();
+        assert!(class.is_empty());
+        class.reactivate();
+        assert!(!class.is_empty());
+        assert_eq!(class.allocation_workgroup_count(), count);
+        class.clear();
+        class.reactivate();
+        assert!(class.is_empty());
+    }
 
     #[test]
     fn instance_buffer_correct_behavior() {

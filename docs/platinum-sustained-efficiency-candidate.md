@@ -45,3 +45,7 @@ https://developer.apple.com/documentation/metal/reducing-the-memory-footprint-of
 https://developer.apple.com/documentation/xcode/optimizing-gpu-performance
 
 Status: source candidate only, no successful native build or device results yet.
+
+## Sustained fixed-resolution pressure control
+
+Preserve confirmed pressure across thermal-state and cap transitions while discarding mixed measurement windows. Two consecutive complete quiet samples or four consecutive quiet samples with partial data are required to clear the latch. Six consecutive high nominal windows (normally about 30 seconds) may admit workload rank 2 before Fair; ranks 1 and 2 preserve the selected FPS ceiling, resolution, geometry and shadow resolution, but use the existing reduced shadow refresh cadence. Existing Serious/Critical and bounded Fair cap safeguards are unchanged. For confirmed rank-2 GPU pressure at 60 FPS and Nominal/Fair, enable the existing late-drawable graph admission wait only if two graph submissions remain outstanding. The existing maximum 8 ms fail-open wait, fence callbacks and queue ordering are preserved; no extra GPU commands or thread are created. It disengages on missing GPU samples, cap change, menu/lifecycle boundary or non-gameplay. Benchmark opt-in sustained_workload:true permits controlled fixed-resolution endurance comparisons without enabling automatic resolution. Apple thermal states are categorical and these engineering thresholds are not temperatures. Device power/thermal and frame pacing validation remains necessary.

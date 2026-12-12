@@ -721,6 +721,10 @@ mod platinum_gpu {
         waits: 0, wait_us: 0, deadline_exhausted: 0,
     });
     static GRAPH_COMPLETED: Condvar = Condvar::new();
+    static THERMAL_GRAPH_PACING: atomic::AtomicBool = atomic::AtomicBool::new(false);
+    pub(super) fn set_thermal_graph_pacing(active: bool) {
+        THERMAL_GRAPH_PACING.store(active, Relaxed);
+    }
 
     pub(super) fn track_graph_submission(nonempty: bool) -> bool {
         if !nonempty || KIND.with(|k| k.get()) != 1 { return false; }
@@ -743,7 +747,8 @@ mod platinum_gpu {
         // wait indefinitely on a suspended or lost device.
         static ENABLED: OnceLock<bool> = OnceLock::new();
         if !*ENABLED.get_or_init(|| std::env::var_os("NVF_PLATINUM_GRAPH_BACKPRESSURE")
-            .as_deref() == Some(std::ffi::OsStr::new("1"))) { return; }
+            .as_deref() == Some(std::ffi::OsStr::new("1")))
+            && !THERMAL_GRAPH_PACING.load(Relaxed) { return; }
         let mut state = GRAPH_ADMISSION.lock();
         if state.pending < 2 { return; }
         let started = Instant::now();
@@ -1082,6 +1087,13 @@ pub fn platinum_present_timing() -> [u64; 8] {
 #[cfg(target_os = "ios")]
 pub fn platinum_wait_for_graph_room() {
     platinum_gpu::wait_for_graph_room();
+}
+
+/// Session-only pressure signal. The existing late-drawable wait remains
+/// bounded and fail-open; it does not change frame caps or render resolution.
+#[cfg(target_os = "ios")]
+pub fn platinum_set_thermal_graph_pacing(active: bool) {
+    platinum_gpu::set_thermal_graph_pacing(active);
 }
 
 #[cfg(target_os = "ios")]

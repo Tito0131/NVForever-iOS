@@ -830,7 +830,7 @@ fn thermal_update(
         // Discretionary telemetry changes are isolated from benchmark runs
         // when the automatic setting was explicitly turned off.
         let enabled=true;
-        let discretionary=runtime.automatic_cap || settings.automatic;
+        let discretionary=runtime.automatic_cap || settings.automatic || crate::ios_platform::benchmark_sustained_workload();
         let now=elapsed.as_millis().try_into().unwrap_or(u64::MAX);
         let gameplay=play.as_ref().is_some_and(|s|*s.get()==nvf_play::PlayState::Playing)
             && !loading.as_ref().is_some_and(|loading|loading.active())
@@ -840,13 +840,15 @@ fn thermal_update(
         if discretionary && !boundary && !runtime.suspended && gameplay && status.is_some() {
             let cap=runtime.effective_cap(pace.as_ref().map_or(60,|p|p.cap));
             let status=status.unwrap();
-            if thermal_probe.context!=Some((cap,status)) {runtime.workload.clear_pressure();}
+            if thermal_probe.context!=Some((cap,status)) {runtime.workload.restart_pressure_window();}
             if let Some((cpu,gpu))=thermal_probe.sample(now,cap,status) {
                 runtime.workload.observe_pressure(cpu,gpu,cap,status);
             }
+            wgpu::hal::metal::platinum_set_thermal_graph_pacing(runtime.workload.pace_graph(cap,status));
         } else {
             thermal_probe.reset();
             runtime.workload.clear_pressure();
+            wgpu::hal::metal::platinum_set_thermal_graph_pacing(false);
         }
         if previous_workload!=runtime.workload.rank {
             info!("native thermal workload: rank {} -> {}, resolution_auto={consent}",previous_workload,runtime.workload.rank);

@@ -281,6 +281,7 @@ pub(super) struct ThermalWorkload {
     pub cpu_cores: Option<f64>,
     pub graph_ms: Option<f64>,
     fair_quiet_windows: u8,
+    complete_quiet_windows: u8,
     last: Option<(u64,i32)>,
     cool_since: Option<u64>,
 }
@@ -299,6 +300,23 @@ impl ThermalWorkload {
         self.high_windows=0; self.low_windows=0; self.pressure_active=false;
         self.cpu_cores=None; self.graph_ms=None;
         self.fair_quiet_windows=0;
+        self.complete_quiet_windows=0;
+    }
+    // New cap/state invalidates comparisons but is not evidence of cooling.
+    pub fn restart_pressure_window(&mut self) {
+        self.high_windows=0;
+        self.low_windows=0;
+        self.fair_quiet_windows=0;
+        self.complete_quiet_windows=0;
+        self.cpu_cores=None;
+        self.graph_ms=None;
+        self.cool_since=None;
+    }
+    // Queue pacing is useful only with confirmed GPU pressure at the
+    // gameplay target, not merely CPU activity or a slower thermal cap.
+    pub fn pace_graph(&self, cap:u32, status:i32)->bool {
+        cap==60 && status<=1 && self.rank>=2 && self.pressure_active
+            && self.graph_ms.is_some_and(|v|v>=1000.0/60.0*0.70)
     }
     // Five-second, foreground-only observations. Aggregate process CPU
     // occupancy is not serial CPU frame time; the graph span is only a
@@ -313,6 +331,7 @@ impl ThermalWorkload {
             self.high_windows=0;
             self.low_windows=0;
             self.fair_quiet_windows=0;
+            self.complete_quiet_windows=0;
             self.cool_since=None;
             return;
         }
@@ -331,17 +350,21 @@ impl ThermalWorkload {
             // A middle-band sample cannot count as low pressure.
             self.low_windows=if low {self.low_windows.saturating_add(1)} else {0};
         }
+        self.complete_quiet_windows=if complete && low && !high {
+            self.complete_quiet_windows.saturating_add(1)
+        } else {0};
         // Only consecutive complete low-pressure samples at 60 FPS in Fair
         // permit the bounded extension; missing or mixed signals fail closed.
         self.fair_quiet_windows=if status==1 && cap==60 && complete && low && !high {
             self.fair_quiet_windows.saturating_add(1)
         } else {0};
         if self.high_windows>=3 {self.pressure_active=true;}
-        if self.low_windows>=if complete {2} else {4} {self.pressure_active=false;}
+        if self.complete_quiet_windows>=2 || self.low_windows>=4 {self.pressure_active=false;}
         if self.pressure_active {
             // Telemetry alone may only trim discretionary work at 60 FPS.
             // Serious/Critical and timed Fair remain the only cap triggers.
-            let floor=if status==1 {2} else if status==0 {1} else {0};
+            let floor=if status==1 || (status==0 && self.high_windows>=6) {2}
+                else if status==0 {1} else {0};
             if floor>self.rank {self.rank=floor;self.cool_since=None;}
         }
     }
@@ -395,6 +418,26 @@ mod tests {
             headroom_milli: headroom,
             age_ms: 0,
         })
+    }
+    #[test]
+    fn persistent_nominal_pressure_escalates_without_capping_or_changing_resolution() {
+        let mut p=ThermalWorkload::default();
+        for _ in 0..5 { p.observe_pressure(Some(1.4),Some(13.0),60,0); }
+        assert_eq!(p.rank,1);
+        assert!(!p.pace_graph(60,0));
+        p.observe_pressure(Some(1.4),Some(13.0),60,0);
+        assert_eq!(p.rank,2);
+        assert_eq!(p.cap(60),60);
+        assert!(p.pace_graph(60,0));
+        assert!(!p.pace_graph(45,0));
+        p.restart_pressure_window();
+        assert!(p.pressure_active);
+        assert!(!p.pace_graph(60,1));
+        p.observe_pressure(Some(0.9),None,60,1);
+        p.observe_pressure(Some(0.9),Some(8.0),60,1);
+        assert!(p.pressure_active,"one complete quiet window cannot clear mixed evidence");
+        p.observe_pressure(Some(0.9),Some(8.0),60,1);
+        assert!(!p.pressure_active);
     }
     #[test]
     fn thermal_cap_is_monotonic_and_missing_feedback_never_releases_protection() {

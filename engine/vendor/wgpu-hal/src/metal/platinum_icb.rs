@@ -293,7 +293,6 @@ impl CommandEncoder {
                     if slot.optimized {
                         unsafe { blit.resetCommandsInBuffer_withRange(&slot.icb,
                             NSRange { location: 0, length: slot.capacity as usize }); }
-                        slot.optimized = false;
                     }
                 }
                 blit.endEncoding();
@@ -304,6 +303,10 @@ impl CommandEncoder {
         }
         if selected.is_empty() { return 0; }
         let Some(compute) = raw.computeCommandEncoder() else { return 0; };
+        // Only clear reset bookkeeping once the producer can record work.
+        // A discarded reset-only encoder must leave prior optimized slots
+        // marked for reset when selected again.
+        for (i, _) in &selected { pool.slots[*i].optimized = false; }
         compute.setLabel(Some(&NSString::from_str("platinum native indexed ICB translation")));
         let mut prepared = 0usize;
         let mut prepared_arguments = 0u32;

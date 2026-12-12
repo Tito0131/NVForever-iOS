@@ -307,7 +307,15 @@ impl ThermalWorkload {
     pub fn observe_pressure(&mut self, cpu:Option<f64>, gpu:Option<f64>, cap:u32, status:i32) {
         self.cpu_cores=cpu.filter(|v|v.is_finite() && *v>=0.0);
         self.graph_ms=gpu.filter(|v|v.is_finite() && *v>0.0);
-        if self.cpu_cores.is_none() && self.graph_ms.is_none() {self.clear_pressure();return;}
+        if self.cpu_cores.is_none() && self.graph_ms.is_none() {
+            // Missing measurements are not cooling. Keep the pressure latch
+            // until the required valid quiet windows arrive.
+            self.high_windows=0;
+            self.low_windows=0;
+            self.fair_quiet_windows=0;
+            self.cool_since=None;
+            return;
+        }
         let frame_budget=1000.0/f64::from(cap.clamp(20,60));
         let high=self.cpu_cores.is_some_and(|v|v>=1.25)
             || self.graph_ms.is_some_and(|v|v>=frame_budget*0.70);
@@ -403,6 +411,18 @@ mod tests {
         assert_eq!(p.rank,4,"long unobserved interval is not cooling");
         for now in (202_000..=320_000).step_by(2000) {p.update(now,true,Some(0));}
         assert_eq!(p.rank,3);
+    }
+    #[test]
+    fn missing_workload_samples_do_not_clear_confirmed_pressure() {
+        let mut p=ThermalWorkload::default();
+        for _ in 0..3 {p.observe_pressure(Some(1.4),Some(12.0),60,0);}
+        assert!(p.pressure_active);
+        p.observe_pressure(None,None,60,0);
+        assert!(p.pressure_active);
+        for t in (0..=140_000).step_by(2000) {p.update(t,true,Some(0));}
+        assert_eq!(p.rank,1);
+        for _ in 0..2 {p.observe_pressure(Some(0.9),Some(8.0),60,0);}
+        assert!(!p.pressure_active);
     }
     #[test]
     fn measured_pressure_is_debounced_and_never_caps_nominal_fps() {

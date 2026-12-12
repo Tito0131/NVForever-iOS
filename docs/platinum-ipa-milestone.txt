@@ -50,3 +50,9 @@ Validated optimized native IPA candidate (2026-12-11)
 Runtime source: d3653dc0459a876fe77617f68e0960f7ca634256
 Fast iOS Integration Check #371 (48925905675): completed successfully, including actual ARM64 game-entry-point type-check, policy, SGSR2 shader and DDS texture validation. Includes Metal trait import, owned NPC goal deserialization and chronological fast-travel calendar repair; all accumulated renderer and gameplay improvements retained.
 User authorized IPA launch after successful validation. Keep native macos-15-intel runner, existing native and host caches where valid, Xcode 26.3, Rust 1.100.1, ios-performance profile, apple-a11 ARM64 and iOS 16 minimum. Preserve normal Intel host validation when the strict prior-run receipt guard does not match; validation #371 ran on Apple Silicon. No successful optimized code generation, linking or on-device testing claimed yet.
+
+
+Default-enabled native ICB and mobile combat IPA candidate (2026-12-12)
+Runtime source: ee2eb2da603c55e0dda2016fce64e27f4d0989e3
+Previous successful IPA: Build 364 (48929353911).
+User authorized native IPA compilation after final static integration audit. Includes bounded main/depth ICB, compaction, fallback and receipt ordering, compatible pass fusion, thermal cap recovery, melee controls, ammo cycle, held-fire reload and sneak HUD positioning. Native ICB requested by default with rollback retained. Keep normal cached Intel runner, Xcode 26.3, Rust 1.100.1, ARM64 apple-a11, iOS 16 minimum, ios-performance profile and mandatory workflow checks. No separate fast-check requested, no compiler or hardware validation claimed yet.

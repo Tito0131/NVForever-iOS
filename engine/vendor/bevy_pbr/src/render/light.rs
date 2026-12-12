@@ -1373,7 +1373,12 @@ pub fn prepare_lights(
         Local<bool>,
         Option<ResMut<PlatinumShadowSourceCapture>>,
     ),
+    #[cfg(target_os = "ios")] shared_pass_receipts: Option<Res<PlatinumDirectionalPassReceipts>>,
 ) {
+    #[cfg(target_os = "ios")]
+    if let Some(receipts) = shared_pass_receipts.as_deref() {
+        if let Ok(mut entries) = receipts.0.lock() { entries.clear(); }
+    }
     if let Some(capture)=platinum_shadow_source.as_deref_mut(){capture.begin();}
     let platinum_sample=platinum_shadow_source.as_deref().is_some_and(|s|s.sampled);
     // NVForever held light shadow maps: the hold counts only while the game marks it
@@ -4203,6 +4208,39 @@ pub fn shared_shadow_pass<const IS_LATE: bool>(
 #[derive(Resource, Clone, Copy, Default, Debug, PartialEq, Eq)]
 pub struct HoldDirectionalShadowMaps(pub u32);
 
+/// Main-world sharing contract: (gameplay camera, water mirror).
+#[derive(Resource, Clone, Copy, Default)]
+pub struct NvfMirrorShadowShare(pub Option<(Entity, Entity)>);
+
+impl bevy_render::extract_resource::ExtractResource<RenderApp> for NvfMirrorShadowShare {
+    type Source = Self;
+    fn extract_resource(source: &Self::Source) -> Self { *source }
+}
+
+/// Receipts for shadow passes recorded in the current frame, never prior frames.
+#[cfg(target_os = "ios")]
+#[derive(Resource, Default)]
+pub(crate) struct PlatinumDirectionalPassReceipts(
+    std::sync::Mutex<HashMap<(TextureId, u32), Entity>>
+);
+#[cfg(target_os = "ios")]
+static PLATINUM_DUPLICATE_SHADOW_PASSES: core::sync::atomic::AtomicU64 =
+    core::sync::atomic::AtomicU64::new(0);
+#[cfg(target_os = "ios")]
+static PLATINUM_COPY_ONLY_SHADOW_PASSES: core::sync::atomic::AtomicU64 =
+    core::sync::atomic::AtomicU64::new(0);
+#[cfg(target_os = "ios")]
+pub fn platinum_redundant_shadow_pass_totals() -> (u64, u64) {
+    use core::sync::atomic::Ordering::Relaxed;
+    (PLATINUM_DUPLICATE_SHADOW_PASSES.load(Relaxed), PLATINUM_COPY_ONLY_SHADOW_PASSES.load(Relaxed))
+}
+#[cfg(target_os = "ios")]
+fn platinum_shadow_reuse_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("NVF_PLATINUM_GAMEPLAY_RENDERER").as_deref() != Some(std::ffi::OsStr::new("0"))
+        && std::env::var_os("NVF_PLATINUM_SHARED_DIRECTIONAL_PASSES").as_deref() != Some(std::ffi::OsStr::new("0")))
+}
+
 impl HoldDirectionalShadowMaps {
     /// Every cascade held.
     pub const ALL: Self = Self(u32::MAX);
@@ -5046,6 +5084,58 @@ pub fn per_view_shadow_pass<const IS_LATE: bool>(
             continue;
         }
 
+        // A mirror pass may already have written the exact same cascade.
+        // Consume only a current-frame receipt and compare the actual bins.
+        // Temporal occlusion is excluded: its early/late coverage can differ.
+        #[cfg(target_os = "ios")]
+        let receipt_key = (view_light.platinum_texture, view_light.platinum_layer);
+        #[cfg(target_os = "ios")]
+        let receipts = world.get_resource::<PlatinumDirectionalPassReceipts>();
+        #[cfg(target_os = "ios")]
+        let pair = world.get_resource::<NvfMirrorShadowShare>().and_then(|s| s.0);
+        #[cfg(target_os = "ios")]
+        let directional = matches!(light_entities.get(view_light_entity), Ok(LightEntity::Directional { .. }));
+        #[cfg(target_os = "ios")]
+        let candidate = !IS_LATE && directional && !occlusion_culling && !has_skip_gpu_preprocess
+            && platinum_shadow_reuse_enabled() && pair.is_some();
+        #[cfg(target_os = "ios")]
+        let previous = if directional {
+            // Invalidate on every possible write, including incompatible views.
+            receipts.and_then(|r| r.0.lock().ok()?.remove(&receipt_key))
+        } else { None };
+        #[cfg(target_os = "ios")]
+        if candidate {
+            if let (Some((main, mirror)), Some(source_entity)) = (pair, previous) {
+                if extracted_light_view.retained_view_entity.auxiliary_entity == Some(MainEntity::from(main)) {
+                    if let Ok((source_light, source_view, source_occlusion, source_preprocess, source_skip, source_direct, _)) = view_light_query.get(source_entity) {
+                        let a = source_view.retained_view_entity;
+                        let b = extracted_light_view.retained_view_entity;
+                        let pipelines_ready = !has_preprocess_bind_groups || preprocess_pipelines.as_deref().zip(world.get_resource::<GpuPreprocessingSupport>())
+                            .is_some_and(|(p,s)| p.pipelines_are_loaded(&pipeline_cache, s));
+                        if a.auxiliary_entity == Some(MainEntity::from(mirror))
+                            && !source_occlusion && !source_skip
+                            && source_preprocess == has_preprocess_bind_groups && source_direct == has_no_indirect_drawing
+                            && source_light.platinum_texture == view_light.platinum_texture
+                            && source_light.platinum_layer == view_light.platinum_layer
+                            && a.main_entity == b.main_entity && a.subview_index == b.subview_index
+                            && source_view.clip_from_world == extracted_light_view.clip_from_world
+                            && source_view.clip_from_view == extracted_light_view.clip_from_view
+                            && source_view.world_from_view.to_matrix() == extracted_light_view.world_from_view.to_matrix()
+                            && source_view.viewport == extracted_light_view.viewport
+                            && source_view.invert_culling == extracted_light_view.invert_culling
+                            && pipelines_ready
+                            && shadow_render_phases.get(&a).zip(shadow_render_phases.get(&b)).is_some_and(|(source, dest)| {
+                                source.platinum_same_mesh_bins(dest, |key| pipeline_cache.get_render_pipeline(key.pipeline).is_some())
+                            })
+                        {
+                            PLATINUM_DUPLICATE_SHADOW_PASSES.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+                            continue;
+                        }
+                    }
+                }
+            }
+        }
+
         // Make sure to build indirect parameters here, as the normal
         // `*_prepass_build_indirect_parameters` functions only run for root
         // views, and this shadow view isn't a root view.
@@ -5077,7 +5167,7 @@ pub fn per_view_shadow_pass<const IS_LATE: bool>(
         }
 
         // Draw the shadow map.
-        view_shadow_pass::<IS_LATE>(
+        let recorded = view_shadow_pass::<IS_LATE>(
             view_light_entity,
             view_light,
             extracted_light_view,
@@ -5088,6 +5178,22 @@ pub fn per_view_shadow_pass<const IS_LATE: bool>(
             // NVForever static shadow cache: the cascades have none.
             None,
         );
+        #[cfg(target_os = "ios")]
+        if recorded && candidate {
+            if let (Some(r), Some((_, mirror))) = (receipts, pair) {
+                if extracted_light_view.retained_view_entity.auxiliary_entity == Some(MainEntity::from(mirror)) {
+                    // A receipt also requires ready producer pipelines, not
+                    // merely that the phase returned without a draw error.
+                    let pipelines_ready = !has_preprocess_bind_groups || preprocess_pipelines.as_deref().zip(world.get_resource::<GpuPreprocessingSupport>())
+                        .is_some_and(|(p,s)| p.pipelines_are_loaded(&pipeline_cache, s));
+                    if pipelines_ready && shadow_render_phases.get(&extracted_light_view.retained_view_entity)
+                        .is_some_and(|p| p.platinum_same_mesh_bins(p, |key| pipeline_cache.get_render_pipeline(key.pipeline).is_some())) {
+                        if let Ok(mut entries) = r.0.lock() { entries.insert(receipt_key, view_light_entity); }
+                    }
+                }
+            }
+        }
+        let _ = recorded;
     }
 
     // NVForever hosted shadow views: the point and spot lights' views this camera hosts,
@@ -5181,14 +5287,14 @@ fn view_shadow_pass<const IS_LATE: bool>(
     ctx: &mut RenderContext,
     // NVForever static shadow cache.
     nvf_static_face: Option<&NvfStaticShadowFace>,
-) {
+) -> bool {
     if IS_LATE && !occlusion_culling {
-        return;
+        return false;
     }
 
     let Some(shadow_phase) = shadow_render_phases.get(&extracted_light_view.retained_view_entity)
     else {
-        return;
+        return false;
     };
 
     #[cfg(feature = "trace")]
@@ -5198,6 +5304,16 @@ fn view_shadow_pass<const IS_LATE: bool>(
     // its first pass (the early one), and is then drawn over it (its attachment loads).
     if let Some(face) = nvf_static_face.filter(|f| !IS_LATE && !f.after) {
         face.copy.record(ctx.command_encoder());
+        // The copied static layer already is the completed map if there
+        // are no dynamic casters. Preserve the copy, skip the empty pass.
+        #[cfg(target_os = "ios")]
+        if platinum_shadow_reuse_enabled() && !occlusion_culling && shadow_phase.is_empty() {
+            if let Some(source)=world.get_resource::<PlatinumShadowSourceCapture>(){
+                source.note_local_pass(extracted_light_view.retained_view_entity,view_light,false,true,true,nvf_static_face);
+            }
+            PLATINUM_COPY_ONLY_SHADOW_PASSES.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+            return true;
+        }
     }
     let depth_attachment = nvf_static_face.map_or(&view_light.depth_attachment, |f| &f.attachment);
     let depth_stencil_attachment = Some(depth_attachment.get_attachment(StoreOp::Store));
@@ -5226,6 +5342,7 @@ fn view_shadow_pass<const IS_LATE: bool>(
     if let Some(source)=world.get_resource::<PlatinumShadowSourceCapture>(){
         source.note_local_pass(extracted_light_view.retained_view_entity,view_light,IS_LATE,IS_LATE||!occlusion_culling,platinum_pass_ok,nvf_static_face);
     }
+    platinum_pass_ok
 }
 
 /// Creates the [`ClusterableObjectType`] data for a point or spot light.

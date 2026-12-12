@@ -287,8 +287,7 @@ fn staggered() -> bool {
 /// before then, or, with a new shadow texture, drawn with those stale matrices.)
 /// The main camera and the water mirror while the mirror shares the main camera's shadow
 /// maps this frame ([`hold_cascades`]), for [`share_mirror_casters`].
-#[derive(Resource, Default)]
-pub(crate) struct MirrorShadowShare(pub Option<(Entity, Entity)>);
+pub(crate) use bevy::pbr::NvfMirrorShadowShare as MirrorShadowShare;
 
 /// The mirror draws the main camera's casters too. The same matrices are not enough for
 /// the same maps: after the light's visibility pass each view's caster lists are cut down
@@ -459,6 +458,7 @@ impl Plugin for ShadowRatePlugin {
             .init_resource::<HoldDirectionalShadowMaps>()
             .init_resource::<MirrorShadowShare>()
             .add_plugins(ExtractResourcePlugin::<HoldDirectionalShadowMaps>::default())
+            .add_plugins(ExtractResourcePlugin::<MirrorShadowShare>::default())
             // `hold_cascades` runs with the other edits of the cascades, in their order
             // (shadow_anchor.rs `cascade_edits`).
             .add_systems(Update, far_trees_cast_no_shadow);

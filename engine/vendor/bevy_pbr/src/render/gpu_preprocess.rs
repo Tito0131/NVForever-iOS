@@ -1608,7 +1608,9 @@ fn platinum_late_mesh_steps(
     }
     // Preserve the old independent global run condition even if the current
     // view did not match the late preprocessing query.
-    if !late_build_candidates.is_empty() {
+    if !late_build_candidates.is_empty()
+        && (!platinum_indirect_scope_enabled() || late_views.get(entity).is_ok())
+    {
         run_build_indirect_parameters(&mut ctx, view.retained_view_entity,
             build_indirect_params_bind_groups.as_deref(), &pipeline_cache,
             indirect_parameters_buffers.as_deref(), &build_indirect_parameters_uniform_indices,
@@ -1744,7 +1746,7 @@ fn phase_has_indirect_consumer(scope: IndirectBuildScope, phase_id: core::any::T
     match scope {
         IndirectBuildScope::CameraPrepass => !main,
         IndirectBuildScope::CameraMain => !prepass,
-        IndirectBuildScope::Shadow => true,
+        IndirectBuildScope::Shadow => !main && !prepass,
     }
 }
 
@@ -4548,12 +4550,12 @@ mod platinum_indirect_scope_tests {
         for phase in [TypeId::of::<Opaque3d>(), TypeId::of::<AlphaMask3d>(), TypeId::of::<Transparent3d>(), TypeId::of::<crate::Transmissive3d>()] {
             assert!(!phase_has_indirect_consumer(IndirectBuildScope::CameraPrepass, phase));
             assert!(phase_has_indirect_consumer(IndirectBuildScope::CameraMain, phase));
-            assert!(phase_has_indirect_consumer(IndirectBuildScope::Shadow, phase));
+            assert!(!phase_has_indirect_consumer(IndirectBuildScope::Shadow, phase));
         }
         for phase in [TypeId::of::<Opaque3dPrepass>(), TypeId::of::<AlphaMask3dPrepass>(), TypeId::of::<Opaque3dDeferred>(), TypeId::of::<AlphaMask3dDeferred>()] {
             assert!(phase_has_indirect_consumer(IndirectBuildScope::CameraPrepass, phase));
             assert!(!phase_has_indirect_consumer(IndirectBuildScope::CameraMain, phase));
-            assert!(phase_has_indirect_consumer(IndirectBuildScope::Shadow, phase));
+            assert!(!phase_has_indirect_consumer(IndirectBuildScope::Shadow, phase));
         }
         for scope in [IndirectBuildScope::CameraPrepass, IndirectBuildScope::CameraMain, IndirectBuildScope::Shadow] {
             assert!(phase_has_indirect_consumer(scope, TypeId::of::<()>()));

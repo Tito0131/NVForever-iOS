@@ -1444,6 +1444,30 @@ where
         }
     }
 
+    /// Compare actual cached mesh-bin assignments, not approximate hashes.
+    /// Used only for a proven shared directional shadow view.
+    #[cfg(target_os = "ios")]
+    pub fn platinum_same_mesh_bins(&self, other: &Self, mut ready: impl FnMut(&BPI::BatchSetKey) -> bool) -> bool {
+        self.gpu_preprocessing_mode == other.gpu_preprocessing_mode
+            && self.non_mesh_items.is_empty() && other.non_mesh_items.is_empty()
+            && self.cached_entity_bin_keys.len() <= 8192
+            && self.cached_entity_bin_keys.len() == other.cached_entity_bin_keys.len()
+            && self.multidrawable_meshes.len() == other.multidrawable_meshes.len()
+            && self.batchable_meshes.len() == other.batchable_meshes.len()
+            && self.unbatchable_meshes.len() == other.unbatchable_meshes.len()
+            && self.cached_entity_bin_keys.iter().all(|(entity, a)| {
+                let Some(b) = other.cached_entity_bin_keys.get(entity) else { return false; };
+                if a.nvf_input_uniform_index != b.nvf_input_uniform_index { return false; }
+                match (&a.cached_bin_key, &b.cached_bin_key) {
+                    (Some(a), Some(b)) => a.phase_type == b.phase_type
+                        && a.batch_set_key == b.batch_set_key && a.bin_key == b.bin_key
+                        && ready(&a.batch_set_key),
+                    (None, None) => true,
+                    _ => false,
+                }
+            })
+    }
+
     /// NVForever kept shadow phases (engine/vendor/README.md): whether the entity is binned.
     pub fn nvf_is_binned(&self, main_entity: MainEntity) -> bool {
         self.cached_entity_bin_keys.contains_key(&main_entity)

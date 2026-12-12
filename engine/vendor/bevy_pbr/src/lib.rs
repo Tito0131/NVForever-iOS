@@ -412,6 +412,9 @@ impl Plugin for PbrPlugin {
             // NVForever hosted shadow views.
             .init_resource::<NvfSharedShadowViews>();
 
+        #[cfg(target_os = "ios")]
+        render_app.init_resource::<PlatinumDirectionalPassReceipts>();
+
         render_app
             .world_mut()
             .add_observer(remove_light_view_entities);

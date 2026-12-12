@@ -3869,7 +3869,7 @@ pub(crate) fn fire(
     mut sounds: MessageWriter<PlaySound>,
     mut casings: MessageWriter<CasingFx>,
     mut loops: MessageWriter<LoopSound>,
-    (mut hud, mut vats, lens_sway, inertia, mut scaled, tweaks): (Option<ResMut<HudMessage>>, Option<ResMut<crate::vats_mode::VatsMode>>, Option<Res<crate::aim_zoom::LensSway>>, Option<Res<crate::inertia::MovementInertia>>, MessageWriter<ScaledSound>, Option<Res<crate::tweaks::TweakSettings>>),
+    (mut hud, mut vats, lens_sway, inertia, mut scaled, tweaks, mobile): (Option<ResMut<HudMessage>>, Option<ResMut<crate::vats_mode::VatsMode>>, Option<Res<crate::aim_zoom::LensSway>>, Option<Res<crate::inertia::MovementInertia>>, MessageWriter<ScaledSound>, Option<Res<crate::tweaks::TweakSettings>>, Option<Res<crate::control::MobileCombatIntent>>),
 ) {
     let keep_chosen = tweaks.as_deref().is_some_and(|t| t.keep_chosen_ammo);
     let dt = time.delta_secs();
@@ -4120,7 +4120,18 @@ pub(crate) fn fire(
     if cfg!(target_os = "ios") && control.trigger && !c.self_ammo && !broken_in_hand(&sim, id) {
         cycle.repeat_held_semi_auto();
     }
-    let events = cycle.step(&c.tuning, Input { trigger: control.trigger && !broken_in_hand(&sim, id), reload: reload && !god, dt: own_dt, carried });
+    // A held iOS fire contact reloads at the normal Ready boundary even for a
+    // semi-auto gun whose original trigger edge was consumed by its last shot.
+    // Do not manufacture a new trigger edge during a reload (it would interrupt
+    // round-by-round reloads); the existing semi-auto helper resumes on Ready.
+    let trigger = control.trigger && !broken_in_hand(&sim, id);
+    let touch_reload = cfg!(target_os = "ios") && trigger && control.weapon_out && !control.wheel
+        && mobile.as_deref().is_some_and(|m| m.firearm_held && m.weapon == Some(id.0))
+        && !vats.as_deref().is_some_and(|v| v.holds_input()) && vats_shot.is_none()
+        && !c.self_ammo && !cycle.no_ammo && cycle.regen.is_none()
+        && matches!(cycle.phase, Phase::Ready) && cycle.magazine < cycle.ammo_use
+        && cycle.magazine < cycle.clip_size && carried > 0;
+    let events = cycle.step(&c.tuning, Input { trigger, reload: (reload || touch_reload) && !god, dt: own_dt, carried });
     // VATS mode's throw that wound up leaves now, at its point; one that no longer winds
     // up (the weapon went) is forgotten. Either way the mode goes on.
     let fired_now = events.iter().any(|e| matches!(e, Event::Fired { .. }));

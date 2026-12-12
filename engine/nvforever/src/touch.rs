@@ -243,6 +243,7 @@ fn publish_mobile_combat(state: Res<TouchState>, mut intent: ResMut<nvf_play::co
         nvf_play::control::MobileCombatIntent {
             weapon: state.mobile_weapon,
             repeat: state.mobile_melee && state.contacts.values().any(|c| matches!(c.role, Role::Button(ADS_FIRE_BUTTON))),
+            firearm_held: !state.mobile_melee && state.contacts.values().any(|c| matches!(c.role, Role::Button(i) if BUTTONS[i].control == Some(Control::Use))),
         }
     } else { Default::default() };
     if *intent != next { *intent = next; }

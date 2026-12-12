@@ -139,6 +139,8 @@ impl Portrait {
 pub struct MobileCombatIntent {
     pub weapon: Option<u32>,
     pub repeat: bool,
+    /// A live touch on Fire or ADS + Fire, never an aim-only hold.
+    pub firearm_held: bool,
 }
 
 /// What the player asks of their character besides moving.
@@ -819,7 +821,9 @@ pub fn read_controls(
             || touch_switch.as_deref().is_some_and(|s| !s.allows_actions()) {
             *mobile = MobileCombatIntent::default();
         } else {
-            mobile.repeat &= input.virtual_action_allowed(Control::Use) && !crate::quick_loot::holds_input();
+            let attack_allowed = input.virtual_action_allowed(Control::Use) && !crate::quick_loot::holds_input();
+            mobile.repeat &= attack_allowed;
+            mobile.firearm_held &= attack_allowed && c.weapon_out && c.trigger;
             if !c.weapon_out && mobile.repeat {
                 c.weapon_out = true;
                 mobile.repeat = false;

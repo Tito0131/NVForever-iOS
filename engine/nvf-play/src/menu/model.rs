@@ -1217,7 +1217,7 @@ fn add_owned_loose(world: &World<'_>, merchant: FormId, l: &mut Listing) {
         let it = forms.item(item);
         l.weight += f64::from(it.and_then(|i| i.weight).unwrap_or(0.0)) * f64::from(count);
         l.value += it.and_then(|i| i.worth()).unwrap_or(0) as i64 * count as i64;
-        if let Some(row) = l.rows.iter_mut().find(|row| row.item == item && row.at.is_none() && row.mods == 0) {
+        if let Some(row) = l.rows.iter_mut().find(|row| !row.live && row.item == item && row.at.is_none() && row.mods == 0) {
             row.count += count;
             continue;
         }
@@ -1526,7 +1526,7 @@ impl MenuModel {
         let keep = [Side::Container, Side::Player].map(|s| self.selected_row(s).map(|r| (r.units(), r.bartered, r.folder, r.live)));
         let search_keep = [Side::Container, Side::Player].map(|s| self.search.capture(self, s));
         if self.trade.is_some() {
-            self.refresh_trade(world)?;
+            self.refresh_trade(world, None)?;
         } else {
             for &side in self.columns() {
                 let holder = match (side, self.mode) {
@@ -1947,7 +1947,7 @@ impl MenuModel {
 
     /// The barter lists: each side's own rows less what it put up, and what the other
     /// side put up; prices; the caps on each side and the trade's balance.
-    fn refresh_trade(&mut self, world: &mut World<'_>) -> Result<(), SimError> {
+    fn refresh_trade(&mut self, world: &mut World<'_>, stock_sources: Option<&[FormId]>) -> Result<(), SimError> {
         let both_sides = self.vendor_lists_both;
         let hide_equipped = self.hide_equipped_barter;
         let hotkeyed: Vec<FormId> = if self.hide_hotkeyed_barter { self.hotkeyed.clone() } else { Vec::new() };
@@ -1960,8 +1960,12 @@ impl MenuModel {
             let i = side as usize;
             let mut l = listing(world, t.holder(side))?;
             if side == Side::Container {
-                let sources = owned_stock(world, t.merchant, t.stock);
-                add_owned_stock(world, &sources, &mut l)?;
+                if let Some(sources) = stock_sources {
+                    add_owned_stock(world, sources, &mut l)?;
+                } else {
+                    let sources = owned_stock(world, t.merchant, t.stock);
+                    add_owned_stock(world, &sources, &mut l)?;
+                }
                 add_owned_loose(world, t.merchant, &mut l);
             }
             weights[i] = l.weight;
@@ -2666,9 +2670,21 @@ impl MenuModel {
     /// Barter: move what was put up and the caps it comes to, if the player can pay; a
     /// merchant who cannot pays what it holds ([`Trade::paid`]).
     fn accept(&mut self, world: &mut World<'_>, out: &mut Applied) -> Result<String, SimError> {
-        let Some(t) = self.trade.as_mut() else { return Ok(String::new()) };
+        let Some(t) = self.trade.as_ref() else { return Ok(String::new()) };
         if t.is_empty() {
             return Ok("Nothing to trade".into());
+        }
+        // Scripts or restocking may change inventory between display and Accept.
+        // Revalidate the exact offered units, prices and caps before any transfer.
+        // Discover the supplemental stock once and use the same list for debit.
+        let sources = owned_stock(world, t.merchant, t.stock);
+        let offered = t.offered.clone();
+        let (balance, paid) = (t.balance, t.paid());
+        self.refresh_trade(world, Some(&sources))?;
+        let Some(t) = self.trade.as_mut() else { return Ok(String::new()) };
+        if t.offered != offered || t.balance != balance || t.paid() != paid {
+            out.changed = true;
+            return Ok("Stock or prices changed. Review the trade and accept again.".into());
         }
         let (player, merchant) = (Side::Player as usize, Side::Container as usize);
         if t.balance < 0 && !t.affordable() {
@@ -2677,7 +2693,6 @@ impl MenuModel {
         for (u, &n) in &t.offered[player] {
             world.transfer_at(PLAYER, t.stock, u.0, n, units_pick(u))?;
         }
-        let sources = owned_stock(world, t.merchant, t.stock);
         for (u, &n) in &t.offered[merchant] {
             // Debit the same real inventories used to build the listing.
             let mut moved = world.transfer_at(t.stock, PLAYER, u.0, n, units_pick(u))?;

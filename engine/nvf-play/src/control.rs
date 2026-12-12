@@ -729,7 +729,7 @@ pub fn read_controls(
     // Ready Item: draw at once; with the weapon out, tap to reload, hold to holster.
     // Not while Quick Loot has the key (its full menu, `crate::quick_loot`), nor for a
     // press that lit a cold campfire (`crate::campfire`).
-    if input.just_pressed(Control::ReadyItem) && !campfire.is_some_and(|c| c.took) && !crate::quick_loot::holds_input() {
+    if input.just_pressed(Control::ReadyItem) && !campfire.as_deref().is_some_and(|c| c.took) && !crate::quick_loot::holds_input() {
         if c.weapon_out {
             c.ready_held = Some(0.0);
         } else if tweaks.as_ref().is_some_and(|t| t.ready_does_not_draw) {

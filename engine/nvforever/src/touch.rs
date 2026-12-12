@@ -238,6 +238,18 @@ const WAIT_BUTTON: usize = 22;
 const GRAB_BUTTON: usize = 23;
 fn ios_button_allowed(i:usize)->bool { !cfg!(target_os="ios") || BUTTONS[i].playing && i!=5 }
 const MOBILE_AMMO_HOLD: f64 = 0.5;
+// None means canceled or already consumed; true means switch, false reload.
+fn ammo_release(elapsed: f64, dragged: bool, sent: bool) -> Option<bool> {
+    (!dragged && !sent && elapsed.is_finite() && elapsed >= 0.0).then_some(elapsed >= MOBILE_AMMO_HOLD)
+}
+#[test]
+fn mobile_reload_hold_boundary_is_single_and_cancel_safe() {
+    assert_eq!(ammo_release(0.49,false,false),Some(false));
+    assert_eq!(ammo_release(0.5,false,false),Some(true));
+    assert_eq!(ammo_release(2.0,false,true),None);
+    assert_eq!(ammo_release(1.0,true,false),None);
+    assert_eq!(ammo_release(f64::NAN,false,false),None);
+}
 fn ads_fire(i: usize) -> bool { cfg!(target_os = "ios") && i == ADS_FIRE_BUTTON }
 fn mobile_reload_button(i: usize) -> bool { BUTTONS[i].control == Some(Control::ReadyItem) }
 
@@ -776,6 +788,7 @@ fn input(
             if ads_fire(i) || BUTTONS[i].control == Some(Control::Use) || mobile_reload_button(i)));
         if state.look_owner.is_some_and(|id| !state.contacts.contains_key(&id)) { state.look_owner = None; }
         state.mobile_reload_sent = false;
+        state.aim_latched = false;
     }
     state.mobile_weapon = weapon;
     state.mobile_melee = melee;
@@ -1296,11 +1309,12 @@ fn input(
                 if let Some(c) = contact {
                     let dragged = c.dragged || ((p-c.origin)*size).length() > 12.0;
                     if state.mobile_ammo && playing && interactive && !paused_now && !state.ui_capture
-                        && matches!(c.role, Role::Button(i) if mobile_reload_button(i))
-                        && !state.mobile_reload_sent && !dragged {
-                        if movement.now() - c.started >= MOBILE_AMMO_HOLD { state.mobile_intent.swap = true; }
-                        else { state.mobile_intent.reload = true; }
-                        state.mobile_reload_sent = true;
+                        && matches!(c.role, Role::Button(i) if mobile_reload_button(i)) {
+                        if let Some(swap) = ammo_release(movement.now() - c.started, dragged, state.mobile_reload_sent) {
+                            state.mobile_intent.swap |= swap;
+                            state.mobile_intent.reload |= !swap;
+                            state.mobile_reload_sent = true;
+                        }
                     }
                     if matches!(c.role, Role::HideToggle) {
                         if interactive && !dragged && toggle_rect.contains(t.position) {
@@ -1358,7 +1372,7 @@ fn input(
     }
     if state.mobile_ammo && state.interactive_actions && !state.ui_capture && !paused_now
         && !state.mobile_reload_sent && state.contacts.values().any(|c| matches!(c.role, Role::Button(i)
-            if mobile_reload_button(i)) && !c.dragged && movement.now() - c.started >= MOBILE_AMMO_HOLD) {
+            if mobile_reload_button(i)) && ammo_release(movement.now() - c.started, c.dragged, false) == Some(true)) {
         state.mobile_intent.swap = true;
         state.mobile_reload_sent = true;
     }
@@ -1394,10 +1408,10 @@ struct MobileCombatGlyph { normal: Handle<Image>, melee: Handle<Image> }
 #[cfg(target_os = "ios")]
 fn show_mobile_combat(state: Res<TouchState>, layout: Res<Layout>,
     parents: Query<&TouchVisual>,
-    mut children: Query<(&ChildOf, &TouchVisual, Option<&MobileCombatGlyph>, Option<&mut ImageNode>, Option<&mut Text>, Option<&mut TextColor>)>,
+    mut children: Query<(&ChildOf, &TouchVisual, Option<&MobileCombatGlyph>, Option<&mut ImageNode>, Option<&mut Text>)>,
 ) {
     let melee = state.mobile_melee && layout.editor.is_none();
-    for (parent, visual, glyph, image, text, color) in &mut children {
+    for (parent, visual, glyph, image, text) in &mut children {
         let Ok(TouchVisual::Button(i)) = parents.get(parent.parent()) else { continue; };
         let i = *i;
         if let (Some(glyph), Some(mut image)) = (glyph, image) {
@@ -1414,10 +1428,7 @@ fn show_mobile_combat(state: Res<TouchState>, layout: Res<Layout>,
                 if text.0 != label { text.0 = label.into(); }
             }
         }
-        if melee && mobile_reload_button(i) {
-            if let Some(mut color) = color { color.set_if_neq(TextColor(nvf_play::interface::amber(255.0).with_alpha(layout.config.opacity * 0.35))); }
-        }
-    }
+     }
 }
 
 fn perspective_caption(control:Option<Res<nvf_play::control::PlayerControl>>,mut labels:Query<(&PerspectiveCaption,&mut Text)>) {
@@ -1637,6 +1648,7 @@ fn show_labels(
     bindings: Option<Res<Bindings>>,
     pads: Query<&Gamepad>,
     (dialogue_camera, mut commands): (Query<(Entity, &Camera), With<nvf_play::dialogue_split::OverlayCamera>>, Commands),
+    parents: Query<&TouchVisual>,
     mut visuals: Query<(
         Entity,
         Option<&UiTargetCamera>,
@@ -1648,6 +1660,7 @@ fn show_labels(
         Option<&mut ImageNode>,
         Option<&mut BorderColor>,
         Option<&mut TextColor>,
+        Option<&ChildOf>,
     )>,
 ) {
     let Ok(window) = window.single() else { return };
@@ -1686,7 +1699,7 @@ fn show_labels(
     let stick_diameter = layout.config.diameter(Target::Stick, size);
     let dialogue_camera = dialogue_camera.single().ok().filter(|(_, camera)| camera.is_active)
         .map(|(entity, _)| entity);
-    for (entity, target, visual, mut node, mut visibility, mut background, text, image, mut border, mut text_color) in
+    for (entity, target, visual, mut node, mut visibility, mut background, text, image, mut border, mut text_color, parent) in
         &mut visuals
     {
         if cfg!(target_os="ios") && !editing && !state.playing {
@@ -1702,6 +1715,10 @@ fn show_labels(
                 _ => {}
             }
         }
+        let melee_reload = state.mobile_melee && !editing && cfg!(target_os = "ios")
+            && (matches!(visual, TouchVisual::Button(i) if mobile_reload_button(*i))
+                || parent.and_then(|p| parents.get(p.parent()).ok()).is_some_and(|v| matches!(v, TouchVisual::Button(i) if mobile_reload_button(*i))));
+        let action_alpha = if melee_reload { 0.35 } else { 1.0 };
         let mut rect = None;
         let visible = match *visual {
             TouchVisual::EditorShield=>editing,
@@ -1727,13 +1744,13 @@ fn show_labels(
                 if let Some(bg) = background.as_deref_mut() {
                     bg.0 = if vats_confirm && BUTTONS[i].text == "Fire" {
                         Color::srgba(0.07,0.85,0.19,0.10+0.32*pulse)
-                    } else if pressed || selected {
-                        color(palette.pressed, layout.config.opacity)
+                    } else if (pressed && !melee_reload) || selected {
+                        color(palette.pressed, layout.config.opacity * action_alpha)
                     } else {
                         color(
                             palette.background,
                             if layout.config.buttons[i].visible {
-                                layout.config.opacity * palette.fill
+                                layout.config.opacity * palette.fill * action_alpha
                             } else {
                                 0.2
                             },
@@ -2000,7 +2017,7 @@ fn show_labels(
                 | TouchVisual::Stick
                 | TouchVisual::Knob
         ) {
-            let alpha = layout.config.opacity
+            let alpha = layout.config.opacity * action_alpha
                 * if matches!(visual, TouchVisual::Caption) && !cfg!(target_os = "ios") { hint_alpha } else { 1.0 };
             if let Some(mut image) = image {
                 let next = if cfg!(target_os="ios") { nvf_play::interface::amber(255.0).with_alpha(alpha) } else { color(palette.foreground, alpha) };

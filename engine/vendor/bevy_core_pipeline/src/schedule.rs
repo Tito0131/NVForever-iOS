@@ -313,6 +313,7 @@ pub fn camera_driver(
             #[cfg(target_os = "ios")]
             if bevy_render::renderer::platinum_icb_enabled() {
                 world.resource_mut::<PendingCommandBuffers>().platinum_finish_icb_camera();
+                bevy_render::renderer::platinum_icb_end_camera(world.resource::<RenderDevice>());
             }
         }
     }

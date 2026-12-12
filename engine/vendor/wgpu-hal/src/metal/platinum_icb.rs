@@ -240,6 +240,14 @@ pub(super) struct Pool {
 unsafe impl Send for Pool {}
 
 impl Device {
+    /// Retire unused receipts only after the camera's deferred HAL draws
+    /// have finished encoding. Keep slots reserved for queued GPU work.
+    pub fn platinum_icb_end_camera(&self) {
+        let mut pool = self.shared.platinum_icb.lock();
+        add(5, pool.pending.len() as u64);
+        pool.pending.clear();
+    }
+
     /// A new logical producer supersedes any unconsumed receipts for its
     /// phase. Keep the underlying slot reserved for the frame: earlier
     /// encoded GPU work can still reference it. Count retired receipts

@@ -28,6 +28,13 @@ pub fn platinum_icb_begin_frame(device: Res<RenderDevice>) {
     }
 }
 
+/// Called after CPU-side encoder finishing, before the next camera.
+pub fn platinum_icb_end_camera(device: &RenderDevice) {
+    if let Some(raw) = unsafe { device.wgpu_device().as_hal::<wgpu::hal::api::Metal>() } {
+        raw.platinum_icb_end_camera();
+    }
+}
+
 /// Invalidate a superseded producer before rebuilding indirect arguments,
 /// including when the new build has no eligible batches or fails.
 pub fn platinum_icb_begin_phase(device: &RenderDevice, phase: PlatinumIcbPhase) {

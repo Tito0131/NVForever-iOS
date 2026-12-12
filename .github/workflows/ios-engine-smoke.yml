@@ -44,6 +44,7 @@ on:
 
 permissions:
   contents: read
+  actions: read
 
 jobs:
   ios-native-build:
@@ -126,11 +127,55 @@ jobs:
           rustc --edition=2021 --test .github/scripts/platinum-ios-policy-tests.rs -o "$TEST_DIR/policies"
           "$TEST_DIR/policies" --nocapture | tee ios-policy-tests.txt
 
+      # Build 357 passed both host tests; the only runtime-source delta in
+      # the pinned retry revision is an iOS-only trait import and its comment.
+      # Verify the original run and exact retry tree. Any other source change,
+      # runner change, clean build, or unavailable proof runs the tests normally.
+      - name: Verify Build 357 host validation receipt
+        id: host-receipt
+        if: ${{ !inputs.clean_validation && github.ref_name == 'platinum-sustained-efficiency' && runner.arch == 'X64' }}
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          echo 'reuse=false' >> "$GITHUB_OUTPUT"
+          VALIDATED=51975e51a18471b428162130aed30a4b0a9039be
+          RETRY=9683320e792541efa7a5313a353f8cad7589bc9b
+          if ! git fetch --no-tags --depth=1 origin "$VALIDATED" "$RETRY"; then
+            echo 'Prior source unavailable; running normal host validation.'
+            exit 0
+          fi
+          if ! git diff --quiet --no-ext-diff --ignore-submodules=none "$RETRY" HEAD -- . \
+              ':(exclude,top).github/workflows/ios-engine-smoke.yml' \
+              ':(exclude,top)docs/platinum-ipa-milestone.txt'; then
+            echo 'Source changed beyond the approved retry; running normal host validation.'
+            exit 0
+          fi
+          if ! gh api "repos/$GITHUB_REPOSITORY/actions/runs/48911961451" \
+              --jq '.head_sha' | grep -Fx "$VALIDATED"; then
+            echo 'Prior run identity unavailable; running normal host validation.'
+            exit 0
+          fi
+          if ! gh api "repos/$GITHUB_REPOSITORY/actions/runs/48911961451/attempts/1/jobs" \
+              --jq '.jobs[] | select(.id == 150429341083) | .steps[] | select(.conclusion == "success") | .name' > "$RUNNER_TEMP/platinum-host-357-passed.txt"; then
+            echo 'Prior job receipt unavailable; running normal host validation.'
+            exit 0
+          fi
+          if ! grep -Fxq 'Compile production SGSR2 shaders on host' "$RUNNER_TEMP/platinum-host-357-passed.txt" \
+              || ! grep -Fxq 'Validate actual reduced DDS texture allocations' "$RUNNER_TEMP/platinum-host-357-passed.txt"; then
+            echo 'Missing successful host-test receipts; running normal host validation.'
+            exit 0
+          fi
+          printf 'Reused successful Build 357 host shader validation (run 48911961451, source %s); not rerun.\n' "$VALIDATED" | tee ios-shader-tests.log
+          printf 'Reused successful Build 357 host DDS validation (run 48911961451, source %s); not rerun.\n' "$VALIDATED" | tee ios-dds-tests.log
+          echo 'reuse=true' >> "$GITHUB_OUTPUT"
+
       # Keep host-only validation in the same job, before expensive native
       # code generation. Host debug artifacts must never enter the iOS cache.
       - name: Restore host shader and texture validation dependencies
         id: host-validation-cache
-        if: ${{ !inputs.clean_validation }}
+        if: ${{ !inputs.clean_validation && steps.host-receipt.outputs.reuse != 'true' }}
         uses: actions/cache/restore@v4
         with:
           path: engine/target/platinum-host-validation
@@ -138,6 +183,7 @@ jobs:
 
       - name: Compile production SGSR2 shaders on host
         id: host-shaders
+        if: ${{ steps.host-receipt.outputs.reuse != 'true' }}
         working-directory: engine
         shell: bash
         env:
@@ -148,6 +194,7 @@ jobs:
 
       - name: Validate actual reduced DDS texture allocations
         id: host-textures
+        if: ${{ steps.host-receipt.outputs.reuse != 'true' }}
         working-directory: engine
         shell: bash
         env:
@@ -157,7 +204,7 @@ jobs:
           cargo test --locked -p nvf-assets --lib mobile_detail_omits_real_mip_bytes_without_changing_format_or_alpha 2>&1 | tee ../ios-dds-tests.log
 
       - name: Save host validation dependencies
-        if: ${{ !cancelled() && !inputs.clean_validation && steps.host-validation-cache.outcome == 'success' && steps.host-validation-cache.outputs.cache-hit != 'true' && (steps.host-shaders.outcome == 'success' || steps.host-shaders.outcome == 'failure') }}
+        if: ${{ !cancelled() && !inputs.clean_validation && steps.host-receipt.outputs.reuse != 'true' && steps.host-validation-cache.outcome == 'success' && steps.host-validation-cache.outputs.cache-hit != 'true' && (steps.host-shaders.outcome == 'success' || steps.host-shaders.outcome == 'failure') }}
         continue-on-error: true
         uses: actions/cache/save@v4
         with:

@@ -27,7 +27,7 @@ mod device;
 #[cfg(target_os = "ios")]
 mod platinum_icb;
 #[cfg(target_os = "ios")]
-pub use platinum_icb::{platinum_icb_enabled, platinum_icb_totals, platinum_icb_suspend_for_indirect_validation, PlatinumIcbBuffer, PlatinumIcbJob};
+pub use platinum_icb::{platinum_icb_enabled, platinum_icb_totals, platinum_icb_suspend_for_indirect_validation, platinum_depth_icb_enabled, PlatinumIcbBuffer, PlatinumIcbJob, PlatinumIcbPhase};
 mod library_from_metallib;
 mod surface;
 mod time;
@@ -1920,6 +1920,8 @@ pub struct CommandEncoder {
     platinum_draw_counts: [[u64; 5]; 8],
     #[cfg(target_os = "ios")]
     platinum_draw_role: usize,
+    #[cfg(target_os = "ios")]
+    platinum_icb_phase: Option<PlatinumIcbPhase>,
     state: CommandState,
     temp: Temp,
     counters: Arc<wgt::HalCounters>,

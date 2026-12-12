@@ -8,6 +8,7 @@ pub const PLATINUM_ICB_MIN_BATCH: u32 = 32;
 pub const PLATINUM_ICB_MAX_BATCH: u32 = 2048;
 pub const PLATINUM_ICB_MAX_JOBS: usize = 64;
 
+pub use wgpu::hal::metal::{PlatinumIcbPhase, platinum_depth_icb_enabled};
 pub fn platinum_icb_enabled() -> bool { wgpu::hal::metal::platinum_icb_enabled() }
 
 pub struct PlatinumIndexedIcbBatch<'a> {
@@ -16,6 +17,7 @@ pub struct PlatinumIndexedIcbBatch<'a> {
     pub offset: u64,
     pub count: u32,
     pub format: wgpu::IndexFormat,
+    pub phase: PlatinumIcbPhase,
 }
 
 pub fn platinum_icb_begin_frame(device: Res<RenderDevice>) {
@@ -37,7 +39,7 @@ pub fn platinum_prepare_indexed_icbs(ctx: &mut RenderContext, batches: &[Platinu
         let i = unsafe { batch.indices.as_hal::<wgpu::hal::api::Metal>() }
             .map(|raw| wgpu::hal::metal::PlatinumIcbBuffer::retain(&raw));
         let (Some(a), Some(i)) = (a,i) else { continue; };
-        if let Some(job) = wgpu::hal::metal::PlatinumIcbJob::new(a, i, batch.offset, batch.count, batch.format) {
+        if let Some(job) = wgpu::hal::metal::PlatinumIcbJob::new(a, i, batch.offset, batch.count, batch.format, batch.phase) {
             jobs.push(job);
         }
     }

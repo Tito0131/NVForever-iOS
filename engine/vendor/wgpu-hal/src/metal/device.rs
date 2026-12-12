@@ -781,6 +781,8 @@ impl crate::Device for super::Device {
             platinum_draw_counts: [[0; 5]; 8],
             #[cfg(target_os = "ios")]
             platinum_draw_role: 0,
+            #[cfg(target_os = "ios")]
+            platinum_icb_phase: None,
             state: super::CommandState::default(),
             temp: super::Temp::default(),
             counters: Arc::clone(&self.counters),

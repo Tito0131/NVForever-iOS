@@ -1379,7 +1379,7 @@ fn platinum_early_mesh_steps(
     preprocess_pipelines: Res<PreprocessPipelines>,
     uniform_allocation_bind_groups: Res<UniformAllocationBindGroups>,
     bin_unpacking_bind_groups: Res<BinUnpackingBindGroups>,
-    mut ctx: RenderContext,
+    (mut ctx, icb_inputs): (RenderContext, PlatinumMainIcbInputs),
 ) {
     let view_entity = current_view.entity();
     let (shadow_views, view, skip_preprocess) = current_view.into_inner();
@@ -1398,10 +1398,18 @@ fn platinum_early_mesh_steps(
     // The old early indirect system used a global any-match condition, NOT
     // the current view's skip flag. Keep that behavior for hosted views.
     if let Some(view) = view.filter(|_| !early_build_candidates.is_empty()) {
-        run_build_indirect_parameters(&mut ctx, view.retained_view_entity,
+        let built = run_build_indirect_parameters(&mut ctx, view.retained_view_entity,
             build_indirect_params_bind_groups.as_deref(), &pipeline_cache,
             indirect_parameters_buffers.as_deref(), &build_indirect_parameters_uniform_indices,
             &preprocess_pipelines.early_phase, IndirectBuildScope::CameraPrepass, "early_prepass_indirect_parameters_building");
+        if built && !skip_preprocess && !view.invert_culling && icb_inputs.depth_views.get(view_entity).is_ok()
+            && bevy_render::renderer::platinum_depth_icb_enabled()
+            && preprocess_pipelines.pipelines_are_loaded(&pipeline_cache, &icb_inputs.support)
+        {
+            icb_inputs.prepare(view.retained_view_entity, indirect_parameters_buffers.as_deref(),
+                build_indirect_params_bind_groups.as_deref(), &build_indirect_parameters_uniform_indices,
+                &pipeline_cache, &mut ctx, bevy_render::renderer::PlatinumIcbPhase::EarlyDepth);
+        }
     }
 }
 
@@ -1605,6 +1613,7 @@ fn platinum_late_mesh_steps(
     indirect_parameters_buffers: Option<Res<IndirectParametersBuffers>>,
     build_indirect_parameters_uniform_indices: Res<BuildIndirectParametersMetadata>,
     mut ctx: RenderContext,
+    icb_inputs: PlatinumMainIcbInputs,
 ) {
     let entity = current_view.entity();
     let view = current_view.into_inner();
@@ -1617,10 +1626,19 @@ fn platinum_late_mesh_steps(
     if !late_build_candidates.is_empty()
         && (!platinum_indirect_scope_enabled() || late_views.get(entity).is_ok())
     {
-        run_build_indirect_parameters(&mut ctx, view.retained_view_entity,
+        let built = run_build_indirect_parameters(&mut ctx, view.retained_view_entity,
             build_indirect_params_bind_groups.as_deref(), &pipeline_cache,
             indirect_parameters_buffers.as_deref(), &build_indirect_parameters_uniform_indices,
             &preprocess_pipelines.late_phase, IndirectBuildScope::CameraPrepass, "late_prepass_indirect_parameters_building");
+        if built && !view.invert_culling && late_views.get(entity).is_ok()
+            && icb_inputs.depth_views.get(entity).is_ok()
+            && bevy_render::renderer::platinum_depth_icb_enabled()
+            && preprocess_pipelines.pipelines_are_loaded(&pipeline_cache, &icb_inputs.support)
+        {
+            icb_inputs.prepare(view.retained_view_entity, indirect_parameters_buffers.as_deref(),
+                build_indirect_params_bind_groups.as_deref(), &build_indirect_parameters_uniform_indices,
+                &pipeline_cache, &mut ctx, bevy_render::renderer::PlatinumIcbPhase::LateDepth);
+        }
     }
 }
 
@@ -1712,16 +1730,19 @@ pub fn main_build_indirect_parameters(
         icb_inputs.prepare(view.retained_view_entity,
             indirect_parameters_buffers.as_deref(),
             build_indirect_params_bind_groups.as_deref(),
-            &build_indirect_parameters_uniform_indices, &pipeline_cache, &mut ctx);
+            &build_indirect_parameters_uniform_indices, &pipeline_cache, &mut ctx, bevy_render::renderer::PlatinumIcbPhase::Main);
     }
     let _ = built;
 }
 
 #[cfg(target_os = "ios")]
 #[derive(bevy_ecs::system::SystemParam)]
-pub struct PlatinumMainIcbInputs<'w> {
+pub struct PlatinumMainIcbInputs<'w, 's> {
     opaque: Res<'w, bevy_render::render_phase::ViewBinnedRenderPhases<bevy_core_pipeline::core_3d::Opaque3d>>,
     cutout: Res<'w, bevy_render::render_phase::ViewBinnedRenderPhases<bevy_core_pipeline::core_3d::AlphaMask3d>>,
+    depth_opaque: Res<'w, bevy_render::render_phase::ViewBinnedRenderPhases<bevy_core_pipeline::prepass::Opaque3dPrepass>>,
+    depth_cutout: Res<'w, bevy_render::render_phase::ViewBinnedRenderPhases<bevy_core_pipeline::prepass::AlphaMask3dPrepass>>,
+    depth_views: Query<'w, 's, (), (With<DepthPrepass>, With<PreprocessBindGroups>, Without<ShadowView>, Without<NoIndirectDrawing>, Without<SkipGpuPreprocess>, Without<DeferredPrepass>)>,
     meshes: Res<'w, bevy_render::render_asset::RenderAssets<bevy_render::mesh::RenderMesh>>,
     instances: Res<'w, crate::RenderMeshInstances>,
     allocator: Res<'w, bevy_render::mesh::allocator::MeshAllocator>,
@@ -1729,10 +1750,10 @@ pub struct PlatinumMainIcbInputs<'w> {
 }
 
 #[cfg(target_os = "ios")]
-impl PlatinumMainIcbInputs<'_> {
+impl PlatinumMainIcbInputs<'_, '_> {
     fn prepare(&self, view: RetainedViewEntity, buffers: Option<&IndirectParametersBuffers>,
         groups: Option<&BuildIndirectParametersBindGroups>, metadata: &BuildIndirectParametersMetadata,
-        pipeline_cache: &PipelineCache, ctx: &mut RenderContext)
+        pipeline_cache: &PipelineCache, ctx: &mut RenderContext, scope: bevy_render::renderer::PlatinumIcbPhase)
     {
         use bevy_render::renderer::platinum_icb_enabled;
         if !platinum_icb_enabled() || ctx.render_device().features().contains(WgpuFeatures::MULTI_DRAW_INDIRECT_COUNT) {
@@ -1740,10 +1761,17 @@ impl PlatinumMainIcbInputs<'_> {
         }
         let (Some(buffers), Some(groups), Some(metadata)) = (buffers, groups, metadata.get(&view)) else { return; };
         let mut jobs = Vec::new();
-        self.collect(view, &self.opaque, buffers, groups, metadata, &mut jobs,
-            |key| pipeline_cache.get_render_pipeline(key.pipeline).is_some());
-        self.collect(view, &self.cutout, buffers, groups, metadata, &mut jobs,
-            |key| pipeline_cache.get_render_pipeline(key.pipeline).is_some());
+        if scope == bevy_render::renderer::PlatinumIcbPhase::Main {
+            self.collect(view, &self.opaque, buffers, groups, metadata, &mut jobs, scope,
+                |key| pipeline_cache.get_render_pipeline(key.pipeline).is_some());
+            self.collect(view, &self.cutout, buffers, groups, metadata, &mut jobs, scope,
+                |key| pipeline_cache.get_render_pipeline(key.pipeline).is_some());
+        } else {
+            self.collect(view, &self.depth_opaque, buffers, groups, metadata, &mut jobs, scope,
+                |key| pipeline_cache.get_render_pipeline(key.pipeline).is_some());
+            self.collect(view, &self.depth_cutout, buffers, groups, metadata, &mut jobs, scope,
+                |key| pipeline_cache.get_render_pipeline(key.pipeline).is_some());
+        }
         bevy_render::renderer::platinum_prepare_indexed_icbs(ctx, &jobs);
     }
 
@@ -1754,6 +1782,7 @@ impl PlatinumMainIcbInputs<'_> {
         groups: &BuildIndirectParametersBindGroups,
         metadata: &TypeIdHashMap<bevy_render::batching::gpu_preprocessing::PhaseBuildIndirectParametersMetadata>,
         out: &mut Vec<bevy_render::renderer::PlatinumIndexedIcbBatch<'a>>,
+        scope: bevy_render::renderer::PlatinumIcbPhase,
         pipeline_ready: impl FnMut(&P::BatchSetKey) -> bool,
     ) {
         use bevy_render::mesh::RenderMeshBufferInfo;
@@ -1761,10 +1790,14 @@ impl PlatinumMainIcbInputs<'_> {
         let ty = core::any::TypeId::of::<P>();
         let (Some(phase), Some(g), Some(m), Some(buffers)) =
             (phases.get(&view), groups.get(&ty), metadata.get(&ty), buffers.get(&ty)) else { return; };
-        if g.build_indexed_indirect.is_none() || !m.indexed.iter().any(|m| m.batch_count > 0) { return; }
+        if g.reset_indexed_indirect_batch_sets.is_none() || g.build_indexed_indirect.is_none()
+            || !m.indexed.iter().any(|m| m.batch_count > 0) { return; }
         let Some(arguments) = buffers.indexed.data_buffer() else { return; };
+        let (max_batch, max_jobs) = if scope == bevy_render::renderer::PlatinumIcbPhase::Main {
+            (PLATINUM_ICB_MAX_BATCH, PLATINUM_ICB_MAX_JOBS)
+        } else { (512, 8) };
         for (entity, start, count) in phase.platinum_indexed_multidraw_batches(
-            PLATINUM_ICB_MIN_BATCH, PLATINUM_ICB_MAX_BATCH, PLATINUM_ICB_MAX_JOBS.saturating_sub(out.len()), pipeline_ready)
+            PLATINUM_ICB_MIN_BATCH, max_batch, max_jobs.saturating_sub(out.len()), pipeline_ready)
         {
             let Some(asset) = self.instances.mesh_asset_id(entity) else { continue; };
             let Some(mesh) = self.meshes.get(asset) else { continue; };
@@ -1773,7 +1806,7 @@ impl PlatinumMainIcbInputs<'_> {
             let Some(indices) = self.allocator.mesh_index_slice(&asset) else { continue; };
             out.push(PlatinumIndexedIcbBatch {
                 arguments, indices: indices.buffer, offset: u64::from(start) * core::mem::size_of::<IndirectParametersIndexed>() as u64,
-                count, format: *index_format,
+                count, format: *index_format, phase: scope,
             });
         }
     }

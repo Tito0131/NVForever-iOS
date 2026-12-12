@@ -1180,6 +1180,7 @@ impl crate::CommandEncoder for super::CommandEncoder {
         #[cfg(target_os = "ios")]
         {
             self.platinum_draw_role = super::platinum_draw_role(desc.label);
+            self.platinum_icb_phase = super::PlatinumIcbPhase::from_label(desc.label);
             self.platinum_draw_counts[self.platinum_draw_role][0] += 1;
         }
 
@@ -1777,9 +1778,12 @@ impl crate::CommandEncoder for super::CommandEncoder {
         draw_count: u32,
     ) {
         #[cfg(target_os = "ios")]
-        if self.platinum_draw_role == 3 && self.state.raw_primitive_type == MTLPrimitiveType::Triangle {
+        if let Some(phase) = self.platinum_icb_phase
+            && self.state.raw_primitive_type == MTLPrimitiveType::Triangle
+            && (phase == super::PlatinumIcbPhase::Main || super::platinum_depth_icb_enabled())
+        {
             if self.state.platinum_icb_pipeline {
-                if self.platinum_try_execute_icb(buffer, offset, draw_count) {
+                if self.platinum_try_execute_icb(buffer, offset, draw_count, phase) {
                     // One encoded native execute call, not draw_count individual API calls.
                     self.platinum_draw_counts[self.platinum_draw_role][3] += 1;
                     return;

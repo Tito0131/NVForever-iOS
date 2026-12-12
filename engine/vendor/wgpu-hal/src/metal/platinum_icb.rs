@@ -15,6 +15,30 @@ const MIN: u32 = 32;
 const MAX: u32 = 2048;
 const MAX_SLOTS: usize = 64;
 const MAX_CAPACITY: u32 = 16_384;
+// Depth is an extension of the opt-in main bridge, not a second independent
+// source of runaway conversion. Reserve at least 3/4 of capacity for main.
+const MAX_DEPTH_CAPACITY: u32 = 4096;
+const MAX_DEPTH_SLOTS: u32 = 16;
+static DEPTH_ADMITTED: atomic::AtomicBool = atomic::AtomicBool::new(false);
+pub fn platinum_depth_icb_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    platinum_icb_enabled() && DEPTH_ADMITTED.load(atomic::Ordering::Relaxed)
+        && *ENABLED.get_or_init(|| std::env::var_os("NVF_PLATINUM_DEPTH_ICB").as_deref()
+            != Some(std::ffi::OsStr::new("0")))
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum PlatinumIcbPhase { Main, EarlyDepth, LateDepth }
+impl PlatinumIcbPhase {
+    pub(super) fn from_label(label: Option<&str>) -> Option<Self> {
+        match label {
+            Some("main_opaque_pass_3d") => Some(Self::Main),
+            Some("early prepass") => Some(Self::EarlyDepth),
+            Some("late prepass") => Some(Self::LateDepth),
+            _ => None,
+        }
+    }
+    fn is_depth(self) -> bool { self != Self::Main }
+}
 // The bridge is experimental. Never keep submitting conversion work if the
 // actual Metal consumer consistently rejects every prepared batch.
 const MAX_EMPTY_CONSUMER_FRAMES: u8 = 8;
@@ -70,7 +94,7 @@ pub fn platinum_icb_totals() -> (bool, [u64;6]) {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 struct Key {
-    arguments: usize, indices: usize, offset: u64, count: u32, stride: u32,
+    arguments: usize, indices: usize, offset: u64, count: u32, stride: u32, phase: PlatinumIcbPhase,
 }
 
 fn address(raw: &ProtocolObject<dyn MTLBuffer>) -> usize {
@@ -100,7 +124,7 @@ pub struct PlatinumIcbJob {
 }
 
 impl PlatinumIcbJob {
-    pub fn new(arguments: PlatinumIcbBuffer, indices: PlatinumIcbBuffer, offset: u64, count: u32, format: wgt::IndexFormat) -> Option<Self> {
+    pub fn new(arguments: PlatinumIcbBuffer, indices: PlatinumIcbBuffer, offset: u64, count: u32, format: wgt::IndexFormat, phase: PlatinumIcbPhase) -> Option<Self> {
         let stride = match format { wgt::IndexFormat::Uint16 => 2, wgt::IndexFormat::Uint32 => 4 };
         let arg_stride = core::mem::size_of::<wgt::DrawIndexedIndirectArgs>() as u64;
         if !(MIN..=MAX).contains(&count) || offset % arg_stride != 0
@@ -111,7 +135,7 @@ impl PlatinumIcbJob {
         let index_elements = u32::try_from(indices.size / u64::from(stride)).ok()?;
         if index_elements == 0 { return None; }
         Some(Self {
-            key: Key { arguments: address(&*arguments.raw), indices: address(&*indices.raw), offset, count, stride },
+            key: Key { arguments: address(&*arguments.raw), indices: address(&*indices.raw), offset, count, stride, phase },
             arguments: arguments.raw, indices: indices.raw, index_elements,
         })
     }
@@ -190,6 +214,13 @@ pub(super) struct Pool {
     executed_this_frame: u32,
     previous_frame_compaction: bool,
     empty_consumer_frames: u8,
+    main_prepared: u32,
+    main_executed: u32,
+    depth_prepared: u32,
+    depth_executed: u32,
+    depth_empty_frames: u8,
+    depth_capacity: u32,
+    depth_slots: u32,
 }
 // All Objective-C objects are Metal resources/pipelines; mutation of the
 // argument encoder and slot metadata is serialized by AdapterShared's Mutex.
@@ -206,6 +237,18 @@ impl Device {
         p.empty_consumer_frames = next_empty_consumer_frames(
             p.empty_consumer_frames, p.prepared_this_frame != 0, p.executed_this_frame != 0);
         p.previous_frame_compaction = compaction_worth_trying(p.prepared_this_frame, p.executed_this_frame);
+        p.depth_empty_frames = next_empty_consumer_frames(
+            p.depth_empty_frames, p.depth_prepared != 0, p.depth_executed != 0);
+        // Main proof is separate; an early/late success cannot mask failure
+        // of the main bridge or continually re-enable a rejected depth path.
+        DEPTH_ADMITTED.store(compaction_worth_trying(p.main_prepared, p.main_executed)
+            && p.depth_empty_frames < MAX_EMPTY_CONSUMER_FRAMES, atomic::Ordering::Relaxed);
+        p.main_prepared = 0;
+        p.main_executed = 0;
+        p.depth_prepared = 0;
+        p.depth_executed = 0;
+        p.depth_capacity = 0;
+        p.depth_slots = 0;
         p.prepared_this_frame = 0;
         p.executed_this_frame = 0;
         p.pending.clear();
@@ -247,6 +290,12 @@ impl CommandEncoder {
         for job in jobs.iter().take(MAX_SLOTS) {
             if pool.pending.contains_key(&job.key)
                 || selected.iter().any(|(_, prior)| prior.key == job.key) { continue; }
+            let depth = job.key.phase.is_depth();
+            if depth && (!platinum_depth_icb_enabled()
+                || pool.depth_slots >= MAX_DEPTH_SLOTS
+                || pool.depth_capacity.saturating_add(job.key.count.next_power_of_two()) > MAX_DEPTH_CAPACITY) {
+                continue;
+            }
             let chosen = pool.slots.iter().enumerate()
                 .filter(|(_,s)| !s.used && s.capacity >= job.key.count)
                 .min_by_key(|(_,s)| s.capacity).map(|(i,_)| i);
@@ -278,6 +327,17 @@ impl CommandEncoder {
                     i
                 }
             };
+            if depth {
+                // An oversized recycled slot is charged at its actual size.
+                // Do not consume the main pass reserve.
+                let capacity = pool.slots[i].capacity;
+                if pool.depth_capacity.saturating_add(capacity) > MAX_DEPTH_CAPACITY {
+                    pool.slots[i].used = false;
+                    continue;
+                }
+                pool.depth_capacity += capacity;
+                pool.depth_slots += 1;
+            }
             selected.push((i, job));
         }
         if selected.is_empty() { return 0; }
@@ -330,6 +390,8 @@ impl CommandEncoder {
                 );
             }
             pool.pending.insert(job.key, i);
+            if job.key.phase.is_depth() { pool.depth_prepared += 1; }
+            else { pool.main_prepared += 1; }
             prepared += 1;
             prepared_arguments = prepared_arguments.saturating_add(job.key.count);
             add(1, u64::from(job.key.count));
@@ -361,13 +423,13 @@ impl CommandEncoder {
         prepared
     }
 
-    pub(super) fn platinum_try_execute_icb(&self, buffer: &Buffer, offset: u64, count: u32) -> bool {
+    pub(super) fn platinum_try_execute_icb(&self, buffer: &Buffer, offset: u64, count: u32, phase: PlatinumIcbPhase) -> bool {
         if !(MIN..=MAX).contains(&count) { return false; }
         let Some(index) = self.state.index.as_ref() else { return false; };
         let Some(render) = self.state.render.as_ref() else { return false; };
         if index.offset != 0 || !matches!(index.stride, 2 | 4) { return false; }
         let key = Key { arguments: address(&*buffer.raw),
-            indices: index.buffer_ptr.as_ptr() as *const () as usize, offset, count, stride: index.stride as u32 };
+            indices: index.buffer_ptr.as_ptr() as *const () as usize, offset, count, stride: index.stride as u32, phase };
         let icb = {
             let mut pool = self.shared.platinum_icb.lock();
             let Some(i) = pool.pending.remove(&key) else {
@@ -386,6 +448,8 @@ impl CommandEncoder {
         {
             let mut pool = self.shared.platinum_icb.lock();
             pool.executed_this_frame = pool.executed_this_frame.saturating_add(1);
+            if phase.is_depth() { pool.depth_executed += 1; }
+            else { pool.main_executed += 1; }
         }
         add(2, 1);
         add(3, u64::from(count - 1));
@@ -418,7 +482,9 @@ mod tests {
 
     #[test]
     fn native_receipts_require_the_entire_draw_identity() {
-        let a = Key { arguments: 1, indices: 2, offset: 20, count: 64, stride: 2 };
+        let a = Key { arguments: 1, indices: 2, offset: 20, count: 64, stride: 2, phase: PlatinumIcbPhase::Main };
+        assert_ne!(a, Key { phase: PlatinumIcbPhase::EarlyDepth, ..a });
+        assert_ne!(Key { phase: PlatinumIcbPhase::EarlyDepth, ..a }, Key { phase: PlatinumIcbPhase::LateDepth, ..a });
         assert_ne!(a, Key { offset: 40, ..a });
         assert_ne!(a, Key { indices: 3, ..a });
         assert_ne!(a, Key { stride: 4, ..a });

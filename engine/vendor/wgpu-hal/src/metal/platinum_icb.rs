@@ -200,13 +200,28 @@ impl CommandEncoder {
                 i
             } else {
                 let capacity = job.key.count.next_power_of_two();
-                if pool.slots.len() >= MAX_SLOTS || pool.capacity.saturating_add(capacity) > MAX_CAPACITY { continue; }
-                let Some(slot) = Slot::new(&self.shared.device, &arg_encoder, capacity) else { continue; };
-                let i = pool.slots.len();
-                pool.slots.push(slot);
-                pool.capacity += capacity;
-                add(4, 1);
-                i
+                if pool.slots.len() < MAX_SLOTS && pool.capacity.saturating_add(capacity) <= MAX_CAPACITY {
+                    let Some(slot) = Slot::new(&self.shared.device, &arg_encoder, capacity) else { continue; };
+                    let i = pool.slots.len();
+                    pool.slots.push(slot);
+                    pool.capacity += capacity;
+                    add(4, 1);
+                    i
+                } else {
+                    // Replace an unused smaller slot if it makes this batch fit.
+                    // Previously encoded buffers retain their own resources;
+                    // never replace a slot with a receipt in this frame.
+                    let replacement = pool.slots.iter().enumerate()
+                        .filter(|(_,s)| !s.used && s.capacity < capacity
+                            && pool.capacity - s.capacity + capacity <= MAX_CAPACITY)
+                        .max_by_key(|(_,s)| s.capacity).map(|(i,_)| i);
+                    let Some(i) = replacement else { continue; };
+                    let Some(slot) = Slot::new(&self.shared.device, &arg_encoder, capacity) else { continue; };
+                    pool.capacity = pool.capacity - pool.slots[i].capacity + capacity;
+                    pool.slots[i] = slot;
+                    add(4, 1);
+                    i
+                }
             };
             let slot = &pool.slots[i];
             let pipeline = if job.key.stride == 2 { &u16_pipeline } else { &u32_pipeline };

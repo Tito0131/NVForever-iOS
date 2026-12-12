@@ -132,6 +132,17 @@ impl Portrait {
     }
 }
 
+/// Session-only mobile combat gesture. Touch publishes it each frame;
+/// read_controls gates it before combat consumes it. The weapon identity
+/// prevents a pending touch from applying to a newly equipped weapon.
+#[derive(Resource, Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct MobileCombatIntent {
+    pub weapon: Option<u32>,
+    pub repeat: bool,
+    pub reload: bool,
+    pub swap: bool,
+}
+
 /// What the player asks of their character besides moving.
 #[derive(Resource, Debug, Clone, Copy, PartialEq)]
 pub struct PlayerControl {
@@ -658,11 +669,13 @@ pub fn read_controls(
     switches: Option<Res<crate::script_switches::ScriptSwitches>>,
     stance: Option<Res<crate::inertia::MovementInertia>>,
     campfire: Option<Res<crate::campfire::SecondAction>>,
+    mut mobile: Option<ResMut<MobileCombatIntent>>,
 ) {
     if let Some(held) = held_sneak.as_deref_mut() {
         control.sneak = held.base(control.sneak);
     }
     if *state.get() != PlayState::Playing {
+        if let Some(mobile) = mobile.as_deref_mut() { *mobile = MobileCombatIntent::default(); }
         if (cfg!(target_os = "android") || held_sneak.is_some()) && std::mem::take(&mut *native_sneak_hold) {
             control.sneak = false;
         }
@@ -801,6 +814,31 @@ pub fn read_controls(
         controller_gestures.as_deref().map_or_else(||input.pad_pressed(Control::Block),|g|g.aim_requested)
             || (crate::bindings::keys_with_pad() && input.physical_pressed(Control::Block))
     } else {input.pressed(Control::Block)} && !c.wheel;
+    // Mobile gestures do not synthesize mouse/key edges. Respect the same
+    // input capture, script disable, device and ready-item ownership gates.
+    if let Some(mobile) = mobile.as_deref_mut() {
+        if c.wheel || input.controller()
+            || touch_switch.as_deref().is_some_and(|s| !s.allows_actions()) {
+            *mobile = MobileCombatIntent::default();
+        } else {
+            mobile.repeat &= input.virtual_action_allowed(Control::Use);
+            let reload_allowed = input.virtual_action_allowed(Control::ReadyItem)
+                && !campfire.as_deref().is_some_and(|s| s.took) && !crate::quick_loot::holds_input();
+            mobile.reload &= reload_allowed;
+            mobile.swap &= reload_allowed;
+            if !c.weapon_out && (mobile.repeat || mobile.reload || mobile.swap) {
+                if mobile.repeat || !tweaks.as_ref().is_some_and(|t| t.ready_does_not_draw) {
+                    c.weapon_out = true;
+                }
+                mobile.repeat = false;
+                mobile.reload = false;
+                mobile.swap = false;
+            }
+            if c.weapon_out && (mobile.repeat || mobile.reload || mobile.swap) {
+                c.lowered = false;
+            }
+        }
+    }
     // The player's tweak: aiming draws the weapon [design: docs/design/tweaks.md].
     if c.aiming && !c.weapon_out && tweaks.as_ref().is_some_and(|t| t.aiming_draws_weapon) {
         c.weapon_out = true;

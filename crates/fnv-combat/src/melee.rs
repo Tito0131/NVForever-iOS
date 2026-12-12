@@ -258,6 +258,12 @@ impl Melee {
     /// Advance by one tick. `provisional`: the timing a new swing starts with until
     /// [`Melee::set_timing`] gives its clip's.
     pub fn tick(&mut self, input: MeleeInput, tuning: &CombatTuning, provisional: SwingTiming) -> Vec<MeleeEvent> {
+        self.tick_with_repeat(input, tuning, provisional, false)
+    }
+
+    /// Touch continuous swing requests a normal attack only at an existing
+    /// legal animation boundary. Never fake trigger edges or hold for power.
+    pub fn tick_with_repeat(&mut self, input: MeleeInput, tuning: &CombatTuning, provisional: SwingTiming, repeat: bool) -> Vec<MeleeEvent> {
         let mut events = Vec::new();
         let pressed = input.trigger && !self.was_trigger;
         let released = !input.trigger && self.was_trigger;
@@ -304,6 +310,10 @@ impl Melee {
                 (ended || (s.struck && chain.is_some_and(|(at, _)| s.t >= at)), ended, chain.map(|(_, n)| n))
             }
         };
+        if free && repeat && !input.trigger && !input.blocking && !self.power && !self.tap {
+            self.tap = true;
+            self.chained = self.swing.is_some();
+        }
         if free && (self.power || self.tap) {
             let power = self.power.then(|| PowerDir::of(input.forward, input.right));
             let next = next.filter(|_| self.chained && power.is_none());
@@ -332,6 +342,24 @@ mod tests {
     use super::*;
 
     const DT: f32 = 1.0 / 60.0;
+
+    #[test]
+    fn repeat_swings_follow_clip_boundaries_and_do_not_queue_after_release() {
+        let mut m = Melee::default();
+        let t = CombatTuning::default();
+        let input = |dt| MeleeInput { trigger: false, dt, forward: 0.0, right: 0.0,
+            first: "attackright", rolls: [0.25, 0.0], power_override: None,
+            blocking: false, instant_power: false };
+        let a = m.tick_with_repeat(input(0.0), &t, right(), true);
+        assert!(matches!(a.as_slice(), [MeleeEvent::Started { power: None, chained: false, .. }]));
+        let b = m.tick_with_repeat(input(0.30), &t, right(), true);
+        assert!(!b.iter().any(|e| matches!(e, MeleeEvent::Started { .. })));
+        let c = m.tick_with_repeat(input(0.34), &t, left(), true);
+        assert!(c.iter().any(|e| matches!(e, MeleeEvent::Started { power: None, chained: true, .. })));
+        let d = m.tick_with_repeat(input(2.0), &t, right(), false);
+        assert!(!d.iter().any(|e| matches!(e, MeleeEvent::Started { .. })));
+        assert!(m.swing.is_none());
+    }
 
     /// `h2hattackright_a.kf` (third person): Hit 0.30, a:L 0.63, end 1.43 [observed].
     fn right() -> SwingTiming {

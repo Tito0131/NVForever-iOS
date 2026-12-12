@@ -369,6 +369,17 @@ pub(super) fn mobile_icon(kind: &str) -> Option<Image> {
         "ads-fire" => &[Primitive {geometry:Geometry::Circle(16.00,16.00,9.00),fill:false,stroke:true},
             Primitive {geometry:Geometry::Path(&[Verb::M(16.00,2.00),Verb::L(16.00,8.00),Verb::M(16.00,24.00),Verb::L(16.00,30.00),Verb::M(2.00,16.00),Verb::L(8.00,16.00),Verb::M(24.00,16.00),Verb::L(30.00,16.00)]),fill:false,stroke:true},
             Primitive {geometry:Geometry::Path(&[Verb::M(14.50,20.00),Verb::L(14.50,15.00),Verb::L(16.00,12.00),Verb::L(17.50,15.00),Verb::L(17.50,20.00),Verb::Z]),fill:false,stroke:true}],
+        "continuous-swing" => &[Primitive {geometry:Geometry::Path(&[
+            Verb::M(10.0,19.0),Verb::L(21.0,7.0),Verb::L(25.0,6.0),Verb::L(24.0,10.0),Verb::L(13.0,22.0),Verb::Z,
+            Verb::M(7.0,17.0),Verb::L(15.0,25.0),Verb::M(10.0,23.0),Verb::L(6.0,27.0),Verb::L(4.0,25.0),Verb::L(8.0,21.0),
+            Verb::M(4.0,14.0),Verb::C(4.0,7.0,10.0,3.0,17.0,3.0),Verb::M(13.0,1.0),Verb::L(17.0,3.0),Verb::L(14.0,7.0),
+            Verb::M(28.0,16.0),Verb::C(28.0,23.0,23.0,29.0,16.0,29.0),Verb::M(20.0,25.0),Verb::L(16.0,29.0),Verb::L(21.0,31.0)
+        ]),fill:false,stroke:true}],
+        "swing" => &[Primitive {geometry:Geometry::Path(&[
+            Verb::M(10.0,19.0),Verb::L(23.0,5.0),Verb::L(28.0,4.0),Verb::L(27.0,9.0),Verb::L(14.0,23.0),Verb::Z,
+            Verb::M(7.0,17.0),Verb::L(16.0,26.0),Verb::M(10.0,23.0),Verb::L(5.0,28.0),Verb::L(3.0,26.0),Verb::L(8.0,21.0),
+            Verb::M(4.0,12.0),Verb::Q(7.0,4.0,16.0,3.0),Verb::M(3.0,7.0),Verb::L(7.0,3.0)
+        ]),fill:false,stroke:true}],
         "sneak" => &[Primitive {geometry:Geometry::Circle(22.00,7.00,3.50),fill:false,stroke:true},
             Primitive {geometry:Geometry::Path(&[Verb::M(19.00,12.00),Verb::L(11.00,14.00),Verb::L(7.00,20.00),Verb::L(16.00,20.00),Verb::L(22.00,21.00),Verb::L(19.00,28.00),Verb::L(26.00,28.00),Verb::M(11.00,20.00),Verb::L(10.00,27.00),Verb::L(4.00,27.00),Verb::M(19.00,12.00),Verb::L(18.00,19.00)]),fill:false,stroke:true}],
         "jump" => &[Primitive {geometry:Geometry::Path(&[Verb::M(5.00,14.00),Verb::L(14.00,14.00),Verb::L(14.00,19.00),Verb::L(19.00,23.00),Verb::L(25.00,23.00),Verb::Q(29.00,23.00,29.00,27.00),Verb::L(5.00,27.00),Verb::Z,Verb::M(5.00,29.00),Verb::L(29.00,29.00),Verb::M(9.00,18.00),Verb::L(14.00,18.00),Verb::M(10.00,21.00),Verb::L(16.00,21.00),Verb::M(19.00,10.00),Verb::L(19.00,2.00),Verb::M(15.00,6.00),Verb::L(19.00,2.00),Verb::L(23.00,6.00)]),fill:false,stroke:true}],

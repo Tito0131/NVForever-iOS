@@ -3869,7 +3869,7 @@ pub(crate) fn fire(
     mut sounds: MessageWriter<PlaySound>,
     mut casings: MessageWriter<CasingFx>,
     mut loops: MessageWriter<LoopSound>,
-    (mut hud, mut vats, lens_sway, inertia, mut scaled, tweaks): (Option<ResMut<HudMessage>>, Option<ResMut<crate::vats_mode::VatsMode>>, Option<Res<crate::aim_zoom::LensSway>>, Option<Res<crate::inertia::MovementInertia>>, MessageWriter<ScaledSound>, Option<Res<crate::tweaks::TweakSettings>>),
+    (mut hud, mut vats, lens_sway, inertia, mut scaled, tweaks, mobile): (Option<ResMut<HudMessage>>, Option<ResMut<crate::vats_mode::VatsMode>>, Option<Res<crate::aim_zoom::LensSway>>, Option<Res<crate::inertia::MovementInertia>>, MessageWriter<ScaledSound>, Option<Res<crate::tweaks::TweakSettings>>, Option<Res<crate::control::MobileCombatIntent>>),
 ) {
     let keep_chosen = tweaks.as_deref().is_some_and(|t| t.keep_chosen_ammo);
     let dt = time.delta_secs();
@@ -3922,8 +3922,12 @@ pub(crate) fn fire(
     c.kick.recover(&c.tuning, dt);
     // Logged with this frame's crosshair cone, below.
     c.kick_just_settled |= !was_settled && c.kick.settled();
-    let reload = std::mem::take(&mut control.reload);
-    let swap = std::mem::take(&mut control.ammo_swap);
+    let mobile = mobile.as_deref().filter(|m| control.weapon_out && !control.wheel
+        && !c.melee && c.ammo.is_some() && m.weapon.is_some()
+        && m.weapon == c.weapon.map(|w| w.0)
+        && !vats.as_deref().is_some_and(|v| v.holds_input()));
+    let reload = std::mem::take(&mut control.reload) || mobile.is_some_and(|m| m.reload);
+    let swap = std::mem::take(&mut control.ammo_swap) || mobile.is_some_and(|m| m.swap);
     // The player's tweak: reloading a full magazine swaps the ammo [design:
     // docs/design/tweaks.md].
     let full_swap = reload && script.as_ref().and_then(|s| s.rt.as_ref()).is_some_and(|rt| rt.game.tweaks.full_reload_swaps_ammo);
@@ -5228,7 +5232,7 @@ fn melee(
     (parts, limbs): (Res<ActorParts>, Res<PlayerLimbs>),
     (sfx, mut sounds, mut impacts): (Option<Res<Sfx>>, MessageWriter<PlaySound>, MessageWriter<ImpactFx>),
     (mut vats, mut dm, mut knocks): (Option<ResMut<crate::vats_mode::VatsMode>>, ResMut<crate::dismember::Dismemberment>, MessageWriter<Knockback>),
-    tweaks: Option<Res<crate::tweaks::TweakSettings>>,
+    (tweaks, mobile): (Option<Res<crate::tweaks::TweakSettings>>, Option<Res<crate::control::MobileCombatIntent>>),
 ) {
     sync_condition_penalty(&mut c, script.as_deref());
     let dt = time.delta_secs();
@@ -5276,7 +5280,11 @@ fn melee(
     let instant_power = blocking && tweaks.as_ref().is_some_and(|t| t.power_attack_if_blocking);
     let input = MeleeInput { trigger: (control.trigger || vats_tap) && !broken_in_hand(&sim, id), dt, forward, right, first: &first, rolls: [c.swing_rng.next_f32(), c.swing_rng.next_f32()], power_override: w.power_attack_override.as_deref(), blocking, instant_power };
     let mut strike = None;
-    for e in c.swings.tick(input, &c.tuning, SwingTiming::of(None, None, None, speed, fallback)) {
+    let repeat = mobile.as_deref().is_some_and(|m| m.repeat && m.weapon == Some(id.0))
+        && control.weapon_out && !control.wheel && !vats_tap
+        && !vats.as_deref().is_some_and(|v| v.holds_input())
+        && c.time >= c.flinch_until && !broken_in_hand(&sim, id);
+    for e in c.swings.tick_with_repeat(input, &c.tuning, SwingTiming::of(None, None, None, speed, fallback), repeat) {
         match e {
             MeleeEvent::Started { stem, power, chained } => {
                 // The unarmed special moves (perk-entry-points.md §11) are chosen as the

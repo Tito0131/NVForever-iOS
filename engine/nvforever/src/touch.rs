@@ -67,10 +67,11 @@ impl Plugin for TouchControlsPlugin {
             .init_resource::<modal::Capture>()
             .init_resource::<nvf_play::pad::TouchDeviceSwitch>()
             .init_resource::<nvf_play::control::HeldSneakInput>()
+            .init_resource::<nvf_play::control::MobileCombatIntent>()
             .init_resource::<Assets<Image>>()
             .add_systems(
                 PreUpdate,
-                (capture_physical, input).chain().in_set(TouchInputSystems).before(InputSystems),
+                (capture_physical, input, publish_mobile_combat).chain().in_set(TouchInputSystems).before(InputSystems),
             )
             .add_systems(
                 PreUpdate,
@@ -82,7 +83,7 @@ impl Plugin for TouchControlsPlugin {
             .add_systems(Startup, (layout::load, labels).chain())
             .add_systems(Update, show_labels);
         #[cfg(target_os = "ios")]
-        app.add_systems(Startup, (mobile_back_setup,mobile_prompt_setup)).add_systems(Update, (mobile_back,mobile_prompt_draw,perspective_caption));
+        app.add_systems(Startup, (mobile_back_setup,mobile_prompt_setup)).add_systems(Update, (mobile_back,mobile_prompt_draw,perspective_caption,show_mobile_combat.after(show_labels)));
     }
 }
 const HINT_AUTO_HIDE_SECS: f32 = 15.0;
@@ -169,6 +170,11 @@ struct TouchState {
     move_deadzone: Vec2,
     aim_latched: bool,
     ads_ready: bool,
+    mobile_weapon: Option<u32>,
+    mobile_melee: bool,
+    mobile_ammo: bool,
+    mobile_reload_sent: bool,
+    mobile_intent: nvf_play::control::MobileCombatIntent,
     mobile_item_menu: bool,
     prompt_contact: Option<(u64,nvf_play::reticle::MobileAction,Vec2,bool)>,
     scratch_keys: HashSet<KeyCode>,
@@ -205,6 +211,8 @@ impl TouchState {
         self.look_owner = None;
         self.taps.clear();
         self.pulses.clear();
+        self.mobile_intent = Default::default();
+        self.mobile_reload_sent = false;
         self.interactive_actions = false;
     }
 }
@@ -229,7 +237,20 @@ const LIGHT_BUTTON: usize = 21;
 const WAIT_BUTTON: usize = 22;
 const GRAB_BUTTON: usize = 23;
 fn ios_button_allowed(i:usize)->bool { !cfg!(target_os="ios") || BUTTONS[i].playing && i!=5 }
+const MOBILE_AMMO_HOLD: f64 = 0.5;
 fn ads_fire(i: usize) -> bool { cfg!(target_os = "ios") && i == ADS_FIRE_BUTTON }
+fn mobile_reload_button(i: usize) -> bool { BUTTONS[i].control == Some(Control::ReadyItem) }
+
+fn publish_mobile_combat(state: Res<TouchState>, mut intent: ResMut<nvf_play::control::MobileCombatIntent>) {
+    let next = if cfg!(target_os = "ios") && state.interactive_actions && !state.ui_capture {
+        nvf_play::control::MobileCombatIntent {
+            weapon: state.mobile_weapon,
+            repeat: state.mobile_melee && state.contacts.values().any(|c| matches!(c.role, Role::Button(ADS_FIRE_BUTTON))),
+            ..state.mobile_intent
+        }
+    } else { Default::default() };
+    if *intent != next { *intent = next; }
+}
 fn fire_drag_button(i: usize) -> bool { if cfg!(target_os = "ios") { ads_fire(i) || BUTTONS[i].control == Some(Control::Block) } else { BUTTONS[i].control == Some(Control::Use) } }
 
 fn button_active(i: usize, playing: bool, paused_now: bool) -> bool {
@@ -556,6 +577,10 @@ fn sync_touch(state: &mut TouchState, bindings: Option<&Bindings>, pause: bool) 
                 if let Some(key) = b.key {
                     wanted_keys.insert(key);
                 }
+                if cfg!(target_os = "ios") && ((state.mobile_melee && ads_fire(i))
+                    || ((state.mobile_melee || state.mobile_ammo) && mobile_reload_button(i))) {
+                    continue;
+                }
                 if ads_fire(i) {
                     controls.push(Control::Block);
                     if state.ads_ready { controls.push(Control::Use); }
@@ -634,11 +659,13 @@ struct TouchInputState<'w, 's> {
     prompt_target: Option<Res<'w, nvf_play::activate::MobilePromptTarget>>,
     action_display: Option<Res<'w, nvf_play::reticle::MobilePromptDisplay>>,
     light: Option<ResMut<'w, nvf_play::flashlight::Flashlight>>,
+    combat: Option<Res<'w, nvf_play::combat::Combat>>,
+    vats_mode: Option<Res<'w, nvf_play::vats_mode::VatsMode>>,
     commands: Commands<'w, 's>,
 }
 #[allow(clippy::too_many_arguments)]
 fn input(
-    TouchInputState { mut state, mut held_sneak, platform, mut movement, mut editor_session, safe, creator, vigor, paused, active_menu, prompt_target, action_display, mut light, mut commands }: TouchInputState,
+    TouchInputState { mut state, mut held_sneak, platform, mut movement, mut editor_session, safe, creator, vigor, paused, active_menu, prompt_target, action_display, mut light, combat, vats_mode, mut commands }: TouchInputState,
     mut layout: ResMut<Layout>,
     (ads, gyro_options): (Option<Res<nvf_play::aim_zoom::AimZoom>>, Res<gyro::Options>),
     mut touches: MessageReader<TouchInput>,
@@ -656,7 +683,7 @@ fn input(
     vats.begin(state.hardware_intent, touches.is_empty());
     let modal_captures = modal.refresh();
     let previous_move = movement.clear_sample();
-    state.pulses.clear(); state.interactive_actions = false; state.ui_capture = false;
+    state.pulses.clear(); state.mobile_intent = Default::default(); state.interactive_actions = false; state.ui_capture = false;
     let options = movement.options();
     if state.movement_options != options { world_touch.cancel(); map.cancel(); state.cancel_touch(); state.movement_options = options; }
 
@@ -737,6 +764,22 @@ fn input(
         world_touch.cancel(); map.cancel(); state.cancel_touch();
     }
     state.playing = playing;
+    let combat = combat.as_deref().filter(|_| cfg!(target_os = "ios") && playing
+        && !vats_mode.as_deref().is_some_and(|v| v.holds_input()));
+    let weapon = combat.and_then(|c| c.player_weapon()).map(|w| w.0);
+    let melee = combat.is_some_and(|c| c.player_weapon_blocks());
+    let ammo = combat.is_some_and(|c| c.player_ammo().is_some()) && !melee;
+    if (weapon, melee, ammo) != (state.mobile_weapon, state.mobile_melee, state.mobile_ammo) {
+        // Preserve unrelated movement contacts. A combat contact never
+        // changes its meaning mid-gesture when equipment or VATS changes.
+        state.contacts.retain(|_, c| !matches!(c.role, Role::Button(i)
+            if ads_fire(i) || BUTTONS[i].control == Some(Control::Use) || mobile_reload_button(i)));
+        if state.look_owner.is_some_and(|id| !state.contacts.contains_key(&id)) { state.look_owner = None; }
+        state.mobile_reload_sent = false;
+    }
+    state.mobile_weapon = weapon;
+    state.mobile_melee = melee;
+    state.mobile_ammo = ammo;
     if lost_focus {
         clear_physical(&mut state);
     }
@@ -1185,7 +1228,7 @@ fn input(
                         matches!(
                             (role, c.role),
                             (Role::Move, Role::Move) | (Role::Look, Role::Look) | (Role::Button(GRAB_BUTTON), Role::Button(GRAB_BUTTON))
-                        )
+                        ) || (state.mobile_ammo && matches!((role,c.role), (Role::Button(i),Role::Button(j)) if mobile_reload_button(*i) && mobile_reload_button(j)))
                     })
                 });
                 if let Some(role) = role {
@@ -1201,6 +1244,7 @@ fn input(
                         state.look_owner = Some(t.id);
                     }
                     if let Role::Button(i) = role {
+                        if state.mobile_ammo && mobile_reload_button(i) { state.mobile_reload_sent = false; }
                         if cfg!(target_os="ios") && i==LIGHT_BUTTON {
                             if let Some(light)=light.as_deref_mut() { light.toggle(); }
                         }
@@ -1251,6 +1295,13 @@ fn input(
                 if state.look_owner == Some(t.id) { state.look_owner = None; }
                 if let Some(c) = contact {
                     let dragged = c.dragged || ((p-c.origin)*size).length() > 12.0;
+                    if state.mobile_ammo && playing && interactive && !paused_now && !state.ui_capture
+                        && matches!(c.role, Role::Button(i) if mobile_reload_button(i))
+                        && !state.mobile_reload_sent && !dragged {
+                        if movement.now() - c.started >= MOBILE_AMMO_HOLD { state.mobile_intent.swap = true; }
+                        else { state.mobile_intent.reload = true; }
+                        state.mobile_reload_sent = true;
+                    }
                     if matches!(c.role, Role::HideToggle) {
                         if interactive && !dragged && toggle_rect.contains(t.position) {
                             state.controls_hidden = !state.controls_hidden;
@@ -1305,6 +1356,12 @@ fn input(
             movement::axes((c.position-c.origin)*size, layout.config.diameter(Target::Stick, size)*0.5, layout.config.aiming.dead_zone));
         movement.publish(axes, previous_move);
     }
+    if state.mobile_ammo && state.interactive_actions && !state.ui_capture && !paused_now
+        && !state.mobile_reload_sent && state.contacts.values().any(|c| matches!(c.role, Role::Button(i)
+            if mobile_reload_button(i)) && !c.dragged && movement.now() - c.started >= MOBILE_AMMO_HOLD) {
+        state.mobile_intent.swap = true;
+        state.mobile_reload_sent = true;
+    }
     sync_touch(&mut state, bindings.as_deref(), pause);
     held_sneak.active = state.hold_sneak && playing && interactive && !controller
         && layout.editor.is_none() && !state.ui_capture && state.contacts.values().any(|c| matches!(c.role, Role::Button(i) if BUTTONS[i].control == Some(Control::CrouchSneak)));
@@ -1330,6 +1387,38 @@ pub(super) enum TouchVisual {
 }
 #[derive(Component)]
 struct PerspectiveCaption(usize);
+
+#[derive(Component)]
+struct MobileCombatGlyph { normal: Handle<Image>, melee: Handle<Image> }
+
+#[cfg(target_os = "ios")]
+fn show_mobile_combat(state: Res<TouchState>, layout: Res<Layout>,
+    parents: Query<&TouchVisual>,
+    mut children: Query<(&ChildOf, &TouchVisual, Option<&MobileCombatGlyph>, Option<&mut ImageNode>, Option<&mut Text>, Option<&mut TextColor>)>,
+) {
+    let melee = state.mobile_melee && layout.editor.is_none();
+    for (parent, visual, glyph, image, text, color) in &mut children {
+        let Ok(TouchVisual::Button(i)) = parents.get(parent.parent()) else { continue; };
+        let i = *i;
+        if let (Some(glyph), Some(mut image)) = (glyph, image) {
+            let want = if melee { &glyph.melee } else { &glyph.normal };
+            if &image.image != want { image.image = want.clone(); }
+        }
+        if matches!(visual, TouchVisual::Caption) {
+            if let Some(mut text) = text {
+                let label = if melee && ads_fire(i) { "Continuous Swing" }
+                    else if melee && BUTTONS[i].control == Some(Control::Use) { "Swing" }
+                    else if melee && mobile_reload_button(i) { "Unavailable" }
+                    else if ads_fire(i) || BUTTONS[i].control == Some(Control::Use) || mobile_reload_button(i) { BUTTONS[i].text }
+                    else { continue; };
+                if text.0 != label { text.0 = label.into(); }
+            }
+        }
+        if melee && mobile_reload_button(i) {
+            if let Some(mut color) = color { color.set_if_neq(TextColor(nvf_play::interface::amber(255.0).with_alpha(layout.config.opacity * 0.35))); }
+        }
+    }
+}
 
 fn perspective_caption(control:Option<Res<nvf_play::control::PlayerControl>>,mut labels:Query<(&PerspectiveCaption,&mut Text)>) {
     let Some(control)=control else{return;};
@@ -1370,9 +1459,16 @@ fn labels(mut commands: Commands, mut images: ResMut<Assets<Image>>) {
                     icons::mobile_icon(kind)
                 } else { None };
                 if let Some(art) = mobile_art {
-                    p.spawn((ImageNode::new(images.add(art)), TouchVisual::Glyph,
+                    let normal = images.add(art);
+                    let mut node = p.spawn((ImageNode::new(normal.clone()), TouchVisual::Glyph,
                         Node { width: percent(66.0), height: percent(66.0), ..default() },
                         Pickable::IGNORE));
+                    if cfg!(target_os = "ios") {
+                        let kind = if ads_fire(i) { Some("continuous-swing") } else if b.control == Some(Control::Use) { Some("swing") } else { None };
+                        if let Some(art) = kind.and_then(icons::mobile_icon) {
+                            node.insert(MobileCombatGlyph { normal, melee: images.add(art) });
+                        }
+                    }
                 } else if let Some(index) = semantic {
                     p.spawn((
                         ImageNode::default(), icons::TouchIcon(index), TouchVisual::Glyph,

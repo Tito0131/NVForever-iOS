@@ -611,6 +611,7 @@ fn cull(
     camera: Query<(&Camera, &GlobalTransform), With<nvf_play::PlayerCamera>>,
     mut meshes: Query<(Entity, &mut InRooms, &mut GameBounds, Ref<GlobalTransform>, Ref<Aabb>, Has<RoomHidden>, Option<&RenderLayers>)>,
     mut clusters: Local<ClusterFrame>,
+    mut shadow_scratch: Local<Vec<Shadow>>,
     mut previous_cell: Local<Option<Option<u32>>>,
 ) {
     let rooms = &mut *rooms;
@@ -635,10 +636,13 @@ fn cull(
     let cam = camera.iter().find(|(c, _)| c.is_active);
     let eye = cam.map(|(_, gt)| bevy_to_game(gt.translation()));
     // The volumes the planes hide from the eye.
-    let shadows: Vec<Shadow> = match eye {
-        Some(eye) if !rooms.planes_off && !rooms.planes_cycled_off => rooms.planes.iter().filter_map(|p| p.shadow_from(eye)).collect(),
-        _ => Vec::new(),
-    };
+    // Keep the scratch allocation, but recompute against the current eye
+    // and current plane set: no stale occlusion across streaming or movement.
+    shadow_scratch.clear();
+    if let Some(eye) = eye.filter(|_| !rooms.planes_off && !rooms.planes_cycled_off) {
+        shadow_scratch.extend(rooms.planes.iter().filter_map(|p| p.shadow_from(eye)));
+    }
+    let shadows = shadow_scratch.as_slice();
     let start = eye.and_then(|p| rooms.rooms.iter().position(|r| r.contains(p, 0.0)));
     let mut blocked = 0;
     let visible = match (rooms.off || rooms.cycled_off, cam, start) {
@@ -647,7 +651,7 @@ fn cull(
             // `game_to_bevy`; an interior's cell entity sits at the origin).
             let bevy_from_game = crate::world::game_to_bevy().to_matrix();
             let clip_from_game = c.clip_from_view() * gt.to_matrix().inverse() * bevy_from_game;
-            rooms.portal_graph.visible(&rooms.portals, Some(start), &clip_from_game, &shadows, &mut blocked)
+            rooms.portal_graph.visible(&rooms.portals, Some(start), &clip_from_game, shadows, &mut blocked)
         }
         _ => None,
     };
@@ -667,7 +671,7 @@ fn cull(
         }
         let valid = bounds.0.is_finite() && bounds.1.is_finite() && bounds.0.cmple(bounds.1).all();
         let in_view = !valid || visible.as_ref().is_none_or(|v| in_rooms.seen_in(v));
-        let behind_plane = valid && in_view && clusters.hidden(&shadows, bounds.0, bounds.1, use_clusters);
+        let behind_plane = valid && in_view && clusters.hidden(shadows, bounds.0, bounds.1, use_clusters);
         let show = in_view && !behind_plane;
         if !show {
             hidden += 1;

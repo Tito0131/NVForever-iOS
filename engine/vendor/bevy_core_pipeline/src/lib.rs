@@ -35,12 +35,13 @@ pub struct PlatinumLateSpatial {
     full_grade_ready: core::sync::atomic::AtomicBool,
     main_transparency_recorded: core::sync::atomic::AtomicBool,
     main_transmission_recorded: core::sync::atomic::AtomicBool,
+    main_decal_prefix_recorded: core::sync::atomic::AtomicUsize,
     main_fusion_permitted: core::sync::atomic::AtomicBool,
     main_fusion_has_decals: core::sync::atomic::AtomicBool,
 }
 impl PlatinumLateSpatial {
     pub fn new(eligible: bool) -> Self {
-        Self { eligible, main_fusion_candidate: eligible, final_prepass_only: eligible, size: core::sync::atomic::AtomicU64::new(0), fused: core::sync::atomic::AtomicBool::new(false), full_grade_ready: core::sync::atomic::AtomicBool::new(false), main_transparency_recorded: core::sync::atomic::AtomicBool::new(false), main_transmission_recorded: core::sync::atomic::AtomicBool::new(false), main_fusion_permitted: core::sync::atomic::AtomicBool::new(false), main_fusion_has_decals: core::sync::atomic::AtomicBool::new(false) }
+        Self { eligible, main_fusion_candidate: eligible, final_prepass_only: eligible, size: core::sync::atomic::AtomicU64::new(0), fused: core::sync::atomic::AtomicBool::new(false), full_grade_ready: core::sync::atomic::AtomicBool::new(false), main_transparency_recorded: core::sync::atomic::AtomicBool::new(false), main_transmission_recorded: core::sync::atomic::AtomicBool::new(false), main_decal_prefix_recorded: core::sync::atomic::AtomicUsize::new(0), main_fusion_permitted: core::sync::atomic::AtomicBool::new(false), main_fusion_has_decals: core::sync::atomic::AtomicBool::new(false) }
     }
     /// Admission for the main scene pass, independent of later post effects.
     pub fn with_main_fusion_candidate(mut self, candidate: bool) -> Self {
@@ -69,11 +70,26 @@ impl PlatinumLateSpatial {
     // of pre-copy decals. Missing proof defaults to separate passes.
     pub fn permit_main_fusion(&self, permitted: bool) {
         self.main_fusion_has_decals.store(false, core::sync::atomic::Ordering::Relaxed);
+        self.main_decal_prefix_recorded.store(0, core::sync::atomic::Ordering::Relaxed);
+        self.main_transmission_recorded.store(false, core::sync::atomic::Ordering::Relaxed);
+        self.main_transparency_recorded.store(false, core::sync::atomic::Ordering::Relaxed);
         self.main_fusion_permitted.store(permitted, core::sync::atomic::Ordering::Relaxed);
     }
     pub fn permit_decal_fusion(&self) {
+        self.permit_decal_prefix_fusion(true);
+    }
+    /// A prefix can share opaque attachments even when a later scene copy
+    /// prevents merging transparency into that same pass.
+    pub fn permit_decal_prefix_fusion(&self, whole_main: bool) {
         self.main_fusion_has_decals.store(true, core::sync::atomic::Ordering::Relaxed);
-        self.main_fusion_permitted.store(true, core::sync::atomic::Ordering::Relaxed);
+        self.main_fusion_permitted.store(whole_main, core::sync::atomic::Ordering::Relaxed);
+    }
+    pub fn main_fusion_candidate(&self) -> bool { self.main_fusion_candidate }
+    pub(crate) fn mark_main_decal_prefix_recorded(&self, count: usize) {
+        self.main_decal_prefix_recorded.store(count, core::sync::atomic::Ordering::Relaxed);
+    }
+    pub fn main_decal_prefix_recorded(&self) -> usize {
+        self.main_decal_prefix_recorded.load(core::sync::atomic::Ordering::Relaxed)
     }
     pub(crate) fn main_fusion_has_decals(&self) -> bool {
         self.main_fusion_has_decals.load(core::sync::atomic::Ordering::Relaxed)
@@ -87,10 +103,10 @@ impl PlatinumLateSpatial {
     pub(crate) fn main_fusion_permitted(&self) -> bool {
         self.main_fusion_candidate && self.main_fusion_permitted.load(core::sync::atomic::Ordering::Relaxed)
     }
-    pub(crate) fn mark_main_transparency_recorded(&self) {
+    pub fn mark_main_transparency_recorded(&self) {
         self.main_transparency_recorded.store(true, core::sync::atomic::Ordering::Relaxed);
     }
-    pub(crate) fn main_transparency_recorded(&self) -> bool {
+    pub fn main_transparency_recorded(&self) -> bool {
         self.main_transparency_recorded.load(core::sync::atomic::Ordering::Relaxed)
     }
     pub fn grade_fused(&self) -> bool { self.fused.load(core::sync::atomic::Ordering::Relaxed) }
@@ -102,15 +118,15 @@ impl PlatinumLateSpatial {
 }
 
 // PBR provides this adapter without creating a dependency cycle. It records
-// only pre-copy decals into an already open main render pass. False means
-// nothing was recorded and the original scheduled pass remains authoritative.
+// only the ordered pre-copy decal prefix into an already open main pass.
+// Zero means nothing was recorded; otherwise the returned prefix is skipped.
 #[cfg(target_os = "ios")]
 #[derive(bevy_ecs::resource::Resource)]
 pub struct PlatinumDecalPhase(pub for<'w> fn(
     &'w bevy_ecs::world::World,
     bevy_ecs::entity::Entity,
     &mut bevy_render::render_phase::TrackedRenderPass<'w>,
-) -> bool);
+) -> usize);
 
 use bevy_ecs::schedule::IntoScheduleConfigs;
 pub use bevy_light::Skybox;

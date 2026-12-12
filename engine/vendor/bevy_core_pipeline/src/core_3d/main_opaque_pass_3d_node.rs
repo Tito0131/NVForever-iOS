@@ -38,6 +38,10 @@ pub fn platinum_fused_decal_passes() -> u64 {
 pub fn platinum_fused_main_passes() -> u64 {
     PLATINUM_FUSED_MAIN_PASSES.load(core::sync::atomic::Ordering::Relaxed)
 }
+#[cfg(target_os = "ios")]
+pub fn platinum_note_fused_transparency() {
+    PLATINUM_FUSED_MAIN_PASSES.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+}
 
 // Counters report the first failed admission gate, not estimates of GPU time.
 // [disabled, msaa, oit, deferred, missing contract, transmission/scene
@@ -57,7 +61,7 @@ fn note_admission(gate: usize) {
 // A single native pass avoids a color/depth store-load boundary on tile GPUs.
 // Keep an independent fallback for diagnosis, evaluated once per process.
 #[cfg(target_os = "ios")]
-fn platinum_fusion_enabled() -> bool {
+pub fn platinum_fusion_enabled() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ENABLED.get_or_init(|| std::env::var_os("NVF_PLATINUM_FUSED_MAIN_PASS").as_deref()
         != Some(std::ffi::OsStr::new("0")))
@@ -170,7 +174,8 @@ pub fn main_opaque_pass_3d(
         else if !world.get::<crate::prepass::ViewPrepassTextures>(view_entity)
             .is_some_and(|prepass| prepass.depth.is_some() && prepass.deferred.is_none()) { 3 }
         else if contract.is_none() { 4 }
-        else if !contract.is_some_and(|contract| contract.main_fusion_permitted()) { 5 }
+        else if !contract.is_some_and(|c| c.main_fusion_candidate()
+            && (c.main_fusion_permitted() || c.main_fusion_has_decals())) { 5 }
         else if phase.is_none() { 6 }
         else if phase.is_some_and(|p| p.items.is_empty())
             && !contract.is_some_and(|c| c.main_fusion_has_decals()) { 7 }
@@ -182,9 +187,8 @@ pub fn main_opaque_pass_3d(
     if let Some((contract, transparent_phase)) = admission
     {
         if contract.main_fusion_has_decals() {
-            // This path is admitted only when every transmission item is a
-            // pre-copy decal. Preserve the opaque -> decal -> transparent
-            // order and reset dynamic state between each logical phase.
+            // Only the pre-copy prefix is admitted. Preserve draw order and
+            // reset dynamic state between logical phases.
             let raw = render_pass.wgpu_pass();
             raw.set_scissor_rect(0, 0, depth.texture().width(), depth.texture().height());
             raw.set_blend_constant(bevy_render::render_resource::WgpuColor::TRANSPARENT);
@@ -197,15 +201,22 @@ pub fn main_opaque_pass_3d(
                 render_pass.wgpu_pass().set_viewport(0.0, 0.0, depth.texture().width() as f32,
                     depth.texture().height() as f32, 0.0, 1.0);
             }
-            if !world.get_resource::<crate::PlatinumDecalPhase>()
-                .is_some_and(|adapter| (adapter.0)(world, view_entity, &mut render_pass))
-            {
+            let recorded = world.get_resource::<crate::PlatinumDecalPhase>()
+                .map_or(0, |adapter| (adapter.0)(world, view_entity, &mut render_pass));
+            if recorded == 0 {
                 // Missing or stale proof: leave both scheduled passes intact.
                 pass_span.end(&mut render_pass);
                 return;
             }
-            contract.mark_main_transmission_recorded();
+            contract.mark_main_decal_prefix_recorded(recorded);
+            if contract.main_fusion_permitted() { contract.mark_main_transmission_recorded(); }
             PLATINUM_FUSED_DECAL_PASSES.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        }
+        // A scene-color reader requires its original copy after opaque and
+        // decals. Only the prefix is fused on that path.
+        if !contract.main_fusion_permitted() {
+            pass_span.end(&mut render_pass);
+            return;
         }
         // Start the logical transparent phase with fresh tracked bindings,
         // just as its standalone render pass would. Do not reorder draws.

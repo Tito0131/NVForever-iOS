@@ -47,15 +47,15 @@ pub fn begin_deferred_resolve(
                 contract.permit_main_fusion(true);
             }
             #[cfg(target_os = "ios")]
-            if !phase.items.is_empty()
-                && !late_copy
-                && phase.items.values().all(|item| item.before_copy)
-                && world.get::<ScreenSpaceTransmission>(view_entity).is_some()
+            if phase.items.values().next().is_some_and(|item| item.before_copy)
+                && world.get::<ScreenSpaceTransmission>(view_entity).is_some_and(|settings|
+                    settings.steps > 0 || phase.items.values().all(|item| item.before_copy))
                 && world.get::<ExtractedCamera>(view_entity)
                     .is_some_and(|camera| camera.physical_target_size.is_some())
                 && world.get_resource::<bevy_core_pipeline::PlatinumDecalPhase>().is_some()
             {
-                contract.permit_decal_fusion();
+                let all_decals = phase.items.values().all(|item| item.before_copy);
+                contract.permit_decal_prefix_fusion(all_decals && !late_copy);
             }
         }
     }
@@ -77,18 +77,18 @@ pub(crate) fn platinum_record_decals<'w>(
     world: &'w World,
     entity: Entity,
     pass: &mut bevy_render::render_phase::TrackedRenderPass<'w>,
-) -> bool {
-    let Some(view) = world.get::<ExtractedView>(entity) else { return false; };
+) -> usize {
+    let Some(view) = world.get::<ExtractedView>(entity) else { return 0; };
     let Some(phase) = world.get_resource::<ViewSortedRenderPhases<Transmissive3d>>()
-        .and_then(|phases| phases.get(&view.retained_view_entity)) else { return false; };
-    if phase.items.is_empty() || !phase.items.values().all(|item| item.before_copy) {
-        return false;
-    }
-    if let Err(err) = phase.render(pass, world, entity) {
+        .and_then(|phases| phases.get(&view.retained_view_entity)) else { return 0; };
+    let Some(settings) = world.get::<ScreenSpaceTransmission>(entity) else { return 0; };
+    let count = phase.items.values().take_while(|item| item.before_copy).count();
+    if count == 0 || (settings.steps == 0 && count != phase.items.len()) { return 0; }
+    if let Err(err) = phase.render_range(pass, world, entity, 0..count) {
         error!("Error rendering the fused decal phase {err:?}");
     }
     // Match standalone error handling: do not replay a partially drawn phase.
-    true
+    count
 }
 
 pub fn main_transmissive_pass_3d(
@@ -164,30 +164,52 @@ pub fn main_transmissive_pass_3d(
             // Bed decals blend onto the opaque receiver before refraction samples it.
             // These items keep their own back-to-front order at the start of the phase.
             let first_reader = transmissive_phase.items.values().take_while(|item| item.before_copy).count();
-            if first_reader > 0 {
+            #[cfg(target_os = "ios")]
+            let recorded_prefix = world.get::<bevy_core_pipeline::PlatinumLateSpatial>(view_entity)
+                .map_or(0, |contract| contract.main_decal_prefix_recorded()).min(first_reader);
+            #[cfg(not(target_os = "ios"))]
+            let recorded_prefix = 0;
+            if recorded_prefix < first_reader {
                 let mut pass = ctx.begin_tracked_render_pass(render_pass_descriptor.clone());
                 if let Some(viewport) =
                     Viewport::from_viewport_and_override(camera.viewport.as_ref(), resolution_override)
                 {
                     pass.set_camera_viewport(&viewport);
                 }
-                if let Err(err) = transmissive_phase.render_range(&mut pass, world, view_entity, 0..first_reader) {
+                if let Err(err) = transmissive_phase.render_range(&mut pass, world, view_entity, recorded_prefix..first_reader) {
                     error!("Error rendering the scene before transmission {err:?}");
                 }
                 drop(pass);
-                if first_reader == transmissive_phase.items.len() {
-                    if let Some(copy) = late_copy {
-                        copy_scene_for_transmission(&mut ctx, target, copy, physical_target_size);
-                    }
-                    return;
+            }
+            if first_reader == transmissive_phase.items.len() {
+                if let Some(copy) = late_copy {
+                    copy_scene_for_transmission(&mut ctx, target, copy, physical_target_size);
                 }
+                return;
             }
             let transmission =
                 transmission.expect("`ViewTransmissionTexture` should exist at this point");
 
             // `transmissive_phase.items` are depth sorted, so we split them into N = `steps`
             // ranges, rendering them back-to-front in multiple steps, allowing multiple levels of transparency.
+            // The last refractive step and ordinary transparency use the
+            // same already-copied scene texture. On the audited single-sample
+            // path, no new scene copy or resolve is scheduled between them.
+            #[cfg(target_os = "ios")]
+            let tail = world.get::<bevy_core_pipeline::PlatinumLateSpatial>(view_entity)
+                .filter(|c| c.main_fusion_candidate() && !c.main_transparency_recorded()
+                    && bevy_core_pipeline::core_3d::platinum_fusion_enabled()
+                    && !transmission.late_copy_only && !target.resolve_deferred()
+                    && depth.texture().sample_count() == 1 && target.sampled_main_texture().is_none()
+                    && world.get::<bevy_core_pipeline::oit::OrderIndependentTransparencySettings>(view_entity).is_none()
+                    && world.get::<bevy_core_pipeline::prepass::ViewPrepassTextures>(view_entity)
+                        .is_some_and(|p| p.depth.is_some() && p.deferred.is_none()))
+                .and_then(|c| world.get_resource::<ViewSortedRenderPhases<Transparent3d>>()
+                    .and_then(|p| p.get(&extracted_view.retained_view_entity))
+                    .filter(|p| !p.items.is_empty()).map(|p| (c, p)));
             for range in split_range(first_reader..transmissive_phase.items.len(), steps) {
+                #[cfg(target_os = "ios")]
+                let last_step = range.end == transmissive_phase.items.len();
                 copy_scene_for_transmission(&mut ctx, target, transmission, physical_target_size);
 
                 let mut render_pass = ctx.begin_tracked_render_pass(render_pass_descriptor.clone());
@@ -208,6 +230,29 @@ pub fn main_transmissive_pass_3d(
                     error!("Error encountered while rendering the transmissive phase {err:?}");
                 }
 
+                #[cfg(target_os = "ios")]
+                if last_step {
+                    if let Some((contract, phase)) = tail {
+                        // Match a fresh transparent pass, including tracking,
+                        // viewport, scissor, blend constant and stencil ref.
+                        let raw = render_pass.wgpu_pass();
+                        raw.set_scissor_rect(0, 0, depth.texture().width(), depth.texture().height());
+                        raw.set_blend_constant(bevy_render::render_resource::WgpuColor::TRANSPARENT);
+                        raw.set_stencil_reference(0);
+                        if let Some(viewport) = Viewport::from_viewport_and_override(
+                            camera.viewport.as_ref(), resolution_override) {
+                            render_pass.set_camera_viewport(&viewport);
+                        } else {
+                            render_pass.wgpu_pass().set_viewport(0.0, 0.0,
+                                depth.texture().width() as f32, depth.texture().height() as f32, 0.0, 1.0);
+                        }
+                        if let Err(err) = phase.render(&mut render_pass, world, view_entity) {
+                            error!("Error rendering the fused transmission-tail transparency {err:?}");
+                        }
+                        contract.mark_main_transparency_recorded();
+                        bevy_core_pipeline::core_3d::platinum_note_fused_transparency();
+                    }
+                }
                 pass_span.end(&mut render_pass);
             }
         } else {

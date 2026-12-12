@@ -83,38 +83,70 @@ fn same_material(materials: &Assets<NifMaterial>, a: &Handle<NifMaterial>, b: &H
 
 struct Group<'a> {
     part: Part<'a>,
-    bounds: Option<Bounds>,
     members: usize,
 }
 
+// Plan the bounded groups without copying their vertex data. Retain every
+// original part until the whole merge succeeds, so an unexpected Mesh::merge
+// error cannot lose a piece or publish a partially merged batch.
+struct Plan<'a> {
+    parts: Vec<Part<'a>>,
+    bounds: Option<Bounds>,
+    vertices: usize,
+    indices: usize,
+}
+
 fn combine<'a>(parts: Vec<Part<'a>>, materials: &Assets<NifMaterial>) -> Vec<Group<'a>> {
-    let mut groups: Vec<Group<'a>> = Vec::with_capacity(parts.len());
+    let mut plans: Vec<Plan<'a>> = Vec::with_capacity(parts.len());
     for part in parts {
         let b = part.geometry.as_deref().and_then(|mesh| bounds(mesh, &part.transform));
-        let mut merged = false;
-        if let (Some(b), Some(mesh)) = (b, part.geometry.as_deref()) {
-            for g in groups.iter_mut().rev().take(LOOKBACK) {
-                if g.members >= MAX_PARTS || g.part.transform != part.transform { continue; }
-                let (Some(gb), Some(old)) = (g.bounds, g.part.geometry.as_deref()) else { continue; };
+        let vertices = part.geometry.as_deref().map_or(0, Mesh::count_vertices);
+        let indices = part.geometry.as_deref().and_then(Mesh::indices).map_or(0, Indices::len);
+        let candidate = if let (Some(b), Some(mesh)) = (b, part.geometry.as_deref()) {
+            plans.iter_mut().rev().take(LOOKBACK).find_map(|g| {
+                let first = &g.parts[0];
+                if g.parts.len() >= MAX_PARTS || first.transform != part.transform { return None; }
+                let (Some(gb), Some(old)) = (g.bounds, first.geometry.as_deref()) else { return None; };
                 let union = gb.union(b);
                 if !union.bounded()
-                    || old.count_vertices().saturating_add(mesh.count_vertices()) > MAX_VERTICES
-                    || old.indices().map_or(0, Indices::len).saturating_add(mesh.indices().map_or(0, Indices::len)) > MAX_INDICES
-                    || !same_material(materials, &g.part.material, &part.material)
-                    || !same_layout(old, mesh) { continue; }
-                // Merge into a temporary copy: error cannot damage the live source
-                // or earlier successful batch. At most eight bounded pieces.
-                let mut joined = old.clone();
-                if joined.merge(mesh).is_err() { continue; }
-                g.part.geometry = Some(Cow::Owned(joined));
-                g.part.original = None;
-                g.bounds = Some(union);
-                g.members += 1;
-                merged = true;
-                break;
+                    || g.vertices.saturating_add(vertices) > MAX_VERTICES
+                    || g.indices.saturating_add(indices) > MAX_INDICES
+                    || !same_material(materials, &first.material, &part.material)
+                    || !same_layout(old, mesh) { return None; }
+                Some((g, union))
+            })
+        } else { None };
+        if let Some((g, union)) = candidate {
+            g.parts.push(part);
+            g.bounds = Some(union);
+            g.vertices += vertices;
+            g.indices += indices;
+        } else {
+            plans.push(Plan { parts: vec![part], bounds: b, vertices, indices });
+        }
+    }
+    let mut groups = Vec::with_capacity(plans.len());
+    for plan in plans {
+        let members = plan.parts.len();
+        if members > 1 {
+            // Clone the first mesh once; never clone the growing aggregate.
+            let first = &plan.parts[0];
+            if let Some(mesh) = first.geometry.as_deref() {
+                let mut joined = mesh.clone();
+                if plan.parts.iter().skip(1).all(|part| part.geometry.as_deref()
+                    .is_some_and(|mesh| joined.merge(mesh).is_ok())) {
+                    groups.push(Group {
+                        part: Part { geometry: Some(Cow::Owned(joined)), original: None,
+                            material: first.material.clone(), transform: first.transform },
+                        members,
+                    });
+                    continue;
+                }
             }
         }
-        if !merged { groups.push(Group { part, bounds: b, members: 1 }); }
+        for part in plan.parts {
+            groups.push(Group { part, members: 1 });
+        }
     }
     groups
 }

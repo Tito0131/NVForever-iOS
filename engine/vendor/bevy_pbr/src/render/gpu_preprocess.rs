@@ -1712,7 +1712,7 @@ pub fn main_build_indirect_parameters(
         icb_inputs.prepare(view.retained_view_entity,
             indirect_parameters_buffers.as_deref(),
             build_indirect_params_bind_groups.as_deref(),
-            &build_indirect_parameters_uniform_indices, &mut ctx);
+            &build_indirect_parameters_uniform_indices, &pipeline_cache, &mut ctx);
     }
     let _ = built;
 }
@@ -1732,7 +1732,7 @@ pub struct PlatinumMainIcbInputs<'w> {
 impl PlatinumMainIcbInputs<'_> {
     fn prepare(&self, view: RetainedViewEntity, buffers: Option<&IndirectParametersBuffers>,
         groups: Option<&BuildIndirectParametersBindGroups>, metadata: &BuildIndirectParametersMetadata,
-        ctx: &mut RenderContext)
+        pipeline_cache: &PipelineCache, ctx: &mut RenderContext)
     {
         use bevy_render::renderer::platinum_icb_enabled;
         if !platinum_icb_enabled() || ctx.render_device().features().contains(WgpuFeatures::MULTI_DRAW_INDIRECT_COUNT) {
@@ -1740,8 +1740,10 @@ impl PlatinumMainIcbInputs<'_> {
         }
         let (Some(buffers), Some(groups), Some(metadata)) = (buffers, groups, metadata.get(&view)) else { return; };
         let mut jobs = Vec::new();
-        self.collect(view, &self.opaque, buffers, groups, metadata, &mut jobs);
-        self.collect(view, &self.cutout, buffers, groups, metadata, &mut jobs);
+        self.collect(view, &self.opaque, buffers, groups, metadata, &mut jobs,
+            |key| pipeline_cache.get_render_pipeline(key.pipeline).is_some());
+        self.collect(view, &self.cutout, buffers, groups, metadata, &mut jobs,
+            |key| pipeline_cache.get_render_pipeline(key.pipeline).is_some());
         bevy_render::renderer::platinum_prepare_indexed_icbs(ctx, &jobs);
     }
 
@@ -1752,6 +1754,7 @@ impl PlatinumMainIcbInputs<'_> {
         groups: &BuildIndirectParametersBindGroups,
         metadata: &TypeIdHashMap<bevy_render::batching::gpu_preprocessing::PhaseBuildIndirectParametersMetadata>,
         out: &mut Vec<bevy_render::renderer::PlatinumIndexedIcbBatch<'a>>,
+        pipeline_ready: impl FnMut(&P::BatchSetKey) -> bool,
     ) {
         use bevy_render::mesh::RenderMeshBufferInfo;
         use bevy_render::renderer::{PlatinumIndexedIcbBatch, PLATINUM_ICB_MIN_BATCH, PLATINUM_ICB_MAX_BATCH, PLATINUM_ICB_MAX_JOBS};
@@ -1761,7 +1764,7 @@ impl PlatinumMainIcbInputs<'_> {
         if g.build_indexed_indirect.is_none() || !m.indexed.iter().any(|m| m.batch_count > 0) { return; }
         let Some(arguments) = buffers.indexed.data_buffer() else { return; };
         for (entity, start, count) in phase.platinum_indexed_multidraw_batches(
-            PLATINUM_ICB_MIN_BATCH, PLATINUM_ICB_MAX_BATCH, PLATINUM_ICB_MAX_JOBS.saturating_sub(out.len()))
+            PLATINUM_ICB_MIN_BATCH, PLATINUM_ICB_MAX_BATCH, PLATINUM_ICB_MAX_JOBS.saturating_sub(out.len()), pipeline_ready)
         {
             let Some(asset) = self.instances.mesh_asset_id(entity) else { continue; };
             let Some(mesh) = self.meshes.get(asset) else { continue; };

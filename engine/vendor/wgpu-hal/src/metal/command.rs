@@ -1777,13 +1777,16 @@ impl crate::CommandEncoder for super::CommandEncoder {
         draw_count: u32,
     ) {
         #[cfg(target_os = "ios")]
-        if self.platinum_draw_role == 3 && self.state.platinum_icb_pipeline
-            && self.state.raw_primitive_type == MTLPrimitiveType::Triangle
-            && self.platinum_try_execute_icb(buffer, offset, draw_count)
-        {
-            // This is one native execute call, not draw_count individual API calls.
-            self.platinum_draw_counts[self.platinum_draw_role][3] += 1;
-            return;
+        if self.platinum_draw_role == 3 && self.state.raw_primitive_type == MTLPrimitiveType::Triangle {
+            if self.state.platinum_icb_pipeline {
+                if self.platinum_try_execute_icb(buffer, offset, draw_count) {
+                    // One encoded native execute call, not draw_count individual API calls.
+                    self.platinum_draw_counts[self.platinum_draw_role][3] += 1;
+                    return;
+                }
+            } else {
+                super::platinum_icb::note_pipeline_rejection(draw_count);
+            }
         }
         #[cfg(target_os = "ios")]
         { self.platinum_draw_counts[self.platinum_draw_role][3] += u64::from(draw_count); }

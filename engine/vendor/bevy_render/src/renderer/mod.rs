@@ -346,6 +346,10 @@ pub async fn initialize_renderer(
     #[cfg(feature = "raw_vulkan_init")]
     raw_vulkan_init_settings: raw_vulkan_init::RawVulkanInitSettings,
 ) -> RenderResources {
+    #[cfg(target_os = "ios")]
+    if options.instance_flags.contains(wgpu::InstanceFlags::VALIDATION_INDIRECT_CALL) {
+        wgpu::hal::metal::platinum_icb_suspend_for_indirect_validation();
+    }
     let instance_descriptor = wgpu::InstanceDescriptor {
         backends,
         flags: options.instance_flags,

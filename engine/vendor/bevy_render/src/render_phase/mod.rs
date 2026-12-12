@@ -1487,7 +1487,8 @@ where
     /// The exact representative and indirect range that render_batchable_meshes
     /// will draw for each indexed multi-draw set. Never inspect individual meshes.
     #[cfg(target_os = "ios")]
-    pub fn platinum_indexed_multidraw_batches(&self, min_count: u32, max_count: u32, limit: usize)
+    pub fn platinum_indexed_multidraw_batches(&self, min_count: u32, max_count: u32, limit: usize,
+        mut pipeline_ready: impl FnMut(&BPI::BatchSetKey) -> bool)
         -> Vec<(MainEntity, u32, u32)>
     {
         let BinnedRenderPhaseBatchSets::MultidrawIndirect(sets) = &self.batch_sets else {
@@ -1497,7 +1498,8 @@ where
             .chain(self.batchable_meshes.keys().map(|(key, _)| key))
             .zip(sets.iter())
             .filter_map(|(key, set)| {
-                if !key.indexed() || set.batch_count < min_count || set.batch_count > max_count {
+                if !key.indexed() || set.batch_count < min_count || set.batch_count > max_count
+                    || !pipeline_ready(key) {
                     return None;
                 }
                 let PhaseItemExtraIndex::IndirectParametersIndex { ref range, .. } = set.first_batch.extra_index else {

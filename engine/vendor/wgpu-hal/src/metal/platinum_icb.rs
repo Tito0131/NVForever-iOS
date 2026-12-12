@@ -20,6 +20,23 @@ const MAX_CAPACITY: u32 = 16_384;
 const MAX_EMPTY_CONSUMER_FRAMES: u8 = 8;
 static SUSPENDED: atomic::AtomicBool = atomic::AtomicBool::new(false);
 static RECEIPT_MISSES: atomic::AtomicU64 = atomic::AtomicU64::new(0);
+static PIPELINE_REJECTIONS: atomic::AtomicU64 = atomic::AtomicU64::new(0);
+
+// wgpu's optional indirect validation substitutes a different GPU argument
+// buffer. The native producer cannot see that buffer or its validated contents.
+// Keep validation intact, and avoid producing unusable commands in this mode.
+pub fn platinum_icb_suspend_for_indirect_validation() {
+    if platinum_icb_enabled() {
+        SUSPENDED.store(true, atomic::Ordering::Relaxed);
+        log::warn!("platinum native ICB unavailable with wgpu indirect validation; preserving normal validated draws");
+    }
+}
+
+pub(super) fn note_pipeline_rejection(count: u32) {
+    if platinum_icb_enabled() && (MIN..=MAX).contains(&count) {
+        PIPELINE_REJECTIONS.fetch_add(1, atomic::Ordering::Relaxed);
+    }
+}
 
 fn next_empty_consumer_frames(previous: u8, prepared: bool, executed: bool) -> u8 {
     if executed { 0 } else if prepared { previous.saturating_add(1) } else { previous }
@@ -180,8 +197,9 @@ impl Device {
         for s in &mut p.slots { s.used = false; }
         if p.empty_consumer_frames >= MAX_EMPTY_CONSUMER_FRAMES {
             SUSPENDED.store(true, atomic::Ordering::Relaxed);
-            log::warn!("platinum native ICB suspended: {} prepared frames without any accepted execution; exact receipt misses={}; preserving validated indirect draws",
-                p.empty_consumer_frames, RECEIPT_MISSES.load(atomic::Ordering::Relaxed));
+            log::warn!("platinum native ICB suspended: {} prepared frames without any accepted execution; exact receipt misses={}, incompatible pipeline candidates={}; preserving ordinary indirect draws",
+                p.empty_consumer_frames, RECEIPT_MISSES.load(atomic::Ordering::Relaxed),
+                PIPELINE_REJECTIONS.load(atomic::Ordering::Relaxed));
         }
     }
 }

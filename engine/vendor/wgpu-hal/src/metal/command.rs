@@ -13,6 +13,9 @@ use objc2_metal::{
     MTLVisibilityResultMode,
 };
 
+#[cfg(target_os = "ios")]
+use objc2_metal::MTLRenderPipelineState;
+
 use super::{
     adapter::{self, MAX_BUFFERS},
     conv, TimestampQuerySupport,

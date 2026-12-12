@@ -1275,7 +1275,7 @@ pub enum LightEntity {
 pub fn prepare_lights(
     mut commands: Commands,
     mut texture_cache: ResMut<TextureCache>,
-    (render_device, render_queue): (Res<RenderDevice>, Res<RenderQueue>),
+    (render_device, render_queue, shared_pass_receipts): (Res<RenderDevice>, Res<RenderQueue>, Option<Res<PlatinumDirectionalPassReceipts>>),
     mut global_clusterable_object_meta: ResMut<GlobalClusterableObjectMeta>,
     mut light_meta: ResMut<LightMeta>,
     views: Query<
@@ -1373,12 +1373,13 @@ pub fn prepare_lights(
         Local<bool>,
         Option<ResMut<PlatinumShadowSourceCapture>>,
     ),
-    #[cfg(target_os = "ios")] shared_pass_receipts: Option<Res<PlatinumDirectionalPassReceipts>>,
 ) {
     #[cfg(target_os = "ios")]
     if let Some(receipts) = shared_pass_receipts.as_deref() {
         if let Ok(mut entries) = receipts.0.lock() { entries.clear(); }
     }
+    #[cfg(not(target_os = "ios"))]
+    let _ = shared_pass_receipts;
     if let Some(capture)=platinum_shadow_source.as_deref_mut(){capture.begin();}
     let platinum_sample=platinum_shadow_source.as_deref().is_some_and(|s|s.sampled);
     // NVForever held light shadow maps: the hold counts only while the game marks it
@@ -4218,9 +4219,8 @@ impl bevy_render::extract_resource::ExtractResource<RenderApp> for NvfMirrorShad
 }
 
 /// Receipts for shadow passes recorded in the current frame, never prior frames.
-#[cfg(target_os = "ios")]
 #[derive(Resource, Default)]
-pub(crate) struct PlatinumDirectionalPassReceipts(
+pub struct PlatinumDirectionalPassReceipts(
     std::sync::Mutex<HashMap<(TextureId, u32), Entity>>
 );
 #[cfg(target_os = "ios")]

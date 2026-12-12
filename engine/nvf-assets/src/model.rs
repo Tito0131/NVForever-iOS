@@ -36,6 +36,7 @@ use std::sync::Arc;
 pub use fnv_world::alt_textures::AltTexture;
 mod attachment;
 pub mod geometry;
+mod instancing;
 pub use attachment::ModelObject;
 
 #[derive(Debug, Clone)]
@@ -919,6 +920,7 @@ pub type MeshAndMaterial = (Handle<Mesh>, Handle<NifMaterial>);
 #[derive(Resource, Default)]
 pub struct ModelCache {
     map: HashMap<String, Option<Arc<PreparedModel>>>,
+    static_instances: instancing::Pool,
     /// The particle systems of files by archive path (`particles.rs`).
     pub(crate) particles: HashMap<String, Option<Arc<crate::particles::PreparedParticles>>>,
     /// The meshes of morphing shapes (`morph.rs`), rewritten every frame.
@@ -965,11 +967,27 @@ impl ModelCache {
         self.map.values().filter(|m| m.is_some()).count()
     }
 
+    /// Weak instance keys and cumulative avoided mesh publications.
+    pub fn static_instance_stats(&self) -> (usize, u64) { self.static_instances.stats() }
+
     /// Drop the prepared models and tree billboards nothing else holds, after their grace
     /// time (`crate::release`); the number dropped.
     pub fn release(&mut self, s: &mut crate::release::ModelSweeps, hints: &mut crate::release::ImageHints, materials: &Assets<NifMaterial>, now: f64, keep: crate::release::KeepLimits) -> usize {
         use crate::release::held_beyond;
-        let entries = self.map.iter().filter_map(|(k, m)| m.as_ref().map(|m| (k.clone(), model_in_use(m))));
+        // A shared mesh held by two cached variants is not an external owner.
+        // Only run the aggregate census after an actual cross-variant reuse;
+        // this is the existing release sweep, never a render-frame traversal.
+        let mesh_owners = (self.static_instances.stats().1 != 0).then(|| {
+            let mut owners = HashMap::<AssetId<Mesh>, usize>::new();
+            for model in self.map.values().flatten() {
+                for h in model.shapes.iter().map(|s| &s.mesh)
+                    .chain(model.rig.iter().flat_map(|r| &r.shapes).map(|s| &s.mesh)) {
+                    *owners.entry(h.id()).or_default() += 1;
+                }
+            }
+            owners
+        });
+        let entries = self.map.iter().filter_map(|(k, m)| m.as_ref().map(|m| (k.clone(), model_in_use(m, mesh_owners.as_ref()))));
         let drop = s.models.sweep_timed(now, entries.collect::<Vec<_>>(), keep.secs, keep.max, |_| None);
         for (k, since) in &drop {
             if let Some(Some(m)) = self.map.remove(k) {
@@ -1005,6 +1023,7 @@ impl ModelCache {
                 }
             }
         }
+        self.static_instances.prune();
         drop.len() + gone.len() + fx.len()
     }
 }
@@ -1029,17 +1048,22 @@ impl ModelCache {
 
 /// Whether anything besides the cache holds a prepared model: its `Arc` (rigs, other
 /// caches) or a handle of its shapes or rig (spawned entities).
-fn model_in_use(m: &Arc<PreparedModel>) -> bool {
+fn model_in_use(m: &Arc<PreparedModel>, mesh_owners: Option<&HashMap<AssetId<Mesh>, usize>>) -> bool {
     if Arc::strong_count(m) > 1 {
         return true;
     }
     let mut h = crate::release::Holders::default();
+    let external_mesh = |mesh: &Handle<Mesh>| {
+        mesh_owners.is_some_and(|owners| crate::release::held_beyond(mesh, owners.get(&mesh.id()).copied().unwrap_or(0)))
+    };
     for s in &m.shapes {
-        h.add(&s.mesh);
+        if external_mesh(&s.mesh) { return true; }
+        if mesh_owners.is_none() { h.add(&s.mesh); }
         h.add(&s.material);
     }
     for s in m.rig.iter().flat_map(|r| &r.shapes) {
-        h.add(&s.mesh);
+        if external_mesh(&s.mesh) { return true; }
+        if mesh_owners.is_none() { h.add(&s.mesh); }
         h.add(&s.material);
         if let Some((b, _)) = &s.skin {
             h.add(b);
@@ -1053,7 +1077,7 @@ pub(crate) trait ModelSink: TextureSource {
     fn data(&self) -> &GameData;
     fn mesh(&mut self, mesh: Mesh) -> Handle<Mesh>;
     // Diagnostic publication credit is reserved for source-admitted static shapes.
-    fn platinum_static_mesh(&mut self, mesh: Mesh, _diffuse: Option<AssetId<Image>>) -> Handle<Mesh> { self.mesh(mesh) }
+    fn platinum_static_mesh(&mut self, mesh: Mesh, _diffuse: Option<AssetId<Image>>, _source: Option<(&str, u32)>) -> Handle<Mesh> { self.mesh(mesh) }
     fn material(&mut self, material: NifMaterial) -> Handle<NifMaterial>;
     fn bindposes(&mut self, binds: SkinnedMeshInverseBindposes) -> Handle<SkinnedMeshInverseBindposes>;
     /// A morphing shape's mesh ([`crate::morph::MorphMeshes`]).
@@ -1067,6 +1091,7 @@ pub(crate) struct Stores<'a> {
     materials: &'a mut Assets<NifMaterial>,
     bindposes: &'a mut Assets<SkinnedMeshInverseBindposes>,
     morphs: &'a mut crate::morph::MorphMeshes,
+    instance_pool: Option<&'a mut instancing::Pool>,
 }
 
 impl TextureSource for Stores<'_> {
@@ -1101,8 +1126,15 @@ impl ModelSink for Stores<'_> {
         self.textures.data
     }
     fn mesh(&mut self, mesh: Mesh) -> Handle<Mesh> { self.meshes.add(mesh) }
-    fn platinum_static_mesh(&mut self, mesh: Mesh, diffuse: Option<AssetId<Image>>) -> Handle<Mesh> {
+    fn platinum_static_mesh(&mut self, mesh: Mesh, diffuse: Option<AssetId<Image>>, source: Option<(&str, u32)>) -> Handle<Mesh> {
+        let key = source.filter(|_| self.instance_pool.is_some()).and_then(|(path, block)| instancing::key(path, block, &mesh));
+        if let (Some(key), Some(pool)) = (key.as_ref(), self.instance_pool.as_deref_mut()) {
+            if let Some(shared) = pool.find(key) { return shared; }
+        }
         let h = self.mesh(mesh);
+        if let (Some(key), Some(pool)) = (key, self.instance_pool.as_deref_mut()) {
+            pool.remember(key, &h);
+        }
         #[cfg(target_os = "ios")]
         geometry::observe_platinum_publication(h.id(), self.meshes, diffuse, self.textures.images);
         let _ = diffuse;
@@ -1152,7 +1184,7 @@ impl Deferred {
 /// What a worker made for one model, by the handles it reserved.
 #[derive(Default)]
 pub(crate) struct DeferredAssets {
-    meshes: Vec<(Handle<Mesh>, Mesh, bool, Option<AssetId<Image>>)>,
+    meshes: Vec<(Handle<Mesh>, Mesh, bool, Option<AssetId<Image>>, Option<instancing::InstanceKey>)>,
     materials: Vec<(Handle<NifMaterial>, NifMaterial)>,
     bindposes: Vec<(Handle<SkinnedMeshInverseBindposes>, SkinnedMeshInverseBindposes)>,
     morphs: Vec<(AssetId<Mesh>, Arc<crate::morph::ShapeMorph>)>,
@@ -1201,12 +1233,13 @@ impl ModelSink for Deferred {
     }
     fn mesh(&mut self, mesh: Mesh) -> Handle<Mesh> {
         let h = self.providers.meshes.reserve_handle().typed::<Mesh>();
-        self.out.meshes.push((h.clone(), mesh, false, None));
+        self.out.meshes.push((h.clone(), mesh, false, None, None));
         h
     }
-    fn platinum_static_mesh(&mut self, mesh: Mesh, diffuse: Option<AssetId<Image>>) -> Handle<Mesh> {
+    fn platinum_static_mesh(&mut self, mesh: Mesh, diffuse: Option<AssetId<Image>>, source: Option<(&str, u32)>) -> Handle<Mesh> {
+        let key = source.and_then(|(path, block)| instancing::key(path, block, &mesh));
         let h = self.providers.meshes.reserve_handle().typed::<Mesh>();
-        self.out.meshes.push((h.clone(), mesh, true, diffuse));
+        self.out.meshes.push((h.clone(), mesh, true, diffuse, key));
         h
     }
     fn material(&mut self, material: NifMaterial) -> Handle<NifMaterial> {
@@ -1394,6 +1427,7 @@ impl ModelCtx<'_> {
             textures: StoreTextures { textures: &mut self.textures, data: &self.data, images: &mut self.images, formats: self.formats.as_deref() },
             meshes: &mut self.meshes, materials: &mut self.materials,
             bindposes: &mut self.bindposes, morphs: &mut self.cache.morphs,
+            instance_pool: None,
         };
         let model = match crate::guard::guarded(|| prepare_unguarded(&mut stores, &path, false, false, &[], true, None)) {
             Ok(model) => Some(Arc::new(model)),
@@ -1560,6 +1594,7 @@ impl ModelCtx<'_> {
             textures: StoreTextures { textures: &mut self.textures, data: &self.data, images: &mut self.images, formats: self.formats.as_deref() },
             meshes: &mut self.meshes, materials: &mut self.materials,
             bindposes: &mut self.bindposes, morphs: &mut self.cache.morphs,
+            instance_pool: None,
         }
     }
 
@@ -1567,17 +1602,37 @@ impl ModelCtx<'_> {
     /// far, then the sink's meshes, materials, skins and morphs under their reserved handles.
     pub(crate) fn put_in(&mut self, out: DeferredAssets, now: f64) {
         self.textures.take_workers(&mut self.images, now);
-        self.insert_deferred(out);
+        self.insert_deferred(out, None);
     }
 
-    fn insert_deferred(&mut self, out: DeferredAssets) {
-        for (h, mesh, diagnostic_static, diffuse) in out.meshes {
+    fn insert_deferred(&mut self, out: DeferredAssets, model: Option<&mut PreparedModel>) {
+        // Worker jobs reserve private IDs, but only the main owner can publish
+        // a canonical one. Resolve before the model reaches any spawned entity.
+        let mut replacements = HashMap::<AssetId<Mesh>, Handle<Mesh>>::new();
+        for (h, mesh, diagnostic_static, diffuse, key) in out.meshes {
+            let key = key.filter(|_| model.is_some());
+            if let Some(key) = key.as_ref() {
+                if let Some(shared) = self.cache.static_instances.find(key) {
+                    replacements.insert(h.id(), shared);
+                    continue;
+                }
+            }
             let inserted = self.meshes.insert(h.id(), mesh);
+            if inserted.is_ok() {
+                if let Some(key) = key { self.cache.static_instances.remember(key, &h); }
+            }
             #[cfg(target_os = "ios")]
             if diagnostic_static && inserted.is_ok() {
                 geometry::observe_platinum_publication(h.id(), &self.meshes, diffuse, &self.images);
             }
             let _ = (inserted, diagnostic_static, diffuse);
+        }
+        if let Some(model) = model.filter(|_| !replacements.is_empty()) {
+            for shape in &mut model.shapes {
+                if let Some(shared) = replacements.get(&shape.mesh.id()) {
+                    shape.mesh = shared.clone();
+                }
+            }
         }
         for (h, material) in out.materials {
             let _ = self.materials.insert(h.id(), material);
@@ -1633,11 +1688,11 @@ impl ModelCtx<'_> {
 
     /// Put one model prepared on a worker thread into the stores and the cache (unless
     /// it was prepared here meanwhile).
-    fn take_in(&mut self, key: String, (m, out): Fetched) -> Option<Arc<PreparedModel>> {
+    fn take_in(&mut self, key: String, (mut m, out): Fetched) -> Option<Arc<PreparedModel>> {
         if let Some(m) = self.cache.map.get(&key) {
             return m.clone();
         }
-        self.insert_deferred(out);
+        self.insert_deferred(out, m.as_mut().ok());
         let m = match m {
             Ok(m) => Some(Arc::new(m)),
             Err(e) => {
@@ -1661,6 +1716,7 @@ impl ModelCtx<'_> {
             textures: StoreTextures { textures: &mut self.textures, data: &self.data, images: &mut self.images, formats: self.formats.as_deref() },
             meshes: &mut self.meshes, materials: &mut self.materials,
             bindposes: &mut self.bindposes, morphs: &mut self.cache.morphs,
+            instance_pool: None,
         };
         let model = crate::guard::guarded(|| prepare_unguarded(&mut stores, &path, false, false, &[], false, Some(clip)))
             .map(Arc::new).map_err(|e| warn!("anim object: {path}: {e}")).ok();
@@ -1669,12 +1725,14 @@ impl ModelCtx<'_> {
     }
 
     fn prepare(&mut self, path: &str, keep_cpu: bool, first_person: bool, swaps: &[AltTexture]) -> Result<PreparedModel, String> {
+        let cache = &mut *self.cache;
         let mut stores = Stores {
             textures: StoreTextures { textures: &mut self.textures, data: &self.data, images: &mut self.images, formats: self.formats.as_deref() },
             meshes: &mut self.meshes,
             materials: &mut self.materials,
             bindposes: &mut self.bindposes,
-            morphs: &mut self.cache.morphs,
+            morphs: &mut cache.morphs,
+            instance_pool: Some(&mut cache.static_instances),
         };
         prepare_into(&mut stores, path, keep_cpu, first_person, swaps)
     }
@@ -2070,7 +2128,14 @@ fn prepare_unguarded(sink: &mut impl ModelSink, path: &str, keep_cpu: bool, firs
             }
             _ => None,
         };
-        let mesh = if cfg!(target_os = "ios") && diagnostic_static { sink.platinum_static_mesh(mesh, diagnostic_diffuse) } else { sink.mesh(mesh) };
+        // Preserve CPU-derived meshes and segmented LODs, particle models,
+        // animations, skins, attachments and first-person variants. Material
+        // handles remain independent even when the static mesh can be shared.
+        let instance_source = (!keep_cpu && !out.particles && segments.is_empty() && !is_lod_model(path))
+            .then_some((path, o.block as u32));
+        let mesh = if cfg!(target_os = "ios") && diagnostic_static {
+            sink.platinum_static_mesh(mesh, diagnostic_diffuse, instance_source)
+        } else { sink.mesh(mesh) };
         if let Some(m) = &morph {
             sink.morph(mesh.id(), m.clone());
             if let Some((skinned, ..)) = &rig_skinned {
@@ -2341,6 +2406,7 @@ mod bc5_model_tests {
             let mut stores = Stores {
                 textures: StoreTextures { textures: &mut cache, data: &owned.data, images: &mut images, formats: None },
                 meshes: &mut meshes, materials: &mut materials, bindposes: &mut bindposes, morphs: &mut morphs,
+                instance_pool: None,
             };
             shape_material_with(&props, &mut triangle(), &mut stores, Tangents::Generate).0
         };

@@ -450,7 +450,7 @@ pub(crate) fn sample_performance(
     (thermal_runtime,spatial): (Option<Res<crate::mobile_performance::ThermalRuntime>>, Option<Res<crate::upscaler::sgsr2::SpatialScaling>>),
     cameras:Query<(&Camera,Option<&GlobalTransform>,Has<crate::fly::FlyCam>,Has<bevy::render::occlusion_culling::OcclusionCulling>,Has<crate::taa::TemporalAa>,Has<bevy::post_process::auto_exposure::AutoExposure>,Has<bevy::render::camera::TemporalJitter>),With<Camera3d>>,
     skins:Query<Option<&bevy::camera::visibility::ViewVisibility>,With<bevy::mesh::skinning::SkinnedMesh>>,
-    (streamer,meshes,refresh,stream_pace): (Option<Res<crate::world::Streamer>>, Query<(&Mesh3d,Option<&bevy::camera::visibility::ViewVisibility>,Option<&MeshMaterial3d<nvf_assets::NifMaterial>>,Has<bevy::render::batching::NoAutomaticBatching>,Has<bevy::mesh::skinning::SkinnedMesh>),With<Mesh3d>>, Option<Res<crate::frame_pace::Refresh>>, Option<Res<crate::stream_pace::StreamPace>>),
+    (streamer,meshes,refresh,stream_pace,model_cache): (Option<Res<crate::world::Streamer>>, Query<(&Mesh3d,Option<&bevy::camera::visibility::ViewVisibility>,Option<&MeshMaterial3d<nvf_assets::NifMaterial>>,Has<bevy::render::batching::NoAutomaticBatching>,Has<bevy::mesh::skinning::SkinnedMesh>),With<Mesh3d>>, Option<Res<crate::frame_pace::Refresh>>, Option<Res<crate::stream_pace::StreamPace>>, Option<Res<nvf_assets::model::ModelCache>>),
 ) {
     use std::fmt::Write as _;
     let Ok(w)=windows.single() else {return;};
@@ -537,6 +537,10 @@ pub(crate) fn sample_performance(
         cameras.iter().filter(|(c,_,_,_,_,_,_)|c.is_active).count(),skins.iter().count(),skins.iter().filter(|v|v.is_some_and(|v|v.get())).count(),refresh.as_ref().and_then(|r|r.millihertz),pace.as_ref().map(|p|p.sync));
     let _=writeln!(line,"visibility_snapshot mesh_entities_visible_any_view={} main_camera_occlusion_component={:?} main_camera_taa_component={:?} meaning=ecs_visibility_not_gpu_draw_count",visible,world_camera.map(|(_,_,_,occlusion,_,_,_)|occlusion),world_camera.map(|(_,_,_,_,taa,_,_)|taa));
     let _=writeln!(line,"geometry_census total_meshes={total} visible_no_automatic_batching={blocked} visible_unskinned_nif_batch_candidates={candidates} distinct_mesh_material_pairs={} pair_limit_reached={overflow} meaning=any_view_candidate_groups_not_actual_draws",s.visible_mesh_material_pairs.len());
+    if let Some(cache)=model_cache.as_deref() {
+        let (keys,reused)=cache.static_instance_stats();
+        let _=writeln!(line,"static_instance_pool weak_keys={keys} cumulative_mesh_publications_avoided={reused} meaning=shared_geometry_not_measured_draw_savings");
+    }
     let _=writeln!(line,"graphics_requested_snapshot={:?} requested_drawable_latency={:?}",graphics.as_deref(),w.desired_maximum_frame_latency);
     // Once per existing five-second report. Requested flags do not prove
     // that an exposure or temporal camera component is actually installed.

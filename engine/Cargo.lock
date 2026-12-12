@@ -5197,6 +5197,7 @@ name = "nvf-assets"
 version = "0.8.1"
 dependencies = [
  "bevy",
+ "blake3",
  "fnv-dds",
  "fnv-nif",
  "fnv-pbr",

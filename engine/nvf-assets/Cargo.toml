@@ -8,6 +8,8 @@ publish = false
 
 [dependencies]
 bevy.workspace = true
+# Exact finished-geometry fingerprints; already resolved in the workspace lock.
+blake3 = "1"
 fnv-nif.workspace = true
 fnv-dds.workspace = true
 fnv-pbr.workspace = true

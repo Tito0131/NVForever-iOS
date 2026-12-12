@@ -24,6 +24,8 @@ use wgpu::CommandBuffer;
 #[derive(Default)]
 struct PendingCommandBuffersInner {
     commands: Vec<PendingCommandBuffer>,
+    #[cfg(target_os = "ios")]
+    shared_camera_tail: Option<usize>,
 }
 
 enum PendingCommandBuffer {
@@ -181,9 +183,9 @@ mod early {
     }
 }
 
-// The experimental iOS recording scope is restricted to a single, ordered
-// camera schedule. No native encoder is shared across worker threads, views,
-// queue submissions, explicit finished buffers, or diagnostic encoder spans.
+// Each recording lease is restricted to a single ordered camera schedule.
+// Consecutive audited camera schedules may reclaim the exact pending tail,
+// never across worker threads, explicit buffers, submits or tracing spans.
 #[cfg(target_os = "ios")]
 #[derive(Default)]
 struct PlatinumRecording {
@@ -251,20 +253,57 @@ impl Drop for PlatinumRecordingGuard {
     fn drop(&mut self) { PLATINUM_RECORDING.with(|s| { s.borrow_mut().take(); }); }
 }
 
+/// Reclaim only an untouched, unfinished encoder from the preceding audited
+/// camera. No previously encoded work may be moved ahead of another buffer.
+#[cfg(target_os = "ios")]
+fn platinum_cross_camera_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    platinum_shared_camera_enabled() && platinum_batch_finish_enabled()
+        && *ENABLED.get_or_init(|| std::env::var_os("NVF_PLATINUM_CROSS_CAMERA_ENCODER").as_deref()
+            != Some(std::ffi::OsStr::new("0")))
+}
+
+#[cfg(any(target_os = "ios", test))]
+fn is_exact_camera_tail(mark: Option<usize>, len: usize) -> bool {
+    len.checked_sub(1).is_some_and(|last| mark == Some(last))
+}
+
+#[cfg(test)]
+#[test]
+fn platinum_camera_tail_cannot_cross_an_appended_buffer() {
+    assert!(is_exact_camera_tail(Some(2), 3));
+    assert!(!is_exact_camera_tail(Some(2), 4));
+    assert!(!is_exact_camera_tail(Some(2), 0));
+    assert!(!is_exact_camera_tail(None, 3));
+}
+
 /// Call only for schedules configured with SingleThreadedExecutor. Preserve
-/// the root graph's deferred command order and seal at each camera boundary.
+/// the root graph's deferred command order; only the exact tail may be reused.
 #[cfg(target_os = "ios")]
 pub fn platinum_record_camera(world: &mut World, schedule: impl bevy_ecs::schedule::ScheduleLabel) {
+    let cross_camera = platinum_cross_camera_enabled();
+    let tail = if cross_camera {
+        world.resource_mut::<PendingCommandBuffers>().platinum_take_camera_tail()
+    } else { None };
     PLATINUM_RECORDING.with(|s| {
         let mut state = s.borrow_mut();
         assert!(state.is_none(), "nested shared camera recording");
-        *state = Some(PlatinumRecording::default());
+        *state = Some(PlatinumRecording { encoder: tail, ..Default::default() });
     });
     let _guard = PlatinumRecordingGuard;
     world.run_schedule(schedule);
     let mut state = PLATINUM_RECORDING.with(|s| s.borrow_mut().take().expect("camera recording scope"));
-    state.seal();
-    world.resource_mut::<PendingCommandBuffers>().append(&mut state.commands);
+    if cross_camera {
+        assert!(!state.leased);
+        let mut pending = world.resource_mut::<PendingCommandBuffers>();
+        pending.append(&mut state.commands);
+        if let Some(encoder) = state.encoder.take() {
+            pending.platinum_park_camera_tail(encoder);
+        }
+    } else {
+        state.seal();
+        world.resource_mut::<PendingCommandBuffers>().append(&mut state.commands);
+    }
     SHARED_VIEWS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
 }
 
@@ -283,8 +322,43 @@ impl Default for PendingCommandBuffers {
 }
 
 impl PendingCommandBuffers {
+    /// Close the cross-camera opportunity without finishing or submitting
+    /// the encoder. It remains in its original position in the queue.
+    #[cfg(target_os = "ios")]
+    pub fn platinum_break_camera_chain(&mut self) {
+        if self.0.shared_camera_tail.take().is_some() {
+            SHARED_SEALS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    #[cfg(target_os = "ios")]
+    fn platinum_park_camera_tail(&mut self, encoder: CommandEncoder) {
+        debug_assert!(self.0.shared_camera_tail.is_none());
+        let index = self.0.commands.len();
+        self.0.commands.push(PendingCommandBuffer::Encoder {
+            encoder,
+            #[cfg(feature = "trace")]
+            name: "platinum shared camera group".into(),
+        });
+        self.0.shared_camera_tail = Some(index);
+    }
+
+    #[cfg(target_os = "ios")]
+    fn platinum_take_camera_tail(&mut self) -> Option<CommandEncoder> {
+        if !is_exact_camera_tail(self.0.shared_camera_tail, self.0.commands.len()) {
+            self.platinum_break_camera_chain();
+            return None;
+        }
+        self.0.shared_camera_tail = None;
+        match self.0.commands.pop() {
+            Some(PendingCommandBuffer::Encoder { encoder, .. }) => Some(encoder),
+            _ => unreachable!("camera tail must be its original unfinished encoder"),
+        }
+    }
+
     #[cfg(target_os = "ios")]
     fn platinum_flush_recording(&mut self) {
+        self.platinum_break_camera_chain();
         PLATINUM_RECORDING.with(|s| {
             if let Some(state) = s.borrow_mut().as_mut() {
                 state.seal();
@@ -643,6 +717,7 @@ impl SystemBuffer for RenderContextState {
             if platinum_batch_finish_enabled() {
                 pending.append(&mut inner.commands);
             } else {
+                pending.platinum_flush_recording();
                 pending.0.commands.extend(inner.commands.drain(..).map(|command| match command {
                     PendingCommandBuffer::Encoder {
                         encoder,

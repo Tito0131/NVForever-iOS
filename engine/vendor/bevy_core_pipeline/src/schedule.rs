@@ -210,6 +210,9 @@ pub fn camera_driver(
             .push_encoder(encoder, "camera_driver_span_end");
     };
 
+    // The tail is local to this camera-driver invocation, never to a later frame.
+    #[cfg(target_os = "ios")]
+    world.resource_mut::<PendingCommandBuffers>().platinum_break_camera_chain();
     for root_view in root_views {
         let mut run_schedule = true;
         let (schedule, view_entity);
@@ -285,16 +288,23 @@ pub fn camera_driver(
             // the original deferred recording path.
             #[cfg(target_os = "ios")]
             if bevy_render::renderer::platinum_shared_camera_enabled()
+                && matches!(&root_view, RootView::Camera { .. })
                 && (schedule == Core3d.intern() || schedule == Core2d.intern())
             {
                 bevy_render::renderer::platinum_record_camera(world, schedule);
             } else {
+                // Custom/auxiliary schedules may record directly or submit
+                // independently. Never reclaim a camera tail across them.
+                world.resource_mut::<PendingCommandBuffers>().platinum_break_camera_chain();
                 world.run_schedule(schedule);
+                world.resource_mut::<PendingCommandBuffers>().platinum_break_camera_chain();
             }
             #[cfg(not(target_os = "ios"))]
             world.run_schedule(schedule);
         }
     }
+    #[cfg(target_os = "ios")]
+    world.resource_mut::<PendingCommandBuffers>().platinum_break_camera_chain();
     if diagnostics_enabled && !reached_root_camera {
         end_time_span(world);
     }

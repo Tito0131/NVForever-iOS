@@ -15,7 +15,7 @@ use fnv_nav::{NavGraph, Place, Space};
 use fnv_sim::{FormId, RefTable};
 
 /// What an actor has to do to be where its package wants it.
-#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
 pub enum Goal {
     /// Nothing to walk to: the package acts where the actor is ("near current
     /// location", or no location).
@@ -55,6 +55,41 @@ pub enum Goal {
     /// carried out at all.
     #[serde(skip)]
     Missing(&'static str),
+}
+
+// Only persist executable goals. Runtime-only diagnostics contain static
+// strings and must never impose a 'static borrow on a deserialized save.
+// The wire names and payloads match Goal's derived Serialize exactly.
+impl<'de> serde::Deserialize<'de> for Goal {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        #[derive(serde::Deserialize)]
+        enum Saved {
+            Here,
+            Near { place: Place, radius: f32, reference: Option<FormId> },
+            Inside { space: Space, at: Place },
+            Route(Route),
+            Talk(Talk),
+            Follow(Follow),
+            Escort(Escort),
+            Find(Find),
+            UseAt(UseAt),
+            Ambush(Ambush),
+            Flee(Flee),
+        }
+        Ok(match <Saved as serde::Deserialize>::deserialize(d)? {
+            Saved::Here => Self::Here,
+            Saved::Near { place, radius, reference } => Self::Near { place, radius, reference },
+            Saved::Inside { space, at } => Self::Inside { space, at },
+            Saved::Route(route) => Self::Route(route),
+            Saved::Talk(talk) => Self::Talk(talk),
+            Saved::Follow(follow) => Self::Follow(follow),
+            Saved::Escort(escort) => Self::Escort(escort),
+            Saved::Find(find) => Self::Find(find),
+            Saved::UseAt(use_at) => Self::UseAt(use_at),
+            Saved::Ambush(ambush) => Self::Ambush(ambush),
+            Saved::Flee(flee) => Self::Flee(flee),
+        })
+    }
 }
 
 /// A patrol route.

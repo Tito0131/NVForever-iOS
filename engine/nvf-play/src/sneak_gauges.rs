@@ -165,7 +165,7 @@ fn spawn(mut commands: Commands, root: Query<Entity, With<GaugeRoot>>, mut rebui
         position_type: PositionType::Absolute,
         left: Val::Percent(50.0),
         margin: UiRect::left(u(-WIDTH / 2.0)),
-        top: u(TOP),
+        top: u(TOP + crate::hud::SNEAK_TOP_OFFSET),
         width: u(WIDTH),
         height: u(ROW * 2.0),
         flex_direction: FlexDirection::Column,

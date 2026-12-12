@@ -238,6 +238,9 @@ const ENEMY_NAME_BASE: f32 = 53.0;
 const ENEMY_STATS_BASE: f32 = ENEMY_NAME_BASE + 36.0;
 /// The sneak word: the line it stands on, from the view's top, centred.
 const SNEAK_BASE: f32 = 51.0;
+/// On iOS the HP/AP brackets occupy the top of the screen. Lower the
+/// centred sneak text (and its optional gauges) together, below the brackets.
+pub(crate) const SNEAK_TOP_OFFSET: f32 = if cfg!(target_os = "ios") { MARGIN_Y + LINE_Y - 16.0 } else { 0.0 };
 
 /// The labels [hypothesis: the game takes them from its settings (`sStats…`); the
 /// owner's screenshot shows these words].
@@ -1162,7 +1165,7 @@ fn spawn_hud(commands: &mut Commands, art: &mut Art, images: &mut Assets<Image>,
           });
         });
         // The sneak word, top middle.
-        let piece = Node { position_type: PositionType::Absolute, left: Val::Percent(50.0), margin: UiRect::left(u(-SNEAK.x / 2.0)), top: u(0.0), width: u(SNEAK.x), height: u(SNEAK.y + SNEAK_BASE), ..default() };
+        let piece = Node { position_type: PositionType::Absolute, left: Val::Percent(50.0), margin: UiRect::left(u(-SNEAK.x / 2.0)), top: u(SNEAK_TOP_OFFSET), width: u(SNEAK.x), height: u(SNEAK.y + SNEAK_BASE), ..default() };
         root.spawn((SneakText, piece, DrawnByTiles));
     });
     // [design, #2659] Independent of the corner root hidden during playback.

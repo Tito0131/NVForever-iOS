@@ -1233,22 +1233,95 @@ pub(crate) fn is_lod_model(path: &str) -> bool {
 /// A model prepared on a worker thread, waiting for the main thread.
 type Fetched = (Result<PreparedModel, String>, DeferredAssets);
 
-/// The cache key of a model: its normalised path, marked for the copy that keeps CPU
-/// meshes, for the first-person copy and for a list of alternate textures (by the list's
-/// hash). The CPU mark keeps a copy without CPU meshes from answering
-/// [`ModelCtx::model_with_cpu`].
+/// The cache key of a model: normalised path, CPU retention, first-person
+/// mode and the actual ordered texture overrides. The TXST FormID is only
+/// provenance (the loader uses the resolved files); it must not split an
+/// identical render asset into independently allocated meshes/materials.
+/// The length-prefixed fields make the identity exact, not a hash guess.
 fn model_key(path: &str, keep_cpu: bool, first_person: bool, swaps: &[AltTexture]) -> String {
     let mut key = if first_person { format!("{path}|1stperson") } else { path.to_string() };
     if keep_cpu {
         key.push_str("|cpu");
     }
-    if !swaps.is_empty() {
-        use std::hash::{Hash, Hasher};
-        let mut h = std::collections::hash_map::DefaultHasher::new();
-        swaps.hash(&mut h);
-        key = format!("{key}|swap{:016x}", h.finish());
+    if swaps.is_empty() {
+        return key;
+    }
+    use std::fmt::Write as _;
+    key.push_str("|swap:");
+    for (i, swap) in swaps.iter().enumerate() {
+        // The loader resolves the index first, and the trimmed ASCII-insensitive
+        // name if that index is absent. Equal selectors have equal target sets,
+        // so a later entry replaces the entire earlier set, even empty slots.
+        // Keep the relative order of different selectors: their targets may
+        // overlap (including name fallback). Bound the quadratic check for mods.
+        if swaps.len() <= 64 && swaps[i + 1..].iter().any(|later| {
+            later.index == swap.index && later.shape.trim().eq_ignore_ascii_case(swap.shape.trim())
+        }) {
+            continue;
+        }
+        let name = swap.shape.trim().to_ascii_lowercase();
+        let _ = write!(key, "{};{}:", swap.index, name.len());
+        key.push_str(&name);
+        for texture in &swap.textures {
+            // Match Props::use_texture_set exactly: absent/empty retains the NIF
+            // texture; other files go through the same VFS path normalization.
+            if let Some(raw) = texture.as_deref().filter(|t| !t.is_empty()) {
+                let normalized = fnv_vfs::texture_path(raw);
+                let _ = write!(key, "{}:", normalized.len());
+                key.push_str(&normalized);
+            } else {
+                key.push_str("0:");
+            }
+        }
     }
     key
+}
+
+#[cfg(test)]
+mod model_render_identity_tests {
+    use super::*;
+
+    fn swap(name: &str, index: i32, form: u32, file: Option<&str>) -> AltTexture {
+        let mut textures = std::array::from_fn(|_| None);
+        textures[0] = file.map(str::to_owned);
+        AltTexture { shape: name.into(), index, texture_set: form, textures }
+    }
+
+    fn key(swaps: &[AltTexture]) -> String {
+        model_key("meshes\\test.nif", false, false, swaps)
+    }
+
+    #[test]
+    fn equivalent_record_variants_share_the_entire_model_cache_entry() {
+        let a = swap(" Wall:0 ", 3, 10, Some("Data/Textures/Walls/A.DDS"));
+        let b = swap("wall:0", 3, 99, Some("textures\\walls\\a.dds"));
+        assert_eq!(key(&[a.clone()]), key(&[b.clone()]));
+        assert_ne!(key(&[a.clone()]), key(&[swap("Wall:0", 3, 10, Some("walls/b.dds"))]));
+        assert_ne!(key(&[a.clone()]), key(&[swap("Wall:0", 4, 10, Some("walls/a.dds"))]));
+        assert_ne!(key(&[a.clone()]), key(&[swap("Other", 3, 10, Some("walls/a.dds"))]));
+        assert_ne!(key(&[a.clone()]), model_key("meshes\\test.nif", true, false, &[a.clone()]));
+        assert_ne!(key(&[a.clone()]), model_key("meshes\\test.nif", false, true, &[a]));
+        assert_ne!(key(&[b]), key(&[]));
+    }
+
+    #[test]
+    fn overridden_selector_drops_only_the_earlier_whole_set() {
+        let old = swap("wall", -1, 1, Some("old.dds"));
+        let other = swap("wall", 3, 2, Some("other.dds"));
+        let new = swap(" WALL ", -1, 3, None);
+        assert_eq!(key(&[old, other.clone(), new.clone()]), key(&[other.clone(), new.clone()]));
+        assert_ne!(key(&[other.clone(), new.clone()]), key(&[new.clone(), other]));
+        assert_eq!(key(&[new]), key(&[swap("wall", -1, 9, Some(""))]));
+    }
+
+    #[test]
+    fn slots_and_field_boundaries_remain_distinct() {
+        let a = swap("a:;3", -1, 1, Some("a.dds"));
+        let mut b = a.clone();
+        b.textures.swap(0, 1);
+        assert_ne!(key(&[a.clone()]), key(&[b]));
+        assert_ne!(key(&[a]), key(&[swap("a", -1, 1, Some("a.dds"))]));
+    }
 }
 
 #[derive(SystemParam)]

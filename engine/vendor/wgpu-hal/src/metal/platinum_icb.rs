@@ -5,7 +5,7 @@
 use super::*;
 use objc2_foundation::{NSRange, NSString};
 use objc2_metal::{
-    MTLArgumentEncoder, MTLCommandEncoder, MTLCompileOptions, MTLGPUFamily,
+    MTLArgumentEncoder, MTLBlitCommandEncoder, MTLCommandEncoder, MTLCompileOptions, MTLGPUFamily,
     MTLIndirectCommandBuffer, MTLIndirectCommandBufferDescriptor, MTLIndirectCommandType,
     MTLResourceOptions, MTLFunction,
 };
@@ -18,6 +18,18 @@ const MAX_CAPACITY: u32 = 16_384;
 // The bridge is experimental. Never keep submitting conversion work if the
 // actual Metal consumer consistently rejects every prepared batch.
 const MAX_EMPTY_CONSUMER_FRAMES: u8 = 8;
+// One blit encoder amortized across a sufficiently large set of commands.
+// Require a proven consumer before spending additional GPU work on compaction.
+const MIN_COMPACTION_ARGUMENTS: u32 = 128;
+fn compaction_worth_trying(prepared: u32, executed: u32) -> bool {
+    prepared != 0 && executed.saturating_mul(4) >= prepared.saturating_mul(3)
+}
+fn compaction_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("NVF_PLATINUM_ICB_COMPACTION").as_deref()
+        != Some(std::ffi::OsStr::new("0")))
+}
+static COMPACTION_LOGGED: atomic::AtomicBool = atomic::AtomicBool::new(false);
 static SUSPENDED: atomic::AtomicBool = atomic::AtomicBool::new(false);
 static RECEIPT_MISSES: atomic::AtomicU64 = atomic::AtomicU64::new(0);
 static PIPELINE_REJECTIONS: atomic::AtomicU64 = atomic::AtomicU64::new(0);
@@ -143,6 +155,7 @@ struct Slot {
     argument_buffer: Retained<ProtocolObject<dyn MTLBuffer>>,
     capacity: u32,
     used: bool,
+    optimized: bool,
 }
 
 impl Slot {
@@ -159,7 +172,7 @@ impl Slot {
             encoder.setArgumentBuffer_offset(Some(&argument_buffer), 0);
             encoder.setIndirectCommandBuffer_atIndex(Some(&icb), 0);
         }
-        Some(Self { icb, argument_buffer, capacity, used: true })
+        Some(Self { icb, argument_buffer, capacity, used: true, optimized: false })
     }
 }
 
@@ -173,8 +186,9 @@ pub(super) struct Pool {
     slots: Vec<Slot>,
     pending: HashMap<Key, usize>,
     capacity: u32,
-    prepared_this_frame: bool,
-    executed_this_frame: bool,
+    prepared_this_frame: u32,
+    executed_this_frame: u32,
+    previous_frame_compaction: bool,
     empty_consumer_frames: u8,
 }
 // All Objective-C objects are Metal resources/pipelines; mutation of the
@@ -190,9 +204,10 @@ impl Device {
         let mut p = self.shared.platinum_icb.lock();
         add(5, p.pending.len() as u64);
         p.empty_consumer_frames = next_empty_consumer_frames(
-            p.empty_consumer_frames, p.prepared_this_frame, p.executed_this_frame);
-        p.prepared_this_frame = false;
-        p.executed_this_frame = false;
+            p.empty_consumer_frames, p.prepared_this_frame != 0, p.executed_this_frame != 0);
+        p.previous_frame_compaction = compaction_worth_trying(p.prepared_this_frame, p.executed_this_frame);
+        p.prepared_this_frame = 0;
+        p.executed_this_frame = 0;
         p.pending.clear();
         for s in &mut p.slots { s.used = false; }
         if p.empty_consumer_frames >= MAX_EMPTY_CONSUMER_FRAMES {
@@ -226,11 +241,12 @@ impl CommandEncoder {
         let u32_pipeline = kernel.u32_pipeline.clone();
         let arg_encoder = kernel.argument_encoder.clone();
         let Some(raw) = self.raw_command_buffer() else { return 0; };
-        let Some(compute) = raw.computeCommandEncoder() else { return 0; };
-        compute.setLabel(Some(&NSString::from_str("platinum native indexed ICB translation")));
-        let mut prepared = 0usize;
+        // Reserve slots before recording so an optimized persistent slot can
+        // be reset with a blit encoder before GPU command translation begins.
+        let mut selected: Vec<(usize, &PlatinumIcbJob)> = Vec::with_capacity(jobs.len().min(MAX_SLOTS));
         for job in jobs.iter().take(MAX_SLOTS) {
-            if pool.pending.contains_key(&job.key) { continue; }
+            if pool.pending.contains_key(&job.key)
+                || selected.iter().any(|(_, prior)| prior.key == job.key) { continue; }
             let chosen = pool.slots.iter().enumerate()
                 .filter(|(_,s)| !s.used && s.capacity >= job.key.count)
                 .min_by_key(|(_,s)| s.capacity).map(|(i,_)| i);
@@ -262,6 +278,36 @@ impl CommandEncoder {
                     i
                 }
             };
+            selected.push((i, job));
+        }
+        if selected.is_empty() { return 0; }
+
+        // Metal optimization may coalesce/reset internal command records.
+        // Reset the entire optimized slot before writing new commands, not
+        // just the current batch range. Use the same retained-reference CB.
+        if selected.iter().any(|(i, _)| pool.slots[*i].optimized) {
+            if let Some(blit) = raw.blitCommandEncoder() {
+                blit.setLabel(Some(&NSString::from_str("platinum ICB reset")));
+                for (i, _) in &selected {
+                    let slot = &mut pool.slots[*i];
+                    if slot.optimized {
+                        unsafe { blit.resetCommandsInBuffer_withRange(&slot.icb,
+                            NSRange { location: 0, length: slot.capacity as usize }); }
+                        slot.optimized = false;
+                    }
+                }
+                blit.endEncoding();
+            } else {
+                // A failed reset cannot expose an old optimized command.
+                selected.retain(|(i, _)| !pool.slots[*i].optimized);
+            }
+        }
+        if selected.is_empty() { return 0; }
+        let Some(compute) = raw.computeCommandEncoder() else { return 0; };
+        compute.setLabel(Some(&NSString::from_str("platinum native indexed ICB translation")));
+        let mut prepared = 0usize;
+        let mut prepared_arguments = 0u32;
+        for &(i, job) in &selected {
             let slot = &pool.slots[i];
             let pipeline = if job.key.stride == 2 { &u16_pipeline } else { &u32_pipeline };
             compute.setComputePipelineState(pipeline);
@@ -282,11 +328,33 @@ impl CommandEncoder {
             }
             pool.pending.insert(job.key, i);
             prepared += 1;
+            prepared_arguments = prepared_arguments.saturating_add(job.key.count);
             add(1, u64::from(job.key.count));
         }
         compute.endEncoding();
+
+        // Apple's optimizeIndirectCommandBuffer removes redundant/empty
+        // commands without changing ordering. All execute ranges start at 0.
+        // Do not add a submission: the blit is on the producer's existing CB.
+        if compaction_enabled() && pool.previous_frame_compaction
+            && prepared_arguments >= MIN_COMPACTION_ARGUMENTS
+        {
+            if let Some(blit) = raw.blitCommandEncoder() {
+                blit.setLabel(Some(&NSString::from_str("platinum ICB compaction")));
+                for &(i, job) in &selected {
+                    let slot = &mut pool.slots[i];
+                    unsafe { blit.optimizeIndirectCommandBuffer_withRange(&slot.icb,
+                        NSRange { location: 0, length: job.key.count as usize }); }
+                    slot.optimized = true;
+                }
+                blit.endEncoding();
+                if !COMPACTION_LOGGED.swap(true, atomic::Ordering::Relaxed) {
+                    log::info!("platinum ICB compaction admitted after proven consumer: {} batches, {} arguments", prepared, prepared_arguments);
+                }
+            }
+        }
         add(0, prepared as u64);
-        pool.prepared_this_frame |= prepared != 0;
+        pool.prepared_this_frame = pool.prepared_this_frame.saturating_add(prepared as u32);
         prepared
     }
 
@@ -312,7 +380,10 @@ impl CommandEncoder {
             render.useResource_usage_stages(ProtocolObject::from_ref(index.buffer_ptr.as_ref()), MTLResourceUsage::Read, MTLRenderStages::Vertex);
             render.executeCommandsInBuffer_withRange(&icb, NSRange { location: 0, length: count as usize });
         }
-        self.shared.platinum_icb.lock().executed_this_frame = true;
+        {
+            let mut pool = self.shared.platinum_icb.lock();
+            pool.executed_this_frame = pool.executed_this_frame.saturating_add(1);
+        }
         add(2, 1);
         add(3, u64::from(count - 1));
         true
@@ -322,6 +393,15 @@ impl CommandEncoder {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn compaction_requires_a_proven_consumer() {
+        assert!(!compaction_worth_trying(0, 0));
+        assert!(!compaction_worth_trying(100, 0));
+        assert!(!compaction_worth_trying(100, 74));
+        assert!(compaction_worth_trying(100, 75));
+        assert!(compaction_worth_trying(100, 100));
+    }
+
     #[test]
     fn unused_translation_is_bounded_and_idle_frames_are_neutral() {
         let mut frames = 0;

@@ -248,6 +248,7 @@ pub(super) struct Pool {
     empty_preparation_frames: u8,
     main_executed: u32,
     depth_prepared: u32,
+    depth_attempted: bool,
     depth_executed: u32,
     depth_empty_frames: u8,
     depth_capacity: u32,
@@ -258,6 +259,15 @@ pub(super) struct Pool {
 unsafe impl Send for Pool {}
 
 impl Device {
+    /// Count an eligible producer before HAL buffer conversion, including
+    /// rejected or unavailable native resources. Empty candidate sets are idle.
+    pub fn platinum_icb_note_attempt(&self, phase: PlatinumIcbPhase) {
+        if !platinum_icb_enabled() { return; }
+        let mut pool = self.shared.platinum_icb.lock();
+        if phase.is_depth() { pool.depth_attempted = true; }
+        else { pool.main_attempted = true; }
+    }
+
     /// Retire unused receipts only after the camera's deferred HAL draws
     /// have finished encoding. Keep slots reserved for queued GPU work.
     pub fn platinum_icb_end_camera(&self) {
@@ -296,7 +306,7 @@ impl Device {
             p.empty_consumer_frames, p.main_prepared != 0, p.main_executed != 0);
         p.previous_frame_compaction = compaction_worth_trying(p.prepared_this_frame, p.executed_this_frame);
         p.depth_empty_frames = next_empty_consumer_frames(
-            p.depth_empty_frames, p.depth_prepared != 0, p.depth_executed != 0);
+            p.depth_empty_frames, p.depth_attempted || p.depth_prepared != 0, p.depth_executed != 0);
         // Main proof is separate; an early/late success cannot mask failure
         // of the main bridge or continually re-enable a rejected depth path.
         DEPTH_ADMITTED.store(compaction_worth_trying(p.main_prepared, p.main_executed)
@@ -307,6 +317,7 @@ impl Device {
         p.main_prepared = 0;
         p.main_executed = 0;
         p.depth_prepared = 0;
+        p.depth_attempted = false;
         p.depth_executed = 0;
         p.depth_capacity = 0;
         p.depth_slots = 0;
@@ -342,6 +353,7 @@ impl CommandEncoder {
         { return 0; }
         let mut pool = self.shared.platinum_icb.lock();
         pool.main_attempted |= jobs.iter().any(|job| job.key.phase == PlatinumIcbPhase::Main);
+        pool.depth_attempted |= jobs.iter().any(|job| job.key.phase.is_depth());
         if !pool.attempted {
             pool.attempted = true;
             pool.kernel = Kernel::new(&self.shared);
@@ -497,7 +509,9 @@ impl CommandEncoder {
     }
 
     pub(super) fn platinum_try_execute_icb(&self, buffer: &Buffer, offset: u64, count: u32, phase: PlatinumIcbPhase) -> bool {
-        if !(MIN..=MAX).contains(&count) { return false; }
+        // Existing ICB-capable pipelines outlive session suspension. Do not
+        // lock the pool or report false receipt misses on the fallback path.
+        if !(MIN..=MAX).contains(&count) || !platinum_icb_enabled() { return false; }
         let Some(index) = self.state.index.as_ref() else { return false; };
         let Some(render) = self.state.render.as_ref() else { return false; };
         if index.offset != 0 || !matches!(index.stride, 2 | 4) { return false; }

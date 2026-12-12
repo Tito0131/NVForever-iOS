@@ -35,3 +35,8 @@ Upstream wgpu 30.0.1's command/render.rs render_pass_end stores ArcCommand::RunR
 ## Full change-set recheck
 
 The native bridge now declines untracked argument/index buffers, explicitly tracks its argument buffer, suspends after eight attempted main frames without a prepared receipt, and disables itself when wgpu is configured to discard HAL pass labels. Idle frames are neutral and a successful preparation resets the counter. No ordinary rendering behavior or validation flag is altered. The previous exact optimized range and full-slot reset were checked against Apple's Metal documentation, and the objc2-metal 0.3.2 reset/optimize signatures were checked against the generated bindings. No compiler, shader compiler, test binary or build workflow was run by this audit.
+
+
+## Default-enabled integration audit
+
+Count nonempty phase candidate sets before HAL resource conversion, so unsupported buffers and unavailable native encoders are included in the bounded preparation-failure policy. Depth failure accounting remains independent of main execution, and idle phases remain neutral. Suspended ICB-capable pipelines immediately use ordinary indirect draws without locking the ICB receipt pool. Startup logs report requested ICB state for both ordinary and benchmark configurations. Native compiler and hardware validation remain outstanding.

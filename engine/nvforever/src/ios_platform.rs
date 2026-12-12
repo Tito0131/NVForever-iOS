@@ -140,7 +140,8 @@ fn benchmark_setup(doc:&Path)->String {
     std::env::set_var("NVF_PLATINUM_TRANSIENT_2D",if b.transient_2d_depth.unwrap_or(direct_default && gameplay && !b.full_render_diagnostics){"1"}else{"0"});
     std::env::set_var("NVF_PLATINUM_FINAL_PREPASS_ONLY",if b.final_prepass_only.unwrap_or(true){"1"}else{"0"});
     std::env::set_var("NVF_PLATINUM_INDIRECT_SCOPE",if b.indirect_consumer_scope.unwrap_or(true){"1"}else{"0"});
-    std::env::set_var("NVF_PLATINUM_NATIVE_ICB",if gameplay && b.native_icb.unwrap_or(true){"1"}else{"0"});
+    let native_icb_requested = gameplay && b.native_icb.unwrap_or(true);
+    std::env::set_var("NVF_PLATINUM_NATIVE_ICB",if native_icb_requested{"1"}else{"0"});
     std::env::set_var("NVF_PLATINUM_ICB_COMPACTION",if b.native_icb_compaction.unwrap_or(true){"1"}else{"0"});
     std::env::set_var("NVF_PLATINUM_DEPTH_ICB",if b.native_depth_icb.unwrap_or(true){"1"}else{"0"});
     std::env::set_var("NVF_PLATINUM_CROSS_CAMERA_ENCODER",if b.cross_camera_encoder.unwrap_or(true){"1"}else{"0"});
@@ -165,7 +166,7 @@ fn benchmark_setup(doc:&Path)->String {
     std::env::set_var("NVF_PLATINUM_DIRTY_SKIN",if b.dirty_skin_upload.unwrap_or(direct_default && gameplay && !b.full_render_diagnostics){"1"}else{"0"});
     std::env::set_var("NVF_PLATINUM_BATCHED_DIRTY_TREES",if b.batched_dirty_trees.unwrap_or(direct_default && gameplay && !b.baseline_cpu_pools && !b.full_render_diagnostics){"1"}else{"0"});
     let _=BENCHMARK.set(b);
-    format!("{report} platinum_preview={preview} platinum_resident_draw={resident} platinum_gpu_preview={gpu_preview} platinum_phase4_live={phase4_live} platinum_gameplay_renderer={gameplay}")
+    format!("{report} platinum_preview={preview} platinum_resident_draw={resident} platinum_gpu_preview={gpu_preview} platinum_phase4_live={phase4_live} platinum_gameplay_renderer={gameplay} native_icb_requested={native_icb_requested}")
 }
 static RESTART_NOTICE: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
 pub(crate) fn notice(message: String) { if let Ok(mut n) = RESTART_NOTICE.lock() { *n = Some(message); } }

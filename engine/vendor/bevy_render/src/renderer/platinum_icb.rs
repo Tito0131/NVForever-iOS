@@ -46,6 +46,11 @@ pub fn platinum_icb_begin_phase(device: &RenderDevice, phase: PlatinumIcbPhase) 
 
 pub fn platinum_prepare_indexed_icbs(ctx: &mut RenderContext, batches: &[PlatinumIndexedIcbBatch<'_>]) {
     if !platinum_icb_enabled() || batches.is_empty() { return; }
+    // Each producer call has one phase. Count it before converting buffers,
+    // so rejected resources cannot cause unbounded per-frame preparation.
+    if let Some(raw) = unsafe { ctx.render_device().wgpu_device().as_hal::<wgpu::hal::api::Metal>() } {
+        raw.platinum_icb_note_attempt(batches[0].phase);
+    }
     let mut jobs = Vec::with_capacity(batches.len().min(PLATINUM_ICB_MAX_JOBS));
     for batch in batches.iter().take(PLATINUM_ICB_MAX_JOBS) {
         // Retain separately, dropping each wgpu resource guard before

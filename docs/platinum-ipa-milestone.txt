@@ -39,3 +39,8 @@ Audited runtime source: b686c58c85630597d99216d455c1cf054448bdae
 Previous working baseline: native IPA build 263 (48716809474), 0.0.38.
 Scope: shared static geometry, bounded LOD batching, hierarchical occlusion, persistent scene tables, eligible shadow and transmission pass elimination, thermal pressure safeguards, reduced diagnostic overhead, NPC activity/social save persistence, elapsed-hour scheduling, GRA stock and restocking, companion equipment and touch controls. Native ICB remains opt-in. Preserve selected world resolution and normal 60 FPS target.
 Build authorized by user: existing cached macos-15-intel native IPA workflow, Rust 1.100.1, Xcode 26.3, ARM64 apple-a11, iOS 16 minimum, ios-performance profile. No separate integration check requested; retain mandatory workflow validation and packaging. No compilation success or measured performance gain asserted.
+
+
+Build 357 corrected native IPA retry (2026-12-11)
+Source: dbb819b178d5301e1d457c1aaf5192e35ecafc55
+Fix: import iOS MTLRenderPipelineState protocol trait for supportIndirectCommandBuffers; no runtime optimization changes. Reuse verified successful host shader and texture validation from Build 357 only when the retry tree and prior run receipts match. Retain cached Intel runner, native ARM64 compilation, preflight, CPU target and policy validation, executable verification and packaging. User authorized retry while independent iOS check 368 remains in progress; compilation success not yet established.

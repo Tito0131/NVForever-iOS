@@ -81,9 +81,10 @@ fn benchmark_setup(doc:&Path)->String {
     std::env::set_var("NVF_PLATINUM_TRANSIENT_2D",if direct_default {"1"} else {"0"});
     std::env::set_var("NVF_PLATINUM_FINAL_PREPASS_ONLY","1");
     std::env::set_var("NVF_PLATINUM_INDIRECT_SCOPE","1");
-    // Native ICB is experimental until first device validation; an iPhone
-    // can opt in via the same Documents benchmark file, without a debugger.
-    std::env::set_var("NVF_PLATINUM_NATIVE_ICB","0");
+    // Native ICB is requested by default on iOS; the HAL retains hardware,
+    // validation, preparation and consumer gates and the ordinary draw fallback.
+    // Explicit native_icb:false in the Documents benchmark file rolls it back.
+    std::env::set_var("NVF_PLATINUM_NATIVE_ICB","1");
     std::env::set_var("NVF_PLATINUM_PERSISTENT_HIZ","1");
     std::env::set_var("NVF_PLATINUM_RIGID_RESIDENCY","1");
     std::env::set_var("NVF_PLATINUM_SGSR_FUSED_DEPTH",if direct_default {"1"} else {"0"});
@@ -107,11 +108,11 @@ fn benchmark_setup(doc:&Path)->String {
     std::env::set_var("NVF_PLATINUM_DIRTY_SKIN",if direct_default {"1"} else {"0"});
     std::env::set_var("NVF_PLATINUM_BATCHED_DIRTY_TREES",if direct_default {"1"} else {"0"});
     let path=doc.join("Mojave-Benchmark.json");
-    if !path.exists(){return format!("benchmark=off drawable_latency=2 late_drawable_requested={default_late} gpu_occlusion_override=None taa_resource_reuse=true indexed_first_person_culling=true blur_resource_reuse=true stream_scratch_reuse=true metal_attachment_diagnostics=false cpu_only_render_publish_stride=4");}
+    if !path.exists(){return format!("benchmark=off drawable_latency=2 late_drawable_requested={default_late} gpu_occlusion_override=None taa_resource_reuse=true indexed_first_person_culling=true blur_resource_reuse=true stream_scratch_reuse=true metal_attachment_diagnostics=false cpu_only_render_publish_stride=4 native_icb_requested=true");}
     let value=fs::metadata(&path).ok().filter(|m|m.len()<=4096).and_then(|_|fs::read(&path).ok())
         .and_then(|data|serde_json::from_slice::<Benchmark>(&data).ok())
         .filter(|b|b.drawable_latency.is_none_or(|n|matches!(n,1|2)) && b.frame_cap.is_none_or(|n|matches!(n,30|60|90|120)));
-    let Some(mut b)=value else {return format!("benchmark=invalid_config_ignored drawable_latency=2 late_drawable_requested={default_late} gpu_occlusion_override=None taa_resource_reuse=true indexed_first_person_culling=true blur_resource_reuse=true stream_scratch_reuse=true metal_attachment_diagnostics=false cpu_only_render_publish_stride=4");};
+    let Some(mut b)=value else {return format!("benchmark=invalid_config_ignored drawable_latency=2 late_drawable_requested={default_late} gpu_occlusion_override=None taa_resource_reuse=true indexed_first_person_culling=true blur_resource_reuse=true stream_scratch_reuse=true metal_attachment_diagnostics=false cpu_only_render_publish_stride=4 native_icb_requested=true");};
     // Keep other fields in older benchmark files; obsolete high caps become 60.
     b.frame_cap=b.frame_cap.map(crate::mobile_performance::ios_frame_cap);
     if let Some(n)=b.drawable_latency { std::env::set_var("NVF_SWAPCHAIN_LATENCY",n.to_string()); }
@@ -139,7 +140,7 @@ fn benchmark_setup(doc:&Path)->String {
     std::env::set_var("NVF_PLATINUM_TRANSIENT_2D",if b.transient_2d_depth.unwrap_or(direct_default && gameplay && !b.full_render_diagnostics){"1"}else{"0"});
     std::env::set_var("NVF_PLATINUM_FINAL_PREPASS_ONLY",if b.final_prepass_only.unwrap_or(true){"1"}else{"0"});
     std::env::set_var("NVF_PLATINUM_INDIRECT_SCOPE",if b.indirect_consumer_scope.unwrap_or(true){"1"}else{"0"});
-    std::env::set_var("NVF_PLATINUM_NATIVE_ICB",if gameplay && b.native_icb.unwrap_or(false){"1"}else{"0"});
+    std::env::set_var("NVF_PLATINUM_NATIVE_ICB",if gameplay && b.native_icb.unwrap_or(true){"1"}else{"0"});
     std::env::set_var("NVF_PLATINUM_ICB_COMPACTION",if b.native_icb_compaction.unwrap_or(true){"1"}else{"0"});
     std::env::set_var("NVF_PLATINUM_DEPTH_ICB",if b.native_depth_icb.unwrap_or(true){"1"}else{"0"});
     std::env::set_var("NVF_PLATINUM_CROSS_CAMERA_ENCODER",if b.cross_camera_encoder.unwrap_or(true){"1"}else{"0"});

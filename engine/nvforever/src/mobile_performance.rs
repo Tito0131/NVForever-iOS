@@ -917,7 +917,7 @@ fn thermal_status(world: &World) -> String {
     #[cfg(target_os="ios")]
     if runtime.ios_critical { return format!("Critical - {} FPS", runtime_cap(world, world.resource::<FramePace>().cap)); }
     #[cfg(target_os="ios")]
-    if runtime.policy.level == Level::Hot { return format!("Serious heat - {} FPS", runtime_cap(world, world.resource::<FramePace>().cap)); }
+    if runtime.workload.rank >= 3 { return format!("Thermal protection - {} FPS", runtime_cap(world, world.resource::<FramePace>().cap)); }
     #[cfg(target_os="ios")]
     if runtime.workload.rank>0 { return format!("Thermal workload stage {} - {} FPS",runtime.workload.rank,runtime_cap(world,world.resource::<FramePace>().cap)); }
     if !settings.automatic && !settings.resolution_auto {

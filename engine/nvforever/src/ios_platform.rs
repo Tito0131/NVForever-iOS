@@ -387,6 +387,7 @@ pub(crate) struct PerformanceSample {
     elapsed: f32, frames: u32, peak: f32, slow: u32, samples: u32,
     durations: Vec<f32>, cpu_at: Option<f64>, thread_at: Option<f64>, cpu_wall_at:Option<std::time::Instant>, events: String,
     swap_totals:Option<(u64,u64,u64,u64)>,
+    native_draw_totals: Option<[[u64;5];8]>,
     state_changes:u32,
     camera_samples:u32, skyward_frames:u32, camera_forward_y_bounds:Option<(f32,f32)>,
     visible_mesh_material_pairs:std::collections::HashSet<(bevy::asset::AssetId<Mesh>,bevy::asset::AssetId<nvf_assets::NifMaterial>)>,
@@ -456,7 +457,7 @@ pub(crate) fn sample_performance(
     let Ok(w)=windows.single() else {return;};
     let dt=time.delta_secs();
     if !w.focused || !dt.is_finite() || dt<=0.0 || dt>3.0 {
-        s.elapsed=0.0;s.frames=0;s.peak=0.0;s.slow=0;s.durations.clear();s.cpu_at=None;s.thread_at=None;s.cpu_wall_at=None;s.camera_samples=0;s.skyward_frames=0;s.camera_forward_y_bounds=None;phases.sums=[0.0;6];phases.frames=0;let _=crate::crash::alloc_snapshot();return;
+        s.elapsed=0.0;s.frames=0;s.peak=0.0;s.slow=0;s.durations.clear();s.cpu_at=None;s.thread_at=None;s.cpu_wall_at=None;s.native_draw_totals=None;s.camera_samples=0;s.skyward_frames=0;s.camera_forward_y_bounds=None;phases.sums=[0.0;6];phases.frames=0;let _=crate::crash::alloc_snapshot();return;
     }
     let now_state=play.as_deref().map(|v|*v.get());
     if now_state!=s.state {
@@ -566,6 +567,24 @@ pub(crate) fn sample_performance(
     }
     if let Some(st)=streamer {
         let _=writeln!(line,"stream_context loaded_cells={} spawning_cells={} fading_cells={} pending_actor_spawns={} pending_despawns={} interior={} settled={} cell_starts_total={} reference_attempts_total={} cells_waited_total={} cells_forced_total={} load_ms_total={:.2}",st.loaded.len(),st.spawning.len(),st.fades.len(),st.waiting.len(),st.dying.len(),st.interior.is_some(),st.settled,st.stats.cell_starts,st.stats.reference_attempts,st.stats.cells_waited,st.stats.cells_forced,st.stats.load_ms);
+    }
+    // Same report cadence as the existing frame-time and thermal sample.
+    // This is an average of completed native recordings, not executed draws
+    // or display presents: queued encoders can cross a sampling boundary.
+    let native_now = wgpu::hal::metal::platinum_native_draw_counts();
+    if let Some(previous) = s.native_draw_totals.replace(native_now) {
+        let frames = f64::from(s.frames.max(1));
+        let mut total = [0u64;5];
+        for (i, role) in ["unlabeled","shadow","prepass","main_opaque_3d_includes_fused","transmissive","main_transparent_3d","ui_2d","other"].into_iter().enumerate() {
+            let delta: [u64;5] = core::array::from_fn(|j| native_now[i][j].saturating_sub(previous[i][j]));
+            for j in 0..5 { total[j] = total[j].saturating_add(delta[j]); }
+            let calls = delta[1].saturating_add(delta[3]).saturating_add(delta[4]);
+            let _=writeln!(line,"native_draw_window role={role} frames={} passes={} direct_calls={} direct_instances={} indirect_calls={} mesh_task_calls={} encoded_calls_per_sampled_frame={:.2} meaning=finished_encoding_not_gpu_executed",s.frames,delta[0],delta[1],delta[2],delta[3],delta[4],calls as f64/frames);
+        }
+        let calls = total[1].saturating_add(total[3]).saturating_add(total[4]);
+        let _=writeln!(line,"native_draw_window_total frames={} encoded_calls={} encoded_calls_per_sampled_frame={:.2} render_passes_per_sampled_frame={:.2}",s.frames,calls,calls as f64/frames,total[0] as f64/frames);
+    } else {
+        let _=writeln!(line,"native_draw_window baseline_only=true");
     }
     profiler::report(&mut line,&mut s.swap_totals);
     let n=phases.frames.max(1) as f64;

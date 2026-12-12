@@ -1375,7 +1375,7 @@ pub fn prepare_lights(
     ),
 ) {
     #[cfg(target_os = "ios")]
-    if let Some(receipts) = shared_pass_receipts.as_deref() {
+    if let Some(receipts) = shared_pass_receipts.as_deref().filter(|_| platinum_shadow_reuse_enabled()) {
         if let Ok(mut entries) = receipts.0.lock() { entries.clear(); }
     }
     #[cfg(not(target_os = "ios"))]
@@ -4236,9 +4236,18 @@ pub fn platinum_redundant_shadow_pass_totals() -> (u64, u64) {
 }
 #[cfg(target_os = "ios")]
 fn platinum_shadow_reuse_enabled() -> bool {
+    // A recorded receipt is not a GPU completion proof. Keep cross-camera
+    // sharing experimental until ordered native execution and image parity
+    // have been measured on the target device.
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("NVF_PLATINUM_GAMEPLAY_RENDERER").as_deref() != Some(std::ffi::OsStr::new("0"))
-        && std::env::var_os("NVF_PLATINUM_SHARED_DIRECTIONAL_PASSES").as_deref() != Some(std::ffi::OsStr::new("0")))
+        && std::env::var_os("NVF_PLATINUM_SHARED_DIRECTIONAL_PASSES").as_deref() == Some(std::ffi::OsStr::new("1")))
+}
+#[cfg(target_os = "ios")]
+fn platinum_copy_only_shadow_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("NVF_PLATINUM_GAMEPLAY_RENDERER").as_deref() != Some(std::ffi::OsStr::new("0"))
+        && std::env::var_os("NVF_PLATINUM_COPY_ONLY_SHADOW_PASSES").as_deref() != Some(std::ffi::OsStr::new("0")))
 }
 
 impl HoldDirectionalShadowMaps {
@@ -5090,7 +5099,9 @@ pub fn per_view_shadow_pass<const IS_LATE: bool>(
         #[cfg(target_os = "ios")]
         let receipt_key = (view_light.platinum_texture, view_light.platinum_layer);
         #[cfg(target_os = "ios")]
-        let receipts = world.get_resource::<PlatinumDirectionalPassReceipts>();
+        let receipts = if platinum_shadow_reuse_enabled() {
+            world.get_resource::<PlatinumDirectionalPassReceipts>()
+        } else { None };
         #[cfg(target_os = "ios")]
         let pair = world.get_resource::<NvfMirrorShadowShare>().and_then(|s| s.0);
         #[cfg(target_os = "ios")]
@@ -5307,7 +5318,7 @@ fn view_shadow_pass<const IS_LATE: bool>(
         // The copied static layer already is the completed map if there
         // are no dynamic casters. Preserve the copy, skip the empty pass.
         #[cfg(target_os = "ios")]
-        if platinum_shadow_reuse_enabled() && !occlusion_culling && shadow_phase.is_empty() {
+        if platinum_copy_only_shadow_enabled() && !occlusion_culling && shadow_phase.is_empty() {
             if let Some(source)=world.get_resource::<PlatinumShadowSourceCapture>(){
                 source.note_local_pass(extracted_light_view.retained_view_entity,view_light,false,true,true,nvf_static_face);
             }

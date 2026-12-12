@@ -1054,7 +1054,14 @@ fn model_in_use(m: &Arc<PreparedModel>, mesh_owners: Option<&HashMap<AssetId<Mes
     }
     let mut h = crate::release::Holders::default();
     let external_mesh = |mesh: &Handle<Mesh>| {
-        mesh_owners.is_some_and(|owners| crate::release::held_beyond(mesh, owners.get(&mesh.id()).copied().unwrap_or(0)))
+        mesh_owners.is_some_and(|owners| {
+            let own = owners.get(&mesh.id()).copied().unwrap_or(0);
+            // Shared geometry can live independently of an individual model
+            // variant. Do not pin every unused variant while any other variant
+            // is drawn. The variant's own Arc/materials/bindposes still pin it;
+            // an external mesh handle itself keeps the shared asset alive.
+            own <= 1 && crate::release::held_beyond(mesh, own)
+        })
     };
     for s in &m.shapes {
         if external_mesh(&s.mesh) { return true; }
@@ -2131,7 +2138,7 @@ fn prepare_unguarded(sink: &mut impl ModelSink, path: &str, keep_cpu: bool, firs
         // Preserve CPU-derived meshes and segmented LODs, particle models,
         // animations, skins, attachments and first-person variants. Material
         // handles remain independent even when the static mesh can be shared.
-        let instance_source = (!keep_cpu && !out.particles && segments.is_empty() && !is_lod_model(path))
+        let instance_source = (instancing::enabled() && !keep_cpu && !out.particles && segments.is_empty() && !is_lod_model(path))
             .then_some((path, o.block as u32));
         let mesh = if cfg!(target_os = "ios") && diagnostic_static {
             sink.platinum_static_mesh(mesh, diagnostic_diffuse, instance_source)

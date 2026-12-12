@@ -66,7 +66,7 @@ fn same_layout(a: &Mesh, b: &Mesh) -> bool {
 }
 
 fn eligible_material(m: &NifMaterial) -> bool {
-    matches!(m.base.alpha_mode, AlphaMode::Opaque)
+    matches!(m.base.alpha_mode, AlphaMode::Opaque | AlphaMode::Mask(_))
         && m.base.diffuse_transmission == 0.0 && m.base.specular_transmission == 0.0
         && !m.extension.refract && !m.extension.decal && !m.extension.first_person
         && !m.extension.pipboy_screen && m.extension.solid_core.is_none()
@@ -74,15 +74,11 @@ fn eligible_material(m: &NifMaterial) -> bool {
 }
 
 fn same_material(materials: &Assets<NifMaterial>, a: &Handle<NifMaterial>, b: &Handle<NifMaterial>) -> bool {
-    use bevy::reflect::PartialReflect;
-    let (Some(a_mat), Some(b_mat)) = (materials.get(a), materials.get(b)) else { return false; };
-    if !eligible_material(a_mat) || !eligible_material(b_mat) { return false; }
-    if a.id() == b.id() { return true; }
-    // The one non-reflected StandardMaterial field is cull_mode. Explicitly
-    // compare it as well; a missing reflected equality always rejects.
-    a_mat.base.cull_mode == b_mat.base.cull_mode
-        && a_mat.base.reflect_partial_eq(&b_mat.base) == Some(true)
-        && a_mat.extension.reflect_partial_eq(&b_mat.extension) == Some(true)
+    // Separate material assets can diverge later through global graphics or
+    // authored-surface updates. An equality snapshot is not lifetime identity.
+    // Retain the original material owner for each batch, including alpha-tested
+    // object LOD (most baked New Vegas blocks use a cutout atlas).
+    a.id() == b.id() && materials.get(a).is_some_and(eligible_material)
 }
 
 struct Group<'a> {
@@ -180,16 +176,27 @@ mod tests {
         let m = materials.add(nif_material(StandardMaterial::default()));
         let blend = materials.add(nif_material(StandardMaterial { alpha_mode: AlphaMode::Blend, ..default() }));
         let different = materials.add(nif_material(StandardMaterial { base_color: Color::BLACK, ..default() }));
+        let separate_equal = materials.add(nif_material(StandardMaterial::default()));
         for other in [
             part(triangle(CELL_SIZE * 2.), &m, Transform::IDENTITY),
             part(triangle(1.), &m, Transform::from_xyz(1.,0.,0.)),
             part(triangle(1.).with_inserted_attribute(Mesh::ATTRIBUTE_NORMAL, vec![[0.0f32,0.,1.];3]), &m, Transform::IDENTITY),
             part(triangle(1.), &blend, Transform::IDENTITY),
             part(triangle(1.), &different, Transform::IDENTITY),
+            part(triangle(1.), &separate_equal, Transform::IDENTITY),
         ] {
             assert_eq!(combine(vec![part(triangle(0.), &m, Transform::IDENTITY), other], &materials).len(), 2);
         }
     }
+    #[test]
+    fn cutout_lod_with_the_same_material_can_batch() {
+        let mut materials = Assets::default();
+        let m = materials.add(nif_material(StandardMaterial { alpha_mode: AlphaMode::Mask(0.5), ..default() }));
+        let groups = combine(vec![part(triangle(0.), &m, Transform::IDENTITY), part(triangle(10.), &m, Transform::IDENTITY)], &materials);
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].members, 2);
+    }
+
     #[test]
     fn group_member_cap_preserves_all_triangles() {
         let mut materials = Assets::default();

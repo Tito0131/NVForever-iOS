@@ -13,6 +13,13 @@ use std::sync::{Arc, Weak};
 pub(super) type InstanceKey = [u8; 32];
 const LIMIT: usize = 8192;
 
+pub(super) fn enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| cfg!(target_os = "ios")
+        && std::env::var_os("NVF_PLATINUM_GAMEPLAY_RENDERER").as_deref() != Some(std::ffi::OsStr::new("0"))
+        && std::env::var_os("NVF_STATIC_GEOMETRY_INSTANCING").as_deref() != Some(std::ffi::OsStr::new("0")))
+}
+
 pub(super) fn key(path: &str, block: u32, mesh: &Mesh) -> Option<InstanceKey> {
     if mesh.asset_usage != RenderAssetUsages::RENDER_WORLD
         || mesh.primitive_topology() != PrimitiveTopology::TriangleList

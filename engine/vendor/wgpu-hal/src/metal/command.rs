@@ -13,6 +13,7 @@ use objc2_metal::{
     MTLVisibilityResultMode,
 };
 
+// The ICB capability getter is a protocol trait method, not an inherent method.
 #[cfg(target_os = "ios")]
 use objc2_metal::MTLRenderPipelineState;
 

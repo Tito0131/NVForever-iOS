@@ -541,6 +541,7 @@ pub(crate) fn sample_performance(
         let (keys,reused)=cache.static_instance_stats();
         let _=writeln!(line,"static_instance_pool weak_keys={keys} cumulative_mesh_publications_avoided={reused} meaning=shared_geometry_not_measured_draw_savings");
     }
+    let _=writeln!(line,"static_lod_batches cumulative_piece_publications_avoided={} meaning=merged_static_lod_pieces_not_measured_frame_draw_savings",crate::lod::static_lod_pieces_avoided());
     let _=writeln!(line,"graphics_requested_snapshot={:?} requested_drawable_latency={:?}",graphics.as_deref(),w.desired_maximum_frame_latency);
     // Once per existing five-second report. Requested flags do not prove
     // that an exposure or temporal camera component is actually installed.

@@ -119,6 +119,10 @@ type Grid = (i32, i32);
 pub type Chunk = (i32, i32, i32);
 /// Each cell's part of a square's object block: mesh, material, transform.
 type Pieces = Vec<Vec<(Handle<Mesh>, Handle<NifMaterial>, Transform)>>;
+#[cfg(any(target_os = "ios", test))]
+mod static_batch;
+#[cfg(target_os = "ios")]
+pub(crate) fn static_lod_pieces_avoided() -> u64 { static_batch::avoided() }
 
 /// Distances that choose what distant LOD is drawn (game units). The defaults are the
 /// owner's `FalloutPrefs.ini` values (the game's "Very High" preset, which ships as
@@ -335,6 +339,9 @@ pub struct LodState {
     meshes: HashMap<Chunk, Vec<Option<Handle<Mesh>>>>,
     /// Object blocks split by cell, for squares with loaded cells.
     pieces: HashMap<Grid, Pieces>,
+    /// Whole-block batches share the block's original visibility and fade lifetime.
+    #[cfg(target_os = "ios")]
+    whole_batches: HashMap<Grid, Vec<(Handle<Mesh>, Handle<NifMaterial>, Transform)>>,
     /// Frames in a row each square still waiting for its new or changed block was put off
     /// by the budget (cleared when its block goes in or it leaves the range).
     put_off_runs: HashMap<Grid, usize>,
@@ -603,6 +610,8 @@ impl LodState {
             block_entities: HashMap::new(),
             meshes: HashMap::new(),
             pieces: HashMap::new(),
+            #[cfg(target_os = "ios")]
+            whole_batches: HashMap::new(),
             put_off_runs: HashMap::new(),
             gen,
             trees: Default::default(),
@@ -973,6 +982,8 @@ pub fn update_lod(
         let squares: HashSet<Grid> = lod.squares.iter().copied().collect();
         lod.meshes.retain(|ch, _| chosen.contains(ch));
         lod.pieces.retain(|sq, _| squares.contains(sq));
+        #[cfg(target_os = "ios")]
+        lod.whole_batches.retain(|sq, _| squares.contains(sq));
         lod.put_off_runs.retain(|sq, _| squares.contains(sq));
         let gone: Vec<Chunk> = lod.terrain.keys().filter(|ch| !chosen.contains(ch)).copied().collect();
         for ch in gone {
@@ -1350,6 +1361,23 @@ fn spawn_block(
     let mut out = BlockEntities { key, steps, ..default() };
     let Some(model) = model else { return out };
     if key.present == 0 {
+        #[cfg(target_os = "ios")]
+        if static_batch::enabled() {
+            let parts = lod.whole_batches.entry((cx, cy)).or_insert_with(|| {
+                let candidates = model.shapes.iter().map(|s| static_batch::Part {
+                    geometry: s.cpu.as_deref().map(Cow::Borrowed),
+                    original: Some(s.mesh.clone()),
+                    material: s.material.clone(),
+                    transform: Transform::from_matrix(Mat4::from(model.root * s.transform)),
+                }).collect();
+                static_batch::publish(candidates, &mut models.meshes, &models.materials)
+            });
+            for (mesh, material, t) in parts {
+                out.entities.push(spawn_entity(commands, root, mesh.clone(), material.clone(), *t, Some(fade::complement(0)), &models.meshes));
+            }
+            out.drawn = !out.entities.is_empty();
+            return out;
+        }
         for s in &model.shapes {
             let t = Transform::from_matrix(Mat4::from(model.root * s.transform));
             out.entities.push(spawn_entity(commands, root, s.mesh.clone(), s.material.clone(), t, Some(fade::complement(0)),&models.meshes));
@@ -1357,7 +1385,7 @@ fn spawn_block(
         out.drawn = !model.shapes.is_empty();
         return out;
     }
-    let pieces = lod.pieces.entry((cx, cy)).or_insert_with(|| split_block(&model, (cx, cy), &mut models.meshes));
+    let pieces = lod.pieces.entry((cx, cy)).or_insert_with(|| split_block(&model, (cx, cy), &mut models.meshes, &models.materials));
     for (i, parts) in pieces.iter().enumerate() {
         if key.full & (1 << i) != 0 {
             continue;
@@ -1375,7 +1403,26 @@ fn spawn_block(
 /// which keep every object whole. A shape without usable segments is split by triangle
 /// instead, each going to the cell holding its centre (triangles reaching past the
 /// square go to the nearest edge cell).
-fn split_block(model: &PreparedModel, chunk: Grid, meshes: &mut Assets<Mesh>) -> Pieces {
+fn split_block(model: &PreparedModel, chunk: Grid, meshes: &mut Assets<Mesh>, _materials: &Assets<NifMaterial>) -> Pieces {
+    #[cfg(target_os = "ios")]
+    if static_batch::enabled() {
+        let mut cells: Vec<Vec<static_batch::Part<'_>>> = (0..CELLS).map(|_| Vec::new()).collect();
+        for s in &model.shapes {
+            let Some(m) = s.cpu.as_deref() else { continue };
+            let st = model.root * s.transform;
+            let transform = Transform::from_matrix(Mat4::from(st));
+            let parts = split_by_segment(m, &s.segments).unwrap_or_else(|| split_by_cell(m, &st, chunk));
+            for (i, part) in parts.into_iter().enumerate() {
+                if let Some(mesh) = part {
+                    cells[i].push(static_batch::Part {
+                        geometry: Some(Cow::Owned(mesh)), original: None,
+                        material: s.material.clone(), transform,
+                    });
+                }
+            }
+        }
+        return cells.into_iter().map(|parts| static_batch::publish(parts, meshes, _materials)).collect();
+    }
     let mut out: Pieces = vec![Vec::new(); CELLS];
     for s in &model.shapes {
         let Some(m) = s.cpu.as_deref() else { continue };

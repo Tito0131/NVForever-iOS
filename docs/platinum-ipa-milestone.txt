@@ -32,3 +32,10 @@ Native validation deferred at user direction. No compilation success, device val
 
 Native IPA requested (2026-12-10)
 Candidate: 105aa6c5a3be6b1d2a37a07958c9115cc7e5f8df. Final source/API inspection completed: reviewed GPU buffer field visibility, empty workload predicates, late presentation ordering, shader specialization and test definitions, texture usage and removal-event APIs, and retained build profile. No additional definite source blocker identified in reviewed sections. Native compilation remains authoritative; no successful compilation claimed. Retain build 238. Separate standalone fast-check deferred; mandatory preflight, native ARM64 compile and package checks remain enabled. Build authorized by user.
+
+
+Draw workload and gameplay reliability candidate (2026-12-11)
+Audited runtime source: b686c58c85630597d99216d455c1cf054448bdae
+Previous working baseline: native IPA build 263 (48716809474), 0.0.38.
+Scope: shared static geometry, bounded LOD batching, hierarchical occlusion, persistent scene tables, eligible shadow and transmission pass elimination, thermal pressure safeguards, reduced diagnostic overhead, NPC activity/social save persistence, elapsed-hour scheduling, GRA stock and restocking, companion equipment and touch controls. Native ICB remains opt-in. Preserve selected world resolution and normal 60 FPS target.
+Build authorized by user: existing cached macos-15-intel native IPA workflow, Rust 1.100.1, Xcode 26.3, ARM64 apple-a11, iOS 16 minimum, ios-performance profile. No separate integration check requested; retain mandatory workflow validation and packaging. No compilation success or measured performance gain asserted.

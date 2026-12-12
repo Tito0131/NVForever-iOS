@@ -3182,6 +3182,53 @@ pub fn write_binned_instance_buffers<BPI, GFBD>(
         // The reset system deactivates cached tables before this frame.
         // We clear/repack only after determining the complete current identity.
 
+        // Fast path: the simple one-to-one ordered multidraw case does not
+        // need a representative-entity hash table. Verify every representative,
+        // revision, and output offset before reusing the packed data. Mixed or
+        // reordered phases retain the established hash-map path below.
+        #[cfg(target_os = "ios")]
+        if platinum_persistent_scene_enabled()
+            && !batch_sets.is_empty()
+            && batch_sets.len() == view_binned_render_phase.multidrawable_meshes.len()
+            && batch_sets.len() == view_phase_bin_unpacking_buffers.packed_identity.len()
+        {
+            let unchanged = view_binned_render_phase.multidrawable_meshes.iter()
+                .zip(batch_sets.iter())
+                .zip(view_phase_bin_unpacking_buffers.packed_identity.iter())
+                .all(|(((key, set), batch), saved)| {
+                    let representative = batch.first_batch.representative_entity.1;
+                    if *representative == Entity::PLACEHOLDER
+                        || set.representative_entity() != Some(representative) {
+                        return false;
+                    }
+                    let PhaseItemExtraIndex::IndirectParametersIndex { ref range, .. } =
+                        batch.first_batch.extra_index else { return false; };
+                    *saved == PackedSceneIdentity {
+                        revision: set.platinum_scene_revision,
+                        indexed: key.indexed(),
+                        job: GpuSceneUnpackingJob {
+                            base_output_work_item_index: batch.first_work_item_index,
+                            base_indirect_parameters_index: range.start,
+                            batch_set_index: batch.index,
+                            bin_count: set.bin_count() as u32,
+                            first_indirect_parameters_index: batch.first_indirect_parameters_index,
+                            first_output_mesh_uniform_index: batch.first_output_mesh_uniform_index,
+                            ..default()
+                        },
+                    }
+                });
+            if unchanged {
+                let saved = &mut *view_phase_bin_unpacking_buffers;
+                saved.indexed.reactivate();
+                saved.non_indexed.reactivate();
+                PLATINUM_SCENE_REUSE[0].fetch_add(1, Ordering::Relaxed);
+                PLATINUM_SCENE_REUSE[1].fetch_add(
+                    (saved.indexed.instances.len() + saved.non_indexed.instances.len()) as u64,
+                    Ordering::Relaxed);
+                continue;
+            }
+        }
+
         // Our goal is to extract the output work item location and indirect
         // parameters info from the flat `batch_sets` list and to use it to
         // build each batch set's `GpuBinUnpackingMetadata`. To do that, we

@@ -258,7 +258,11 @@ impl Drop for PlatinumRecordingGuard {
 #[cfg(target_os = "ios")]
 fn platinum_cross_camera_enabled() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    // wgpu 30 defers HAL draw encoding until CommandEncoder::finish.
+    // Native ICB receipts must be consumed before the next camera's producer
+    // can retire or replace them. Never share a tail across those cameras.
     platinum_shared_camera_enabled() && platinum_batch_finish_enabled()
+        && !super::platinum_icb_enabled()
         && *ENABLED.get_or_init(|| std::env::var_os("NVF_PLATINUM_CROSS_CAMERA_ENCODER").as_deref()
             != Some(std::ffi::OsStr::new("0")))
 }
@@ -365,6 +369,21 @@ impl PendingCommandBuffers {
                 self.0.commands.append(&mut state.commands);
             }
         });
+    }
+
+    /// Complete CPU-side native recording before another camera can publish
+    /// ICB receipts. This is NOT a GPU submission or completion wait.
+    /// Keep the finished prefix in place, with all buffers in original order.
+    #[cfg(target_os = "ios")]
+    pub fn platinum_finish_icb_camera(&mut self) {
+        self.platinum_flush_recording();
+        let Some(first) = self.0.commands.iter()
+            .position(|command| !matches!(command, PendingCommandBuffer::Buffer(_)))
+        else { return; };
+        let finished: Vec<_> = self.0.commands.drain(first..)
+            .map(|command| PendingCommandBuffer::Buffer(finish_one(command)))
+            .collect();
+        self.0.commands.extend(finished);
     }
 
     pub fn push(&mut self, buffers: impl IntoIterator<Item = CommandBuffer>) {

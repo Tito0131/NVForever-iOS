@@ -213,6 +213,12 @@ pub fn camera_driver(
     // The tail is local to this camera-driver invocation, never to a later frame.
     #[cfg(target_os = "ios")]
     world.resource_mut::<PendingCommandBuffers>().platinum_break_camera_chain();
+    // wgpu records HAL draws at finish(), not when a render pass is
+    // dropped. Finish any preceding root work before publishing receipts.
+    #[cfg(target_os = "ios")]
+    if bevy_render::renderer::platinum_icb_enabled() {
+        world.resource_mut::<PendingCommandBuffers>().platinum_finish_icb_camera();
+    }
     for root_view in root_views {
         let mut run_schedule = true;
         let (schedule, view_entity);
@@ -301,6 +307,13 @@ pub fn camera_driver(
             }
             #[cfg(not(target_os = "ios"))]
             world.run_schedule(schedule);
+            // Distinct early/late/main receipts can coexist within a camera,
+            // but the next view may reuse the same indirect buffer and range.
+            // Encode this camera's draws now, without submitting the queue.
+            #[cfg(target_os = "ios")]
+            if bevy_render::renderer::platinum_icb_enabled() {
+                world.resource_mut::<PendingCommandBuffers>().platinum_finish_icb_camera();
+            }
         }
     }
     #[cfg(target_os = "ios")]

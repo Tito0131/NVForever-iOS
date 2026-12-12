@@ -1778,18 +1778,20 @@ impl crate::CommandEncoder for super::CommandEncoder {
         draw_count: u32,
     ) {
         #[cfg(target_os = "ios")]
-        if let Some(phase) = self.platinum_icb_phase
-            && self.state.raw_primitive_type == MTLPrimitiveType::Triangle
-            && (phase == super::PlatinumIcbPhase::Main || super::platinum_depth_icb_enabled())
-        {
-            if self.state.platinum_icb_pipeline {
-                if self.platinum_try_execute_icb(buffer, offset, draw_count, phase) {
-                    // One encoded native execute call, not draw_count individual API calls.
-                    self.platinum_draw_counts[self.platinum_draw_role][3] += 1;
-                    return;
+        if let Some(phase) = self.platinum_icb_phase {
+            // The vendored HAL is Rust edition 2021; avoid edition-2024 let chains.
+            if self.state.raw_primitive_type == MTLPrimitiveType::Triangle
+                && (phase == super::PlatinumIcbPhase::Main || super::platinum_depth_icb_enabled())
+            {
+                if self.state.platinum_icb_pipeline {
+                    if self.platinum_try_execute_icb(buffer, offset, draw_count, phase) {
+                        // One encoded native execute call, not draw_count individual API calls.
+                        self.platinum_draw_counts[self.platinum_draw_role][3] += 1;
+                        return;
+                    }
+                } else {
+                    super::platinum_icb::note_pipeline_rejection(draw_count);
                 }
-            } else {
-                super::platinum_icb::note_pipeline_rejection(draw_count);
             }
         }
         #[cfg(target_os = "ios")]

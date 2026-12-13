@@ -403,7 +403,10 @@ pub fn heading_named(p: &mut ChildSpawnerCommands, c: &mut Ctx, title: &str, nam
     let top = y0 - base(&c.kit.face(4).font) + THICK;
     let after = heading_title(p, c, title);
     let right = MAIN.max.x - right_in;
-    let name_w = c.text(p, 4, name, right, top, Align::Right, bright);
+    // Long item names must not overlap the menu heading.
+    let available=(right-after-TITLE_GAP).max(0.0);
+    let name=crate::pause::fit_text(|s|c.kit.face(4).font.width(s),name,available);
+    let name_w = c.text(p, 4, &name, right, top, Align::Right, bright);
     let stop = right - name_w - TITLE_GAP;
     if stop > after {
         c.line(p, after, y0, stop - after, THICK, line);

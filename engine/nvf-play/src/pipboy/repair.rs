@@ -125,7 +125,7 @@ fn on_row_over(over: On<PointerOver>, rows: Query<&RepairRow>, repair: Res<PipRe
 
 fn on_row_click(click: On<PointerClick>, rows: Query<&RepairRow>, mut out: MessageWriter<RepairInput>) {
     if let Ok(r) = rows.get(click.entity) {
-        out.write(if click.pointer_id == super::touch_items::POINTER {
+        out.write(if click.pointer.id == super::touch_items::POINTER {
             RepairInput::TouchUse(r.0)
         } else { RepairInput::Click(r.0) });
     }

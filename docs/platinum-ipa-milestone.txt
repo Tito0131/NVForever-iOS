@@ -56,3 +56,8 @@ Default-enabled native ICB and mobile combat IPA candidate (2026-12-12)
 Runtime source: ee2eb2da603c55e0dda2016fce64e27f4d0989e3
 Previous successful IPA: Build 364 (48929353911).
 User authorized native IPA compilation after final static integration audit. Includes bounded main/depth ICB, compaction, fallback and receipt ordering, compatible pass fusion, thermal cap recovery, melee controls, ammo cycle, held-fire reload and sneak HUD positioning. Native ICB requested by default with rollback retained. Keep normal cached Intel runner, Xcode 26.3, Rust 1.100.1, ARM64 apple-a11, iOS 16 minimum, ios-performance profile and mandatory workflow checks. No separate fast-check requested, no compiler or hardware validation claimed yet.
+
+
+Native development IPA requested (2026-12-12 local time)
+Source checkpoint: 7d84ca73d73fa9077acb6211088ed645080ff12b
+Previous successful IPA: build 383 (49029806222). User authorizes native IPA build with the streamlined cached Intel workflow. Expensive host SGSR2 and DDS regression checks are opt-in and not requested; retain mandatory preflight, runtime policy validation, native ARM64 compilation, executable verification and packaging. No separate fast check requested. This trigger changes documentation only; compilation and on-device validation remain pending.

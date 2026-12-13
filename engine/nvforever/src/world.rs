@@ -851,6 +851,9 @@ pub struct CellAhead {
     terrain: Option<TerrainPrep>,
     /// Its models were found all prepared.
     ready: bool,
+    /// Cell metadata/terrain is retained, but speculative model fan-out was
+    /// not admitted during preventative thermal pressure.
+    models_thermally_deferred: bool,
 }
 
 /// The read-ahead of the cells around the loaded ones (docs/design/streaming-hitches.md).
@@ -988,6 +991,23 @@ static CELL_ADMISSION_PEAK: std::sync::atomic::AtomicUsize = std::sync::atomic::
 #[cfg(target_os="ios")]
 static CELL_SPECULATION_DEFERRED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 #[cfg(target_os="ios")]
+static MODEL_FANOUT_DEFERRED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+#[cfg(target_os="ios")]
+static MODEL_FANOUT_ENTRIES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+#[cfg(target_os="ios")]
+static MODEL_FANOUT_RESUMED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+#[cfg(target_os="ios")]
+pub(crate) fn thermal_model_fanout_totals() -> (u64,u64,u64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    (MODEL_FANOUT_DEFERRED.load(Relaxed),MODEL_FANOUT_ENTRIES.load(Relaxed),MODEL_FANOUT_RESUMED.load(Relaxed))
+}
+
+// A retained outer cell may be promoted to the required grid after movement;
+// thermal pressure must never prevent its now-required model requests.
+fn defer_model_fanout(limit: Option<usize>, steps: i32, ring: i32) -> bool {
+    limit == Some(0) && steps >= ring
+}
+#[cfg(target_os="ios")]
 pub(crate) fn thermal_cell_speculation_deferrals() -> u64 {
     CELL_SPECULATION_DEFERRED.load(std::sync::atomic::Ordering::Relaxed)
 }
@@ -1073,18 +1093,33 @@ fn read_ahead_cells_with_limit(world: &WorldData, ahead: &mut ReadAhead, area: A
     let uncached=(-ring..=ring).filter(|_|start && candidates.is_none())
         .flat_map(|dx|(-ring..=ring).map(move |dy|(centre.0+dx,centre.1+dy)));
     let mut speculative_in_flight = speculative_limit.map_or(0, |_| ahead.listing.keys().filter(|c| steps(c) >= ring).count());
+    // Restart deferred fan-out gradually, not as a recovery-frame burst.
+    // Direct demand via cell_ready is independent of this discretionary limit.
+    let mut resumed_outer = false;
     for c in candidates.into_iter().flatten().copied().chain(uncached) {
             if late() { break; }
+            if steps(&c) < inner || skip(&c) || ahead.listing.contains_key(&c) {
+                continue;
+            }
+            let speculative = steps(&c) >= ring;
+            if let Some(a) = ahead.listed.get_mut(&c) {
+                if a.models_thermally_deferred
+                    && !defer_model_fanout(speculative_limit,steps(&c),ring)
+                    && (!speculative || !resumed_outer) {
+                    a.models_thermally_deferred = false;
+                    a.ready = models.models_ready(a.models.iter().map(|(p,s)| (p.as_str(),s.as_slice())));
+                    resumed_outer |= speculative;
+                    #[cfg(target_os="ios")]
+                    MODEL_FANOUT_RESUMED.fetch_add(1,std::sync::atomic::Ordering::Relaxed);
+                }
+                continue;
+            }
             #[cfg(target_os="ios")]
             if bounded && ahead.listing.len() >= FOREGROUND_CELL_IN_FLIGHT {
                 CELL_ADMISSION_HELD.fetch_add(1,std::sync::atomic::Ordering::Relaxed);
                 break;
             }
-            if steps(&c) < inner || skip(&c) || ahead.listing.contains_key(&c) || ahead.listed.contains_key(&c) {
-                continue;
-            }
             let Some(cell) = world.grid_cell(c) else { continue };
-            let speculative = steps(&c) >= ring;
             if speculative && speculative_limit.is_some_and(|limit| speculative_in_flight >= limit) {
                 #[cfg(target_os="ios")]
                 CELL_SPECULATION_DEFERRED.fetch_add(1,std::sync::atomic::Ordering::Relaxed);
@@ -1101,6 +1136,7 @@ fn read_ahead_cells_with_limit(world: &WorldData, ahead: &mut ReadAhead, area: A
                     models: cell_models(lo, schema, index, &refs, &hide, filter),
                     terrain: land.and_then(|l| prepare_terrain(lo, schema, l, c, tile, around, spec, draw)),
                     ready: false,
+                    models_thermally_deferred: false,
                 }
             });
             ahead.listing.insert(c, task);
@@ -1120,8 +1156,18 @@ fn read_ahead_cells_with_limit(world: &WorldData, ahead: &mut ReadAhead, area: A
         None => true,
     });
     for (c, mut a) in done.drain(..) {
-        // Past the deadline its models are asked for when the cell is (`cell_ready`).
-        if !late() {
+        // An already-running cell read can finish after thermal pressure rises.
+        // Retain its useful CPU data without spawning a fresh burst of model
+        // preparation and GPU asset uploads for cells outside the required grid.
+        if defer_model_fanout(speculative_limit,steps(&c),ring) {
+            a.models_thermally_deferred = true;
+            #[cfg(target_os="ios")]
+            {
+                use std::sync::atomic::Ordering::Relaxed;
+                MODEL_FANOUT_DEFERRED.fetch_add(1,Relaxed);
+                MODEL_FANOUT_ENTRIES.fetch_add(a.models.len() as u64,Relaxed);
+            }
+        } else if !late() {
             a.ready = models.models_ready(a.models.iter().map(|(p, s)| (p.as_str(), s.as_slice())));
         }
         ahead.listed.insert(c, a);
@@ -1130,7 +1176,15 @@ fn read_ahead_cells_with_limit(world: &WorldData, ahead: &mut ReadAhead, area: A
 
 #[cfg(test)]
 mod platinum_cell_admission_tests {
-    use super::{cell_priority,speculative_cell_limit};
+    use super::{cell_priority,speculative_cell_limit,defer_model_fanout};
+    #[test]
+    fn deferred_fanout_is_never_a_required_cell_gate() {
+        assert!(defer_model_fanout(Some(0),3,3));
+        assert!(defer_model_fanout(Some(0),4,3));
+        assert!(!defer_model_fanout(Some(0),2,3));
+        assert!(!defer_model_fanout(Some(2),3,3));
+        assert!(!defer_model_fanout(None,3,3));
+    }
     #[test]
     fn preventative_ranks_trim_only_extra_ring_admission() {
         assert_eq!(speculative_cell_limit(0),None);
@@ -1151,7 +1205,9 @@ mod platinum_cell_admission_tests {
 pub(crate) fn cell_ready(world: &WorldData, ahead: &mut ReadAhead, c: (i32, i32), models: &mut ModelCtx) -> bool {
     match ahead.listed.get_mut(&c) {
         Some(a) => {
-            // Asked again: a model read ahead long ago may have been released since.
+            // Direct demand overrides a prior speculative thermal deferral.
+            // A model read ahead long ago may also have been released since.
+            a.models_thermally_deferred = false;
             a.ready = models.models_ready(a.models.iter().map(|(p, s)| (p.as_str(), s.as_slice())));
             a.ready
         }

@@ -403,7 +403,11 @@ impl ThermalWorkload {
         // Release the ceiling immediately on Fair/Nominal, but keep the
         // strongest non-emergency workload tier until measured quiet recovery.
         let ceiling=if status>=6 || self.serious_ms>=60_000 {30}
-            else if status>=3 {45} else {0};
+            else if status>=3 {
+                // A polling gap or Critical -> Serious transition is not
+                // evidence that a previously required 30 FPS ceiling is safe to lift.
+                if self.protection_ceiling==30 {30} else {45}
+            } else if matches!(status,0|1) {0} else {self.protection_ceiling};
         if self.protection_ceiling!=ceiling {
             self.protection_ceiling=ceiling;
             self.protection_transitions=self.protection_transitions.saturating_add(1);
@@ -484,6 +488,8 @@ mod tests {
         p.interrupt();
         p.update(200_000,true,None);
         assert_eq!(p.cap(60),30,"suspension or missing feedback cannot release safety");
+        p.update(201_000,true,Some(3));
+        assert_eq!(p.cap(60),30,"Serious after an interrupted measurement must not release the existing ceiling");
         p.update(202_000,true,Some(1));
         assert_eq!(p.rank,3);
         for cap in [20,30,45,60] {assert_eq!(p.cap(cap),cap);}

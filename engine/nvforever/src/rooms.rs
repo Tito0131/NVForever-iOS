@@ -608,6 +608,17 @@ pub(crate) fn hierarchy_totals() -> [u64;3] {
     CLUSTER_TOTALS.each_ref().map(|v| v.load(std::sync::atomic::Ordering::Relaxed))
 }
 
+// Explicit ECS parameter lifetimes keep nested query data static for Bevy's
+// IntoSystem conversion; the queries themselves remain read-only.
+#[derive(bevy::ecs::system::SystemParam)]
+struct CoveredMenu<'w, 's> {
+    play: Option<Res<'w, State<nvf_play::PlayState>>>,
+    loading: Option<Res<'w, nvf_play::loading::Loading>>,
+    opaque: Query<'w, 's, (), With<nvf_play::interface::OpaqueMobileMenu>>,
+    menu_ui: Query<'w, 's, &'static Camera, With<crate::menu_view::MenuUiCamera>>,
+    world_cameras: Query<'w, 's, &'static Camera, With<Camera3d>>,
+}
+
 #[allow(clippy::type_complexity)]
 fn cull(
     mut commands: Commands,
@@ -620,15 +631,13 @@ fn cull(
     mut clusters: Local<ClusterFrame>,
     mut shadow_scratch: Local<Vec<Shadow>>,
     mut previous_cell: Local<Option<Option<u32>>>,
-    covered: (Option<Res<State<nvf_play::PlayState>>>, Option<Res<nvf_play::loading::Loading>>,
-        Query<(), With<nvf_play::interface::OpaqueMobileMenu>>,
-        Query<&Camera, With<crate::menu_view::MenuUiCamera>>, Query<&Camera, With<Camera3d>>),
+    covered: CoveredMenu,
     mut covered_last: Local<bool>,
 ) {
     let rooms = &mut *rooms;
     // Only a proven opaque surface with the existing camera hold fully applied
     // can defer visibility work. Do not infer coverage from PlayState::Menu.
-    let (play, loading, opaque, menu_ui, world_cameras) = covered;
+    let CoveredMenu { play, loading, opaque, menu_ui, world_cameras } = covered;
     let covered_now = cfg!(target_os = "ios")
         && play.as_ref().is_some_and(|s| *s.get() == nvf_play::PlayState::Menu)
         && !loading.as_ref().is_some_and(|l| l.active())

@@ -1513,6 +1513,26 @@ mod tests {
     }
 
     #[test]
+    fn prismatic_lens_retains_bonus_and_weapon_specific_beam_count() {
+        let mut forms=CombatForms::default();
+        let weapon=FormId(0x100);
+        let ammo=FormId(0x200);
+        forms.ammo.insert(ammo,AmmoStats {projectiles_per_shot:1,..Default::default()});
+        // Standard LAER adds two beams; Elijah's adds no beams.
+        for added in [2.0,0.0] {
+            let base=WeaponStats {base_damage:65,projectile_count:1,ammo:Some(ammo),
+                mods:vec![slot(1,1,"Split Beam",added,0.0)],..Default::default()};
+            forms.weapons.insert(weapon,base.clone());
+            let plain=forms.chain_with(weapon,&base,Some(ammo));
+            assert_eq!(plain.projectiles_per_shot,1);
+            let modified=base.modded(1);
+            let chain=forms.chain_with(weapon,&modified,Some(ammo));
+            assert_eq!(chain.projectiles_per_shot,1+added as u32);
+            assert!((chain.damage_per_projectile*chain.projectiles_per_shot as f32-84.5).abs()<0.001);
+        }
+    }
+
+    #[test]
     fn chain_with_ammo_and_numeric_ammo_effects_reach_combat_consumers() {
         let mut forms = CombatForms::default();
         let weap = FormId(0x100);

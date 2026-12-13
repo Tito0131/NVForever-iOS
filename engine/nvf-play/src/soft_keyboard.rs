@@ -147,6 +147,14 @@ mod tests {
         let (mut app, window) = scene(true);
         app.world_mut().resource_mut::<crate::chargen::ChargenMenus>().open_name_for_test();
         app.update();
+        if cfg!(target_os = "ios") {
+            assert!(!ime(&app, window), "iOS waits for a tap on the name field");
+            app.world_mut().spawn((
+                crate::chargen::name::NameField,
+                crate::ui_pointer::PointerState::Pressed,
+            ));
+            app.update();
+        }
         assert!(ime(&app, window));
         app.world_mut().resource_mut::<crate::chargen::ChargenMenus>().answer_for_test();
         app.update();

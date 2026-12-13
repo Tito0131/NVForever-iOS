@@ -1009,7 +1009,14 @@ impl CombatForms {
             None => (w.projectile, w.projectile.map(|_| "weapon")),
         };
         let projectiles_per_shot = match a.map(|a| a.projectiles_per_shot) {
-            Some(n) if n > 0 => n,
+            Some(n) if n > 0 => {
+                // Explicit ammo count overrides the *base* weapon count.
+                // Preserve the installed Split Beam count adjustment, derived
+                // from the original record rather than a guessed flag.
+                let delta = self.weapons.get(&weapon).map_or(0, |base|
+                    i64::from(w.projectile_count) - i64::from(base.projectile_count));
+                (i64::from(n) + delta).clamp(1, i64::from(u32::MAX)) as u32
+            }
             _ => w.projectile_count,
         };
         let explosion = projectile.and_then(|p| self.projectiles.get(&p)).and_then(ProjectileStats::explodes);
@@ -1020,7 +1027,7 @@ impl CombatForms {
             projectile,
             projectile_from,
             projectiles_per_shot,
-            damage_per_projectile: w.base_damage as f32 / projectiles_per_shot.max(1) as f32,
+            damage_per_projectile: w.base_damage as f32 * w.split_beam_mult.unwrap_or(1.0) / projectiles_per_shot.max(1) as f32,
             explosion,
             ammo_effects: a.map(|a| a.effects.clone()).unwrap_or_default(),
         }

@@ -477,6 +477,9 @@ pub fn figure(effect: Option<&str>, w: &WeaponStats, condition: f32) -> Option<(
         "Increase Zoom" => n("Zoom", w.sight_fov, false),
         "Split Beam" => n(super::labels::built_in_label("sInventoryDamage"), super::items::weapon_damage(w, condition), false),
         "Silence" | "Suppressor" => Some(("Noise", w.sound_level.clone().unwrap_or_default(), None)),
+        "Increase Projectile Speed" => n("Projectile speed ×", w.projectile_speed_mult.unwrap_or(1.0), true),
+        "Regenerate Ammo (shots)" => Some(("Ammo recycling", if w.free_fourth_shot {"Every fourth shot".into()} else {"Off".into()}, None)),
+        "Regenerate Ammo (seconds)" => n("Recharge time", w.regen_rate, true),
         _ => None,
     }
 }

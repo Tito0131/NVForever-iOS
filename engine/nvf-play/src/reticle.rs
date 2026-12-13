@@ -298,7 +298,7 @@ impl Prompt {
                 if mods != 0 { name = crate::menu::model::modded_name(name.clone(), mods); }
                 let prices = crate::menu::barter::Prices::from_settings(sim.forms);
                 let value = i.worth().map(|v| (prices.instance_value(v, condition, mods_value) * n as f32).round() as i32);
-                Some([weight_text(i.weight.map(|w| w * n as f32)), value_text(value)])
+                Some([weight_text(i.weight_with_mods(mods).map(|w| w * n as f32)), value_text(value)])
             }
             _ => None,
         });

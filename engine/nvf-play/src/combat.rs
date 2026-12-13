@@ -313,6 +313,9 @@ pub struct By {
     pub actor: FormId,
     pub weapon: FormId,
     pub ammo: Option<FormId>,
+    /// The installed flags at firing time; changing equipment in flight must
+    /// not alter an already-fired projectile's damage.
+    pub mods: u8,
     /// It does no damage ([`ActorFire::harmless`]).
     pub harmless: bool,
     /// The only actor it can strike ([`ActorFire::sure`]).
@@ -3114,7 +3117,7 @@ fn equip_sync_step(c: &mut Combat, sim: &mut SimState, anim: &mut WeaponAnim, ke
         chain.projectiles_per_shot
     );
     if c.mods != 0 {
-        info!("combat: weapon {} mods {} on: damage {}, clip {}, min spread {:.2}, sight FOV {:.0}", w.edid.as_deref().unwrap_or("?"), c.mods, w.base_damage, w.clip_size, w.min_spread, w.sight_fov);
+        info!("combat: weapon {} mods {} on: damage {:.2}, base damage {}, split multiplier {:.2}, clip {}, min spread {:.2}, sight FOV {:.0}, free fourth shot {}", w.edid.as_deref().unwrap_or("?"), c.mods, w.base_damage as f32 * w.split_beam_mult.unwrap_or(1.0), w.base_damage, w.split_beam_mult.unwrap_or(1.0), w.clip_size, w.min_spread, w.sight_fov, w.free_fourth_shot);
     }
 }
 
@@ -4379,7 +4382,7 @@ pub(crate) fn fire(
                     let dir = vec::normalize(p.vel);
                     c.next_visual += 1;
                     let from_muzzle = anim.muzzle.is_some() && leaving.seen.at(leaving.origin, 0.0) != eye;
-                    let by = By { actor: FormId::PLAYER_REF, weapon: id, ammo: c.ammo, harmless: false, sure: None, vats: vats_shot.is_some(), sneaking: control.sneak };
+                    let by = By { actor: FormId::PLAYER_REF, weapon: id, ammo: c.ammo, mods: c.mods, harmless: false, sure: None, vats: vats_shot.is_some(), sneaking: control.sneak };
                     let vats_aim = vats_shot.filter(|_| p.explosion.is_some() && !p.mine);
                     c.flying.push(Flying { p, vats_aim, nearest: f32::INFINITY, told_off: false, id: c.next_visual, proj, shown, dir, from_muzzle, origin: leaving.origin, seen: leaving.seen, tracer, projectiles_per_shot: chain.projectiles_per_shot, force, by, rref: None, registered: false, speed_mult: 1.0, ended_at: None, gassed: Vec::new(), proj_zones_hit: Vec::new() });
                 }
@@ -5767,7 +5770,9 @@ fn actor_attacks(
         let own = if s.shooter == FormId::PLAYER_REF { PLAYER } else { s.shooter.0 as ActorId };
         let carried = |a: FormId| sim.world.peek(s.shooter).and_then(|st| st.inventory.as_ref()).is_some_and(|i| i.count(a) > 0);
         let ammo = c.forms.ammo_for(s.weapon, carried);
-        let Some(chain) = c.forms.chain(s.weapon, ammo) else { grenade_probe.finish_request(probe_request, 0); continue };
+        let mods = sim.world.peek(s.shooter).and_then(|st| st.inventory.as_ref()).map_or(0, |i| i.mods_in_use(s.weapon));
+        let Some(w) = c.forms.weapons.get(&s.weapon).map(|w| w.modded(mods)) else { grenade_probe.finish_request(probe_request, 0); continue };
+        let chain = c.forms.chain_with(s.weapon, &w, ammo);
         let launch = projectile_launch::resolve(&c.forms, &chain, script.as_deref().and_then(|s| s.rt.as_ref()).map(|rt| &rt.game));
         let chain = launch.chain;
         let projectile = launch.projectile.as_ref();
@@ -5780,9 +5785,7 @@ fn actor_attacks(
             shot::leaving(&world, s.origin, s.aim, s.muzzle, reach, Some(own), false)
         };
         let seen_from = leaving.seen.at(leaving.origin, 0.0);
-        // The mods of the unit in use (the equipped one, else the next to equip), as
-        // they are at the shot: its sound and its loudness for detection.
-        let mods = sim.world.peek(s.shooter).and_then(|st| st.inventory.as_ref()).map_or(0, |i| i.mods_in_use(s.weapon));
+        // Use the same installed flags for the shot, its sound and detection.
         fired.write(ShotFired { projectile: proj, weapon: s.weapon, mods, shooter: s.shooter, at: Some(seen_from), dir: Some(leaving.aim) });
         // The player's tweak: an NPC's spent round leaves it its case, as the player's does
         // (no perks) [design: docs/design/tweaks.md].
@@ -5808,13 +5811,12 @@ fn actor_attacks(
             }
         }
         let (tracer_chance, force) = projectile.map_or((0.0, 0.0), |p| (p.tracer_chance, p.impact_force));
-        let by = By { actor: s.shooter, weapon: s.weapon, ammo, harmless: s.harmless, sure: s.sure, vats: false, sneaking: false };
+        let by = By { actor: s.shooter, weapon: s.weapon, ammo, mods, harmless: s.harmless, sure: s.sure, vats: false, sneaking: false };
         let rng = &mut c.rng;
         let mut rand = || rng.next_f32();
         let mut ps = projectile.map_or_else(Vec::new, |p| shot::fire_projectile(p, &chain, leaving.origin, leaving.aim, s.cone, Some(own), gravity, &c.tuning, &mut rand));
         // The mods on the unit it uses: Increase Projectile Speed (weapon-data-fields.md §5).
-        let mods = sim.world.peek(s.shooter).and_then(|st| st.inventory.as_ref()).map_or(0, |i| i.mods_in_use(s.weapon));
-        if let Some(m) = c.forms.weapons.get(&s.weapon).filter(|_| mods != 0).and_then(|w| w.modded(mods).projectile_speed_mult) {
+        if let Some(m) = w.projectile_speed_mult {
             ps.iter_mut().for_each(|p| p.speed_up(m));
         }
         // A grenade dropped live by its dying holder falls rather than flies (`death_drops`).
@@ -6223,7 +6225,7 @@ fn fly(
             for f in flying.iter_mut() {
                 if !f.registered {
                     f.registered = true;
-                    let damage = forms.weapons.get(&f.by.weapon).map_or(0.0, |w| w.base_damage as f32);
+                    let damage = forms.weapons.get(&f.by.weapon).map_or(0.0, |w| w.modded(f.by.mods).base_damage as f32);
                     f.rref = rt.game.projectile_fired(f.proj, f.by.actor, f.by.weapon, damage, f.p.pos);
                     debug!("combat: shot reference {:?} for {} (speed {:.0}, hitscan {})", f.rref, f.proj, f.p.speed, f.p.hitscan);
                 }
@@ -6928,12 +6930,7 @@ fn fly(
         // [design] NPCs carrying an already-modded weapon (e.g. player-modded) apply its
         // weapon-mod stats (`WeaponStats::modded`) even when `npc-weapon-mods` is off;
         // unmodded NPC weapons (`mods == 0`) stay identical to base weapon stats.
-        let w = if p.by.actor == FormId::PLAYER_REF {
-            c.player_stats(id)
-        } else {
-            let mods = sim.world.peek(p.by.actor).and_then(|st| st.inventory.as_ref()).map_or(0, |i| i.mods_in_use(id));
-            c.forms.weapons.get(&id).map(|w| if mods != 0 { w.modded(mods) } else { w.clone() })
-        };
+        let w = c.forms.weapons.get(&id).map(|w| w.modded(p.by.mods));
         let Some(mut w) = w else { continue };
         let game_ref = script.as_deref().and_then(|s| s.rt.as_ref()).map(|rt| &rt.game);
         script_weapon_critical_damage(game_ref, id, &mut w);
@@ -7859,7 +7856,7 @@ mod tests {
 
     #[test]
     fn a_blast_hit_is_its_causes_not_the_players() {
-        let by = By { actor: FormId(0x000F5704), weapon: FormId(0x000906DA), ammo: None, harmless: false, sure: None, vats: false, sneaking: false };
+        let by = By { actor: FormId(0x000F5704), weapon: FormId(0x000906DA), ammo: None, mods: 0, harmless: false, sure: None, vats: false, sneaking: false };
         let expl = FormId(0xFF00_0042);
         let info = blast_hit_info(Some(Cause::of(&by)), Some(expl), 125.0);
         assert_eq!(

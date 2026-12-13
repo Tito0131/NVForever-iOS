@@ -469,6 +469,23 @@ pub fn info_of(r: &Row, combat: Option<&crate::combat::Combat>, sim: &mut SimSta
             });
         }
     }
+    // Both original tile cards and the fallback renderer consume effects.
+    // Append installed mod names without replacing enchantment/poison text.
+    if r.mods != 0 {
+        if let Some(w) = cf.and_then(|f|f.weapons.get(&r.item)) {
+            let names: Vec<_> = w.mods.iter()
+                .filter(|m| r.mods & fnv_combat::data::mod_flag(m.slot) != 0)
+                .filter_map(|m|m.item)
+                .map(|id|crate::menu::model::display_name(sim.forms,id)).collect();
+            if !names.is_empty() {
+                let line=format!("Mods: {}",names.join(", "));
+                i.effects=Some(match i.effects.take() {
+                    Some(own)=>format!("{own}; {line}"),
+                    None=>line,
+                });
+            }
+        }
+    }
     i
 }
 

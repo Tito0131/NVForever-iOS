@@ -924,8 +924,8 @@ pub fn allocate_uniforms(
 // Per-stage counters: nonempty passes, empty passes avoided, dispatches,
 // workgroups, pipeline not ready. Count recorded work, not GPU completion.
 #[cfg(target_os = "ios")]
-static PREPROCESS_DISPATCH_TOTALS: [[core::sync::atomic::AtomicU64; 5]; 2] =
-    [const { [const { core::sync::atomic::AtomicU64::new(0) }; 5] }; 2];
+static PREPROCESS_DISPATCH_TOTALS: [[core::sync::atomic::AtomicU64; 5]; 3] =
+    [const { [const { core::sync::atomic::AtomicU64::new(0) }; 5] }; 3];
 
 fn note_preprocess_dispatches(stage: usize, values: [u64; 5]) {
     #[cfg(target_os = "ios")]
@@ -937,7 +937,7 @@ fn note_preprocess_dispatches(stage: usize, values: [u64; 5]) {
 }
 
 #[cfg(target_os = "ios")]
-pub fn platinum_preprocess_dispatch_totals() -> [[u64; 5]; 2] {
+pub fn platinum_preprocess_dispatch_totals() -> [[u64; 5]; 3] {
     core::array::from_fn(|i| core::array::from_fn(|j|
         PREPROCESS_DISPATCH_TOTALS[i][j].load(core::sync::atomic::Ordering::Relaxed)))
 }
@@ -1467,29 +1467,20 @@ fn late_gpu_preprocess_record(
 
     let Some(preprocess_pipeline_id) = maybe_pipeline_id else {
         warn_once!("The build mesh uniforms pipeline wasn't ready");
+        note_preprocess_dispatches(2, [0,0,0,0,1]);
         return;
     };
 
     let Some(preprocess_pipeline) = pipeline_cache.get_compute_pipeline(preprocess_pipeline_id)
     else {
         // This will happen while the pipeline is being compiled and is fine.
+        note_preprocess_dispatches(2, [0,0,0,0,1]);
         return;
     };
 
-    let diagnostics = ctx.diagnostic_recorder();
-    let diagnostics = diagnostics.as_deref();
-
-    let command_encoder = ctx.command_encoder();
-
-    let mut compute_pass = command_encoder.begin_compute_pass(&ComputePassDescriptor {
-        label: Some("late_mesh_preprocessing"),
-        timestamp_writes: None,
-    });
-
-    let pass_span = diagnostics.pass_span(&mut compute_pass, "late_mesh_preprocessing");
-
-    compute_pass.set_pipeline(preprocess_pipeline);
-
+    // Discover real indirect jobs before opening the encoder. The GPU
+    // supplies each dispatch size; never infer zero work from a CPU count.
+    let mut jobs: SmallVec<[(&BindGroup, &Buffer, u32); 16]> = SmallVec::new();
     // Loop over each phase. Because we built the phases in parallel,
     // each phase has a separate set of instance buffers.
     for (phase_type_id, batched_phase_instance_buffers) in
@@ -1535,44 +1526,38 @@ fn late_gpu_preprocess_record(
             continue;
         };
 
-        let mut dynamic_offsets: SmallVec<[u32; 1]> = smallvec![];
-        dynamic_offsets.push(view_uniform_offset.offset);
-
-        // If there's no space reserved for work items, then don't
-        // bother doing the dispatch, as there can't possibly be any
-        // meshes of the given class (indexed or non-indexed) in this
-        // phase.
-
-        // Transform and cull indexed meshes if there are any.
-        if let Some(late_indexed_bind_group) = maybe_late_indexed_bind_group {
-            set_occlusion_immediates(
-                &mut compute_pass, *late_indirect_parameters_indexed_offset, use_depth_pyramid,
-            );
-
-            compute_pass.set_bind_group(0, late_indexed_bind_group, &dynamic_offsets);
-            compute_pass.dispatch_workgroups_indirect(
-                late_indexed_indirect_parameters_buffer,
-                (*late_indirect_parameters_indexed_offset as u64)
-                    * (size_of::<LatePreprocessWorkItemIndirectParameters>() as u64),
-            );
+        if let Some(group) = maybe_late_indexed_bind_group {
+            jobs.push((group, late_indexed_indirect_parameters_buffer, *late_indirect_parameters_indexed_offset));
         }
-
-        // Transform and cull non-indexed meshes if there are any.
-        if let Some(late_non_indexed_bind_group) = maybe_late_non_indexed_bind_group {
-            set_occlusion_immediates(
-                &mut compute_pass, *late_indirect_parameters_non_indexed_offset, use_depth_pyramid,
-            );
-
-            compute_pass.set_bind_group(0, late_non_indexed_bind_group, &dynamic_offsets);
-            compute_pass.dispatch_workgroups_indirect(
-                late_non_indexed_indirect_parameters_buffer,
-                (*late_indirect_parameters_non_indexed_offset as u64)
-                    * (size_of::<LatePreprocessWorkItemIndirectParameters>() as u64),
-            );
+        if let Some(group) = maybe_late_non_indexed_bind_group {
+            jobs.push((group, late_non_indexed_indirect_parameters_buffer, *late_indirect_parameters_non_indexed_offset));
         }
     }
+    if jobs.is_empty() {
+        note_preprocess_dispatches(2, [0,1,0,0,0]);
+        return;
+    }
 
+    let diagnostics = ctx.diagnostic_recorder();
+    let diagnostics = diagnostics.as_deref();
+    let mut compute_pass = ctx.command_encoder().begin_compute_pass(&ComputePassDescriptor {
+        label: Some("late_mesh_preprocessing"),
+        timestamp_writes: None,
+    });
+    let pass_span = diagnostics.pass_span(&mut compute_pass, "late_mesh_preprocessing");
+    compute_pass.set_pipeline(preprocess_pipeline);
+    let dispatches = jobs.len() as u64;
+    let dynamic_offsets = [view_uniform_offset.offset];
+    for (group, buffer, offset) in jobs {
+        set_occlusion_immediates(&mut compute_pass, offset, use_depth_pyramid);
+        compute_pass.set_bind_group(0, group, &dynamic_offsets);
+        compute_pass.dispatch_workgroups_indirect(buffer, u64::from(offset)
+            * (size_of::<LatePreprocessWorkItemIndirectParameters>() as u64));
+    }
     pass_span.end(&mut compute_pass);
+    // Late workgroup counts are GPU-generated; count recorded indirect
+    // dispatches only, not guessed workgroup counts or execution.
+    note_preprocess_dispatches(2, [1,0,dispatches,0,0]);
 }
 
 // A separate compute pass is retained for indirect generation: it consumes

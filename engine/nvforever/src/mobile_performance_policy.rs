@@ -181,6 +181,8 @@ pub(super) struct Sustained {
     window_ms: f64,
     window_frames: u32,
     last_target: Option<u32>,
+    last_status: Option<i32>,
+    adaptation_enabled: bool,
     last_ms: Option<u64>,
     last_change: Option<u64>,
     cool_since: Option<u64>,
@@ -189,13 +191,24 @@ pub(super) struct Sustained {
 impl Sustained {
     pub fn update(&mut self, now: u64, delta_ms: f64, enabled: bool, gameplay: bool,
                   status: Option<i32>, baseline: u8, cap: u32) {
-        if !enabled || status.is_none() {
+        let Some(status)=status else {
             *self=Self::default();
             return;
+        };
+        // Cadence measurement is independent of consent to change resolution.
+        // Manual mode always has zero adaptive rank, but still reports fresh
+        // foreground update FPS. Reset the observation when switching policy.
+        let adaptation_changed=self.adaptation_enabled!=enabled;
+        self.adaptation_enabled=enabled;
+        if !enabled {
+            self.rank=0;
+            self.last_change=None;
+            self.cool_since=None;
         }
-        let status=status.unwrap();
         let target=sustained_gameplay_cap(cap);
-        if self.last_target.replace(target)!=Some(target) {
+        let target_changed=self.last_target.replace(target)!=Some(target);
+        let status_changed=self.last_status.replace(status)!=Some(status);
+        if target_changed || status_changed || adaptation_changed {
             // A deliberate change in the admission ceiling invalidates the
             // old cadence window, not the observed thermal workload floor.
             self.window_ms=0.0;
@@ -218,7 +231,7 @@ impl Sustained {
         }
         let thermal_floor=if status>=3 {4} else if self.fair_ms>=30000 {4}
             else if self.fair_ms>=15000 {3} else if self.fair_ms>=5000 {2} else {0};
-        if thermal_floor>self.rank {
+        if enabled && thermal_floor>self.rank {
             self.rank=thermal_floor;
             self.last_change=Some(now);
             self.cool_since=None;
@@ -241,6 +254,7 @@ impl Sustained {
         self.fps=Some(fps);
         self.window_ms=0.0;
         self.window_frames=0;
+        if !enabled { return; }
         let target=target as f32;
         if fps<target*0.90 {
             self.cool_since=None;
@@ -709,6 +723,28 @@ mod tests {
         for i in 1..=230 {p.update(4500+i*22,1000.0/45.0,true,true,Some(0),0,45);}
         assert!(p.fps.is_some_and(|fps|(fps-45.0).abs()<0.01));
         assert_eq!(p.rank,0);
+    }
+    #[test]
+    fn fixed_resolution_measures_cadence_without_adaptive_rank() {
+        let mut p=Sustained::default();
+        for n in 0..=300 {
+            p.update(n*20,20.0,false,true,Some(1),1,60);
+            assert_eq!(p.rank,0);
+        }
+        assert!(p.fps.is_some_and(|fps|(fps-50.0).abs()<0.01));
+        p.update(6020,20.0,false,true,Some(3),1,45);
+        assert!(p.fps.is_none());
+        assert_eq!(p.rank,0);
+        for n in 1..=250 {
+            p.update(6020+n*25,25.0,false,true,Some(3),1,45);
+        }
+        assert!(p.fps.is_some_and(|fps|(fps-40.0).abs()<0.01));
+        assert_eq!(p.rank,0);
+        p.update(13000,25.0,false,false,Some(3),1,45);
+        assert!(p.fps.is_none());
+        p.update(13025,25.0,true,true,Some(3),1,45);
+        assert_eq!(p.rank,4);
+        assert!(p.fps.is_none());
     }
     #[test]
     fn sustained_excludes_menu_and_interruption_from_frame_feedback() {

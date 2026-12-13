@@ -409,6 +409,7 @@ pub(super) struct Pool {
     depth_attempted: bool,
     depth_executed: u32,
     depth_empty_frames: u8,
+    depth_empty_preparation_frames: u8,
     main_disabled_at_support: Option<u64>,
     depth_disabled_at_support: Option<u64>,
     main_parked_frames: u32,
@@ -469,7 +470,9 @@ impl Device {
             p.empty_consumer_frames, p.main_prepared != 0, p.main_executed != 0);
         p.previous_frame_compaction = compaction_worth_trying(p.prepared_this_frame, p.executed_this_frame);
         p.depth_empty_frames = next_empty_consumer_frames(
-            p.depth_empty_frames, p.depth_attempted || p.depth_prepared != 0, p.depth_executed != 0);
+            p.depth_empty_frames, p.depth_prepared != 0, p.depth_executed != 0);
+        p.depth_empty_preparation_frames = next_empty_consumer_frames(
+            p.depth_empty_preparation_frames, p.depth_attempted, p.depth_prepared != 0);
         // Main and depth have independent admission. In particular, a textured
         // color pipeline rejecting ICB support must not disable compatible
         // depth-only pipelines. Retry only on a new supported pipeline or
@@ -495,6 +498,7 @@ impl Device {
             p.depth_disabled_at_support = None;
             p.depth_parked_frames=0;
             p.depth_empty_frames = 0;
+            p.depth_empty_preparation_frames = 0;
             DEPTH_SUSPEND_REASON.store(0, atomic::Ordering::Relaxed);
         }
         p.empty_preparation_frames = next_empty_consumer_frames(
@@ -522,11 +526,16 @@ impl Device {
                 log::warn!("platinum main ICB lane suspended: reason={reason}, support_generation={support}; preserving ordinary indirect draws and independent depth admission");
             }
         }
-        if p.depth_disabled_at_support.is_none() && p.depth_empty_frames >= MAX_EMPTY_CONSUMER_FRAMES {
-            p.depth_disabled_at_support = Some(support);
-            p.depth_parked_frames=0;
-            DEPTH_SUSPEND_REASON.store(5, atomic::Ordering::Relaxed);
-            log::warn!("platinum depth ICB lane suspended: support_generation={support}; preserving ordinary indirect draws");
+        if p.depth_disabled_at_support.is_none() {
+            let reason=if p.depth_empty_frames >= MAX_EMPTY_CONSUMER_FRAMES {2}
+                else if p.depth_empty_preparation_frames >= MAX_EMPTY_CONSUMER_FRAMES {5}
+                else {0};
+            if reason!=0 {
+                p.depth_disabled_at_support = Some(support);
+                p.depth_parked_frames=0;
+                DEPTH_SUSPEND_REASON.store(reason, atomic::Ordering::Relaxed);
+                log::warn!("platinum depth ICB lane suspended: reason={reason}, support_generation={support}; preserving ordinary indirect draws");
+            }
         }
         MAIN_ADMITTED.store(p.main_disabled_at_support.is_none(), atomic::Ordering::Relaxed);
         DEPTH_ADMITTED.store(p.depth_disabled_at_support.is_none(), atomic::Ordering::Relaxed);

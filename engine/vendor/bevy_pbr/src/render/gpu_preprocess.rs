@@ -1213,9 +1213,14 @@ fn early_gpu_preprocess_record(
         let Some(view_uniform_offset) = view_uniform_offset else {
             continue;
         };
+        // Historical rejection is only a prediction. During asynchronous
+        // pipeline creation, never defer a mesh to a late recovery pass
+        // whose shader cannot run. Current frustum tests remain active.
         let use_depth_pyramid = match platinum_occlusion_history_reset(depth_path) {
             Some(true) => false,
-            Some(false) => depth_pyramid.is_some_and(|pyramid| pyramid.has_camera_reduction(frame.wrapping_sub(1))),
+            Some(false) => preprocess_pipelines.late_gpu_occlusion_culling_preprocess
+                .pipeline_id.is_some_and(|id| pipeline_cache.get_compute_pipeline(id).is_some())
+                && depth_pyramid.is_some_and(|pyramid| pyramid.has_camera_reduction(frame.wrapping_sub(1))),
             None => true,
         };
 

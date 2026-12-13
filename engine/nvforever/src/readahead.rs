@@ -282,7 +282,7 @@ type AnimsKey = (String, Body, Option<&'static str>, Vec<&'static str>);
 
 enum Job {
     /// Resolve the actor and start reading what it is drawn from.
-    Actor { reference: u32, base: u32, creature: bool },
+    Actor { reference: u32, base: u32, creature: bool, speculative: bool },
     /// Prepare the part (or with `true` the skeleton) at this path once it has been read.
     Prepare(String, bool),
     /// Read the FaceGen file (`.egm`, `.egt`) at this path on a worker thread.
@@ -306,6 +306,7 @@ pub struct ReadAhead {
     unseen: bool,
     /// The cell the last ring was listed around.
     centre: Option<(i32, i32)>,
+    ring_deferred: bool,
     jobs: VecDeque<Job>,
     /// Paths queued to prepare (not twice).
     queued: HashSet<String>,
@@ -357,7 +358,25 @@ pub struct ReadAhead {
 /// One cell's placed actors: reference, base, creature.
 type CellActors = Vec<(u32, u32, bool)>;
 
+#[cfg(target_os="ios")]
+static THERMAL_RING_DEFERRALS: AtomicU64 = AtomicU64::new(0);
+#[cfg(target_os="ios")]
+static THERMAL_ACTOR_JOBS_REMOVED: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(target_os="ios")]
+pub(crate) fn thermal_actor_speculation_totals() -> (u64,u64) {
+    (THERMAL_RING_DEFERRALS.load(Ordering::Relaxed),THERMAL_ACTOR_JOBS_REMOVED.load(Ordering::Relaxed))
+}
+
 impl ReadAhead {
+    // Unresolved ring plans are optional. Never discard already requested
+    // dependencies, startup plans or completed/in-flight assets.
+    fn discard_speculative_actor_plans(&mut self) -> usize {
+        let before = self.jobs.len();
+        self.jobs.retain(|j| !matches!(j, Job::Actor { speculative: true, .. }));
+        before - self.jobs.len()
+    }
+
     fn collect_anims(&mut self) {
         self.anims.retain_mut(|(key, task)| {
             if check_ready(task).is_some() {
@@ -602,7 +621,7 @@ pub fn read_ahead(
         };
         for (r, base, creature) in actors {
             if listed.insert(r) {
-                ahead.jobs.push_back(Job::Actor { reference: r, base, creature });
+                ahead.jobs.push_back(Job::Actor { reference: r, base, creature, speculative: false });
             }
         }
         ahead.actors_listed += listed.len();
@@ -610,7 +629,19 @@ pub fn read_ahead(
     }
     // Outdoors, once the start's cells are in.
     let centre = streamer.centre.filter(|_| streamer.interior.is_none() && streamer.settled);
-    if centre.is_some() && centre != ahead.centre {
+    let defer_ring = !unseen && pace.speculative_rank() >= 2;
+    if defer_ring && !ahead.ring_deferred {
+        let removed = ahead.discard_speculative_actor_plans();
+        #[cfg(target_os="ios")]
+        {
+            THERMAL_RING_DEFERRALS.fetch_add(1,Ordering::Relaxed);
+            THERMAL_ACTOR_JOBS_REMOVED.fetch_add(removed as u64,Ordering::Relaxed);
+        }
+        #[cfg(not(target_os="ios"))]
+        let _ = removed;
+    }
+    ahead.ring_deferred = defer_ring;
+    if !defer_ring && centre.is_some() && centre != ahead.centre {
         let _span = info_span!("readahead::list_ring").entered();
         let cells = ring(centre.unwrap_or_default(), streamer.radius);
         let mut listed = HashSet::new();
@@ -618,13 +649,13 @@ pub fn read_ahead(
             let actors = ahead.cell_actors.1.entry(g).or_insert_with(|| grid_actors(&world, g));
             for &(r, base, creature) in actors.iter() {
                 if listed.insert(r) {
-                    ahead.jobs.push_back(Job::Actor { reference: r, base, creature });
+                    ahead.jobs.push_back(Job::Actor { reference: r, base, creature, speculative: true });
                 }
             }
         }
         for (r, base, creature) in residents.as_deref().map(|res| res.undrawn_in(world.world, &cells)).unwrap_or_default() {
             if listed.insert(r) {
-                ahead.jobs.push_back(Job::Actor { reference: r, base, creature });
+                ahead.jobs.push_back(Job::Actor { reference: r, base, creature, speculative: true });
             }
         }
         ahead.rings += 1;
@@ -647,7 +678,8 @@ pub fn read_ahead(
     ahead.anims_wanted.clear();
     // Waiting actors ask every frame; one not asked for in a few frames was drawn or left view.
     ahead.equipment.next_frame(STILL_WANTED_FRAMES);
-    ahead.centre = centre;
+    // Invalidate the last ring while deferred so recovery lists only the current ring.
+    ahead.centre = if defer_ring { None } else { centre };
     // FaceGen files read: into the cache (unless read here meanwhile).
     if !ahead.facegen.is_empty() {
         let mut cache = aw.facegen.lock().expect("facegen cache");
@@ -692,7 +724,7 @@ pub fn read_ahead(
         left -= 1;
         let Some(job) = ahead.jobs.pop_front() else { break };
         match job {
-            Job::Actor { reference, base, creature } => {
+            Job::Actor { reference, base, creature, .. } => {
                 let _span = info_span!("readahead::plan").entered();
                 let shared = sim.as_deref().map(|s| &s.world);
                 let equipment_world = residents.as_deref().map_or(shared, |r| r.prefetch_world(reference, shared));
@@ -805,6 +837,17 @@ pub fn report(mut exit: MessageReader<AppExit>, ahead: Res<ReadAhead>) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn thermal_deferral_keeps_startup_and_requested_dependencies() {
+        let mut ahead = super::ReadAhead::default();
+        ahead.jobs.push_back(super::Job::Actor { reference: 1, base: 2, creature: false, speculative: false });
+        ahead.jobs.push_back(super::Job::Actor { reference: 3, base: 4, creature: true, speculative: true });
+        ahead.jobs.push_back(super::Job::Prepare("required.nif".into(), false));
+        assert_eq!(ahead.discard_speculative_actor_plans(),1);
+        assert!(matches!(ahead.jobs.pop_front(),Some(super::Job::Actor { reference:1, .. })));
+        assert!(matches!(ahead.jobs.pop_front(),Some(super::Job::Prepare(_,false))));
+        assert!(ahead.jobs.is_empty());
+    }
     use super::*;
     use bevy::ecs::system::RunSystemOnce;
 
@@ -933,7 +976,7 @@ mod tests {
         let waiting = Plan { parts: vec!["inside.nif".into()], skeleton: "inside_skel.nif".into(),
             prefix: Some("2hr"), facegen: vec!["inside.egm".into()], ..ring.clone() };
         let mut ahead = ReadAhead::default();
-        ahead.jobs.push_back(Job::Actor { reference: 7, base: 8, creature: false });
+        ahead.jobs.push_back(Job::Actor { reference: 7, base: 8, creature: false, speculative: true });
         assert!(!ahead.queue_plan(&ring, false, true, false, |_| PartState::Reading, |_| false));
         assert!(!ahead.queue_plan(&waiting, false, true, false, |_| PartState::Reading, |_| false));
         ahead.want(&waiting);

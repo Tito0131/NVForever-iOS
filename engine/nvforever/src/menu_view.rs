@@ -113,6 +113,10 @@ fn release(
 struct QuietMenu {
     surface: Option<Entity>,
     since: Option<std::time::Duration>,
+    #[cfg(target_os = "ios")]
+    last_admission: Option<&'static str>,
+    #[cfg(target_os = "ios")]
+    last_idle: bool,
 }
 impl QuietMenu {
     fn update(&mut self, surface: Option<Entity>, now: std::time::Duration, activity: bool) -> bool {
@@ -134,7 +138,7 @@ impl QuietMenu {
 fn quiet_menu_admission(
     time: Res<Time<Real>>,
     mut runtime: Option<ResMut<crate::mobile_performance::ThermalRuntime>>,
-    play: Option<Res<State<nvf_play::PlayState>>>,
+    (play, next): (Option<Res<State<nvf_play::PlayState>>>, Option<Res<NextState<nvf_play::PlayState>>>),
     opaque: Query<Entity, With<OpaqueMobileMenu>>,
     ui: Query<&Camera, With<MenuUiCamera>>,
     world_cameras: Query<&Camera, With<Camera3d>>,
@@ -175,15 +179,29 @@ fn quiet_menu_admission(
     if !crate::mobile_performance::quiet_menu_enabled() { return; }
     // Never infer opacity from PlayState::Menu alone. Exclude loading,
     // terminal puzzles, overlapping opaque roots and form overlays.
-    let eligible = runtime.quiet_menu_allowed()
-        && play.as_deref().is_some_and(|s| *s.get() == nvf_play::PlayState::Menu)
-        && !loading.as_ref().is_some_and(|l| l.active())
-        && !terminal.as_ref().is_some_and(|t| t.0.is_some())
-        && !form.as_ref().is_some_and(|f| f.0)
-        && ui.single().is_ok_and(|cam| cam.is_active)
-        && !world_cameras.iter().any(|cam| cam.is_active);
-    let surface = if eligible { opaque.single().ok() } else { None };
+    // Report only changes of admission category, not per-frame polling.
+    // Pending gameplay/loading transitions retire the menu ceiling immediately.
+    let reason = if !runtime.quiet_menu_allowed() { "runtime blocked" }
+        else if !play.as_deref().is_some_and(|s| *s.get() == nvf_play::PlayState::Menu) { "not a menu" }
+        else if next.as_deref().is_some_and(|n| matches!(n, NextState::Pending(state) if *state != nvf_play::PlayState::Menu)) { "leaving menu" }
+        else if loading.as_ref().is_some_and(|l| l.active()) { "loading" }
+        else if terminal.as_ref().is_some_and(|t| t.0.is_some()) { "live terminal" }
+        else if form.as_ref().is_some_and(|f| f.0) { "form overlay" }
+        else if opaque.is_empty() { "no opaque surface" }
+        else if opaque.single().is_err() { "overlapping opaque surfaces" }
+        else if !ui.single().is_ok_and(|cam| cam.is_active) { "UI camera not ready" }
+        else if world_cameras.iter().any(|cam| cam.is_active) { "live 3D camera" }
+        else { "opaque UI only" };
+    if quiet.last_admission != Some(reason) {
+        info!("quiet menu admission: {reason}");
+        quiet.last_admission = Some(reason);
+    }
+    let surface = if reason == "opaque UI only" { opaque.single().ok() } else { None };
     let idle = quiet.update(surface, time.elapsed(), activity);
+    if idle != quiet.last_idle {
+        info!("quiet menu: {}", if idle { "idle ceiling admitted" } else { "idle ceiling released" });
+        quiet.last_idle = idle;
+    }
     runtime.set_quiet_menu(idle);
 }
 

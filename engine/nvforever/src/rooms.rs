@@ -416,6 +416,9 @@ fn game_bounds(gt: &GlobalTransform, aabb: &Aabb) -> (Vec3, Vec3) {
     for i in 0..8 {
         let s = Vec3::new(if i & 1 == 0 { -1.0 } else { 1.0 }, if i & 2 == 0 { -1.0 } else { 1.0 }, if i & 4 == 0 { -1.0 } else { 1.0 });
         let p = bevy_to_game(m.transform_point3(c + h * s));
+        // SIMD min/max may mask a NaN corner. Invalid bounds must never
+        // become a plausible occlusion box.
+        if !p.is_finite() { return (Vec3::splat(f32::NAN), Vec3::splat(f32::NAN)); }
         min = min.min(p);
         max = max.max(p);
     }
@@ -646,6 +649,11 @@ fn cull(
         info!("rooms: refreshing visibility after opaque menu");
     }
     if rooms.rooms.is_empty() && rooms.planes.is_empty() && rooms.hidden_now == 0 {
+        // The previous cull count is not ownership of the actual render layer:
+        // an entity may have lost its bounds or changed class since that count.
+        for (entity, layers) in &meshes.p2() {
+            set_room_visibility(&mut commands, entity, true, true, layers);
+        }
         indexed.clear();
         return;
     }
@@ -719,6 +727,11 @@ fn cull(
                 by_planes += 1;
             }
             set_room_visibility(&mut commands, e, show, was_hidden, layers);
+        }
+        // In the non-indexed path, restore entities that no longer qualify
+        // for culling. This query visits only our hidden, detached entities.
+        for (entity, layers) in &meshes.p3() {
+            set_room_visibility(&mut commands, entity, true, true, layers);
         }
     }
     #[cfg(target_os = "ios")]

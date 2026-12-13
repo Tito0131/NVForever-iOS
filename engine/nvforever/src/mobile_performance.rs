@@ -846,6 +846,7 @@ fn thermal_update(
             if thermal_probe.context!=Some((cap,status)) {runtime.workload.restart_pressure_window();}
             if let Some((cpu,gpu))=thermal_probe.sample(now,cap,status) {
                 runtime.workload.observe_pressure(cpu,gpu,cap,status);
+                runtime.workload.recover_discretionary(now,status);
             }
             wgpu::hal::metal::platinum_set_thermal_graph_pacing(runtime.workload.pace_graph(cap,status));
         } else {

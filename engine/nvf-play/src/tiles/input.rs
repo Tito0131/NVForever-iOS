@@ -199,6 +199,7 @@ pub(crate) struct Devices<'w, 's> {
     /// The window's pointer asleep under the controller is on nothing (#2310).
     pad_pointer: Option<Res<'w, crate::pad::pointer::PadPointer>>,
     touch_owner: Option<Res<'w, crate::ui_pointer::TouchUiCapture>>,
+    selection: Option<Res<'w, crate::ui_pointer::SelectionTouch>>,
 }
 
 /// T15a: the message box button the pointer or a script clicked on its tiles this frame,
@@ -1125,10 +1126,12 @@ pub(crate) fn feed(
         else if let Some(state)=inputs.services.as_mut(){state.finish_native(n.token,false);}
     }
     let service_at=(*inputs.service_event).map(|n|to_menu_units(n.point,n.frame.size,anchor));
-    let at = (*inputs.normal_event).map(|n|to_menu_units(n.point,n.frame.size,anchor)).or(service_at).or_else(cursor);
+    let trait_taking=inputs.traits.as_ref().and_then(|t|t.takes()).is_some_and(|m|taking.last()==Some(&m));
+    let selection_at=devices.selection.as_ref().filter(|s|trait_taking && !sleeping && s.active()).and_then(|s|s.tap).and_then(|p|devices.windows.single().ok().map(|w|to_menu_units(p,Vec2::new(w.width(),w.height()),anchor)));
+    let at = (*inputs.normal_event).map(|n|to_menu_units(n.point,n.frame.size,anchor)).or(service_at).or(selection_at).or_else(cursor);
     let mut input = Input {
         at,
-        press: inputs.normal_event.is_some() || inputs.service_event.is_some() || aid_click || devices.mouse.just_pressed(MouseButton::Left),
+        press: inputs.normal_event.is_some() || inputs.service_event.is_some() || selection_at.is_some() || aid_click || devices.mouse.just_pressed(MouseButton::Left),
         shift: inputs.normal_event.is_none() && inputs.service_event.is_none() && (devices.keys.pressed(KeyCode::ShiftLeft) || devices.keys.pressed(KeyCode::ShiftRight)),
         ..Input::default()
     };

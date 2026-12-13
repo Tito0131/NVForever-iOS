@@ -31,13 +31,15 @@ pub(super) type ChangedRoomMesh = (
         Changed<Aabb>,
         Changed<RenderLayers>,
         Changed<RoomHidden>,
+        Changed<Unroomed>,
     )>,
 );
 
 pub(super) type RoomMeshQueries<'w, 's> = ParamSet<'w, 's, (
-    Query<'w, 's, RoomMesh>,
+    Query<'w, 's, RoomMesh, Without<Unroomed>>,
     Query<'w, 's, Entity, ChangedRoomMesh>,
     Query<'w, 's, (Entity, Option<&'static RenderLayers>), With<RoomHidden>>,
+    Query<'w, 's, (Entity, Option<&'static RenderLayers>), (With<RoomHidden>, Or<(Without<InRooms>, Without<GameBounds>, Without<GlobalTransform>, Without<Aabb>, With<Unroomed>)>)>,
 )>;
 
 #[derive(SystemParam)]
@@ -48,6 +50,7 @@ pub(super) struct RoomRemovals<'w, 's> {
     aabbs: RemovedComponents<'w, 's, Aabb>,
     layers: RemovedComponents<'w, 's, RenderLayers>,
     hidden: RemovedComponents<'w, 's, RoomHidden>,
+    unroomed: RemovedComponents<'w, 's, Unroomed>,
 }
 
 impl RoomRemovals<'_, '_> {
@@ -58,6 +61,7 @@ impl RoomRemovals<'_, '_> {
         changed.extend(self.aabbs.read());
         changed.extend(self.layers.read());
         changed.extend(self.hidden.read());
+        changed.extend(self.unroomed.read());
     }
 }
 

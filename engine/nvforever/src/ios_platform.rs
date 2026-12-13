@@ -36,10 +36,11 @@ pub(crate) fn handoff_pacing_enabled()->bool {
     a19_profile() && platinum_gameplay_renderer_enabled()
         && BENCHMARK.get().and_then(|b|b.handoff_pacing).unwrap_or(true)
 }
-// Opt in for the first device comparison; ordinary installs retain build 241's
-// validated timer admission until native callback/presentation cadence is measured.
+// Stage 10: request native admission on the eligible A19 gameplay path.
+// Timer admission remains the watchdog, non-60-cap and benchmark fallback.
 pub(crate) fn native_display_pacing_requested()->bool {
-    handoff_pacing_enabled() && BENCHMARK.get().and_then(|b|b.native_display_pacing).unwrap_or(false)
+    handoff_pacing_enabled()
+        && BENCHMARK.get().map_or(true,|b|b.native_display_pacing.unwrap_or(!b.full_render_diagnostics))
 }
 pub(crate) fn completion_driven_gpu_poll()->bool {
     BENCHMARK.get().and_then(|b|b.completion_gpu_poll).unwrap_or(true)
@@ -714,7 +715,9 @@ pub(crate) fn sample_performance(
     let _=writeln!(line,"render_idle_park cumulative_waits={}",bevy::render::pipelined_rendering::platinum_idle_park_waits());
     let _=writeln!(line,"native_gpu_cleanup completion_driven_requested={} cumulative_completion_wakes={} cumulative_polls={} watchdog_busy_ms=16 watchdog_idle_ms=32",a19_profile()&&platinum_gameplay_renderer_enabled()&&completion_driven_gpu_poll(),wgpu::hal::metal::platinum_completion_wake_count(),crate::gpu_poll::completion_poll_count());
     let (callbacks,admitted,fallbacks)=winit::platform::ios::platinum_display_totals();
-    let _=writeln!(line,"native_display_link requested={} cumulative_callbacks={callbacks} cumulative_admitted={admitted} cumulative_watchdog_fallbacks={fallbacks} target_hz=60",native_display_pacing_requested());
+    let _=writeln!(line,"native_display_link requested={} owns_current_frame={} cumulative_callbacks={callbacks} cumulative_admitted={admitted} cumulative_watchdog_fallbacks={fallbacks} target_hz=60",native_display_pacing_requested(),winit::platform::ios::platinum_display_owns_frame());
+    let (rate_rejects,expired_targets,deadline_fallbacks,headroom_us)=winit::platform::ios::platinum_display_timing_totals();
+    let _=writeln!(line,"native_display_timing cumulative_rate_rejects={rate_rejects} cumulative_expired_targets={expired_targets} cumulative_deadline_fallbacks={deadline_fallbacks} last_admission_headroom_us={headroom_us} meaning=display_target_not_gpu_completion");
     let _=writeln!(line,"late_flush_merge cumulative_merged={} requested={}",bevy::render::renderer::platinum_merged_finalizations(),std::env::var_os("NVF_PLATINUM_MERGE_LATE_FLUSH").as_deref()==Some(std::ffi::OsStr::new("1")));
     let (direct_timeouts,deferred_reconfigures)=bevy::render::view::window::platinum_direct_recovery_totals();
     let _=writeln!(line,"presentation_recovery cumulative_direct_timeouts={direct_timeouts} cumulative_deferred_reconfigures={deferred_reconfigures} cumulative_missing_target_camera_skips={}",bevy::core_pipeline::schedule::platinum_missing_target_skips());

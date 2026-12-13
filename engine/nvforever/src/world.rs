@@ -519,7 +519,7 @@ pub fn stream(
         // existing per-cell readiness and forced-load behavior is unchanged.
         let ahead_deadline = (paced && pace.mobile_budget_enabled()).then(||
             std::time::Instant::now() + pace.time(std::time::Duration::from_millis(1)));
-        read_ahead(&world, &mut streamer, centre, r + 1, tile, &mut models, ahead_deadline);
+        read_ahead(&world, &mut streamer, centre, r + 1, tile, &mut models, ahead_deadline, pace.speculative_rank());
     }
 
     // Before the start square is in (or behind a loading screen) cells are drawn whole in
@@ -949,10 +949,17 @@ fn loaded_models(_: &LoadOrder, _: &Placement, base: &BaseObject) -> bool {
 /// Start reading ahead the cells within `ring` steps of `centre` that are not drawn or
 /// read yet; take in the readings done and send their models to be prepared; forget
 /// cells far beyond the ring.
-fn read_ahead(world: &WorldData, streamer: &mut Streamer, centre: (i32, i32), ring: i32, tile: f32, models: &mut ModelCtx, deadline: Option<std::time::Instant>) {
+fn read_ahead(world: &WorldData, streamer: &mut Streamer, centre: (i32, i32), ring: i32, tile: f32, models: &mut ModelCtx, deadline: Option<std::time::Instant>, thermal_rank: u8) {
     let Streamer { ahead, loaded, spawning, hide, .. } = streamer;
     let area = AheadArea { centre, inner: 0, ring, start: true, deadline };
-    read_ahead_cells(world, ahead, area, |c| loaded.contains_key(c) || spawning.contains_key(c), hide, loaded_models, tile, models);
+    // Only the extra ring beyond the required world grid is discretionary.
+    // Keep the full retention radius; do not discard already prepared assets.
+    let speculative_limit = if deadline.is_some() { speculative_cell_limit(thermal_rank) } else { None };
+    read_ahead_cells_with_limit(world, ahead, area, |c| loaded.contains_key(c) || spawning.contains_key(c), hide, loaded_models, tile, models, speculative_limit);
+}
+
+fn speculative_cell_limit(rank: u8) -> Option<usize> {
+    match rank { 0 => None, 1 => Some(2), _ => Some(0) }
 }
 
 /// The cells a read-ahead covers: those `inner` to `ring` steps from `centre`; `start`:
@@ -979,6 +986,12 @@ static CELL_ADMISSION_HELD: std::sync::atomic::AtomicU64 = std::sync::atomic::At
 #[cfg(target_os="ios")]
 static CELL_ADMISSION_PEAK: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 #[cfg(target_os="ios")]
+static CELL_SPECULATION_DEFERRED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+#[cfg(target_os="ios")]
+pub(crate) fn thermal_cell_speculation_deferrals() -> u64 {
+    CELL_SPECULATION_DEFERRED.load(std::sync::atomic::Ordering::Relaxed)
+}
+#[cfg(target_os="ios")]
 pub(crate) fn foreground_cell_admission_totals() -> (u64, usize) {
     use std::sync::atomic::Ordering::Relaxed;
     (CELL_ADMISSION_HELD.load(Relaxed), CELL_ADMISSION_PEAK.load(Relaxed))
@@ -997,6 +1010,11 @@ fn cell_priority(c: (i32,i32), centre: (i32,i32)) -> (i64,i64,i32,i32) {
 /// prepared; forget cells far beyond the ring.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn read_ahead_cells(world: &WorldData, ahead: &mut ReadAhead, area: AheadArea, skip: impl Fn(&(i32, i32)) -> bool, hide: &[String], filter: ModelFilter, tile: f32, models: &mut ModelCtx) {
+    read_ahead_cells_with_limit(world,ahead,area,skip,hide,filter,tile,models,None);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn read_ahead_cells_with_limit(world: &WorldData, ahead: &mut ReadAhead, area: AheadArea, skip: impl Fn(&(i32,i32))->bool, hide: &[String], filter: ModelFilter, tile: f32, models: &mut ModelCtx, speculative_limit: Option<usize>) {
     let AheadArea { centre, inner, ring, start, deadline } = area;
     let late = || deadline.is_some_and(|d| std::time::Instant::now() >= d);
     if ahead.world != world.world {
@@ -1054,6 +1072,7 @@ pub(crate) fn read_ahead_cells(world: &WorldData, ahead: &mut ReadAhead, area: A
     let candidates:Option<&[(i32,i32)]>=None;
     let uncached=(-ring..=ring).filter(|_|start && candidates.is_none())
         .flat_map(|dx|(-ring..=ring).map(move |dy|(centre.0+dx,centre.1+dy)));
+    let mut speculative_in_flight = speculative_limit.map_or(0, |_| ahead.listing.keys().filter(|c| steps(c) >= ring).count());
     for c in candidates.into_iter().flatten().copied().chain(uncached) {
             if late() { break; }
             #[cfg(target_os="ios")]
@@ -1065,6 +1084,12 @@ pub(crate) fn read_ahead_cells(world: &WorldData, ahead: &mut ReadAhead, area: A
                 continue;
             }
             let Some(cell) = world.grid_cell(c) else { continue };
+            let speculative = steps(&c) >= ring;
+            if speculative && speculative_limit.is_some_and(|limit| speculative_in_flight >= limit) {
+                #[cfg(target_os="ios")]
+                CELL_SPECULATION_DEFERRED.fetch_add(1,std::sync::atomic::Ordering::Relaxed);
+                continue;
+            }
             let mut refs = cell.refs.clone();
             refs.extend(world.persistent_by_grid.get(&c).into_iter().flatten());
             let land = cell.land;
@@ -1079,6 +1104,7 @@ pub(crate) fn read_ahead_cells(world: &WorldData, ahead: &mut ReadAhead, area: A
                 }
             });
             ahead.listing.insert(c, task);
+            if speculative && speculative_limit.is_some() { speculative_in_flight += 1; }
             #[cfg(target_os="ios")]
             if bounded {
                 CELL_ADMISSION_PEAK.fetch_max(ahead.listing.len(),std::sync::atomic::Ordering::Relaxed);
@@ -1104,7 +1130,13 @@ pub(crate) fn read_ahead_cells(world: &WorldData, ahead: &mut ReadAhead, area: A
 
 #[cfg(test)]
 mod platinum_cell_admission_tests {
-    use super::cell_priority;
+    use super::{cell_priority,speculative_cell_limit};
+    #[test]
+    fn preventative_ranks_trim_only_extra_ring_admission() {
+        assert_eq!(speculative_cell_limit(0),None);
+        assert_eq!(speculative_cell_limit(1),Some(2));
+        for rank in 2..=4 { assert_eq!(speculative_cell_limit(rank),Some(0)); }
+    }
     #[test]
     fn nearest_cells_precede_speculative_outer_cells() {
         let centre=(10,-10);

@@ -870,7 +870,7 @@ pub struct ReadAhead {
     // Immutable grid membership only. Loaded/spawning/queued state and
     // deadlines are rechecked on every invocation.
     #[cfg(target_os="ios")]
-    candidate_key: Option<(u32,usize,(i32,i32),i32,i32)>,
+    candidate_key: Option<(u32,usize,(i32,i32),i32,i32,bool)>,
     #[cfg(target_os="ios")]
     candidate_cells: Vec<(i32,i32)>,
 }
@@ -968,6 +968,29 @@ pub(crate) struct AheadArea {
     pub deadline: Option<std::time::Instant>,
 }
 
+// Limit speculative terrain/cell tasks already admitted to the shared
+// read pool during visible play. The two read workers also service actors,
+// meshes and terrain LOD; don't fill their FIFO with a whole outer ring.
+// This is per read-ahead owner, not a global thread-pool limit.
+#[cfg(target_os="ios")]
+const FOREGROUND_CELL_IN_FLIGHT: usize = 8;
+#[cfg(target_os="ios")]
+static CELL_ADMISSION_HELD: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+#[cfg(target_os="ios")]
+static CELL_ADMISSION_PEAK: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+#[cfg(target_os="ios")]
+pub(crate) fn foreground_cell_admission_totals() -> (u64, usize) {
+    use std::sync::atomic::Ordering::Relaxed;
+    (CELL_ADMISSION_HELD.load(Relaxed), CELL_ADMISSION_PEAK.load(Relaxed))
+}
+
+#[cfg(any(target_os="ios",test))]
+fn cell_priority(c: (i32,i32), centre: (i32,i32)) -> (i64,i64,i32,i32) {
+    let dx=(i64::from(c.0)-i64::from(centre.0)).abs();
+    let dy=(i64::from(c.1)-i64::from(centre.1)).abs();
+    (dx.max(dy),dx+dy,c.0,c.1)
+}
+
 /// [`read_ahead`] over any [`ReadAhead`]: start reading the cells of `area` that `skip`
 /// does not leave out and that are not read or being read, their references' models as
 /// `filter` chooses them; take in the readings done and send their models to be
@@ -994,11 +1017,18 @@ pub(crate) fn read_ahead_cells(world: &WorldData, ahead: &mut ReadAhead, area: A
     }
     ahead.waiting.retain(|c, _| steps(c) <= ring);
     #[cfg(target_os="ios")]
+    let bounded = deadline.is_some() && start
+        && crate::ios_platform::bounded_cell_admission_enabled()
+        && crate::ios_platform::a19_profile()
+        && crate::ios_platform::stream_scratch_reuse()
+        && crate::ios_platform::platinum_gameplay_renderer_enabled()
+        && (0..=32).contains(&ring);
+    #[cfg(target_os="ios")]
     let candidates = {
         let cached=crate::ios_platform::a19_profile() && crate::ios_platform::stream_scratch_reuse() &&
             crate::ios_platform::platinum_gameplay_renderer_enabled() && (0..=32).contains(&ring);
         if cached && start {
-            let key=(world.world,world.index as *const WorldIndex as usize,centre,inner,ring);
+            let key=(world.world,world.index as *const WorldIndex as usize,centre,inner,ring,bounded);
             if ahead.candidate_key!=Some(key) {
                 ahead.candidate_cells.clear();
                 // Preserve exact dx-major/dy-minor admission order.
@@ -1010,6 +1040,11 @@ pub(crate) fn read_ahead_cells(world: &WorldData, ahead: &mut ReadAhead, area: A
                         }
                     }
                 }
+                if bounded {
+                    // Nearest visible cells take precedence over outer-ring
+                    // speculation. Stable ties retain the old grid order.
+                    ahead.candidate_cells.sort_unstable_by_key(|&c|cell_priority(c,centre));
+                }
                 ahead.candidate_key=Some(key);
             }
             Some(ahead.candidate_cells.as_slice())
@@ -1020,7 +1055,13 @@ pub(crate) fn read_ahead_cells(world: &WorldData, ahead: &mut ReadAhead, area: A
     let uncached=(-ring..=ring).filter(|_|start && candidates.is_none())
         .flat_map(|dx|(-ring..=ring).map(move |dy|(centre.0+dx,centre.1+dy)));
     for c in candidates.into_iter().flatten().copied().chain(uncached) {
-            if steps(&c) < inner || skip(&c) || ahead.listing.contains_key(&c) || ahead.listed.contains_key(&c) || late() {
+            if late() { break; }
+            #[cfg(target_os="ios")]
+            if bounded && ahead.listing.len() >= FOREGROUND_CELL_IN_FLIGHT {
+                CELL_ADMISSION_HELD.fetch_add(1,std::sync::atomic::Ordering::Relaxed);
+                break;
+            }
+            if steps(&c) < inner || skip(&c) || ahead.listing.contains_key(&c) || ahead.listed.contains_key(&c) {
                 continue;
             }
             let Some(cell) = world.grid_cell(c) else { continue };
@@ -1038,6 +1079,10 @@ pub(crate) fn read_ahead_cells(world: &WorldData, ahead: &mut ReadAhead, area: A
                 }
             });
             ahead.listing.insert(c, task);
+            #[cfg(target_os="ios")]
+            if bounded {
+                CELL_ADMISSION_PEAK.fetch_max(ahead.listing.len(),std::sync::atomic::Ordering::Relaxed);
+            }
     }
     ahead.done_scratch.clear();
     let done=&mut ahead.done_scratch;
@@ -1054,6 +1099,18 @@ pub(crate) fn read_ahead_cells(world: &WorldData, ahead: &mut ReadAhead, area: A
             a.ready = models.models_ready(a.models.iter().map(|(p, s)| (p.as_str(), s.as_slice())));
         }
         ahead.listed.insert(c, a);
+    }
+}
+
+#[cfg(test)]
+mod platinum_cell_admission_tests {
+    use super::cell_priority;
+    #[test]
+    fn nearest_cells_precede_speculative_outer_cells() {
+        let centre=(10,-10);
+        let mut cells=[(7,-10),(11,-11),(10,-9),(10,-10),(9,-10)];
+        cells.sort_unstable_by_key(|&c|cell_priority(c,centre));
+        assert_eq!(cells,[(10,-10),(9,-10),(10,-9),(11,-11),(7,-10)]);
     }
 }
 

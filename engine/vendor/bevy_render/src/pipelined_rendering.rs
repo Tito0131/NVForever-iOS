@@ -32,10 +32,43 @@ pub struct PlatinumFrameAdmission {
 impl PlatinumFrameAdmission {
     pub fn set_cap(&mut self, cap: u32) {
         if cap != self.cap { self.timer_credit = std::time::Duration::ZERO; }
-        if cap == 0 { self.last_send = None; }
+        // A zero cap delegates pacing (e.g. to CADisplayLink); it does not
+        // erase the previous physical handoff. A new thermal/manual cap
+        // must apply to that actual handoff, including the first transition.
         self.cap = cap;
     }
     pub fn active(&self) -> bool { self.cap != 0 }
+    fn note_send(&mut self, now: std::time::Instant) { self.last_send = Some(now); }
+}
+
+#[cfg(all(target_os = "ios", test))]
+mod platinum_owner_transition_tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn native_handoffs_preserve_the_first_thermal_timer_deadline() {
+        let t = Instant::now();
+        let mut pace = PlatinumFrameAdmission::default();
+        pace.set_cap(60);
+        pace.note_send(t);
+        pace.timer_credit = Duration::from_micros(400);
+        pace.set_cap(0);
+        assert!(!pace.active());
+        assert_eq!(pace.timer_credit, Duration::ZERO);
+        let native_send = t + Duration::from_millis(17);
+        pace.note_send(native_send);
+        assert_eq!(platinum_handoff_policy::corrected_remaining(
+            pace.last_send, pace.cap, native_send, pace.timer_credit), Duration::ZERO);
+        pace.set_cap(30);
+        assert_eq!(platinum_handoff_policy::corrected_remaining(
+            pace.last_send, pace.cap, native_send + Duration::from_millis(10), pace.timer_credit),
+            Duration::from_secs_f64(1.0/30.0) - Duration::from_millis(10));
+        // A resume after a long gap must not create catch-up debt.
+        assert_eq!(platinum_handoff_policy::corrected_remaining(
+            pace.last_send, pace.cap, native_send + Duration::from_secs(2), pace.timer_credit),
+            Duration::ZERO);
+    }
 }
 
 #[cfg(target_os = "ios")]
@@ -393,7 +426,7 @@ fn renderer_extract(app_world: &mut World, _world: &mut World) {
                 {
                     handoff_phase(2,send_at);
                     if let Some(mut pace)=world.get_resource_mut::<PlatinumFrameAdmission>() {
-                        pace.last_send=pace.active().then(std::time::Instant::now);
+                        pace.note_send(std::time::Instant::now());
                     }
                 }
             } else {

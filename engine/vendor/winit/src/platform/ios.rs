@@ -96,6 +96,8 @@ pub fn platinum_display_request(on: bool) { crate::platform_impl::platinum_displ
 pub fn platinum_display_owns_frame() -> bool { crate::platform_impl::platinum_display_owns_frame() }
 /// Native callbacks, admitted frames and watchdog fallbacks, cumulative.
 pub fn platinum_display_totals() -> (u64,u64,u64) { crate::platform_impl::platinum_display_totals() }
+/// Native timing diagnostics: rate rejects, expired targets, deadline fallbacks, last admission headroom (us).
+pub fn platinum_display_timing_totals() -> (u64,u64,u64,u64) { crate::platform_impl::platinum_display_timing_totals() }
 /// Main-thread event-loop gate. None selects the established timer path;
 /// otherwise the bool admits one frame and the instant is a watchdog deadline.
 pub fn platinum_display_step(eligible: bool) -> Option<(bool, std::time::Instant)> {

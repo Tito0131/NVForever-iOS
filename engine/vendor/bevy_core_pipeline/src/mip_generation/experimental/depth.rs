@@ -90,6 +90,19 @@ pub fn platinum_depth_reuse_totals() -> (bool, u64, u64) {
     (platinum_early_depth_reuse_enabled(), DEPTH_CUTS.load(Relaxed), LATE_PYRAMIDS_REUSED.load(Relaxed))
 }
 
+// Distinguish an absent admission marker from an admitted graph whose
+// compute pipeline is not ready. Counts are recorded commands, not GPU completions.
+static EARLY_HISTORY_OUTCOMES: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+static LATE_HISTORY_OUTCOMES: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
+fn note_history_outcome(counters: &[AtomicU64], index: usize) {
+    if cfg!(target_os = "ios") { counters[index].fetch_add(1, Relaxed); }
+}
+#[cfg(target_os = "ios")]
+pub fn platinum_depth_history_outcomes() -> ([u64; 6], [u64; 8]) {
+    (core::array::from_fn(|i| EARLY_HISTORY_OUTCOMES[i].load(Relaxed)),
+     core::array::from_fn(|i| LATE_HISTORY_OUTCOMES[i].load(Relaxed)))
+}
+
 static DEPTH_CUTS: AtomicU64 = AtomicU64::new(0);
 static LATE_PYRAMIDS_REUSED: AtomicU64 = AtomicU64::new(0);
 #[cfg(target_os = "ios")]
@@ -152,6 +165,7 @@ pub fn early_downsample_depth(
     mut ctx: RenderContext,
 ) {
     let Some(downsample_depth_pipelines) = downsample_depth_pipelines.as_deref() else {
+        note_history_outcome(&EARLY_HISTORY_OUTCOMES, 5);
         return;
     };
 
@@ -164,6 +178,7 @@ pub fn early_downsample_depth(
     ) = view.into_inner();
     let history_reset = platinum_occlusion_history_reset(depth_path);
     let skip_camera_pyramid = history_reset == Some(true);
+    if skip_camera_pyramid { note_history_outcome(&EARLY_HISTORY_OUTCOMES, 2); }
     if skip_camera_pyramid && maybe_view_light_entities.is_none_or(|views| views.0.is_empty()) {
         return;
     }
@@ -176,16 +191,22 @@ pub fn early_downsample_depth(
     );
 
     // Downsample depth for the main Z-buffer.
-    if !skip_camera_pyramid && downsample_depth(
-        "early_downsample_depth",
-        &mut ctx,
-        downsample_depth_pipelines,
-        &pipeline_cache,
-        view_depth_pyramid,
-        view_downsample_depth_bind_group,
-        view_depth_texture.texture().sample_count(),
-    ) && history_reset.is_some() {
-        view_depth_pyramid.record_camera_reduction(frame.0);
+    if !skip_camera_pyramid {
+        let recorded = downsample_depth(
+            "early_downsample_depth",
+            &mut ctx,
+            downsample_depth_pipelines,
+            &pipeline_cache,
+            view_depth_pyramid,
+            view_downsample_depth_bind_group,
+            view_depth_texture.texture().sample_count(),
+        );
+        let index = if history_reset.is_none() { if recorded { 0 } else { 1 } }
+            else if recorded { 3 } else { 4 };
+        note_history_outcome(&EARLY_HISTORY_OUTCOMES, index);
+        if recorded && history_reset.is_some() {
+            view_depth_pyramid.record_camera_reduction(frame.0);
+        }
     }
 
     // Downsample depth for shadow maps that have occlusion culling enabled.
@@ -250,6 +271,7 @@ pub fn late_downsample_depth(
     mut ctx: RenderContext,
 ) {
     let Some(downsample_depth_pipelines) = downsample_depth_pipelines.as_deref() else {
+        note_history_outcome(&LATE_HISTORY_OUTCOMES, 7);
         return;
     };
 
@@ -267,18 +289,28 @@ pub fn late_downsample_depth(
     // checked against fresh current-frame occluders in the late phase.
     if history_reset == Some(false) && view_depth_pyramid.has_camera_reduction(frame.0) {
         LATE_PYRAMIDS_REUSED.fetch_add(1, Relaxed);
-    } else if downsample_depth(
-        "late_downsample_depth",
-        &mut ctx,
-        downsample_depth_pipelines,
-        &pipeline_cache,
-        view_depth_pyramid,
-        view_downsample_depth_bind_group,
-        view_depth_texture.texture().sample_count(),
-    ) && history_reset.is_some() {
-        view_depth_pyramid.record_camera_reduction(frame.0);
-        if history_reset == Some(true) {
-            DEPTH_CUTS.fetch_add(1, Relaxed);
+        note_history_outcome(&LATE_HISTORY_OUTCOMES, 4);
+    } else {
+        let recorded = downsample_depth(
+            "late_downsample_depth",
+            &mut ctx,
+            downsample_depth_pipelines,
+            &pipeline_cache,
+            view_depth_pyramid,
+            view_downsample_depth_bind_group,
+            view_depth_texture.texture().sample_count(),
+        );
+        let index = match history_reset {
+            None => if recorded { 0 } else { 1 },
+            Some(true) => if recorded { 2 } else { 3 },
+            Some(false) => if recorded { 5 } else { 6 },
+        };
+        note_history_outcome(&LATE_HISTORY_OUTCOMES, index);
+        if recorded && history_reset.is_some() {
+            view_depth_pyramid.record_camera_reduction(frame.0);
+            if history_reset == Some(true) {
+                DEPTH_CUTS.fetch_add(1, Relaxed);
+            }
         }
     }
 

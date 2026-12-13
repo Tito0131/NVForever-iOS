@@ -83,6 +83,32 @@ static PIPELINE_ERRORS: atomic::AtomicU64 = atomic::AtomicU64::new(0);
 static PIPELINE_SUPPORT_MISSING: atomic::AtomicU64 = atomic::AtomicU64::new(0);
 static PRODUCER_SKIPS: atomic::AtomicU64 = atomic::AtomicU64::new(0);
 static DEVICE_PROBE: OnceLock<u8> = OnceLock::new();
+// Separate vertex-only, depth/coverage-fragment, and color-fragment
+// pipelines. The simple device probe is not proof of real shader support.
+static PIPELINE_CLASSES: [[atomic::AtomicU64; 4]; 3] =
+    [const { [const { atomic::AtomicU64::new(0) }; 4] }; 3];
+static PIPELINE_FAILURE_EXAMPLES: std::sync::Mutex<Vec<String>> =
+    std::sync::Mutex::new(Vec::new());
+
+pub(super) fn note_pipeline_class(class: usize, outcome: usize) {
+    PIPELINE_CLASSES[class][outcome].fetch_add(1, atomic::Ordering::Relaxed);
+}
+
+pub(super) fn record_pipeline_failure_example(detail: &str) {
+    let mut examples = PIPELINE_FAILURE_EXAMPLES.lock().unwrap_or_else(|e| e.into_inner());
+    if examples.len() < 16 {
+        let bounded: String = detail.chars().take(768).map(|ch| if ch.is_control() { ' ' } else { ch }).collect();
+        if !examples.contains(&bounded) { examples.push(bounded); }
+    }
+}
+
+pub fn platinum_icb_pipeline_classes() -> [[u64; 4]; 3] {
+    core::array::from_fn(|i| core::array::from_fn(|j| PIPELINE_CLASSES[i][j].load(atomic::Ordering::Relaxed)))
+}
+
+pub fn platinum_icb_failure_examples() -> Vec<String> {
+    PIPELINE_FAILURE_EXAMPLES.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct PlatinumIcbPipeline(NonZeroU64);

@@ -55,7 +55,7 @@ impl PlatinumLateSpatial {
         self.final_prepass_only = candidate;
         self
     }
-    pub(crate) fn final_prepass_only(&self) -> bool { self.final_prepass_only }
+    pub fn final_prepass_only(&self) -> bool { self.final_prepass_only }
     pub fn prepare_occlusion_history(&self, reset: bool) {
         if self.final_prepass_only {
             self.occlusion_history.store(1 + u8::from(reset), core::sync::atomic::Ordering::Relaxed);

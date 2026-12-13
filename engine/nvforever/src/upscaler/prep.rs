@@ -432,6 +432,20 @@ pub(crate) fn drawn(choice: UpscalerChoice, policy_render: Option<UVec2>, output
     }
 }
 
+// One mutually exclusive admission outcome per view entering prepare; no
+// additional ECS queries, per-object scans, GPU readbacks or waits.
+static DEPTH_ADMISSION: [std::sync::atomic::AtomicU64; 14] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 14];
+fn note_depth_admission(gate: usize) {
+    if cfg!(target_os="ios") {
+        DEPTH_ADMISSION[gate].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+#[cfg(target_os="ios")]
+pub(crate) fn platinum_depth_admission_totals() -> [u64; 14] {
+    core::array::from_fn(|i| DEPTH_ADMISSION[i].load(Ordering::Relaxed))
+}
+
 /// The view's common preparation, before any backend's own (`fsr::prepare` runs after it).
 /// Also says what the first view was drawn with ([`UpscaleDrawn`], `None` without an upscaler
 /// camera), for the performance overlay's Upscaling row.
@@ -461,6 +475,7 @@ pub(crate) fn prepare(
             no_indirect_drawing, skip_gpu_preprocess)) in &mut views {
         let choice = camera.settings.choice();
         if *msaa != Msaa::Off || view.target_format != wgpu::TextureFormat::Rgba16Float || view.viewport.xy() != UVec2::ZERO {
+            note_depth_admission(12);
             first.get_or_insert(drawn(choice, None, view.viewport.zw(), false));
             // Met every frame while it lasts: said once. The view renders natively, without
             // the upscaler's jitter and mip bias, as for an unsupported size below.
@@ -487,6 +502,7 @@ pub(crate) fn prepare(
         let policy = policy(camera.settings, output_size, &device.limits(), dlss_optimal);
         first.get_or_insert(drawn(choice, policy.map(|p| p.render_size), output_size, true));
         let Some(policy) = policy else {
+            note_depth_admission(13);
             jitter.offset = Vec2::ZERO;
             bias.0 = 0.0;
             if let Some(mut ao) = ao {
@@ -535,12 +551,23 @@ pub(crate) fn prepare(
             old.as_deref().map(|old| (&old.camera, old.render_size, old.output_size)),
             camera, render_size, output_size,
         );
-        if platinum_early_depth_reuse_enabled() && depth_prepass && occlusion_culling
-            && !deferred && !double_buffered_depth && !no_indirect_drawing && !skip_gpu_preprocess
-            && matches!(camera.settings, UpscaleSettings::Sgsr2(_))
-        {
+        let reset = !matches!(transition, Transition::Keep { reset: false });
+        let gate = if !platinum_early_depth_reuse_enabled() { 0 }
+            else if !depth_prepass { 1 }
+            else if !occlusion_culling { 2 }
+            else if deferred { 3 }
+            else if double_buffered_depth { 4 }
+            else if no_indirect_drawing { 5 }
+            else if skip_gpu_preprocess { 6 }
+            else if !matches!(camera.settings, UpscaleSettings::Sgsr2(_)) { 7 }
+            else if depth_path.is_none() { 8 }
+            else if !depth_path.is_some_and(|path| path.final_prepass_only()) { 9 }
+            else if reset { 10 }
+            else { 11 };
+        note_depth_admission(gate);
+        if gate >= 10 {
             if let Some(path) = depth_path {
-                path.prepare_occlusion_history(!matches!(transition, Transition::Keep { reset: false }));
+                path.prepare_occlusion_history(reset);
             }
         }
         match (transition, old) {

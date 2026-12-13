@@ -1768,8 +1768,14 @@ impl crate::Device for super::Device {
             let raw = match descriptor {
                 MetalGenericRenderPipelineDescriptor::Standard(d) => {
                     #[cfg(target_os = "ios")]
-                    let requested = d.supportIndirectCommandBuffers()
-                        .then(super::platinum_icb::begin_pipeline_request);
+                    let pipeline_class = if desc.fragment_stage.is_none() { 0 }
+                        else if desc.color_targets.iter().all(|target| target.is_none()) { 1 }
+                        else { 2 };
+                    #[cfg(target_os = "ios")]
+                    let requested = d.supportIndirectCommandBuffers().then(|| {
+                        super::platinum_icb::note_pipeline_class(pipeline_class, 0);
+                        super::platinum_icb::begin_pipeline_request()
+                    });
                     let result = self.shared.device.newRenderPipelineStateWithDescriptor_error(&d);
                     #[cfg(target_os = "ios")]
                     let result = if let Some(request) = requested {
@@ -1777,21 +1783,30 @@ impl crate::Device for super::Device {
                             Ok(raw) => {
                                 use objc2_metal::MTLRenderPipelineState;
                                 if raw.supportIndirectCommandBuffers() {
+                                    super::platinum_icb::note_pipeline_class(pipeline_class, 1);
                                     super::platinum_icb::confirm_pipeline_support(request);
                                     platinum_icb_pipeline = Some(request);
-                                } else if super::platinum_icb::log_pipeline_failure(false) {
-                                    log::warn!(target: "platinum_icb", "Metal did not report ICB support for request {request:?}, label={:?}", desc.label);
+                                } else {
+                                    super::platinum_icb::note_pipeline_class(pipeline_class, 3);
+                                    if super::platinum_icb::log_pipeline_failure(false) {
+                                        let detail = format!("Metal did not report ICB support for request {request:?}, class={pipeline_class}, label={:?}", desc.label);
+                                        super::platinum_icb::record_pipeline_failure_example(&detail);
+                                        log::warn!(target: "platinum_icb", "{detail}");
+                                    }
                                 }
                                 Ok(raw)
                             }
                             Err(error) => {
+                                super::platinum_icb::note_pipeline_class(pipeline_class, 2);
                                 if super::platinum_icb::log_pipeline_failure(true) {
                                     let vertex = d.vertexFunction();
                                     let fragment = d.fragmentFunction();
-                                    log::warn!(target: "platinum_icb", "Metal ICB pipeline request {request:?} failed: label={:?} vertex={:?} fragment={:?} samples={} colors={:?} depth={:?} error_domain={} error_code={} error={}",
+                                    let detail = format!("Metal ICB pipeline request {request:?} failed: class={pipeline_class} label={:?} vertex={:?} fragment={:?} samples={} colors={:?} depth={:?} error_domain={} error_code={} error={}",
                                         desc.label, vertex.as_ref().map(|f| f.name()), fragment.as_ref().map(|f| f.name()),
                                         desc.multisample.count, desc.color_targets, desc.depth_stencil.as_ref().map(|ds| ds.format),
                                         error.domain(), error.code(), error.localizedDescription());
+                                    super::platinum_icb::record_pipeline_failure_example(&detail);
+                                    log::warn!(target: "platinum_icb", "{detail}");
                                 }
                                 // ICB compatibility must never prevent a normal pipeline from compiling.
                                 d.setSupportIndirectCommandBuffers(false);

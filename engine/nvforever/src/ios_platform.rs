@@ -423,6 +423,7 @@ pub(crate) struct PerformanceSample {
     durations: Vec<f32>, cpu_at: Option<f64>, thread_at: Option<f64>, cpu_wall_at:Option<std::time::Instant>, events: String,
     swap_totals:Option<(u64,u64,u64,u64)>,
     native_draw_totals: Option<[[u64;5];8]>,
+    icb_failure_examples_count: usize,
     state_changes:u32,
     camera_samples:u32, skyward_frames:u32, camera_forward_y_bounds:Option<(f32,f32)>,
     visible_mesh_material_pairs:std::collections::HashSet<(bevy::asset::AssetId<Mesh>,bevy::asset::AssetId<nvf_assets::NifMaterial>)>,
@@ -702,6 +703,9 @@ pub(crate) fn sample_performance(
     let (depth_reuse, single_prepass_frames, reused_pyramids) =
         bevy::core_pipeline::mip_generation::experimental::depth::platinum_depth_reuse_totals();
     let _=writeln!(line,"depth_history_reuse enabled={depth_reuse} cumulative_camera_cuts_with_final_pyramid={single_prepass_frames} cumulative_steady_final_reductions_skipped={reused_pyramids}");
+    let _=writeln!(line,"depth_history_admission cumulative={:?} order=[disabled,no_depth_prepass,no_occlusion,deferred,double_buffered_depth,no_indirect,skip_gpu_preprocess,other_backend,no_contract,contract_denied,cut_admitted,continuous_admitted,unsuitable_view,no_policy] meaning=per_prepared_view",crate::upscaler::prep::platinum_depth_admission_totals());
+    let (early_depth,late_depth)=bevy::core_pipeline::mip_generation::experimental::depth::platinum_depth_history_outcomes();
+    let _=writeln!(line,"depth_history_graph early={early_depth:?} early_order=[unadmitted_recorded,unadmitted_not_ready,cut_skipped,continuous_recorded,continuous_not_ready,no_pipeline_resource] late={late_depth:?} late_order=[unadmitted_recorded,unadmitted_not_ready,cut_recorded,cut_not_ready,reused,continuous_fallback_recorded,continuous_fallback_not_ready,no_pipeline_resource] meaning=encoded_reductions_not_gpu_completion");
     let (indirect_scope, skipped_phases, skipped_jobs)=bevy::pbr::platinum_indirect_scope_totals();
     let _=writeln!(line,"geometry_indirect_scope enabled={indirect_scope} cumulative_phase_builds_skipped={skipped_phases} cumulative_build_dispatches_skipped={skipped_jobs}");
     let (pass_packing,packed_passes,appended_passes)=wgpu::hal::metal::platinum_pass_packing_totals();
@@ -717,6 +721,12 @@ pub(crate) fn sample_performance(
     let (icb_probe, [requested, supported, errors, missing_support, skipped]) =
         wgpu::hal::metal::platinum_icb_pipeline_totals();
     let _=writeln!(line,"native_icb_pipeline device_probe={icb_probe} cumulative_requested={requested} cumulative_supported={supported} cumulative_metal_errors={errors} cumulative_missing_support={missing_support} cumulative_producer_skips={skipped} probe_codes=0:pending_or_disabled,1:supported,2:allocation_failed,3:shader_failed,4:missing_support,5:pipeline_failed");
+    let _=writeln!(line,"native_icb_pipeline_classes cumulative={:?} rows=[vertex_only,fragment_without_color,color_fragment] columns=[requested,supported,metal_error,missing_support]",wgpu::hal::metal::platinum_icb_pipeline_classes());
+    let examples=wgpu::hal::metal::platinum_icb_failure_examples();
+    if !examples.is_empty() && (examples.len()!=s.icb_failure_examples_count || s.samples%12==0) {
+        for detail in &examples { let _=writeln!(line,"native_icb_failure_example {detail}"); }
+        s.icb_failure_examples_count=examples.len();
+    }
     let demand=bevy::pbr::platinum_transmission_totals();
     let _=writeln!(line,"transmission_demand enabled={} cumulative_no_copy={} cumulative_late_reader_copy={} cumulative_real_reader_copy={} meaning=per_view_admission_not_gpu_time",bevy::pbr::platinum_demand_transmission_enabled(),demand[0],demand[1],demand[2]);
     let _=writeln!(line,"transmission_late_reader cumulative={:?} order=[none,explicit_material_reader,missing_instance,missing_prepared_material] meaning=one_blocker_per_late_candidate_view",bevy::pbr::platinum_late_reader_totals());

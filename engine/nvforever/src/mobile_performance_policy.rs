@@ -337,6 +337,9 @@ impl ThermalWorkload {
         let complete=self.cpu_cores.is_some() && self.graph_ms.is_some();
         let low=self.cpu_cores.is_none_or(|v|v<=1.05)
             && self.graph_ms.is_none_or(|v|v<=frame_budget*0.55);
+        // High and intermediate activity cannot contribute to the quiet
+        // recovery interval, even before the pressure debounce latches.
+        if high || !low { self.cool_since=None; }
         if high {
             self.high_windows=self.high_windows.saturating_add(1);
             self.low_windows=0;
@@ -517,6 +520,36 @@ mod tests {
         p.observe_pressure(None,Some(7.0),60,0);
         assert!(!p.pressure_active);
         p.interrupt();assert_eq!(p.rank,2);assert!(!p.pressure_active);
+    }
+    #[test]
+    fn menu_observation_gap_is_not_evidence_of_cooling() {
+        let mut p=ThermalWorkload::default();
+        for _ in 0..6 {p.observe_pressure(Some(1.4),Some(13.0),60,0);}
+        assert_eq!(p.rank,2);
+        for t in (0..=180_000).step_by(2000) {
+            p.update(t,true,Some(0));
+            // No foreground workload sample in an idle menu.
+            p.restart_pressure_window();
+        }
+        assert!(p.pressure_active);
+        assert_eq!(p.rank,2);
+        assert_eq!(p.cap(60),60);
+        assert!(!p.pace_graph(60,0));
+        p.observe_pressure(Some(0.9),Some(8.0),60,0);
+        assert!(p.pressure_active);
+        p.observe_pressure(Some(0.9),Some(8.0),60,0);
+        assert!(!p.pressure_active);
+    }
+    #[test]
+    fn nonquiet_windows_interrupt_discretionary_recovery_before_debounce() {
+        let mut p=ThermalWorkload::default();
+        p.update(0,true,Some(1));
+        for t in (2000..=118_000).step_by(2000) {p.update(t,true,Some(0));}
+        p.observe_pressure(Some(1.15),Some(10.0),60,0);
+        p.update(120_000,true,Some(0));
+        p.update(122_000,true,Some(0));
+        assert_eq!(p.rank,1);
+        assert_eq!(p.cap(60),60);
     }
     #[test]
     fn prolonged_fair_never_caps_and_serious_recovery_keeps_workload_savings() {

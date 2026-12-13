@@ -193,6 +193,15 @@ impl RenderDevice {
     /// Creates a [`RenderPipeline`].
     #[inline]
     pub fn create_render_pipeline(&self, desc: &RawRenderPipelineDescriptor) -> RenderPipeline {
+        #[cfg(target_os = "ios")]
+        if wgpu::hal::metal::platinum_icb_enabled() {
+            let (raw, capability) = wgpu::hal::metal::platinum_capture_icb_pipeline(|| {
+                self.device.create_render_pipeline(desc)
+            });
+            let mut pipeline = RenderPipeline::from(raw);
+            pipeline.platinum_icb_pipeline = capability;
+            return pipeline;
+        }
         let wgpu_render_pipeline = self.device.create_render_pipeline(desc);
         RenderPipeline::from(wgpu_render_pipeline)
     }

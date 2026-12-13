@@ -27,7 +27,12 @@ mod device;
 #[cfg(target_os = "ios")]
 mod platinum_icb;
 #[cfg(target_os = "ios")]
-pub use platinum_icb::{platinum_icb_enabled, platinum_icb_totals, platinum_icb_audit_totals, platinum_icb_suspend_for_indirect_validation, platinum_icb_suspend_for_missing_labels, platinum_depth_icb_enabled, PlatinumIcbBuffer, PlatinumIcbJob, PlatinumIcbPhase};
+pub use platinum_icb::{
+    platinum_capture_icb_pipeline, platinum_depth_icb_enabled, platinum_icb_audit_totals,
+    platinum_icb_enabled, platinum_icb_note_producer_skip, platinum_icb_pipeline_totals,
+    platinum_icb_suspend_for_indirect_validation, platinum_icb_suspend_for_missing_labels,
+    platinum_icb_totals, PlatinumIcbBuffer, PlatinumIcbJob, PlatinumIcbPhase, PlatinumIcbPipeline,
+};
 mod library_from_metallib;
 mod surface;
 mod time;
@@ -1730,6 +1735,8 @@ impl PipelineStageInfo {
 #[derive(Debug)]
 pub struct RenderPipeline {
     raw: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
+    #[cfg(target_os = "ios")]
+    platinum_icb_pipeline: Option<PlatinumIcbPipeline>,
     vs_info: Option<PipelineStageInfo>,
     fs_info: Option<PipelineStageInfo>,
     ts_info: Option<PipelineStageInfo>,
@@ -1848,7 +1855,7 @@ struct CommandState {
     #[cfg(target_os = "ios")]
     platinum_raster: command::PlatinumRasterState,
     #[cfg(target_os = "ios")]
-    platinum_icb_pipeline: bool,
+    platinum_icb_pipeline: Option<PlatinumIcbPipeline>,
     index: Option<IndexState>,
     stage_infos: MultiStageData<PipelineStageInfo>,
 

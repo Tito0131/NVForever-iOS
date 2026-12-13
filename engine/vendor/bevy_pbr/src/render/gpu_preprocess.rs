@@ -1759,22 +1759,45 @@ impl PlatinumMainIcbInputs<'_, '_> {
         groups: Option<&BuildIndirectParametersBindGroups>, metadata: &BuildIndirectParametersMetadata,
         pipeline_cache: &PipelineCache, ctx: &mut RenderContext, scope: bevy_render::renderer::PlatinumIcbPhase)
     {
+        use bevy_render::render_resource::{CachedPipelineState, Pipeline};
         use bevy_render::renderer::platinum_icb_enabled;
         if !platinum_icb_enabled() || ctx.render_device().features().contains(WgpuFeatures::MULTI_DRAW_INDIRECT_COUNT) {
             return;
         }
         let (Some(buffers), Some(groups), Some(metadata)) = (buffers, groups, metadata.get(&view)) else { return; };
         let mut jobs = Vec::new();
+        let mut rejected = false;
+        let mut pending = false;
+        let mut capability = |id| {
+            let pipeline = match pipeline_cache.get_render_pipeline_state(id) {
+                CachedPipelineState::Ok(Pipeline::RenderPipeline(pipeline)) => pipeline,
+                CachedPipelineState::Queued | CachedPipelineState::Creating(_) => {
+                    pending = true;
+                    return None;
+                }
+                _ => return None,
+            };
+            let pipeline = pipeline.platinum_icb_pipeline();
+            if pipeline.is_none() {
+                rejected = true;
+                bevy_render::renderer::platinum_icb_note_producer_skip();
+            }
+            pipeline
+        };
         if scope == bevy_render::renderer::PlatinumIcbPhase::Main {
             self.collect(view, &self.opaque, buffers, groups, metadata, &mut jobs, scope,
-                |key| pipeline_cache.get_render_pipeline(key.pipeline).is_some());
+                |key| capability(key.pipeline));
             self.collect(view, &self.cutout, buffers, groups, metadata, &mut jobs, scope,
-                |key| pipeline_cache.get_render_pipeline(key.pipeline).is_some());
+                |key| capability(key.pipeline));
         } else {
             self.collect(view, &self.depth_opaque, buffers, groups, metadata, &mut jobs, scope,
-                |key| pipeline_cache.get_render_pipeline(key.pipeline).is_some());
+                |key| capability(key.pipeline));
             self.collect(view, &self.depth_cutout, buffers, groups, metadata, &mut jobs, scope,
-                |key| pipeline_cache.get_render_pipeline(key.pipeline).is_some());
+                |key| capability(key.pipeline));
+        }
+        // A frame awaiting asynchronous pipeline compilation is neutral.
+        if jobs.is_empty() && rejected && !pending {
+            bevy_render::renderer::platinum_icb_note_attempt(ctx.render_device(), scope);
         }
         bevy_render::renderer::platinum_prepare_indexed_icbs(ctx, &jobs);
     }
@@ -1787,7 +1810,7 @@ impl PlatinumMainIcbInputs<'_, '_> {
         metadata: &TypeIdHashMap<bevy_render::batching::gpu_preprocessing::PhaseBuildIndirectParametersMetadata>,
         out: &mut Vec<bevy_render::renderer::PlatinumIndexedIcbBatch<'a>>,
         scope: bevy_render::renderer::PlatinumIcbPhase,
-        pipeline_ready: impl FnMut(&P::BatchSetKey) -> bool,
+        pipeline: impl FnMut(&P::BatchSetKey) -> Option<bevy_render::renderer::PlatinumIcbPipeline>,
     ) {
         use bevy_render::mesh::RenderMeshBufferInfo;
         use bevy_render::renderer::{PlatinumIndexedIcbBatch, PLATINUM_ICB_MIN_BATCH, PLATINUM_ICB_MAX_BATCH, PLATINUM_ICB_MAX_JOBS};
@@ -1800,8 +1823,8 @@ impl PlatinumMainIcbInputs<'_, '_> {
         let (max_batch, max_jobs) = if scope == bevy_render::renderer::PlatinumIcbPhase::Main {
             (PLATINUM_ICB_MAX_BATCH, PLATINUM_ICB_MAX_JOBS)
         } else { (512, 8) };
-        for (entity, start, count) in phase.platinum_indexed_multidraw_batches(
-            PLATINUM_ICB_MIN_BATCH, max_batch, max_jobs.saturating_sub(out.len()), pipeline_ready)
+        for (entity, start, count, pipeline) in phase.platinum_indexed_multidraw_batches(
+            PLATINUM_ICB_MIN_BATCH, max_batch, max_jobs.saturating_sub(out.len()), pipeline)
         {
             let Some(asset) = self.instances.mesh_asset_id(entity) else { continue; };
             let Some(mesh) = self.meshes.get(asset) else { continue; };
@@ -1810,7 +1833,7 @@ impl PlatinumMainIcbInputs<'_, '_> {
             let Some(indices) = self.allocator.mesh_index_slice(&asset) else { continue; };
             out.push(PlatinumIndexedIcbBatch {
                 arguments, indices: indices.buffer, offset: u64::from(start) * core::mem::size_of::<IndirectParametersIndexed>() as u64,
-                count, format: *index_format, phase: scope,
+                count, format: *index_format, phase: scope, pipeline,
             });
         }
     }

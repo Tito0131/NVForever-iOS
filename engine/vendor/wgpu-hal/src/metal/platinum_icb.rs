@@ -7,9 +7,9 @@ use objc2_foundation::{NSRange, NSString};
 use objc2_metal::{
     MTLArgumentEncoder, MTLBlitCommandEncoder, MTLCommandEncoder, MTLCompileOptions, MTLGPUFamily,
     MTLIndirectCommandBuffer, MTLIndirectCommandBufferDescriptor, MTLIndirectCommandType,
-    MTLResourceOptions, MTLFunction, MTLHazardTrackingMode,
+    MTLPixelFormat, MTLRenderPipelineDescriptor, MTLResourceOptions, MTLFunction, MTLHazardTrackingMode,
 };
-use core::{ffi::c_void, ptr::NonNull};
+use core::{cell::Cell, ffi::c_void, num::NonZeroU64, ptr::NonNull};
 
 const MIN: u32 = 32;
 const MAX: u32 = 2048;
@@ -60,9 +60,63 @@ static PIPELINE_REJECTIONS: atomic::AtomicU64 = atomic::AtomicU64::new(0);
 static MAIN_EXECUTIONS: atomic::AtomicU64 = atomic::AtomicU64::new(0);
 static DEPTH_EXECUTIONS: atomic::AtomicU64 = atomic::AtomicU64::new(0);
 static OPTIMIZED_BATCHES: atomic::AtomicU64 = atomic::AtomicU64::new(0);
+static PIPELINE_REQUESTS: atomic::AtomicU64 = atomic::AtomicU64::new(0);
+static PIPELINE_SUPPORTED: atomic::AtomicU64 = atomic::AtomicU64::new(0);
+static PIPELINE_ERRORS: atomic::AtomicU64 = atomic::AtomicU64::new(0);
+static PIPELINE_SUPPORT_MISSING: atomic::AtomicU64 = atomic::AtomicU64::new(0);
+static PRODUCER_SKIPS: atomic::AtomicU64 = atomic::AtomicU64::new(0);
+static DEVICE_PROBE: OnceLock<u8> = OnceLock::new();
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct PlatinumIcbPipeline(NonZeroU64);
+
+// wgpu 30 exposes no render-pipeline as_hal. Capture the result of its
+// synchronous creation call on the calling thread, including Bevy task workers.
+// Do not infer pipeline support from a descriptor label or cached Bevy ID.
+std::thread_local! {
+    static PIPELINE_CAPTURE: Cell<Option<PlatinumIcbPipeline>> = const { Cell::new(None) };
+}
+
+pub fn platinum_capture_icb_pipeline<T>(create: impl FnOnce() -> T) -> (T, Option<PlatinumIcbPipeline>) {
+    struct Restore(Option<PlatinumIcbPipeline>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            PIPELINE_CAPTURE.set(self.0);
+        }
+    }
+    let _restore = Restore(PIPELINE_CAPTURE.take());
+    let pipeline = create();
+    (pipeline, PIPELINE_CAPTURE.take())
+}
+
+pub(super) fn begin_pipeline_request() -> PlatinumIcbPipeline {
+    let id = PIPELINE_REQUESTS.fetch_add(1, atomic::Ordering::Relaxed) + 1;
+    PlatinumIcbPipeline(NonZeroU64::new(id).unwrap())
+}
+
+pub(super) fn confirm_pipeline_support(pipeline: PlatinumIcbPipeline) {
+    PIPELINE_SUPPORTED.fetch_add(1, atomic::Ordering::Relaxed);
+    PIPELINE_CAPTURE.set(Some(pipeline));
+}
+
+pub(super) fn log_pipeline_failure(metal_error: bool) -> bool {
+    let count = if metal_error { &PIPELINE_ERRORS } else { &PIPELINE_SUPPORT_MISSING };
+    count.fetch_add(1, atomic::Ordering::Relaxed) < 8
+}
+
+pub fn platinum_icb_note_producer_skip() {
+    PRODUCER_SKIPS.fetch_add(1, atomic::Ordering::Relaxed);
+}
+
+pub fn platinum_icb_pipeline_totals() -> (u8, [u64; 5]) {
+    use atomic::Ordering::Relaxed;
+    (DEVICE_PROBE.get().copied().unwrap_or(0), [PIPELINE_REQUESTS.load(Relaxed),
+        PIPELINE_SUPPORTED.load(Relaxed), PIPELINE_ERRORS.load(Relaxed),
+        PIPELINE_SUPPORT_MISSING.load(Relaxed), PRODUCER_SKIPS.load(Relaxed)])
+}
 // 0 = not suspended, 1 = indirect validation, 2 = main receipt failure,
 // 3 = native kernel creation failure, 4 = unsupported device/queue,
-// 5 = repeated native preparation failure, 6 = HAL labels unavailable.
+// 5 = repeated preparation or pipeline admission failure, 6 = HAL labels unavailable.
 static SUSPEND_REASON: atomic::AtomicU64 = atomic::AtomicU64::new(0);
 pub fn platinum_icb_audit_totals() -> [u64; 6] {
     use atomic::Ordering::Relaxed;
@@ -117,6 +171,7 @@ pub fn platinum_icb_totals() -> (bool, [u64;6]) {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 struct Key {
     arguments: usize, indices: usize, offset: u64, count: u32, stride: u32, phase: PlatinumIcbPhase,
+    pipeline: PlatinumIcbPipeline,
 }
 
 fn address(raw: &ProtocolObject<dyn MTLBuffer>) -> usize {
@@ -146,7 +201,7 @@ pub struct PlatinumIcbJob {
 }
 
 impl PlatinumIcbJob {
-    pub fn new(arguments: PlatinumIcbBuffer, indices: PlatinumIcbBuffer, offset: u64, count: u32, format: wgt::IndexFormat, phase: PlatinumIcbPhase) -> Option<Self> {
+    pub fn new(arguments: PlatinumIcbBuffer, indices: PlatinumIcbBuffer, offset: u64, count: u32, format: wgt::IndexFormat, phase: PlatinumIcbPhase, pipeline: PlatinumIcbPipeline) -> Option<Self> {
         let stride = match format { wgt::IndexFormat::Uint16 => 2, wgt::IndexFormat::Uint32 => 4 };
         let arg_stride = core::mem::size_of::<wgt::DrawIndexedIndirectArgs>() as u64;
         if !(MIN..=MAX).contains(&count) || offset % arg_stride != 0
@@ -163,7 +218,7 @@ impl PlatinumIcbJob {
         let index_elements = u32::try_from(indices.size / u64::from(stride)).ok()?;
         if index_elements == 0 { return None; }
         Some(Self {
-            key: Key { arguments: address(&*arguments.raw), indices: address(&*indices.raw), offset, count, stride, phase },
+            key: Key { arguments: address(&*arguments.raw), indices: address(&*indices.raw), offset, count, stride, phase, pipeline },
             arguments: arguments.raw, indices: indices.raw, index_elements,
         })
     }
@@ -212,13 +267,7 @@ struct Slot {
 
 impl Slot {
     fn new(device: &ProtocolObject<dyn MTLDevice>, encoder: &ProtocolObject<dyn MTLArgumentEncoder>, capacity: u32) -> Option<Self> {
-        let desc = MTLIndirectCommandBufferDescriptor::new();
-        desc.setCommandTypes(MTLIndirectCommandType::DrawIndexed);
-        desc.setInheritPipelineState(true);
-        desc.setInheritBuffers(true);
-        let icb = unsafe { device.newIndirectCommandBufferWithDescriptor_maxCommandCount_options(
-            &desc, capacity as usize, MTLResourceOptions::StorageModePrivate | MTLResourceOptions::HazardTrackingModeTracked,
-        ) }?;
+        let icb = new_indexed_icb(device, capacity)?;
         let argument_buffer = device.newBufferWithLength_options(encoder.encodedLength(),
             MTLResourceOptions::StorageModeShared | MTLResourceOptions::HazardTrackingModeTracked)?;
         unsafe {
@@ -226,6 +275,53 @@ impl Slot {
             encoder.setIndirectCommandBuffer_atIndex(Some(&icb), 0);
         }
         Some(Self { icb, argument_buffer, capacity, used: true, optimized: false })
+    }
+}
+
+fn new_indexed_icb(device: &ProtocolObject<dyn MTLDevice>, capacity: u32) -> Option<Retained<ProtocolObject<dyn MTLIndirectCommandBuffer>>> {
+    let desc = MTLIndirectCommandBufferDescriptor::new();
+    desc.setCommandTypes(MTLIndirectCommandType::DrawIndexed);
+    desc.setInheritPipelineState(true);
+    desc.setInheritBuffers(true);
+    unsafe {
+        device.newIndirectCommandBufferWithDescriptor_maxCommandCount_options(
+            &desc, capacity as usize,
+            MTLResourceOptions::StorageModePrivate | MTLResourceOptions::HazardTrackingModeTracked,
+        )
+    }
+}
+
+// Isolate simple indexed-ICB/pipeline availability from the real Bevy
+// pipelines. No command-buffer submission, readback or GPU wait.
+fn probe_device(shared: &AdapterShared) -> u8 {
+    let device = &shared.device;
+    if new_indexed_icb(device, 1).is_none() {
+        return 2;
+    }
+    let source = NSString::from_str("vertex float4 platinum_icb_probe(uint i [[vertex_id]]) { return float4(float(i), 0.0, 0.0, 1.0); }");
+    let options = MTLCompileOptions::new();
+    options.setLanguageVersion(shared.private_caps.msl_version);
+    let library = match device.newLibraryWithSource_options_error(&source, Some(&options)) {
+        Ok(library) => library,
+        Err(error) => {
+            log::warn!(target: "platinum_icb", "Metal ICB probe library failed: {}", error.localizedDescription());
+            return 3;
+        }
+    };
+    let Some(vertex) = library.newFunctionWithName(&NSString::from_str("platinum_icb_probe")) else {
+        return 3;
+    };
+    let descriptor = MTLRenderPipelineDescriptor::new();
+    descriptor.setVertexFunction(Some(&vertex));
+    descriptor.setDepthAttachmentPixelFormat(MTLPixelFormat::Depth32Float);
+    descriptor.setSupportIndirectCommandBuffers(true);
+    match device.newRenderPipelineStateWithDescriptor_error(&descriptor) {
+        Ok(pipeline) if pipeline.supportIndirectCommandBuffers() => 1,
+        Ok(_) => 4,
+        Err(error) => {
+            log::warn!(target: "platinum_icb", "Metal ICB probe pipeline failed: {}", error.localizedDescription());
+            5
+        }
     }
 }
 
@@ -300,6 +396,7 @@ impl Device {
             log::warn!("platinum native ICB suspended: unsupported device or queue retention");
             return;
         }
+        DEVICE_PROBE.get_or_init(|| autoreleasepool(|_| probe_device(&self.shared)));
         let mut p = self.shared.platinum_icb.lock();
         add(5, p.pending.len() as u64);
         p.empty_consumer_frames = next_empty_consumer_frames(
@@ -334,7 +431,7 @@ impl Device {
         } else if p.empty_preparation_frames >= MAX_EMPTY_CONSUMER_FRAMES {
             SUSPEND_REASON.store(5, atomic::Ordering::Relaxed);
             SUSPENDED.store(true, atomic::Ordering::Relaxed);
-            log::warn!("platinum native ICB suspended: repeated main preparation failure; preserving ordinary indirect draws");
+            log::warn!("platinum native ICB suspended: repeated main preparation or pipeline admission failure; preserving ordinary indirect draws");
         }
     }
 }
@@ -508,7 +605,7 @@ impl CommandEncoder {
         prepared
     }
 
-    pub(super) fn platinum_try_execute_icb(&self, buffer: &Buffer, offset: u64, count: u32, phase: PlatinumIcbPhase) -> bool {
+    pub(super) fn platinum_try_execute_icb(&self, buffer: &Buffer, offset: u64, count: u32, phase: PlatinumIcbPhase, pipeline: PlatinumIcbPipeline) -> bool {
         // Existing ICB-capable pipelines outlive session suspension. Do not
         // lock the pool or report false receipt misses on the fallback path.
         if !(MIN..=MAX).contains(&count) || !platinum_icb_enabled() { return false; }
@@ -516,7 +613,7 @@ impl CommandEncoder {
         let Some(render) = self.state.render.as_ref() else { return false; };
         if index.offset != 0 || !matches!(index.stride, 2 | 4) { return false; }
         let key = Key { arguments: address(&*buffer.raw),
-            indices: index.buffer_ptr.as_ptr() as *const () as usize, offset, count, stride: index.stride as u32, phase };
+            indices: index.buffer_ptr.as_ptr() as *const () as usize, offset, count, stride: index.stride as u32, phase, pipeline };
         let icb = {
             let mut pool = self.shared.platinum_icb.lock();
             let Some(i) = pool.pending.remove(&key) else {
@@ -585,18 +682,35 @@ mod tests {
 
     #[test]
     fn native_receipts_require_the_entire_draw_identity() {
-        let a = Key { arguments: 1, indices: 2, offset: 20, count: 64, stride: 2, phase: PlatinumIcbPhase::Main };
+        let a = Key { arguments: 1, indices: 2, offset: 20, count: 64, stride: 2, phase: PlatinumIcbPhase::Main,
+            pipeline: PlatinumIcbPipeline(NonZeroU64::new(1).unwrap()) };
         assert_ne!(a, Key { phase: PlatinumIcbPhase::EarlyDepth, ..a });
         assert_ne!(Key { phase: PlatinumIcbPhase::EarlyDepth, ..a }, Key { phase: PlatinumIcbPhase::LateDepth, ..a });
         assert_ne!(a, Key { offset: 40, ..a });
         assert_ne!(a, Key { indices: 3, ..a });
         assert_ne!(a, Key { stride: 4, ..a });
         assert_ne!(a, Key { count: 63, ..a });
+        assert_ne!(a, Key { pipeline: PlatinumIcbPipeline(NonZeroU64::new(2).unwrap()), ..a });
         let mut pending = HashMap::new();
         pending.insert(a, 0usize);
         pending.insert(Key { phase: PlatinumIcbPhase::EarlyDepth, ..a }, 1);
         pending.retain(|key, _| key.phase != PlatinumIcbPhase::Main);
         assert!(!pending.contains_key(&a));
         assert_eq!(pending.len(), 1);
+    }
+
+    #[test]
+    fn pipeline_capture_does_not_reuse_another_creation_result() {
+        let outer = PlatinumIcbPipeline(NonZeroU64::new(10).unwrap());
+        let inner = PlatinumIcbPipeline(NonZeroU64::new(11).unwrap());
+        let (_, captured) = platinum_capture_icb_pipeline(|| {
+            PIPELINE_CAPTURE.set(Some(outer));
+            let (_, nested) = platinum_capture_icb_pipeline(|| {
+                PIPELINE_CAPTURE.set(Some(inner));
+            });
+            assert_eq!(nested, Some(inner));
+        });
+        assert_eq!(captured, Some(outer));
+        assert_eq!(platinum_capture_icb_pipeline(|| ()).1, None);
     }
 }

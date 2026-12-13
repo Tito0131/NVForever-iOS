@@ -74,7 +74,7 @@ impl Default for super::CommandState {
             #[cfg(target_os = "ios")]
             platinum_raster: Default::default(),
             #[cfg(target_os = "ios")]
-            platinum_icb_pipeline: false,
+            platinum_icb_pipeline: None,
             index: None,
             stage_infos: Default::default(),
             storage_buffer_length_map: Default::default(),
@@ -351,7 +351,7 @@ impl super::CommandEncoder {
         self.platinum_has_native_work.store(true, atomic::Ordering::Relaxed);
         self.state.reset();
         #[cfg(target_os = "ios")]
-        { self.state.platinum_icb_pipeline = false; }
+        { self.state.platinum_icb_pipeline = None; }
         self.leave_blit();
         self.leave_acceleration_structure_builder();
     }
@@ -1389,8 +1389,7 @@ impl crate::CommandEncoder for super::CommandEncoder {
     unsafe fn set_render_pipeline(&mut self, pipeline: &super::RenderPipeline) {
         self.state.raw_primitive_type = pipeline.raw_primitive_type;
         #[cfg(target_os = "ios")]
-        { self.state.platinum_icb_pipeline = super::platinum_icb_enabled()
-            && pipeline.raw.supportIndirectCommandBuffers(); }
+        { self.state.platinum_icb_pipeline = pipeline.platinum_icb_pipeline; }
         match pipeline.vs_info {
             Some(ref info) => self.state.stage_infos.vs.assign_from(info),
             None => self.state.stage_infos.vs.clear(),
@@ -1783,8 +1782,8 @@ impl crate::CommandEncoder for super::CommandEncoder {
             if self.state.raw_primitive_type == MTLPrimitiveType::Triangle
                 && (phase == super::PlatinumIcbPhase::Main || super::platinum_depth_icb_enabled())
             {
-                if self.state.platinum_icb_pipeline {
-                    if self.platinum_try_execute_icb(buffer, offset, draw_count, phase) {
+                if let Some(pipeline) = self.state.platinum_icb_pipeline {
+                    if self.platinum_try_execute_icb(buffer, offset, draw_count, phase, pipeline) {
                         // One encoded native execute call, not draw_count individual API calls.
                         self.platinum_draw_counts[self.platinum_draw_role][3] += 1;
                         return;

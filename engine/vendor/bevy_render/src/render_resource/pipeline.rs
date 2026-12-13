@@ -17,12 +17,19 @@ wgpu_wrapper! {
 pub struct RenderPipeline {
     id: RenderPipelineId,
     value: WgpuRenderPipeline,
+    #[cfg(target_os = "ios")]
+    pub(crate) platinum_icb_pipeline: Option<wgpu::hal::metal::PlatinumIcbPipeline>,
 }
 
 impl RenderPipeline {
     #[inline]
     pub fn id(&self) -> RenderPipelineId {
         self.id
+    }
+
+    #[cfg(target_os = "ios")]
+    pub fn platinum_icb_pipeline(&self) -> Option<wgpu::hal::metal::PlatinumIcbPipeline> {
+        self.platinum_icb_pipeline
     }
 }
 
@@ -31,6 +38,8 @@ impl From<wgpu::RenderPipeline> for RenderPipeline {
         RenderPipeline {
             id: RenderPipelineId::new(),
             value: WgpuRenderPipeline::new(value),
+            #[cfg(target_os = "ios")]
+            platinum_icb_pipeline: None,
         }
     }
 }

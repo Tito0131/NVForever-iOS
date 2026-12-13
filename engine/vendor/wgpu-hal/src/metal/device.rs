@@ -1415,6 +1415,7 @@ impl crate::Device for super::Device {
                     let descriptor = MTLRenderPipelineDescriptor::new();
                     #[cfg(target_os = "ios")]
                     if super::platinum_icb_enabled()
+                        && self.shared.settings.retain_command_buffer_references
                         && self.shared.device.supportsFamily(objc2_metal::MTLGPUFamily::Apple7)
                         && desc.primitive.topology == wgt::PrimitiveTopology::TriangleList
                         && desc.multiview_mask.is_none()
@@ -1761,15 +1762,42 @@ impl crate::Device for super::Device {
                 };
             }
 
+            #[cfg(target_os = "ios")]
+            let mut platinum_icb_pipeline = None;
             // Create the pipeline from descriptor
             let raw = match descriptor {
                 MetalGenericRenderPipelineDescriptor::Standard(d) => {
+                    #[cfg(target_os = "ios")]
+                    let requested = d.supportIndirectCommandBuffers()
+                        .then(super::platinum_icb::begin_pipeline_request);
                     let result = self.shared.device.newRenderPipelineStateWithDescriptor_error(&d);
                     #[cfg(target_os = "ios")]
-                    let result = if result.is_err() && d.supportIndirectCommandBuffers() {
-                        // ICB compatibility must never prevent a normal pipeline from compiling.
-                        d.setSupportIndirectCommandBuffers(false);
-                        self.shared.device.newRenderPipelineStateWithDescriptor_error(&d)
+                    let result = if let Some(request) = requested {
+                        match result {
+                            Ok(raw) => {
+                                use objc2_metal::MTLRenderPipelineState;
+                                if raw.supportIndirectCommandBuffers() {
+                                    super::platinum_icb::confirm_pipeline_support(request);
+                                    platinum_icb_pipeline = Some(request);
+                                } else if super::platinum_icb::log_pipeline_failure(false) {
+                                    log::warn!(target: "platinum_icb", "Metal did not report ICB support for request {request:?}, label={:?}", desc.label);
+                                }
+                                Ok(raw)
+                            }
+                            Err(error) => {
+                                if super::platinum_icb::log_pipeline_failure(true) {
+                                    let vertex = d.vertexFunction();
+                                    let fragment = d.fragmentFunction();
+                                    log::warn!(target: "platinum_icb", "Metal ICB pipeline request {request:?} failed: label={:?} vertex={:?} fragment={:?} samples={} colors={:?} depth={:?} error_domain={} error_code={} error={}",
+                                        desc.label, vertex.as_ref().map(|f| f.name()), fragment.as_ref().map(|f| f.name()),
+                                        desc.multisample.count, desc.color_targets, desc.depth_stencil.as_ref().map(|ds| ds.format),
+                                        error.domain(), error.code(), error.localizedDescription());
+                                }
+                                // ICB compatibility must never prevent a normal pipeline from compiling.
+                                d.setSupportIndirectCommandBuffers(false);
+                                self.shared.device.newRenderPipelineStateWithDescriptor_error(&d)
+                            }
+                        }
                     } else {
                         result
                     };
@@ -1795,6 +1823,8 @@ impl crate::Device for super::Device {
 
             Ok(super::RenderPipeline {
                 raw,
+                #[cfg(target_os = "ios")]
+                platinum_icb_pipeline,
                 vs_info,
                 fs_info,
                 ts_info,

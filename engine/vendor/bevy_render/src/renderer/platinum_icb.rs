@@ -8,7 +8,7 @@ pub const PLATINUM_ICB_MIN_BATCH: u32 = 32;
 pub const PLATINUM_ICB_MAX_BATCH: u32 = 2048;
 pub const PLATINUM_ICB_MAX_JOBS: usize = 64;
 
-pub use wgpu::hal::metal::{PlatinumIcbPhase, platinum_depth_icb_enabled};
+pub use wgpu::hal::metal::{PlatinumIcbPhase, PlatinumIcbPipeline, platinum_depth_icb_enabled, platinum_icb_note_producer_skip};
 pub fn platinum_icb_enabled() -> bool { wgpu::hal::metal::platinum_icb_enabled() }
 
 pub struct PlatinumIndexedIcbBatch<'a> {
@@ -18,6 +18,7 @@ pub struct PlatinumIndexedIcbBatch<'a> {
     pub count: u32,
     pub format: wgpu::IndexFormat,
     pub phase: PlatinumIcbPhase,
+    pub pipeline: PlatinumIcbPipeline,
 }
 
 pub fn platinum_icb_begin_frame(device: Res<RenderDevice>) {
@@ -44,13 +45,17 @@ pub fn platinum_icb_begin_phase(device: &RenderDevice, phase: PlatinumIcbPhase) 
     }
 }
 
+pub fn platinum_icb_note_attempt(device: &RenderDevice, phase: PlatinumIcbPhase) {
+    if let Some(raw) = unsafe { device.wgpu_device().as_hal::<wgpu::hal::api::Metal>() } {
+        raw.platinum_icb_note_attempt(phase);
+    }
+}
+
 pub fn platinum_prepare_indexed_icbs(ctx: &mut RenderContext, batches: &[PlatinumIndexedIcbBatch<'_>]) {
     if !platinum_icb_enabled() || batches.is_empty() { return; }
     // Each producer call has one phase. Count it before converting buffers,
     // so rejected resources cannot cause unbounded per-frame preparation.
-    if let Some(raw) = unsafe { ctx.render_device().wgpu_device().as_hal::<wgpu::hal::api::Metal>() } {
-        raw.platinum_icb_note_attempt(batches[0].phase);
-    }
+    platinum_icb_note_attempt(ctx.render_device(), batches[0].phase);
     let mut jobs = Vec::with_capacity(batches.len().min(PLATINUM_ICB_MAX_JOBS));
     for batch in batches.iter().take(PLATINUM_ICB_MAX_JOBS) {
         // Retain separately, dropping each wgpu resource guard before
@@ -60,7 +65,7 @@ pub fn platinum_prepare_indexed_icbs(ctx: &mut RenderContext, batches: &[Platinu
         let i = unsafe { batch.indices.as_hal::<wgpu::hal::api::Metal>() }
             .map(|raw| wgpu::hal::metal::PlatinumIcbBuffer::retain(&raw));
         let (Some(a), Some(i)) = (a,i) else { continue; };
-        if let Some(job) = wgpu::hal::metal::PlatinumIcbJob::new(a, i, batch.offset, batch.count, batch.format, batch.phase) {
+        if let Some(job) = wgpu::hal::metal::PlatinumIcbJob::new(a, i, batch.offset, batch.count, batch.format, batch.phase, batch.pipeline) {
             jobs.push(job);
         }
     }

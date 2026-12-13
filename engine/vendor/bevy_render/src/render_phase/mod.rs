@@ -1488,8 +1488,8 @@ where
     /// will draw for each indexed multi-draw set. Never inspect individual meshes.
     #[cfg(target_os = "ios")]
     pub fn platinum_indexed_multidraw_batches(&self, min_count: u32, max_count: u32, limit: usize,
-        mut pipeline_ready: impl FnMut(&BPI::BatchSetKey) -> bool)
-        -> Vec<(MainEntity, u32, u32)>
+        mut pipeline: impl FnMut(&BPI::BatchSetKey) -> Option<crate::renderer::PlatinumIcbPipeline>)
+        -> Vec<(MainEntity, u32, u32, crate::renderer::PlatinumIcbPipeline)>
     {
         let BinnedRenderPhaseBatchSets::MultidrawIndirect(sets) = &self.batch_sets else {
             return Vec::new();
@@ -1498,15 +1498,17 @@ where
             .chain(self.batchable_meshes.keys().map(|(key, _)| key))
             .zip(sets.iter())
             .filter_map(|(key, set)| {
-                if !key.indexed() || set.batch_count < min_count || set.batch_count > max_count
-                    || !pipeline_ready(key) {
+                if !key.indexed() || set.batch_count < min_count || set.batch_count > max_count {
                     return None;
                 }
                 let PhaseItemExtraIndex::IndirectParametersIndex { ref range, .. } = set.first_batch.extra_index else {
                     return None;
                 };
                 let representative = set.first_batch.representative_entity.1;
-                (*representative != Entity::PLACEHOLDER).then_some((representative, range.start, set.batch_count))
+                if *representative == Entity::PLACEHOLDER {
+                    return None;
+                }
+                Some((representative, range.start, set.batch_count, pipeline(key)?))
             })
             .take(limit).collect()
     }

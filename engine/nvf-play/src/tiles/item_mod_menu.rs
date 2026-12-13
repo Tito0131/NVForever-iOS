@@ -785,7 +785,7 @@ pub(crate) fn feed(mut script: ResMut<ScriptState>, switch: Res<TileMenus>, from
                 };
                 row_acted = true;
                 tiles.asked = Some(index);
-                ModInput::Click(index)
+                if mobile.tap && matches!(c.by,fnv_ui::input::By::Pointer) {ModInput::TouchUse(index)} else {ModInput::Click(index)}
             }
             ModTile::Mod => ModInput::Use,
             ModTile::Cancel => ModInput::Cancel,

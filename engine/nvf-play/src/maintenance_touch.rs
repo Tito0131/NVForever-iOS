@@ -65,7 +65,9 @@ pub(crate) fn menu_allows(kind: Kind, game: Option<&fnv_game::Game<'_>>) -> bool
 }
 impl Source {
     fn allows_sheet(&self) -> bool {
-        !cfg!(target_os = "ios") || matches!(self, Self::Vendor(..))
+        // iOS uses normal_services for vendor repair and the native Pip-Boy
+        // routes for repair/mod installation. Never draw the alternate sheet.
+        !cfg!(target_os = "ios")
     }
     fn same_scroll_source(&self, next: &Self) -> bool {
         match (self, next) {

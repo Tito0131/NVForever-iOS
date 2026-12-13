@@ -118,6 +118,8 @@ pub enum ModInput {
     Hover(usize),
     /// A click on the row at this place: chooses it, or attaches the mod already chosen.
     Click(usize),
+    /// Validated finger release: choose and use the exact row in one step.
+    TouchUse(usize),
 }
 
 #[derive(Component, Clone, Copy)]
@@ -146,7 +148,7 @@ fn on_row_over(over: On<PointerOver>, rows: Query<&ModRow>, menu: Res<PipItemMod
 
 fn on_row_click(click: On<PointerClick>, rows: Query<&ModRow>, mut out: MessageWriter<ModInput>) {
     if let Ok(r) = rows.get(click.entity) {
-        out.write(ModInput::Click(r.0));
+        out.write(if click.pointer_id==super::touch_items::POINTER {ModInput::TouchUse(r.0)} else {ModInput::Click(r.0)});
     }
 }
 
@@ -369,7 +371,12 @@ pub fn keys(
         if let ModInput::Click(i) = step {
             info!("pipboy mod: clicked row {i}");
         }
-        let step = resolve(menu.0.as_ref().map(|s| s.selected), step);
+        let step = if let ModInput::TouchUse(i)=step {
+            let Some(s)=menu.0.as_mut() else{continue;};
+            if i>s.offer.choices.len(){continue;}
+            s.selected=i;
+            if i>0 {ModInput::Use} else {ModInput::Hover(0)}
+        } else {resolve(menu.0.as_ref().map(|s| s.selected), step)};
         match (menu.0.as_mut(), step) {
             (None, ModInput::Open) => {
                 // Not a weapon with mod slots: X does nothing.
@@ -397,7 +404,7 @@ pub fn keys(
                 s.first = crate::menu::model::keep_in_view(s.first, s.selected, s.offer.choices.len() + 1, SHOWN);
             }
             (Some(s), ModInput::Hover(i)) => s.selected = i.min(s.offer.choices.len()),
-            (Some(_), ModInput::Click(_) | ModInput::Open) => {}
+            (Some(_), ModInput::Click(_) | ModInput::TouchUse(_) | ModInput::Open) => {}
             (Some(_), ModInput::Cancel) => {
                 info!("pipboy mod: cancel");
                 sounds.write(UiSound { menu: UiMenu::Repair, event: UiEvent::Back });

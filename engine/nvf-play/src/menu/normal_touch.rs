@@ -86,7 +86,7 @@ struct MeterContact { shape:MeterShape, repaint:bool }
 struct MeterRequest { origin:Vec2, shape:MeterShape, pulse:bool }
 struct MeterReceipt { token:u64,epoch:u64,window:Entity,id:u64,guard:Guard,amount:i32 }
 struct Contact { window:Entity,id:u64,stamp:Stamp,origin:Vec2,previous:Vec2,
-    hit:Hit,guard:Guard,dragged:bool,vertical:bool,remainder:f64,meter:Option<MeterContact>,motion:crate::mobile_scroll::Motion }
+    hit:Hit,guard:Guard,highlighted:bool,dragged:bool,vertical:bool,remainder:f64,meter:Option<MeterContact>,motion:crate::mobile_scroll::Motion }
 struct Tap { frame:Frame,id:u64,origin:Vec2,point:Vec2,source:Source,target:Target,swipe:bool,
     guard:Guard,commands:[Option<Command>;2],meter:Option<MeterRequest> }
 struct Scroll { frame:Frame,id:u64,mode:Mode,category:[Category;2],side:Side,
@@ -383,7 +383,7 @@ impl Bridge<'_,'_> {
                 } else {None};
                 let c=Contact {window:e.window,id:e.id,stamp:Stamp::of(f,self.geometry.text_size_for(Some(m))),
                     origin:e.position,previous:e.position,hit,guard:Guard::of(m,hit.target),
-                    dragged:false,vertical:false,remainder:0.0,meter,motion:Default::default()};
+                    highlighted:false,dragged:false,vertical:false,remainder:0.0,meter,motion:Default::default()};
                 if c.meter.is_some(){self.state.meter(f,&c,e.position,hit,false);}
                 self.state.contact=Some(c);
             } else {self.state.retire(e.window,e.id);}
@@ -494,7 +494,9 @@ impl Bridge<'_,'_> {
                 }
             } else if !c.dragged && c.guard.matches(m) {
                 if let Some(hit)=self.geometry.hit(self.admission.script.as_deref(),f,m,e.position)
-                    .filter(|h|h.source==c.hit.source && same_target(h.target,c.hit.target)) {
+                    .filter(|h|same_target(h.target,c.hit.target) && (h.source==c.hit.source ||
+                        (c.highlighted && matches!(c.hit.target,Target::Row(..)) &&
+                            matches!((h.source,c.hit.source),(Source::Node(_),Source::Node(_)))))) {
                     self.state.pending=Some(Tap {frame:f,id:e.id,origin:c.origin,point:e.position,
                         source:hit.source,target:hit.target,swipe:false,guard:c.guard,
                         commands:commands(hit.target,m),meter:None});
@@ -546,11 +548,33 @@ fn dispatch(mut state:ResMut<NormalBarter>,mut active:ResMut<ActiveMenu>,
     (mut script,creator):(Option<ResMut<crate::script::ScriptState>>,Option<Res<crate::creator::CreatorMenu>>),
     mut tiles:Option<ResMut<crate::tiles::barter_menu::BarterTiles>>,mut out:MessageWriter<MenuInput>,
     readability:Option<Res<crate::menu_readability::MenuReadability>>) {
-    if state.scroll.is_none() && state.pending.is_none(){return}
+    let highlight = cfg!(target_os="ios") && state.contact.as_ref().is_some_and(|c|
+        !c.highlighted && !c.dragged && matches!(c.hit.target,Target::Row(..)));
+    if state.scroll.is_none() && state.pending.is_none() && !highlight{return}
     let Some(m)=active.0.as_mut() else{state.cancel();return};
     let text_size=if matches!(m.mode,Mode::Barter(_)) {
         super::readability::size(readability.as_deref(),crate::menu_readability::MenuKind::Barter)
     } else {1.0};
+    // Selection is presentation-only while a finger is held. Update just
+    // the selection witness in the contact's guard; the trade quote and row
+    // identity must still match exactly when the release commits.
+    if highlight {
+        let frame=state.frame;
+        if let (Some(f),Some(c))=(frame,state.contact.as_mut()) {
+            if let Target::Row(side,index)=c.hit.target {
+                if c.guard.matches(m) && c.stamp==Stamp::of(f,text_size)
+                    && live.allows(f,c.id)
+                    && super::barter_touch::menu_allows(script.as_deref(),creator.as_deref(),m) {
+                    m.focus=side;
+                    m.selected[side as usize]=index;
+                    m.pointer_pick=true;
+                    c.guard.focus=m.focus;
+                    c.guard.selected=m.selected;
+                    c.highlighted=true;
+                }
+            }
+        }
+    }
     if let Some(s)=state.scroll.take() {
         if state.frame==Some(s.frame) && state.stamp==Some(Stamp::of(s.frame,text_size))
             && s.mode==m.mode && s.category==m.category && m.quantity.is_none()

@@ -124,6 +124,29 @@ impl SelectionTouch {
     }
 }
 
+#[cfg(test)]
+#[test]
+fn selection_swipe_scrolls_without_committing_a_tap() {
+    use bevy::input::touch::{TouchInput,TouchPhase};
+    let mut app=App::new();
+    app.add_plugins((MinimalPlugins,bevy::input::InputPlugin));
+    let mut selection=SelectionTouch::default();
+    let page=Some(SelectionPage::Traits(1));
+    for (phase,y,steps,tap) in [
+        (TouchPhase::Started,200.0,0,false),
+        (TouchPhase::Moved,120.0,2,false),
+        (TouchPhase::Ended,120.0,0,false),
+        (TouchPhase::Started,180.0,0,false),
+        (TouchPhase::Ended,180.0,0,true),
+    ] {
+        app.world_mut().write_message(TouchInput{window:Entity::PLACEHOLDER,id:1,phase,position:Vec2::new(100.0,y),force:None});
+        app.update();
+        selection.update(page,app.world().resource::<Touches>(),|_|true,false);
+        assert_eq!(selection.steps,steps);
+        assert_eq!(selection.tap.is_some(),tap);
+    }
+}
+
 impl Plugin for UiPointerPlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<SelectionTouch>().add_systems(PreUpdate, update_pointer_state.in_set(UiSystems::Focus).after(InputSystems));
@@ -253,7 +276,7 @@ fn update_pointer_state(
         chargen.as_ref().and_then(|s|s.traits_open()).filter(|s|!s.answered).map(|s|SelectionPage::Traits(s.generation))
             .or_else(||levelup.as_ref().and_then(|s|s.perk_touch_level()).map(SelectionPage::Perks))
     } else {None};
-    if let Some(s)=selection.as_deref_mut(){s.update(page,&touches,touch_allowed,hardware);}
+    if let Some(s)=selection.as_deref_mut(){s.update(page,&touches,&touch_allowed,hardware);}
     let selection_active=selection.as_ref().is_some_and(|s|s.active());
     let tap=selection.as_ref().and_then(|s|s.tap);
     let released = mouse.just_released(MouseButton::Left) || if selection_active {tap.is_some()} else {touches.iter_just_released().any(|t| touch_allowed(t.id()))};

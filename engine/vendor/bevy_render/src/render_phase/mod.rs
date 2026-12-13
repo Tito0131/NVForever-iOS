@@ -1488,27 +1488,33 @@ where
     /// will draw for each indexed multi-draw set. Never inspect individual meshes.
     #[cfg(target_os = "ios")]
     pub fn platinum_indexed_multidraw_batches(&self, min_count: u32, max_count: u32, limit: usize,
-        mut pipeline: impl FnMut(&BPI::BatchSetKey) -> Option<crate::renderer::PlatinumIcbPipeline>)
+        mut pipeline: impl FnMut(&BPI::BatchSetKey) -> Option<crate::renderer::PlatinumIcbPipeline>,
+        census: &mut [u64; 8])
         -> Vec<(MainEntity, u32, u32, crate::renderer::PlatinumIcbPipeline)>
     {
         let BinnedRenderPhaseBatchSets::MultidrawIndirect(sets) = &self.batch_sets else {
+            census[0]+=1;
             return Vec::new();
         };
         self.multidrawable_meshes.keys()
             .chain(self.batchable_meshes.keys().map(|(key, _)| key))
             .zip(sets.iter())
             .filter_map(|(key, set)| {
-                if !key.indexed() || set.batch_count < min_count || set.batch_count > max_count {
-                    return None;
-                }
+                if !key.indexed() { census[1]+=1; return None; }
+                if set.batch_count < min_count { census[2]+=1; return None; }
+                if set.batch_count > max_count { census[3]+=1; return None; }
                 let PhaseItemExtraIndex::IndirectParametersIndex { ref range, .. } = set.first_batch.extra_index else {
+                    census[4]+=1;
                     return None;
                 };
                 let representative = set.first_batch.representative_entity.1;
                 if *representative == Entity::PLACEHOLDER {
+                    census[5]+=1;
                     return None;
                 }
-                Some((representative, range.start, set.batch_count, pipeline(key)?))
+                let Some(pipeline)=pipeline(key) else { census[6]+=1; return None; };
+                census[7]+=1;
+                Some((representative, range.start, set.batch_count, pipeline))
             })
             .take(limit).collect()
     }

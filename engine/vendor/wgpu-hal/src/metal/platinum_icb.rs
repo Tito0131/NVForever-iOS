@@ -193,8 +193,23 @@ pub(super) fn note_pipeline_rejection(count: u32) {
     }
 }
 
-fn can_retry_phase(disabled_at_support: Option<u64>, current_support: u64) -> bool {
-    disabled_at_support.is_some_and(|old| current_support > old)
+// A new scene can use a previously compiled compatible pipeline. Retry
+// parked admission lanes at a bounded frame cadence even without a new
+// pipeline generation; receipt failures still require new support.
+const SCENE_RETRY_FRAMES: u32 = 1800;
+static PHASE_RETRIES: [[atomic::AtomicU64; 2]; 2] =
+    [const { [const { atomic::AtomicU64::new(0) }; 2] }; 2];
+
+pub fn platinum_icb_phase_retry_totals() -> [[u64; 2]; 2] {
+    core::array::from_fn(|i| core::array::from_fn(|j| PHASE_RETRIES[i][j].load(atomic::Ordering::Relaxed)))
+}
+
+fn phase_retry_reason(disabled_at_support: Option<u64>, current_support: u64,
+                      parked_frames: u32, reason: u64) -> Option<usize> {
+    let old=disabled_at_support?;
+    if current_support > old { Some(0) }
+    else if reason == 5 && current_support != 0 && parked_frames >= SCENE_RETRY_FRAMES { Some(1) }
+    else { None }
 }
 
 fn next_empty_consumer_frames(previous: u8, prepared: bool, executed: bool) -> u8 {
@@ -396,6 +411,8 @@ pub(super) struct Pool {
     depth_empty_frames: u8,
     main_disabled_at_support: Option<u64>,
     depth_disabled_at_support: Option<u64>,
+    main_parked_frames: u32,
+    depth_parked_frames: u32,
     depth_capacity: u32,
     depth_slots: u32,
 }
@@ -455,17 +472,28 @@ impl Device {
             p.depth_empty_frames, p.depth_attempted || p.depth_prepared != 0, p.depth_executed != 0);
         // Main and depth have independent admission. In particular, a textured
         // color pipeline rejecting ICB support must not disable compatible
-        // depth-only pipelines. Each failed lane gets a bounded retry only
-        // after Metal confirms support for a newly created pipeline.
+        // depth-only pipelines. Retry only on a new supported pipeline or
+        // a low-frequency scene probe for preparation/admission failures.
         let support = PIPELINE_SUPPORTED.load(atomic::Ordering::Relaxed);
-        if can_retry_phase(p.main_disabled_at_support, support) {
+        if p.main_disabled_at_support.is_some() { p.main_parked_frames=p.main_parked_frames.saturating_add(1); }
+        if p.depth_disabled_at_support.is_some() { p.depth_parked_frames=p.depth_parked_frames.saturating_add(1); }
+        if let Some(reason)=phase_retry_reason(p.main_disabled_at_support, support, p.main_parked_frames,
+            MAIN_SUSPEND_REASON.load(atomic::Ordering::Relaxed)) {
+            PHASE_RETRIES[0][reason].fetch_add(1, atomic::Ordering::Relaxed);
             p.main_disabled_at_support = None;
+            p.main_parked_frames=0;
             p.empty_consumer_frames = 0;
             p.empty_preparation_frames = 0;
+            p.main_attempted=false;
+            p.main_prepared=0;
+            p.main_executed=0;
             MAIN_SUSPEND_REASON.store(0, atomic::Ordering::Relaxed);
         }
-        if can_retry_phase(p.depth_disabled_at_support, support) {
+        if let Some(reason)=phase_retry_reason(p.depth_disabled_at_support, support, p.depth_parked_frames,
+            DEPTH_SUSPEND_REASON.load(atomic::Ordering::Relaxed)) {
+            PHASE_RETRIES[1][reason].fetch_add(1, atomic::Ordering::Relaxed);
             p.depth_disabled_at_support = None;
+            p.depth_parked_frames=0;
             p.depth_empty_frames = 0;
             DEPTH_SUSPEND_REASON.store(0, atomic::Ordering::Relaxed);
         }
@@ -489,12 +517,14 @@ impl Device {
                 else { 0 };
             if reason != 0 {
                 p.main_disabled_at_support = Some(support);
+                p.main_parked_frames=0;
                 MAIN_SUSPEND_REASON.store(reason, atomic::Ordering::Relaxed);
                 log::warn!("platinum main ICB lane suspended: reason={reason}, support_generation={support}; preserving ordinary indirect draws and independent depth admission");
             }
         }
         if p.depth_disabled_at_support.is_none() && p.depth_empty_frames >= MAX_EMPTY_CONSUMER_FRAMES {
             p.depth_disabled_at_support = Some(support);
+            p.depth_parked_frames=0;
             DEPTH_SUSPEND_REASON.store(5, atomic::Ordering::Relaxed);
             log::warn!("platinum depth ICB lane suspended: support_generation={support}; preserving ordinary indirect draws");
         }
@@ -749,11 +779,13 @@ mod tests {
     }
 
     #[test]
-    fn phase_retry_requires_new_confirmed_pipeline_support() {
-        assert!(!can_retry_phase(None, 20));
-        assert!(!can_retry_phase(Some(20), 20));
-        assert!(!can_retry_phase(Some(20), 19));
-        assert!(can_retry_phase(Some(20), 21));
+    fn phase_retry_is_bounded_and_receipt_failures_require_new_support() {
+        assert_eq!(phase_retry_reason(None,20,SCENE_RETRY_FRAMES,5),None);
+        assert_eq!(phase_retry_reason(Some(20),20,SCENE_RETRY_FRAMES-1,5),None);
+        assert_eq!(phase_retry_reason(Some(20),20,SCENE_RETRY_FRAMES,5),Some(1));
+        assert_eq!(phase_retry_reason(Some(0),0,SCENE_RETRY_FRAMES,5),None);
+        assert_eq!(phase_retry_reason(Some(20),20,SCENE_RETRY_FRAMES,2),None);
+        assert_eq!(phase_retry_reason(Some(20),21,0,2),Some(0));
     }
 
     #[test]

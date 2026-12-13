@@ -148,7 +148,7 @@ fn on_row_over(over: On<PointerOver>, rows: Query<&ModRow>, menu: Res<PipItemMod
 
 fn on_row_click(click: On<PointerClick>, rows: Query<&ModRow>, mut out: MessageWriter<ModInput>) {
     if let Ok(r) = rows.get(click.entity) {
-        out.write(if click.pointer_id==super::touch_items::POINTER {ModInput::TouchUse(r.0)} else {ModInput::Click(r.0)});
+        out.write(if click.pointer.id==super::touch_items::POINTER {ModInput::TouchUse(r.0)} else {ModInput::Click(r.0)});
     }
 }
 

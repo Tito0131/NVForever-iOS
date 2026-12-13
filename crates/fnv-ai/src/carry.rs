@@ -31,7 +31,7 @@ use fnv_nav::follow::heading_of;
 use fnv_nav::{NavGraph, PathError, PathParams, Place, Space, WalkEvent, Walker};
 use fnv_sim::FormId;
 use serde::Serialize;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Debug, Clone)]
 pub struct AiConfig {
@@ -621,6 +621,8 @@ pub struct Logged {
     pub days: f32,
     pub hour: f32,
     pub actor: FormId,
+    #[serde(skip)]
+    pub reused_patrol_path: bool,
     #[serde(flatten)]
     pub event: AiEvent,
 }
@@ -783,7 +785,7 @@ impl Ai {
             trip_started: a.trip_started, trip_from: a.trip_from,
             travelled: a.walker.travelled, pace: a.walker.pace,
             turning: a.walker.turning, moving: a.walker.moving,
-            process: self.level(actor), owed: self.low.get(&actor).copied().flatten(),
+            process: self.level(actor), owed: self.process_owed(actor),
         }
     }
 
@@ -811,15 +813,7 @@ impl Ai {
         a.walker.pace = s.pace;
         a.walker.turning = s.turning;
         a.walker.moving = s.moving;
-        self.low.remove(&actor);
-        self.far.remove(&actor);
-        self.coming.remove(&actor);
-        match s.process {
-            crate::process::ProcessLevel::High => {}
-            crate::process::ProcessLevel::MidHigh => { self.low.insert(actor, s.owed); }
-            crate::process::ProcessLevel::Low => { self.low.insert(actor, s.owed); self.far.insert(actor); }
-            crate::process::ProcessLevel::Coming => { self.low.insert(actor, s.owed); self.coming.insert(actor); }
-        }
+        self.restore_process(actor, s.process, s.owed);
     }
 }
 
@@ -834,9 +828,11 @@ pub struct Ai {
     pub(crate) furniture: crate::furniture::Eligibility,
     /// Hellos and random conversations ([`Ai::social`]).
     pub(crate) social: crate::social::Social,
-    /// The actors out of the high process, with the seconds owed to each since its last
-    /// update, `None` for one that is not updated there at all ([`crate::process`]).
-    pub(crate) low: BTreeMap<FormId, Option<f32>>,
+    /// Loaded agents in FormID order for live movement and social work.
+    pub(crate) high: BTreeSet<FormId>,
+    pub(crate) low: crate::process::LowSchedule,
+    /// Valid only during one actor's catch-up, while its nav graph is borrowed immutably.
+    pub(crate) catchup_patrol_paths: Option<crate::process::PatrolPaths>,
     /// Updates given to actors out of the high process, and changes of level.
     pub process_stats: crate::process::ProcessStats,
     /// Of the actors out of the high process, those in the original's Low level (cells
@@ -1071,7 +1067,7 @@ fn hdist(a: [f32; 3], b: [f32; 3]) -> f32 {
 
 impl Ai {
     pub fn new(cfg: AiConfig) -> Ai {
-        Ai { cfg, agents: BTreeMap::new(), events: Vec::new(), taken: BTreeMap::new(), furniture: Default::default(), social: Default::default(), low: BTreeMap::new(), process_stats: Default::default(), far: Default::default(), coming: Default::default(), loaded: None, speeds: BTreeMap::new(), paces: BTreeMap::new(), applied_switches: None, applied_locks: None, withheld_locks: Vec::new(), applied_obstacles: None, applied_presence: None, presence_index: None, closing_doors: Vec::new(), locked_doors: Vec::new(), unseen_greets: Default::default(), lead_progress: BTreeMap::new(), talk_ended: BTreeMap::new(), restrained: Default::default(), woken: Default::default(), columns: BTreeMap::new(), script_moved: BTreeMap::new(), restored: BTreeMap::new(), restored_activity: BTreeMap::new(), resume_retry: BTreeMap::new(), stalled: BTreeMap::new() }
+        Ai { cfg, ..Default::default() }
     }
 
     /// Give the AI what the assets say about furniture and skeletons ([`crate::furniture`]),
@@ -1536,6 +1532,9 @@ impl Ai {
         }
         walker.pace = self.paces.get(&actor).copied().unwrap_or(1.0);
         self.agents.insert(actor, Agent { walker, activity: Activity::None, package: None, goal: None, route_at: 0, trip_started: 0.0, trip_from: 0.0, waiting_at: None, using: None, held_seat: None, sandbox: None, wait_until: None, talk: None, pushed_at: None, chat: None, search: None, no_way_to: None, face_to: None, following: None, rooted: false, fixed: false, asked_door: None, weapon_order: None, errand: None, backing: None, walk_up: None, walk_pace: None, restarts: 0, calm_at: None, held: false });
+        if self.is_high(actor) {
+            self.high.insert(actor);
+        }
         Ok(())
     }
 
@@ -1584,17 +1583,7 @@ impl Ai {
         // multi-frame script batch is still moving actors and updating quest flags (issue
         // #3041: VERStalkersSouth01 moves 18 stalkers at 0.1 s intervals before clearing
         // StalkersOn 1.8 s later) [design: matches `SCRIPT_MOVE_HOLD`].
-        if !self.coming.contains(&actor) {
-            let every = if self.far.contains(&actor) {
-                crate::process::FAR_PROCESS_SECONDS
-            } else {
-                crate::process::LOW_PROCESS_SECONDS
-            };
-            let cap = (every - crate::arrive::SCRIPT_MOVE_HOLD as f32).max(0.0);
-            if let Some(Some(owed)) = self.low.get_mut(&actor) {
-                *owed = owed.min(cap);
-            }
-        }
+        self.hold_process_after_script_move(actor);
         self.set_using(game, actor, None);
         let Some(a) = self.agents.get_mut(&actor) else { return };
         let w = &mut a.walker;
@@ -1850,7 +1839,7 @@ impl Ai {
 
     pub(crate) fn log(&mut self, game: &Game, actor: FormId, event: AiEvent) {
         let c = game.ai_calendar();
-        self.events.push(Logged { time: game.time, days: c.map_or(0.0, |c| c.days_passed), hour: c.map_or(0.0, |c| c.hour), actor, event });
+        self.events.push(Logged { time: game.time, days: c.map_or(0.0, |c| c.days_passed), hour: c.map_or(0.0, |c| c.hour), actor, event, reused_patrol_path: false });
     }
 
     /// Move every agent for `dt` seconds. Call after `Game::tick` (which makes the
@@ -1899,7 +1888,7 @@ impl Ai {
         // hour, as at a low-process update (`Game::run_far_frame`) [design: the loaded
         // cells' scripts wait for the game to go on; issue #2445, Chauncey's warp to the
         // bathhouse at 15 h had to come while the player waited there].
-        let far: Vec<FormId> = self.low.iter().filter(|(_, owed)| owed.is_some()).map(|(a, _)| *a).collect();
+        let far: Vec<FormId> = self.low.active().collect();
         for a in far {
             self.process_stats.far_scripts += usize::from(game.run_far_frame(a));
         }
@@ -1912,7 +1901,7 @@ impl Ai {
             left -= step;
             let before = walked.len();
             // Not counted: who is not updated at all where it is (`crate::process`).
-            let on_way: Vec<FormId> = self.agents.iter().filter(|(id, a)| a.activity == Activity::Travelling && self.low.get(id).is_none_or(Option::is_some)).map(|(id, _)| *id).collect();
+            let on_way: Vec<FormId> = self.agents.iter().filter(|(id, a)| a.activity == Activity::Travelling && !self.low.frozen(**id)).map(|(id, _)| *id).collect();
             let nobody = on_way.is_empty();
             walked.extend(on_way);
             still = if nobody && walked.len() == before { still + 1 } else { 0 };
@@ -1938,7 +1927,11 @@ impl Ai {
         for a in unwalked {
             game.walk_up_arrived(a);
         }
-        let actors: Vec<FormId> = self.agents.keys().copied().filter(|a| self.low.get(a).is_none_or(|owed| quiet && owed.is_some())).collect();
+        let actors: Vec<FormId> = if quiet {
+            self.agents.keys().copied().filter(|&actor| !self.low.frozen(actor)).collect()
+        } else {
+            self.high.iter().copied().collect()
+        };
         for actor in actors {
             self.step_actor(game, nav, actor, dt, open, quiet);
         }
@@ -1964,7 +1957,7 @@ impl Ai {
     /// §4, procedure codes), its sandbox's doing in a sandbox, else on its way or there.
     pub(crate) fn publish_phase(&self, game: &mut Game, actor: FormId) {
         let Some(a) = self.agents.get(&actor) else { return };
-        let phase = if self.low.contains_key(&actor) || a.package.is_none() {
+        let phase = if !self.is_high(actor) || a.package.is_none() {
             None
         } else if let Some(sb) = &a.sandbox {
             Some(AiPhase::Sandbox(sb.phase()))
@@ -1990,7 +1983,8 @@ impl Ai {
         if !game.present(actor) || held {
             return;
         }
-        if self.agents[&actor].rooted {
+        let Some(agent) = self.agents.get(&actor) else { return };
+        if agent.rooted {
             // A rooted actor's weapon use (a script's UseWeapon, or its Use Weapon
             // package) is used from where it stands: it cannot walk to a place [design,
             // as `weapon_step` does with no way there]. Before, a rooted turret's use
@@ -3424,11 +3418,17 @@ impl Ai {
         let params = self.path_params(game, actor);
         let speed = self.pace(game, actor, running);
         let own = Ai::walk_pace_of(game, actor, running, speed);
+        let walker = &self.agents[&actor].walker;
+        let from = Place { space: walker.space, pos: walker.feet };
+        let path = match self.catchup_patrol_paths.as_mut().filter(|_| patrol_point.is_some()) {
+            Some(paths) => paths.plan(nav, from, to, &params),
+            None => nav.find_path(from, to, &params).map(|path| (path, false)),
+        };
         let a = self.agents.get_mut(&actor).expect("listed");
         (a.walker.speed, a.walk_pace) = (speed, own);
-        let from = Place { space: a.walker.space, pos: a.walker.feet };
-        match a.walker.go_to(nav, to, &params) {
-            Ok(path) => {
+        match path {
+            Ok((path, reused)) => {
+                let path = a.walker.follow_path(to, &params, path);
                 let doors = path.legs.iter().filter_map(|l| l.door.map(|d| FormId(d.door))).collect();
                 let event = AiEvent::Trip { package, to: to.pos, space: to.space, length: path.length, doors, running, patrol_point };
                 // A walk planned at speeds of 0 keeps its gait for when they come back; an
@@ -3445,6 +3445,10 @@ impl Ai {
                 a.trip_started = game.time;
                 a.trip_from = a.walker.travelled;
                 self.log(game, actor, event);
+                if reused {
+                    self.process_stats.reused_patrol_paths += 1;
+                    self.events.last_mut().expect("trip just recorded").reused_patrol_path = true;
+                }
             }
             Err(e) => {
                 a.talk = None;

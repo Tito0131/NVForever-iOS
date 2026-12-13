@@ -79,9 +79,10 @@
 use crate::carry::{Activity, Ai, Mover};
 use crate::social::Chat;
 use fnv_game::game::Game;
-use fnv_nav::{NavGraph, Space};
+use fnv_nav::{NavGraph, Path, PathError, PathParams, Place, Space};
 use fnv_sim::FormId;
 use serde::Serialize;
+use std::{cmp::Ordering, collections::{BTreeMap, BTreeSet}};
 
 /// An actor out of the loaded area but in the cell buffer is updated this often,
 /// seconds [documented: GECK wiki (JIP) GetActorProcessingLevel, Mid-High "processed
@@ -113,9 +114,117 @@ pub enum ProcessLevel {
     Coming,
 }
 
+impl ProcessLevel {
+    fn interval(self) -> f32 {
+        match self {
+            Self::MidHigh => LOW_PROCESS_SECONDS,
+            Self::Low => FAR_PROCESS_SECONDS,
+            Self::High | Self::Coming => 0.0,
+        }
+    }
+}
+
 /// A low-process update walks the time owed in steps this long, seconds [our choice: as
 /// coarse as the walker's path following allows; Wait-menu hours use 0.25].
 pub const LOW_STEP_SECONDS: f32 = 0.5;
+
+#[derive(Clone, Copy)]
+struct Deadline(f64);
+
+impl PartialEq for Deadline {
+    fn eq(&self, other: &Self) -> bool { self.cmp(other) == Ordering::Equal }
+}
+
+impl Eq for Deadline {}
+
+impl PartialOrd for Deadline {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> { Some(self.cmp(other)) }
+}
+
+impl Ord for Deadline {
+    fn cmp(&self, other: &Self) -> Ordering { self.0.total_cmp(&other.0) }
+}
+
+/// Only the actors due now are touched. The clock advances on live AI updates,
+/// independently of the calendar and of the explicit wait/sleep simulation.
+#[derive(Default)]
+pub(crate) struct LowSchedule {
+    clock: f64,
+    actors: BTreeMap<FormId, Option<Deadline>>,
+    due: BTreeSet<(Deadline, FormId)>,
+}
+
+impl LowSchedule {
+    pub(crate) fn contains(&self, actor: FormId) -> bool { self.actors.contains_key(&actor) }
+
+    pub(crate) fn frozen(&self, actor: FormId) -> bool { self.actors.get(&actor) == Some(&None) }
+
+    fn len(&self) -> usize { self.actors.len() }
+
+    pub(crate) fn active(&self) -> impl Iterator<Item = FormId> + '_ {
+        self.actors.iter().filter_map(|(&actor, due)| due.is_some().then_some(actor))
+    }
+
+    fn remove(&mut self, actor: FormId) {
+        if let Some(Some(deadline)) = self.actors.remove(&actor) {
+            self.due.remove(&(deadline, actor));
+        }
+    }
+
+    fn set(&mut self, actor: FormId, interval: f32, owed: Option<f32>) {
+        self.remove(actor);
+        let deadline = owed.map(|owed| Deadline(self.clock + f64::from(interval) - f64::from(owed)));
+        self.actors.insert(actor, deadline);
+        if let Some(deadline) = deadline {
+            self.due.insert((deadline, actor));
+        }
+    }
+
+    fn owed(&self, actor: FormId, interval: f32) -> Option<f32> {
+        let deadline = self.actors.get(&actor).copied().flatten()?;
+        Some((self.clock - deadline.0 + f64::from(interval)).max(0.0) as f32)
+    }
+
+    fn advance(&mut self, dt: f32) -> Vec<FormId> {
+        self.clock += f64::from(dt);
+        let mut due: Vec<_> = self.due.range(..=(Deadline(self.clock), FormId(u32::MAX)))
+            .map(|&(_, actor)| actor).collect();
+        // Far scripts may affect other actors. Keep the old FormID order when
+        // several actors become due during one update.
+        due.sort_unstable();
+        due
+    }
+}
+
+/// A low-process catch-up can walk the same two marker legs many times in a
+/// single update. Match exact endpoints and routing rules within the borrowed
+/// graph. Each arrival still runs its usual scripts, topics and wait logic.
+#[derive(Default)]
+pub(crate) struct PatrolPaths {
+    legs: Vec<PatrolLeg>,
+}
+
+struct PatrolLeg {
+    from: Place,
+    to: Place,
+    params: PathParams,
+    path: Path,
+}
+
+impl PatrolPaths {
+    pub(crate) fn plan(&mut self, nav: &NavGraph, from: Place, to: Place, params: &PathParams) -> Result<(Path, bool), PathError> {
+        if let Some(leg) = self.legs.iter().find(|leg| leg.from == from && leg.to == to && leg.params == *params) {
+            return Ok((leg.path.clone(), true));
+        }
+        let path = nav.find_path(from, to, params)?;
+        if self.legs.len() < 8 && matches!(path.legs.as_slice(), [leg] if
+            leg.door.is_none() && leg.door_stops.is_empty() && leg.hops.is_empty())
+        {
+            self.legs.push(PatrolLeg { from, to, params: params.clone(), path: path.clone() });
+        }
+        Ok((path, false))
+    }
+}
 
 /// What the process levels did, for the engine's summary.
 #[derive(Debug, Clone, Default, Serialize)]
@@ -149,6 +258,8 @@ pub struct ProcessStats {
     /// GameMode runs of the scripts of actors out of the loaded cells
     /// ([`Game::run_far_frame`]): at their low-process updates and in each hour of a wait.
     pub far_scripts: usize,
+    /// Exact patrol legs used again in one catch-up update without another search.
+    pub reused_patrol_paths: usize,
 }
 
 /// The loaded area, as the engine has it ([`Ai::set_loaded`]): an interior, or the
@@ -186,12 +297,12 @@ impl Ai {
 
     /// Whether `actor` is in the high process (an actor the AI does not look after is).
     pub fn is_high(&self, actor: FormId) -> bool {
-        !self.low.contains_key(&actor)
+        !self.low.contains(actor)
     }
 
     /// How many of the actors the AI looks after are in the high process, and out of it.
     pub fn process_counts(&self) -> (usize, usize) {
-        let low = self.agents.keys().filter(|a| self.low.contains_key(a)).count();
+        let low = self.agents.keys().filter(|&&a| self.low.contains(a)).count();
         (self.agents.len() - low, low)
     }
 
@@ -250,14 +361,15 @@ impl Ai {
             return false;
         }
         self.set_high(game, actor, level == ProcessLevel::High);
+        if level == ProcessLevel::High {
+            return true;
+        }
+        let old_level = self.level(actor);
+        let owed = self.low.owed(actor, old_level.interval());
         let was_far = self.far.contains(&actor);
         if level == ProcessLevel::Coming {
             self.coming.insert(actor);
             self.process_stats.coming += 1;
-            // It walks in real time from where it is: no time owed is caught up at once.
-            if let Some(Some(owed)) = self.low.get_mut(&actor) {
-                *owed = 0.0;
-            }
         } else {
             self.coming.remove(&actor);
         }
@@ -273,9 +385,9 @@ impl Ai {
             (true, ProcessLevel::MidHigh) => LOW_PROCESS_SECONDS / FAR_PROCESS_SECONDS,
             _ => 1.0,
         };
-        if let Some(Some(owed)) = self.low.get_mut(&actor) {
-            *owed *= rate;
-        }
+        // A walk coming into view moves in real time without catching up its old debt.
+        let owed = owed.map(|owed| if level == ProcessLevel::Coming { 0.0 } else { owed * rate });
+        self.low.set(actor, level.interval(), owed);
         true
     }
 
@@ -287,9 +399,10 @@ impl Ai {
             return false;
         }
         if high {
-            self.low.remove(&actor);
+            self.low.remove(actor);
             self.far.remove(&actor);
             self.coming.remove(&actor);
+            self.high.insert(actor);
             self.process_stats.came_back += 1;
             return true;
         }
@@ -298,10 +411,43 @@ impl Ai {
         let share = (actor.0.wrapping_mul(0x9E37_79B9) >> 8) as f32 / (1u32 << 24) as f32;
         let owed = (!game.no_low_level_processing(actor)).then_some(share * LOW_PROCESS_SECONDS);
         self.process_stats.frozen += usize::from(owed.is_none());
-        self.low.insert(actor, owed);
+        self.high.remove(&actor);
+        self.low.set(actor, LOW_PROCESS_SECONDS, owed);
         self.process_stats.left += 1;
         self.leave_loaded_area(actor);
         true
+    }
+
+    pub(crate) fn process_owed(&self, actor: FormId) -> Option<f32> {
+        self.low.owed(actor, self.level(actor).interval())
+    }
+
+    pub(crate) fn restore_process(&mut self, actor: FormId, level: ProcessLevel, owed: Option<f32>) {
+        self.low.remove(actor);
+        self.far.remove(&actor);
+        self.coming.remove(&actor);
+        if level == ProcessLevel::High {
+            self.high.insert(actor);
+        } else {
+            self.high.remove(&actor);
+            self.low.set(actor, level.interval(), owed);
+        }
+        if level == ProcessLevel::Low {
+            self.far.insert(actor);
+        } else if level == ProcessLevel::Coming {
+            self.coming.insert(actor);
+        }
+    }
+
+    pub(crate) fn hold_process_after_script_move(&mut self, actor: FormId) {
+        let level = self.level(actor);
+        if matches!(level, ProcessLevel::MidHigh | ProcessLevel::Low) {
+            let every = level.interval();
+            if let Some(owed) = self.low.owed(actor, every) {
+                let cap = (every - crate::arrive::SCRIPT_MOVE_HOLD as f32).max(0.0);
+                self.low.set(actor, every, Some(owed.min(cap)));
+            }
+        }
     }
 
     /// What needs the loaded area ends: a random conversation (the partner, or the
@@ -344,25 +490,21 @@ impl Ai {
     /// The low-process updates due after `dt` more seconds ([`Ai::update_moved`] calls
     /// this after the high-process update).
     pub(crate) fn update_low(&mut self, game: &mut Game, nav: &NavGraph, dt: f32) {
-        let (high, low) = self.process_counts();
-        self.process_stats.most_high = self.process_stats.most_high.max(high);
+        let low = self.low.len();
+        self.process_stats.most_high = self.process_stats.most_high.max(self.agents.len().saturating_sub(low));
         self.process_stats.most_low = self.process_stats.most_low.max(low);
-        self.process_stats.most_far = self.process_stats.most_far.max(self.far_count());
-        let mut due = Vec::new();
-        for (actor, owed) in self.low.iter_mut().filter_map(|(a, o)| Some((a, o.as_mut()?))) {
-            *owed += dt;
-            let every = if self.coming.contains(actor) {
-                0.0
-            } else if self.far.contains(actor) {
-                FAR_PROCESS_SECONDS
-            } else {
-                LOW_PROCESS_SECONDS
-            };
-            if *owed >= every {
-                due.push((*actor, std::mem::take(owed)));
-            }
+        self.process_stats.most_far = self.process_stats.most_far.max(self.far.len());
+        let due = self.low.advance(dt);
+        // Reset the whole batch before scripts can relocate or otherwise affect
+        // another actor that is also due this frame.
+        let mut updates = Vec::with_capacity(due.len());
+        for actor in due {
+            let interval = self.level(actor).interval();
+            let owed = self.low.owed(actor, interval).expect("scheduled actor has a deadline");
+            self.low.set(actor, interval, Some(0.0));
+            updates.push((actor, owed));
         }
-        for (actor, owed) in due {
+        for (actor, owed) in updates {
             self.process_stats.far_updates += usize::from(self.far.contains(&actor));
             self.process_stats.coming_updates += usize::from(self.coming.contains(&actor));
             self.low_update(game, nav, actor, owed);
@@ -393,6 +535,9 @@ impl Ai {
         let package = self.agents.get(&actor).and_then(|a| a.package);
         let far = self.far.contains(&actor);
         let walk = self.calm_speeds(actor).walk;
+        if seconds > LOW_STEP_SECONDS {
+            self.catchup_patrol_paths = Some(PatrolPaths::default());
+        }
         while left > 0.0 {
             let step = LOW_STEP_SECONDS.min(left);
             // At the Low level it goes at a walk, also when its package runs (module notes).
@@ -426,11 +571,62 @@ impl Ai {
             // playtest list 4 item 13: Ringo's whole trip out of the gas station was walked
             // in one update].
             if a.package != package {
-                if let Some(Some(owed)) = self.low.get_mut(&actor) {
-                    *owed += left;
+                let interval = self.level(actor).interval();
+                if let Some(owed) = self.low.owed(actor, interval) {
+                    self.low.set(actor, interval, Some(owed + left));
                 }
                 break;
             }
         }
+        self.catchup_patrol_paths = None;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn restored_debt_and_level_changes_keep_the_deadlines_in_order() {
+        let (regional, distant, frozen) = (FormId(2), FormId(1), FormId(3));
+        let mut schedule = LowSchedule::default();
+        schedule.set(regional, LOW_PROCESS_SECONDS, Some(16.0));
+        schedule.set(distant, FAR_PROCESS_SECONDS, Some(119.0));
+        schedule.set(frozen, FAR_PROCESS_SECONDS, None);
+        assert!(schedule.advance(0.5).is_empty());
+        assert_eq!(schedule.owed(regional, LOW_PROCESS_SECONDS), Some(16.5));
+        assert_eq!(schedule.advance(1.5), [distant, regional]);
+
+        let owed = schedule.owed(distant, FAR_PROCESS_SECONDS);
+        schedule.remove(distant);
+        schedule.set(regional, LOW_PROCESS_SECONDS, Some(0.0));
+        assert!(schedule.advance(0.0).is_empty());
+        schedule.set(distant, 0.0, Some(0.0));
+        assert_eq!(schedule.advance(0.25), [distant]);
+        assert_eq!(schedule.owed(distant, 0.0), Some(0.25));
+        assert!(schedule.frozen(frozen));
+        assert_eq!(owed, Some(121.0));
+    }
+
+    #[test]
+    fn patrol_paths_are_reused_only_for_the_same_feet_destination_and_rules() {
+        let space = Space::Interior(1);
+        let mesh = fnv_nav::NavMeshRecord {
+            form_id: 1,
+            vertices: vec![[0.0, 0.0, 0.0], [200.0, 0.0, 0.0], [0.0, 200.0, 0.0]],
+            triangles: vec![fnv_nav::Triangle { v: [0, 1, 2], edges: [-1; 3], flags: 0, cover: 0 }],
+            ..Default::default()
+        };
+        let nav = NavGraph::assemble(&[(&mesh, Some(1), Some(space))]);
+        let from = Place { space, pos: [40.0, 40.0, 0.0] };
+        let to = Place { space, pos: [80.0, 40.0, 0.0] };
+        let params = PathParams::default();
+        let mut paths = PatrolPaths::default();
+        let actual = nav.find_path(from, to, &params).unwrap();
+        assert_eq!(paths.plan(&nav, from, to, &params).unwrap(), (actual.clone(), false));
+        assert_eq!(paths.plan(&nav, from, to, &params).unwrap(), (actual, true));
+        assert!(!paths.plan(&nav, to, from, &params).unwrap().1);
+        let wider = PathParams { radius: 26.0, ..params };
+        assert!(!paths.plan(&nav, from, to, &wider).unwrap().1);
     }
 }

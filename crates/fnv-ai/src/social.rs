@@ -392,20 +392,22 @@ impl Ai {
         // A script's Look turning the body wins over facing a listener: last.
         self.face_looks(game, dt);
         let now = game.time;
-        let mut free: Vec<Free> = Vec::new();
-        for (&actor, a) in &self.agents {
-            let Some(def) = a.package.and_then(|p| game.package_def(&p)) else { continue };
-            let busy = a.activity == Activity::Travelling || a.talk.is_some() || a.chat.is_some() || a.search.is_some() || def.ty == PackageType::Sleep;
-            // Only actors in the loaded area talk (`crate::process`).
-            if busy || !self.is_high(actor) || !here(game, actor) || game.is_talking(actor) || game.in_actor_conversation(actor) {
-                continue;
-            }
-            free.push(Free { actor, at: Place { space: a.walker.space, pos: a.walker.feet }, def, seated: a.using.is_some() });
-        }
         let player = goal::place_of_ref(game, FormId::PLAYER_REF);
         let anywhere = self.cfg.chats_anywhere;
+        let mut near = 0;
+        let mut free: Vec<Free> = Vec::new();
+        for &actor in &self.high {
+            let Some(a) = self.agents.get(&actor).filter(|_| here(game, actor)) else { continue };
+            let at = Place { space: a.walker.space, pos: a.walker.feet };
+            near += usize::from(player.is_some_and(|p| p.space == at.space && dist(p.pos, at.pos) <= CHAT_NEAR_PLAYER));
+            let Some(def) = a.package.and_then(|p| game.package_def(&p)) else { continue };
+            let busy = a.activity == Activity::Travelling || a.talk.is_some() || a.chat.is_some() || a.search.is_some() || def.ty == PackageType::Sleep;
+            if busy || game.is_talking(actor) || game.in_actor_conversation(actor) {
+                continue;
+            }
+            free.push(Free { actor, at, def, seated: a.using.is_some() });
+        }
         let near_player = |at: &Place| player.is_some_and(|p| p.space == at.space && dist(p.pos, at.pos) <= CHAT_NEAR_PLAYER);
-        let near = self.agents.iter().filter(|(id, a)| self.is_high(**id) && here(game, **id) && near_player(&Place { space: a.walker.space, pos: a.walker.feet })).count();
         self.social.stats.near_player_seconds += near as f64 * f64::from(dt);
         let mut events: Vec<(FormId, AiEvent)> = Vec::new();
         // Hellos.

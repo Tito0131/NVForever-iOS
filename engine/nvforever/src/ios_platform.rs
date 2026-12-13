@@ -466,7 +466,7 @@ pub(crate) fn sample_performance(
     store: Option<Res<bevy::diagnostic::DiagnosticsStore>>,
     mut physics: Option<ResMut<nvf_play::phys_load::PhysLoad>>,
     refs: Query<&nvf_play::RefVisual>, mut phases:ResMut<PhaseMeter>,
-    (thermal_runtime,spatial): (Option<Res<crate::mobile_performance::ThermalRuntime>>, Option<Res<crate::upscaler::sgsr2::SpatialScaling>>),
+    (thermal_runtime,spatial,residents): (Option<Res<crate::mobile_performance::ThermalRuntime>>, Option<Res<crate::upscaler::sgsr2::SpatialScaling>>, Option<Res<crate::residents::Residents>>),
     cameras:Query<(&Camera,Option<&GlobalTransform>,Has<crate::fly::FlyCam>,Has<bevy::render::occlusion_culling::OcclusionCulling>,Has<crate::taa::TemporalAa>,Has<bevy::post_process::auto_exposure::AutoExposure>,Has<bevy::render::camera::TemporalJitter>),With<Camera3d>>,
     skins:Query<Option<&bevy::camera::visibility::ViewVisibility>,With<bevy::mesh::skinning::SkinnedMesh>>,
     (streamer,meshes,refresh,stream_pace,model_cache): (Option<Res<crate::world::Streamer>>, Query<(&Mesh3d,Option<&bevy::camera::visibility::ViewVisibility>,Option<&MeshMaterial3d<nvf_assets::NifMaterial>>,Has<bevy::render::batching::NoAutomaticBatching>,Has<bevy::mesh::skinning::SkinnedMesh>),With<Mesh3d>>, Option<Res<crate::frame_pace::Refresh>>, Option<Res<crate::stream_pace::StreamPace>>, Option<Res<nvf_assets::model::ModelCache>>),
@@ -530,6 +530,11 @@ pub(crate) fn sample_performance(
         unix_ms(),time.elapsed_secs_f64(),now_state,s.frames as f32/s.elapsed,s.frames,p50,p95,p99,s.peak*1000.0,s.slow,s.frames,w.physical_width(),w.physical_height(),available,cpu,thermal,refs.iter().count(),pace.as_deref().map(|p|p.cap));
     let _=writeln!(line,"main_thread_cpu_ms_per_frame={:?} avg_occupied_cpu_cores={:?} peak_rss_MiB={:?}",thread_ms,cpu.zip(cpu_window).filter(|(_,wall)|*wall>0.0).map(|(ms,wall)|ms*f64::from(s.frames)/1000.0/wall),peak_rss);
     let _=writeln!(line,"cpu_sample_window_s={cpu_window:?} main_clock_valid={} main_clock_source=darwin_main_thread",thread_ms.is_some());
+    if let Some(residents) = residents.as_deref() {
+        let ai = residents.process_stats();
+        let _ = writeln!(line, "npc_process cumulative_regional_updates={} cumulative_distant_updates={} cumulative_incoming_updates={} cumulative_walk_steps={} cumulative_patrol_paths_reused={}",
+            ai.low_updates - ai.far_updates - ai.coming_updates, ai.far_updates, ai.coming_updates, ai.low_steps, ai.reused_patrol_paths);
+    }
     let effective=pace.as_ref().map(|p|thermal_runtime.as_ref().map_or(benchmark_cap(p.cap),|r|r.effective_cap(p.cap)));
     if let Some(runtime)=thermal_runtime.as_deref() {let _=writeln!(line,"{}",runtime.thermal_diagnostics());}
     let pitch_bounds=s.camera_forward_y_bounds.map(|(lo,hi)|(lo.asin().to_degrees(),hi.asin().to_degrees()));

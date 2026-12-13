@@ -1446,6 +1446,11 @@ pub struct Residents {
 /// Standalone packages own their simulation; in play mode `SimState` owns it
 /// [design: `drive`]. Shared by drawing and prefetch so neither selects a stale world.
 impl Residents {
+    #[cfg(target_os = "ios")]
+    pub(crate) fn process_stats(&self) -> &fnv_ai::ProcessStats {
+        &self.core.ai.process_stats
+    }
+
     /// The fastest an actor runs here (its alert or calm run speed, units/s), for a
     /// guest to tell a host NPC's script move from its run (`coop::NpcTrack::pose`).
     pub fn top_speed(&self, id: u32) -> Option<f32> {
@@ -3051,6 +3056,12 @@ impl Core {
                 }
                 _ => {}
             }
+            // The initial navigation search is logged normally. Later walks of the
+            // identical offscreen leg in this catch-up still count as trips.
+            if e.reused_patrol_path {
+                debug!("ai [{hour}] {}: {}", game.data.name(e.actor), describe(game.data, world, &e.event));
+                continue;
+            }
             let Some(r) = self.list.iter_mut().find(|r| r.actor == e.actor) else { continue };
             // Told before `note`, which takes a wait that ended unannounced for a passage.
             if matches!(e.event, AiEvent::DoorWaitCancelled { .. }) {
@@ -4454,6 +4465,7 @@ pub fn report(
         p.reached_loaded
     );
     info!("far script summary: {} GameMode runs of residents out of the loaded cells (at their low-process updates and in waited hours)", p.far_scripts);
+    info!("patrol catch-up summary: {} repeated legs reused without another path search", p.reused_patrol_paths);
     info!(
         "arrival summary: {} residents put at their package's place behind a loading screen, {} seated at once on their furniture; {} left where they were (in the loaded area before the trip)",
         core.arrivals[0], core.arrivals[1], core.arrivals[2]

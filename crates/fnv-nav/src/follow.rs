@@ -846,12 +846,17 @@ impl Walker {
     /// Plan a path from the walker's feet to `to` and start following it.
     pub fn go_to(&mut self, nav: &NavGraph, to: Place, params: &PathParams) -> Result<&Path, PathError> {
         let path = nav.find_path(Place { space: self.space, pos: self.feet }, to, params)?;
+        Ok(self.follow_path(to, params, path))
+    }
+
+    /// Install a path already planned from the current feet to `to` with `params`.
+    pub fn follow_path(&mut self, to: Place, params: &PathParams, path: Path) -> &Path {
         let walking = self.follower.is_some();
         self.follower = Some(Follower::new(path));
         let same = self.trip.as_ref().filter(|t| walking && t.to.space == to.space && (0..3).map(|i| (t.to.pos[i] - to.pos[i]).powi(2)).sum::<f32>() <= SAME_TRIP * SAME_TRIP);
         let (replans, waived) = same.map_or((0, false), |t| (t.replans, t.waived));
         self.trip = Some(Trip { to, params: params.clone(), replans, waived });
-        Ok(&self.follower.as_ref().expect("just set").path)
+        &self.follower.as_ref().expect("just set").path
     }
 
     /// `old` said [`Steer::OffPath`] with the feet at `feet`: the follower of a new path

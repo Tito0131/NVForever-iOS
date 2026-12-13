@@ -19,7 +19,7 @@ use crate::carry::{Activity, Ai};
 use fnv_game::game::Game;
 use fnv_nav::{NavGraph, Space};
 use fnv_sim::FormId;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 /// An actor's radius for keeping apart, game units [design: about the player's 22 less a
 /// little, so people standing in a queue or talking may come close].
@@ -43,47 +43,90 @@ pub struct Body {
 /// The horizontal move of each body (same order) that takes overlapping bodies apart in
 /// a step of `dt` seconds, and for each body whether it touched another.
 pub fn separate(bodies: &[Body], dt: f32) -> (Vec<[f32; 2]>, Vec<bool>) {
+    let (moves, touched, _) = separate_counted(bodies, dt);
+    (moves, touched)
+}
+
+fn separate_counted(bodies: &[Body], dt: f32) -> (Vec<[f32; 2]>, Vec<bool>, usize) {
     let mut moves = vec![[0.0f32; 2]; bodies.len()];
     let mut touched = vec![false; bodies.len()];
     let most = SPEED * dt;
     const DIAMETER: f32 = 2.0 * RADIUS;
     const DIAMETER_SQ: f32 = DIAMETER * DIAMETER;
-    for i in 0..bodies.len() {
+    let mut compared = 0;
+    let mut compare = |i: usize, j: usize| {
+        compared += 1;
         let a = &bodies[i];
-        for j in i + 1..bodies.len() {
-            let b = &bodies[j];
-            // Different floors of one space are not in each other's way.
-            if a.space != b.space || (a.feet[2] - b.feet[2]).abs() > 100.0 {
-                continue;
+        let b = &bodies[j];
+        // Different floors of one space are not in each other's way.
+        if a.space != b.space || (a.feet[2] - b.feet[2]).abs() > 100.0 {
+            return;
+        }
+        let d = [a.feet[0] - b.feet[0], a.feet[1] - b.feet[1]];
+        if d[0].abs() >= DIAMETER || d[1].abs() >= DIAMETER {
+            return;
+        }
+        let dist_sq = d[0] * d[0] + d[1] * d[1];
+        if dist_sq >= DIAMETER_SQ {
+            return;
+        }
+        let dist = dist_sq.sqrt();
+        let overlap = DIAMETER - dist;
+        touched[i] = true;
+        touched[j] = true;
+        let (share_a, share_b) = match (a.movable, b.movable) {
+            (true, true) => (0.5, 0.5),
+            (true, false) => (1.0, 0.0),
+            (false, true) => (0.0, 1.0),
+            (false, false) => return,
+        };
+        // Standing on the same point: a way apart that depends on who they are only.
+        let n = if dist > 1e-3 {
+            [d[0] / dist, d[1] / dist]
+        } else {
+            let angle = ((a.id ^ b.id) % 360) as f32 * std::f32::consts::PI / 180.0;
+            [angle.cos(), angle.sin()]
+        };
+        let (ga, gb) = ((overlap * share_a).min(most), (overlap * share_b).min(most));
+        moves[i] = [moves[i][0] + n[0] * ga, moves[i][1] + n[1] * ga];
+        moves[j] = [moves[j][0] - n[0] * gb, moves[j][1] - n[1] * gb];
+    };
+    // Multiple unloaded spaces remain in the simulation. Test only neighboring
+    // 36-unit buckets in the same space when the population is large. Keep pair
+    // accumulation in original index order so the actual pushes stay identical.
+    if bodies.len() >= 32 && bodies.iter().all(|b| b.feet[..2].iter().all(|p| p.abs() < 1.0e9)) {
+        let cell = |body: &Body| {
+            (
+                body.space,
+                (f64::from(body.feet[0]) / f64::from(DIAMETER)).floor() as i32,
+                (f64::from(body.feet[1]) / f64::from(DIAMETER)).floor() as i32,
+            )
+        };
+        let mut cells: HashMap<_, Vec<usize>> = HashMap::new();
+        for (index, body) in bodies.iter().enumerate() {
+            cells.entry(cell(body)).or_default().push(index);
+        }
+        let mut candidates = Vec::new();
+        for (i, body) in bodies.iter().enumerate() {
+            let (space, x, y) = cell(body);
+            candidates.clear();
+            for dx in -1..=1 {
+                for dy in -1..=1 {
+                    if let Some(indices) = cells.get(&(space, x + dx, y + dy)) {
+                        candidates.extend(indices.iter().copied().filter(|&j| j > i));
+                    }
+                }
             }
-            let d = [a.feet[0] - b.feet[0], a.feet[1] - b.feet[1]];
-            if d[0].abs() >= DIAMETER || d[1].abs() >= DIAMETER {
-                continue;
+            candidates.sort_unstable();
+            for &j in &candidates {
+                compare(i, j);
             }
-            let dist_sq = d[0] * d[0] + d[1] * d[1];
-            if dist_sq >= DIAMETER_SQ {
-                continue;
+        }
+    } else {
+        for i in 0..bodies.len() {
+            for j in i + 1..bodies.len() {
+                compare(i, j);
             }
-            let dist = dist_sq.sqrt();
-            let overlap = DIAMETER - dist;
-            touched[i] = true;
-            touched[j] = true;
-            let (share_a, share_b) = match (a.movable, b.movable) {
-                (true, true) => (0.5, 0.5),
-                (true, false) => (1.0, 0.0),
-                (false, true) => (0.0, 1.0),
-                (false, false) => continue,
-            };
-            // Standing on the same point: a way apart that depends on who they are only.
-            let n = if dist > 1e-3 {
-                [d[0] / dist, d[1] / dist]
-            } else {
-                let angle = ((a.id ^ b.id) % 360) as f32 * std::f32::consts::PI / 180.0;
-                [angle.cos(), angle.sin()]
-            };
-            let (ga, gb) = ((overlap * share_a).min(most), (overlap * share_b).min(most));
-            moves[i] = [moves[i][0] + n[0] * ga, moves[i][1] + n[1] * ga];
-            moves[j] = [moves[j][0] - n[0] * gb, moves[j][1] - n[1] * gb];
         }
     }
     // Several pushes on one body add up to no more than a step.
@@ -93,7 +136,7 @@ pub fn separate(bodies: &[Body], dt: f32) -> (Vec<[f32; 2]>, Vec<bool>) {
             *m = [m[0] / len * most, m[1] / len * most];
         }
     }
-    (moves, touched)
+    (moves, touched, compared)
 }
 
 /// Separation passes ([`Ai::keep_apart`]) since [`probe::enable`], for attributing their
@@ -107,15 +150,15 @@ pub mod probe {
     static BODIES: AtomicU64 = AtomicU64::new(0);
     static PAIRS: AtomicU64 = AtomicU64::new(0);
 
-    /// A pass over `n` bodies: `separate` looks at every pair of them.
-    pub(crate) fn separated(n: usize) {
+    /// A pass over `n` bodies, with the number of pairs actually compared.
+    pub(crate) fn separated(n: usize, pairs: usize) {
         if !ON.load(Relaxed) {
             return;
         }
         let n = n as u64;
         PASSES.fetch_add(1, Relaxed);
         BODIES.fetch_add(n, Relaxed);
-        PAIRS.fetch_add(n * n.saturating_sub(1) / 2, Relaxed);
+        PAIRS.fetch_add(pairs as u64, Relaxed);
     }
 
     /// Count from now on (the engine's `NVF_PLAY_TEST_PROFILE_COUNTS`).
@@ -144,8 +187,8 @@ impl Ai {
             .filter(|(id, a)| a.using.is_none() && game.present(**id) && !game.extra.get(*id).is_some_and(|e| e.dead))
             .map(|(id, a)| Body { id: id.0, space: a.walker.space, feet: a.walker.feet, movable: !a.rooted && !fixed.contains(&id.0) })
             .collect();
-        probe::separated(bodies.len());
-        let (moves, touched) = separate(&bodies, dt);
+        let (moves, touched, compared) = separate_counted(&bodies, dt);
+        probe::separated(bodies.len(), compared);
         let mut moved = 0;
         for ((b, m), t) in bodies.iter().zip(moves).zip(touched) {
             let a = self.agents.get_mut(&FormId(b.id)).expect("listed");
@@ -215,6 +258,31 @@ mod tests {
         let (moves, touched) = separate(&[body(1, 0.0, 0.0, true), body(2, 2.0 * RADIUS + 1.0, 0.0, true)], DT);
         assert_eq!(moves, vec![[0.0, 0.0]; 2]);
         assert_eq!(touched, vec![false; 2]);
+    }
+
+    #[test]
+    fn crowded_world_uses_only_nearby_pairs_and_keeps_push_order() {
+        let local = [
+            body(1, -37.0, 0.0, true),
+            body(2, -20.0, 0.0, true),
+            body(3, 0.0, 0.0, false),
+            body(4, 0.0, 0.0, true),
+            body(5, 20.0, 0.0, true),
+        ];
+        let (expected_moves, expected_touched) = separate(&local, DT);
+        let mut world = local.to_vec();
+        for id in 6..250 {
+            let mut distant = body(id, id as f32 * 120.0, 0.0, true);
+            if id % 2 == 0 {
+                distant.space = Space::Interior(id);
+            }
+            world.push(distant);
+        }
+        let (moves, touched, compared) = separate_counted(&world, DT);
+        assert_eq!(&moves[..local.len()], expected_moves.as_slice());
+        assert_eq!(&touched[..local.len()], expected_touched.as_slice());
+        assert!(touched[local.len()..].iter().all(|t| !t));
+        assert!(compared < world.len());
     }
 
     #[test]

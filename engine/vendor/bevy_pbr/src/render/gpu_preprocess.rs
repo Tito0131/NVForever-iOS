@@ -921,6 +921,27 @@ pub fn allocate_uniforms(
     allocate_uniforms_record(&all_views, &view_query, &batched_instance_buffers, &pipeline_cache, &preprocess_pipelines, &uniform_allocation_bind_groups, &mut render_context);
 }
 
+// Per-stage counters: nonempty passes, empty passes avoided, dispatches,
+// workgroups, pipeline not ready. Count recorded work, not GPU completion.
+#[cfg(target_os = "ios")]
+static PREPROCESS_DISPATCH_TOTALS: [[core::sync::atomic::AtomicU64; 5]; 2] =
+    [const { [const { core::sync::atomic::AtomicU64::new(0) }; 5] }; 2];
+
+fn note_preprocess_dispatches(stage: usize, values: [u64; 5]) {
+    #[cfg(target_os = "ios")]
+    for (counter, value) in PREPROCESS_DISPATCH_TOTALS[stage].iter().zip(values) {
+        if value != 0 { counter.fetch_add(value, core::sync::atomic::Ordering::Relaxed); }
+    }
+    #[cfg(not(target_os = "ios"))]
+    let _ = (stage, values);
+}
+
+#[cfg(target_os = "ios")]
+pub fn platinum_preprocess_dispatch_totals() -> [[u64; 5]; 2] {
+    core::array::from_fn(|i| core::array::from_fn(|j|
+        PREPROCESS_DISPATCH_TOTALS[i][j].load(core::sync::atomic::Ordering::Relaxed)))
+}
+
 fn allocate_uniforms_record(
     all_views: &[Entity],
     view_query: &Query<&ExtractedView, Without<SkipGpuPreprocess>>,
@@ -951,6 +972,7 @@ fn allocate_uniforms_record(
         preprocess_pipelines.uniform_allocation.fan.pipeline_id_fan,
     )
     else {
+        note_preprocess_dispatches(0, [0,0,0,0,1]);
         return;
     };
 
@@ -964,76 +986,50 @@ fn allocate_uniforms_record(
         pipeline_cache.get_compute_pipeline(uniform_allocation_fan_pipeline_id),
     )
     else {
+        note_preprocess_dispatches(0, [0,0,0,0,1]);
         return;
     };
 
-    let command_encoder = render_context.command_encoder();
-    let mut compute_pass = command_encoder.begin_compute_pass(&ComputePassDescriptor {
+    // Gather only live dispatch groups, in the original view/phase order.
+    // Small inline storage avoids a second traversal or per-mesh allocation.
+    let mut jobs: SmallVec<[&ViewPhaseUniformAllocationBindGroup; 16]> = SmallVec::new();
+    for view_entity in all_views.iter().copied() {
+        let Ok(view) = view_query.get(view_entity) else { continue; };
+        for phase_type_id in batched_instance_buffers.phase_instance_buffers.keys() {
+            let key = SceneUnpackingBuffersKey { phase: *phase_type_id, view: view.retained_view_entity };
+            let Some(groups) = uniform_allocation_bind_groups.get(&key) else { continue; };
+            jobs.extend(groups.indexed.iter().chain(groups.non_indexed.iter())
+                .filter(|group| group.workgroup_count != 0));
+        }
+    }
+    if jobs.is_empty() {
+        note_preprocess_dispatches(0, [0,1,0,0,0]);
+        return;
+    }
+    let mut compute_pass = render_context.command_encoder().begin_compute_pass(&ComputePassDescriptor {
         label: Some("uniform allocation"),
         timestamp_writes: None,
     });
-
     let pass_span = diagnostics.pass_span(&mut compute_pass, "uniform_allocation");
-
-
-
-    // Loop over each view…
-    for view_entity in all_views.iter().copied() {
-        let Ok(view) = view_query.get(view_entity) else {
-            continue;
-        };
-
-        // …and each phase within each view.
-        for phase_type_id in batched_instance_buffers.phase_instance_buffers.keys() {
-            let uniform_allocation_buffers_key = SceneUnpackingBuffersKey {
-                phase: *phase_type_id,
-                view: view.retained_view_entity,
-            };
-
-            // Fetch the bind groups for this (view, phase) combination.
-            let Some(phase_uniform_allocation_bind_groups) =
-                uniform_allocation_bind_groups.get(&uniform_allocation_buffers_key)
-            else {
-                continue;
-            };
-
-            // Invoke the shader for all batch sets corresponding to indexed
-            // meshes and then for all batch sets corresponding to
-            // non-indexed meshes.
-            // NVForever merged scene unpacking: one bind group (and one
-            // dispatch per step) for all the batch sets of each mesh
-            // indexed-ness.
-            for uniform_allocation_bind_group in phase_uniform_allocation_bind_groups
-                .indexed
-                .iter()
-                .chain(phase_uniform_allocation_bind_groups.non_indexed.iter())
-            {
-                let workgroup_count = uniform_allocation_bind_group.workgroup_count;
-                if workgroup_count == 0 {
-                    continue;
-                }
-
-                // Invoke the local scan (step 1).
-                compute_pass.set_pipeline(uniform_allocation_local_scan_pipeline);
-                compute_pass.set_bind_group(0, &uniform_allocation_bind_group.bind_group, &[]);
-                compute_pass.dispatch_workgroups(workgroup_count, 1, 1);
-
-                // If every batch set has 256 or fewer draws, we're done.
-                // Otherwise, perform the other two steps.
-                if uniform_allocation_bind_group.multi_chunk {
-                    // Invoke the global scan (step 2).
-                    compute_pass.set_pipeline(uniform_allocation_global_scan_pipeline);
-                    compute_pass.dispatch_workgroups(workgroup_count, 1, 1);
-
-                    // Perform the fan operation (step 3).
-                    compute_pass.set_pipeline(uniform_allocation_fan_pipeline);
-                    compute_pass.dispatch_workgroups(workgroup_count, 1, 1);
-                }
-            }
-        }
+    let mut dispatches = 0u64;
+    let mut workgroups = 0u64;
+    for job in jobs {
+        let count = job.workgroup_count;
+        compute_pass.set_pipeline(uniform_allocation_local_scan_pipeline);
+        compute_pass.set_bind_group(0, &job.bind_group, &[]);
+        compute_pass.dispatch_workgroups(count, 1, 1);
+        let steps = if job.multi_chunk {
+            compute_pass.set_pipeline(uniform_allocation_global_scan_pipeline);
+            compute_pass.dispatch_workgroups(count, 1, 1);
+            compute_pass.set_pipeline(uniform_allocation_fan_pipeline);
+            compute_pass.dispatch_workgroups(count, 1, 1);
+            3u64
+        } else { 1u64 };
+        dispatches += steps;
+        workgroups += u64::from(count) * steps;
     }
-
     pass_span.end(&mut compute_pass);
+    note_preprocess_dispatches(0, [1,0,dispatches,workgroups,0]);
 }
 
 /// A rendering system that invokes a compute shader for each batch set in order
@@ -1076,64 +1072,44 @@ fn unpack_bins_record(
     let diagnostics = render_context.diagnostic_recorder();
     let diagnostics = diagnostics.as_deref();
 
-    let command_encoder = render_context.command_encoder();
-    let mut compute_pass = command_encoder.begin_compute_pass(&ComputePassDescriptor {
+    let Some(pipeline_id) = preprocess_pipelines.bin_unpacking.pipeline_id else {
+        note_preprocess_dispatches(1, [0,0,0,0,1]);
+        return;
+    };
+    let Some(pipeline) = pipeline_cache.get_compute_pipeline(pipeline_id) else {
+        note_preprocess_dispatches(1, [0,0,0,0,1]);
+        return;
+    };
+    let mut jobs: SmallVec<[&ViewPhaseBinUnpackingBindGroup; 16]> = SmallVec::new();
+    for view_entity in all_views.iter().copied() {
+        let Ok(view) = view_query.get(view_entity) else { continue; };
+        for phase_type_id in batched_instance_buffers.phase_instance_buffers.keys() {
+            let key = SceneUnpackingBuffersKey { phase: *phase_type_id, view: view.retained_view_entity };
+            let Some(groups) = bin_unpacking_bind_groups.get(&key) else { continue; };
+            jobs.extend(groups.indexed.iter().chain(groups.non_indexed.iter())
+                .filter(|group| group.workgroup_count != 0));
+        }
+    }
+    if jobs.is_empty() {
+        note_preprocess_dispatches(1, [0,1,0,0,0]);
+        return;
+    }
+    let mut compute_pass = render_context.command_encoder().begin_compute_pass(&ComputePassDescriptor {
         label: Some("bin unpacking"),
         timestamp_writes: None,
     });
-
     let pass_span = diagnostics.pass_span(&mut compute_pass, "bin_unpacking");
-
-
-
-    // Don't run if the shaders haven't been compiled yet.
-    if let Some(bin_unpacking_pipeline_id) = preprocess_pipelines.bin_unpacking.pipeline_id
-        && let Some(bin_unpacking_pipeline) =
-            pipeline_cache.get_compute_pipeline(bin_unpacking_pipeline_id)
-    {
-        compute_pass.set_pipeline(bin_unpacking_pipeline);
-
-        // Loop over each view…
-        for view_entity in all_views.iter().copied() {
-            let Ok(view) = view_query.get(view_entity) else {
-                continue;
-            };
-
-            // …and each phase within each view.
-            for phase_type_id in batched_instance_buffers.phase_instance_buffers.keys() {
-                let scene_unpacking_buffers_key = SceneUnpackingBuffersKey {
-                    phase: *phase_type_id,
-                    view: view.retained_view_entity,
-                };
-
-                // Fetch the bind groups for this (view, phase) combination.
-                let Some(phase_bin_unpacking_bind_groups) =
-                    bin_unpacking_bind_groups.get(&scene_unpacking_buffers_key)
-                else {
-                    continue;
-                };
-
-                // Invoke the shader for all batch sets corresponding to indexed
-                // meshes and then for all batch sets corresponding to
-                // non-indexed meshes.
-                for bin_unpacking_bind_group in phase_bin_unpacking_bind_groups
-                    .indexed
-                    .iter()
-                    .chain(phase_bin_unpacking_bind_groups.non_indexed.iter())
-                {
-                    // NVForever merged scene unpacking: one dispatch for all
-                    // the batch sets of this mesh indexed-ness.
-                    let workgroup_count = bin_unpacking_bind_group.workgroup_count;
-                    if workgroup_count > 0 {
-                        compute_pass.set_bind_group(0, &bin_unpacking_bind_group.bind_group, &[]);
-                        compute_pass.dispatch_workgroups(workgroup_count, 1, 1);
-                    }
-                }
-            }
-        }
+    compute_pass.set_pipeline(pipeline);
+    let mut dispatches = 0u64;
+    let mut workgroups = 0u64;
+    for job in jobs {
+        compute_pass.set_bind_group(0, &job.bind_group, &[]);
+        compute_pass.dispatch_workgroups(job.workgroup_count, 1, 1);
+        dispatches += 1;
+        workgroups += u64::from(job.workgroup_count);
     }
-
     pass_span.end(&mut compute_pass);
+    note_preprocess_dispatches(1, [1,0,dispatches,workgroups,0]);
 }
 
 type EarlyPreprocessView = (

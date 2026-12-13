@@ -15,6 +15,32 @@ use wgpu::{
 
 use super::IntoBinding;
 
+// Dynamic writers used to upload the entire high-water allocation even
+// after view/entity counts shrank. Retain GPU capacity but stage only the
+// caller's declared maximum count. Keep zero-count writer semantics intact.
+#[cfg(any(target_os = "ios", test))]
+fn dynamic_writer_upload_extent(capacity: u64, requested: u64) -> u64 {
+    if requested == 0 { capacity } else { requested.min(capacity) }
+}
+
+#[cfg(target_os = "ios")]
+static DYNAMIC_WRITER_TOTALS: [core::sync::atomic::AtomicU64; 4] =
+    [const { core::sync::atomic::AtomicU64::new(0) }; 4];
+
+#[cfg(target_os = "ios")]
+pub fn platinum_dynamic_uniform_writer_totals() -> [u64; 4] {
+    core::array::from_fn(|i| DYNAMIC_WRITER_TOTALS[i].load(core::sync::atomic::Ordering::Relaxed))
+}
+
+#[cfg(test)]
+#[test]
+fn platinum_dynamic_writer_preserves_capacity_but_bounds_upload() {
+    assert_eq!(dynamic_writer_upload_extent(4096, 512), 512);
+    assert_eq!(dynamic_writer_upload_extent(4096, 4096), 4096);
+    assert_eq!(dynamic_writer_upload_extent(4096, 0), 4096);
+    assert_eq!(dynamic_writer_upload_extent(0, 0), 0);
+}
+
 /// Stores data to be transferred to the GPU and made accessible to shaders as a uniform buffer.
 ///
 /// Uniform buffers are available to shaders on a read-only basis. Uniform buffers are commonly used to make available to shaders
@@ -301,12 +327,24 @@ impl<T: ShaderType> DynamicUniformBuffer<T> {
         }
 
         if let Some(buffer) = self.buffer.as_deref() {
+            #[cfg(target_os = "ios")]
+            let upload_size = dynamic_writer_upload_extent(capacity, size);
+            #[cfg(not(target_os = "ios"))]
+            let upload_size = capacity;
             let buffer_view =
-                queue.write_buffer_with(buffer, 0, NonZero::<u64>::new(buffer.size())?)?;
+                queue.write_buffer_with(buffer, 0, NonZero::<u64>::new(upload_size)?)?;
+            #[cfg(target_os = "ios")]
+            {
+                use core::sync::atomic::Ordering::Relaxed;
+                DYNAMIC_WRITER_TOTALS[0].fetch_add(1, Relaxed);
+                DYNAMIC_WRITER_TOTALS[1].fetch_add(u64::from(upload_size < capacity), Relaxed);
+                DYNAMIC_WRITER_TOTALS[2].fetch_add(upload_size, Relaxed);
+                DYNAMIC_WRITER_TOTALS[3].fetch_add(capacity.saturating_sub(upload_size), Relaxed);
+            }
             Some(DynamicUniformBufferWriter {
                 buffer: encase::DynamicUniformBuffer::new_with_alignment(
                     QueueWriteBufferViewWrapper {
-                        capacity: capacity as usize,
+                        capacity: upload_size as usize,
                         buffer_view,
                     },
                     alignment.get(),

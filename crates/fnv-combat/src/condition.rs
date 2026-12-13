@@ -256,6 +256,19 @@ mod armor_override_tests {
     use crate::data::{ArmorOverride, ArmorStats};
 
     #[test]
+    fn durability_upgrade_changes_instance_health_not_base_record() {
+        let item=FormId(0x100);
+        let mut cf=CombatForms::default();
+        cf.weapons.insert(item,WeaponStats {health:100,
+            mods:vec![crate::data::WeaponMod {slot:1,item:None,effect:Some("Increase Max. Condition".into()),value_a:50.0,value_b:0.0}],
+            ..Default::default()});
+        assert_eq!(cf.item_health(item),100);
+        assert_eq!(cf.item_health_with_mods(item,0),100);
+        assert_eq!(cf.item_health_with_mods(item,1),150);
+        assert_eq!(cf.item_health_with_mods(item,2),100);
+    }
+
+    #[test]
     fn armor_overrides_reach_hit_zones_dt_dr_health_and_clones() {
         let base_id = FormId(0x100);
         let clone_id = FormId(0xFF00_0001);

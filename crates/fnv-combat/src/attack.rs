@@ -622,3 +622,23 @@ impl Cycle {
         out
     }
 }
+
+#[cfg(test)]
+mod recycled_ammo_tests {
+    use super::*;
+
+    #[test]
+    fn fourth_shot_is_available_even_without_loaded_ammo() {
+        let weapon=WeaponStats {clip_size:3,ammo_use:1,free_fourth_shot:true,..Default::default()};
+        let timing=Timing {interval:0.25,fire_delay:0.0,reload:1.0,spin_up:0.0,rounds:None,attach:None};
+        let mut cycle=Cycle::new(&weapon,timing,false,0);
+        cycle.shots=3;
+        assert!(cycle.has_round());
+        cycle.shots=4;
+        assert!(!cycle.has_round());
+        cycle.shots=u32::MAX;
+        assert!(cycle.has_round());
+        cycle.free_fourth=false;
+        assert!(!cycle.has_round());
+    }
+}

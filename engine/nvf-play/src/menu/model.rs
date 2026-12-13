@@ -324,7 +324,7 @@ impl Row {
     /// plus what its attached mods add, which the condition does not lower [observed:
     /// o26_value 2026-11-06, `FormStore::mods_value`; issue #982].
     pub fn worth(&self, prices: &Prices) -> Option<f32> {
-        self.value.map(|v| prices.value_at(v, self.condition) + self.mods_value as f32)
+        self.value.map(|v| prices.instance_value(v, self.condition.or(self.at), self.mods_value))
     }
 
     pub fn units(&self) -> Units {

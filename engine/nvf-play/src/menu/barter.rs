@@ -67,6 +67,12 @@ impl Prices {
         (self.sell_base + skill * self.sell_mult / 100.0).min(1.0) * (1.0 + discount as f32 / 100.0)
     }
 
+    /// Shared pre-barter value of an actual item instance. Attached mods retain
+    /// their value when the underlying item wears down.
+    pub fn instance_value(&self, value: i32, condition: Option<f32>, mods_value: i32) -> f32 {
+        self.value_at(value, condition) + mods_value as f32
+    }
+
     /// An item's value at a condition (0 to 1; `None`: an item without condition).
     pub fn value_at(&self, value: i32, condition: Option<f32>) -> f32 {
         let Some(c) = condition else { return value as f32 };

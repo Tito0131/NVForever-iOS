@@ -328,17 +328,16 @@ pub fn info_of(r: &Row, combat: Option<&crate::combat::Combat>, sim: &mut SimSta
     let mut i = Info {
         weight: r.weight.filter(|_| !hidden).and_then(|w| figure(w * n, true)),
         value: (!hidden).then(|| {
-            if r.kind == Some(ItemKind::Weapon) {
-                // Match barter's pre-multiplier unit value, including the
-                // current condition and the undepreciated attached mods.
-                let prices = crate::menu::barter::Prices::from_settings(&sim.forms);
-                let mods_value = if r.mods == 0 { 0 } else if sim.forms.item(r.item).is_some() {
-                    sim.forms.mods_value(r.item, r.mods)
-                } else { r.mods_value };
-                r.value.map(|v| prices.value_at(v, r.condition.or(r.at)) + mods_value as f32)
-            } else { r.value.map(|v| v as f32) }
+            // Inventory, barter and rollover use the same instance valuation.
+            let prices = crate::menu::barter::Prices::from_settings(sim.forms);
+            let condition = matches!(r.kind, Some(ItemKind::Weapon | ItemKind::Armor))
+                .then(|| r.condition.or(r.at)).flatten();
+            let mods_value = if r.mods == 0 { 0 } else if sim.forms.item(r.item).is_some() {
+                sim.forms.mods_value(r.item, r.mods)
+            } else { r.mods_value };
+            r.value.map(|v| prices.instance_value(v, condition, mods_value))
         }).flatten().and_then(|v| figure(v * n, false)),
-        condition: r.condition.filter(|_| matches!(r.kind, Some(ItemKind::Weapon | ItemKind::Armor))),
+        condition: r.condition.or(r.at).filter(|_| matches!(r.kind, Some(ItemKind::Weapon | ItemKind::Armor))),
         ..Info::default()
     };
     let cf = combat.map(|c| &c.forms);
@@ -352,6 +351,10 @@ pub fn info_of(r: &Row, combat: Option<&crate::combat::Combat>, sim: &mut SimSta
         Some(ItemKind::Weapon) => {
             if let Some(w) = cf.and_then(|f| f.weapons.get(&r.item)).map(|w| w.modded(r.mods)) {
                 let w = &w;
+                // A mod that reduces weight changes the selected instance's card too.
+                if !hidden && r.weight.is_some() {
+                    i.weight = figure(w.weight * n, true);
+                }
                 // Binoculars and the like are weapons without damage: no DAM or STR
                 // [hypothesis].
                 i.first = (w.base_damage > 0).then(|| (FirstStat::Damage, built_in_label("sInventoryDamage"), format!("{:.0}", weapon_damage(w, r.condition.or(r.at).unwrap_or(1.0)))));
@@ -398,7 +401,14 @@ pub fn info_of(r: &Row, combat: Option<&crate::combat::Combat>, sim: &mut SimSta
         }
         Some(ItemKind::Armor) => {
             if let Some(a) = cf.and_then(|f| f.armor.get(&r.item)) {
-                i.first = Some((FirstStat::Threshold, built_in_label("sInventoryDamageThreshold"), format!("{:.0}", a.dt)));
+                let penalty = script.as_deref().and_then(|s| s.rt.as_ref())
+                    .map_or(1.0, |rt| rt.game.tweaks.armor_condition_penalty as f32);
+                let effective_dt = a.dt * fnv_combat::condition::armor_mult_with(r.condition.or(r.at).unwrap_or(1.0), penalty);
+                // Preserve fractional DT rather than rounding 7.5 up to 8.
+                let dt_text = if (effective_dt - effective_dt.round()).abs() < 0.001 {
+                    format!("{effective_dt:.0}")
+                } else { format!("{effective_dt:.1}") };
+                i.first = Some((FirstStat::Threshold, built_in_label("sInventoryDamageThreshold"), dt_text));
                 // The player's tweak compares with the worn pieces in the same slots, which
                 // it would replace (DR is 0 on New Vegas armour, so DT only) [design: docs/design/tweaks.md].
                 let worn = sim.world.equipment(FormId::PLAYER_REF).unwrap_or_default();

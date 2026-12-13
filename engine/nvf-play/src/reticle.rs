@@ -282,7 +282,24 @@ impl Prompt {
             _ => 1,
         };
         let figures = item.and_then(|b| match &b.data {
-            BaseData::Item(i) => Some([weight_text(i.weight.map(|w| w * n as f32)), value_text(i.worth().map(|v| v.saturating_mul(n)))]),
+            BaseData::Item(i) => {
+                use fnv_sim::forms::ItemKind;
+                let id = fnv_sim::FormId(t.form_id);
+                // Live state wins over the authored placement, including explicit
+                // whole condition. Never materialize or mutate a reference to draw HUD.
+                let (condition, mods) = if let Some(state) = sim.world.peek(id) {
+                    (state.extra.condition, state.extra.mods)
+                } else {
+                    (sim.refs.get(id).and_then(|p| p.health), 0)
+                };
+                let condition = condition.filter(|_| matches!(i.kind, ItemKind::Weapon | ItemKind::Armor));
+                let base = sim.base_of(t.form_id)?;
+                let mods_value = sim.forms.mods_value(base, mods);
+                if mods != 0 { name = crate::menu::model::modded_name(name.clone(), mods); }
+                let prices = crate::menu::barter::Prices::from_settings(sim.forms);
+                let value = i.worth().map(|v| (prices.instance_value(v, condition, mods_value) * n as f32).round() as i32);
+                Some([weight_text(i.weight.map(|w| w * n as f32)), value_text(value)])
+            }
             _ => None,
         });
         let mut note = t.empty.then(|| EMPTY.to_string());

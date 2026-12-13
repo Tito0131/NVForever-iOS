@@ -83,7 +83,7 @@ fn benchmark_setup(doc:&Path)->String {
     // their established path; benchmark overrides are applied below.
     std::env::set_var("NVF_PLATINUM_SHARED_CAMERA_ENCODER",if direct_default {"1"} else {"0"});
     std::env::set_var("NVF_PLATINUM_BATCH_FINISH","1");
-    std::env::set_var("NVF_PLATINUM_METAL_PASS_PACKING","0");
+    std::env::set_var("NVF_PLATINUM_METAL_PASS_PACKING",if direct_default {"1"} else {"0"});
     std::env::set_var("NVF_PLATINUM_EMPTY_GRAPH_ELISION","1");
     std::env::set_var("NVF_PLATINUM_FUSED_MAIN_PASS","1");
     std::env::set_var("NVF_PLATINUM_DEMAND_TRANSMISSION","1");
@@ -95,7 +95,7 @@ fn benchmark_setup(doc:&Path)->String {
     // Explicit native_icb:false in the Documents benchmark file rolls it back.
     std::env::set_var("NVF_PLATINUM_NATIVE_ICB","1");
     std::env::set_var("NVF_PLATINUM_PERSISTENT_HIZ","1");
-    std::env::set_var("NVF_PLATINUM_REUSE_EARLY_DEPTH_PYRAMID","0");
+    std::env::set_var("NVF_PLATINUM_REUSE_EARLY_DEPTH_PYRAMID",if direct_default {"1"} else {"0"});
     std::env::set_var("NVF_PLATINUM_RIGID_RESIDENCY","1");
     std::env::set_var("NVF_PLATINUM_SGSR_FUSED_DEPTH",if direct_default {"1"} else {"0"});
     std::env::set_var("NVF_PLATINUM_SGSR_SKIP_EXPANSION","1");
@@ -151,7 +151,7 @@ fn benchmark_setup(doc:&Path)->String {
     std::env::set_var("NVF_PLATINUM_SHARED_CAMERA_ENCODER",if b.shared_camera_encoder.unwrap_or(direct_default && gameplay && !b.baseline_cpu_pools && !b.full_render_diagnostics){"1"}else{"0"});
     std::env::set_var("NVF_PLATINUM_BATCH_FINISH",if b.batch_encoder_finish.unwrap_or(true){"1"}else{"0"});
     std::env::set_var("NVF_PLATINUM_METAL_PASS_PACKING",
-        if gameplay && b.metal_pass_packing.unwrap_or(false) {"1"} else {"0"});
+        if gameplay && b.metal_pass_packing.unwrap_or(direct_default && !b.full_render_diagnostics && !b.baseline_cpu_pools) {"1"} else {"0"});
     std::env::set_var("NVF_PLATINUM_EMPTY_GRAPH_ELISION",if b.empty_graph_elision.unwrap_or(true){"1"}else{"0"});
     std::env::set_var("NVF_PLATINUM_FUSED_MAIN_PASS",if b.fused_main_pass.unwrap_or(true){"1"}else{"0"});
     std::env::set_var("NVF_PLATINUM_DEMAND_TRANSMISSION",if b.demand_transmission.unwrap_or(true){"1"}else{"0"});
@@ -167,7 +167,7 @@ fn benchmark_setup(doc:&Path)->String {
     std::env::set_var("NVF_PLATINUM_CROSS_CAMERA_ENCODER",if b.cross_camera_encoder.unwrap_or(true){"1"}else{"0"});
     std::env::set_var("NVF_PLATINUM_PERSISTENT_HIZ",if b.persistent_hiz.unwrap_or(true){"1"}else{"0"});
     std::env::set_var("NVF_PLATINUM_REUSE_EARLY_DEPTH_PYRAMID",
-        if gameplay && b.reuse_early_depth_pyramid.unwrap_or(false) {"1"} else {"0"});
+        if gameplay && b.reuse_early_depth_pyramid.unwrap_or(direct_default && !b.full_render_diagnostics && !b.baseline_cpu_pools) {"1"} else {"0"});
     std::env::set_var("NVF_PLATINUM_RIGID_RESIDENCY",if b.rigid_residency.unwrap_or(true){"1"}else{"0"});
     std::env::set_var("NVF_PLATINUM_SGSR_FUSED_DEPTH",if b.sgsr_fused_depth.unwrap_or(direct_default && gameplay && !b.full_render_diagnostics){"1"}else{"0"});
     std::env::set_var("NVF_PLATINUM_SGSR_SKIP_EXPANSION",if b.sgsr_skip_depth_expansion.unwrap_or(true){"1"}else{"0"});

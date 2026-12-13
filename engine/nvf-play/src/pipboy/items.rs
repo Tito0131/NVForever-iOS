@@ -627,6 +627,7 @@ type ItemsDrawState<'w, 's> = (Res<'w, PipBoy>, Local<'s, String>, Local<'s, Opt
 pub struct DrawnState {
     heading: Option<Heading>,
     panel_icons: Option<super::hotkey_panel::PanelIcons>,
+    row_layout: RowLayoutCache,
 }
 
 /// Fill the ITEMS page's body when it is new or the inventory changed.
@@ -728,9 +729,9 @@ pub fn draw(
     let mut c = Ctx::new(&mut kit, data.as_deref(), &mut images, formats.as_deref(), &glyphs);
     // The rows' heights and the first row drawn: the selection is always drawn, rows of
     // two lines taking more room (owner's playtest list 7 item 15).
-    let heights = row_heights(&mut c, m);
-    let first = scroll.as_mut().map(|s| s.bypass_change_detection().resolve(m, &heights, LIST.height())).unwrap_or_else(|| {
-        if m.pointer_pick { m.scroll[Side::Player as usize].min(heights.len()) } else { first_shown(&heights, m.scroll[Side::Player as usize], m.selected[Side::Player as usize], LIST.height()) }
+    let heights = drawn.row_layout.heights(&c, m, crate::cjk_font::revision());
+    let first = scroll.as_mut().map(|s| s.bypass_change_detection().resolve(m, heights, LIST.height())).unwrap_or_else(|| {
+        if m.pointer_pick { m.scroll[Side::Player as usize].min(heights.len()) } else { first_shown(heights, m.scroll[Side::Player as usize], m.selected[Side::Player as usize], LIST.height()) }
     });
     if active.is_changed() || refigured {
         info!("pipboy items: heading HP {hp}, DT {dt}; rows {first}.. of {} drawn", heights.len());
@@ -743,7 +744,7 @@ pub fn draw(
             Card::new(CAPS.0, CAPS.1, built_in_label("sInventoryCaps"), caps.to_string()),
         ];
         frame::heading(p, &mut c, Page::Items.title(), &cards);
-        list(p, &mut c, m, first, &heights, pip.tab(),scroll.as_ref().map_or(0.0,|s|s.offset()));
+        list(p, &mut c, m, first, heights, pip.tab(),scroll.as_ref().map_or(0.0,|s|s.offset()));
         // The hotkey panel hides the picture, the badge and the hints (`IM_ButtonRect`).
         if let (true, Some(k)) = (panel, hold.slot) {
             info!("pipboy hotkeys: panel drawn, key {} chosen{}", k + 1, hold.said.as_ref().map_or_else(String::new, |s| format!(", says {s:?}")));
@@ -907,11 +908,44 @@ pub(crate) fn wg_text(m: &MenuModel) -> String {
     }
 }
 
-/// Each row's height as drawn: a name broken over more lines makes its row taller.
-fn row_heights(c: &mut Ctx, m: &MenuModel) -> Vec<f32> {
-    let rows = &m.list(Side::Player).rows;
-    let wrap = WRAP - if rows.iter().any(|r| r.ysi.is_some()) { YSI_ICON_ADVANCE } else { 0.0 };
-    rows.iter().map(|r| ROW_H + LINE_PITCH * c.lines(2, &row_text(r), Some(wrap)).len().saturating_sub(1) as f32).collect()
+/// Retain measured row heights across selection, scrolling and heading changes.
+#[derive(Default)]
+struct RowLayoutCache {
+    key: Option<(u32, u32)>,
+    labels: Vec<String>,
+    heights: Vec<f32>,
+}
+
+impl RowLayoutCache {
+    fn heights(&mut self, c: &Ctx, m: &MenuModel, font_revision: u32) -> &[f32] {
+        let rows = &m.list(Side::Player).rows;
+        let wrap = WRAP - if rows.iter().any(|r| r.ysi.is_some()) { YSI_ICON_ADVANCE } else { 0.0 };
+        let key = (font_revision, wrap.to_bits());
+        if self.key != Some(key) {
+            self.labels.clear();
+            self.heights.clear();
+            self.key = Some(key);
+        }
+        // Cache only the current list; the exact rendered label is the identity,
+        // including stack counts and translated/ySI names.
+        self.labels.truncate(rows.len());
+        self.heights.truncate(rows.len());
+        for (i, row) in rows.iter().enumerate() {
+            let label = row_text(row);
+            if self.labels.get(i) == Some(&label) {
+                continue;
+            }
+            let height = ROW_H + LINE_PITCH * c.lines(2, &label, Some(wrap)).len().saturating_sub(1) as f32;
+            if i < self.labels.len() {
+                self.labels[i] = label;
+                self.heights[i] = height;
+            } else {
+                self.labels.push(label);
+                self.heights.push(height);
+            }
+        }
+        &self.heights
+    }
 }
 
 /// The first row to draw: the list's own first row, or a later one when the rows from

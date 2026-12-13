@@ -387,6 +387,7 @@ fn input(
     mut traits: Option<ResMut<crate::tiles::trait_menu::TraitTiles>>,
     mut tags: Option<ResMut<crate::tiles::tag_menu::TagTiles>>,
     tweaks: Option<Res<crate::tweaks::TweakSettings>>,
+    selection: Option<Res<crate::ui_pointer::SelectionTouch>>,
 ) {
     let keys = keys.snapshot();
     use KeyCode::*;
@@ -444,10 +445,12 @@ fn input(
             } else if m.code == menus::TAG_SKILLS && !m.attributes() {
                 tags.as_deref_mut().filter(|t| t.menu.is_some() && t.is_for(st.generation)).map(|t| t as &mut dyn crate::tiles::selection_menu::SelectionInput)
             } else { None };
+            let touch_steps=if m.code==menus::TRAITS {selection.as_ref().filter(|s|s.active()).map_or(0,|s|s.steps)} else {0};
             let tiled = tiles.is_some();
             let page = tiles.as_ref().map_or(m.visible() as i32, |t| t.page_rows());
             let keys_on = tiles.as_ref().is_none_or(|t| t.takes().is_some());
             if let Some(t) = tiles.filter(|t| t.takes().is_some()) {
+                if touch_steps!=0 {t.scroll_list(f64::from(touch_steps));}
                 if wheel.abs() >= 1.0 {
                     t.wheel(-f64::from(wheel.round()));
                 }
@@ -488,6 +491,7 @@ fn input(
                 }
             }
             if !tiled {
+                if touch_steps!=0 {ops.push((Op::Scroll(touch_steps),"touch swipe"));}
                 let wheel_sets = tweaks.as_ref().is_some_and(|t| t.levelup_wheel);
                 for op in chargen_wheel_ops(wheel, wheel_sets, m.attributes(), m.hover) {
                     ops.push((op, "wheel"));

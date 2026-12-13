@@ -1262,6 +1262,7 @@ pub(crate) trait SelectionInput {
     fn page_rows(&self) -> i32;
     fn wheel(&mut self, by: f64);
     fn scroll_text(&mut self, by: f64);
+    fn scroll_list(&mut self, by: f64);
     fn take_acts(&mut self, generation: u64) -> Vec<TileAct>;
 }
 impl<const CODE: u16> SelectionInput for SelectionTiles<CODE> {
@@ -1269,5 +1270,6 @@ impl<const CODE: u16> SelectionInput for SelectionTiles<CODE> {
     fn page_rows(&self) -> i32 { self.page_rows() }
     fn wheel(&mut self, by: f64) { self.wheel(by); }
     fn scroll_text(&mut self, by: f64) { self.scroll_text(by); }
+    fn scroll_list(&mut self, by: f64) { self.scroll_to(Scroll::List,self.value(Scroll::List)+by); }
     fn take_acts(&mut self, generation: u64) -> Vec<TileAct> { self.take_acts(generation) }
 }

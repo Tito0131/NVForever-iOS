@@ -189,8 +189,8 @@ impl Plugin for MaintenanceTouchPlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<State>().init_resource::<sheet::Drawn>().add_systems(PostUpdate, (publish, sheet::draw).chain().before(bevy::ui::UiSystems::Layout));
         crate::settings::add_setting(app, crate::settings::Setting {
-            key: SETTING_KEY, group: crate::pause::GROUP_MENUS, label: "Touch repair, mods and workbenches",
-            note: "Finger taps and list dragging in ordinary vendor repair/workbenches; Pip-Boy donor/mod lists keep their touch UI. Turn off for ordinary controls; on by default on Android.",
+            key: SETTING_KEY, group: crate::pause::GROUP_MENUS, label: if cfg!(target_os="ios") {"Touch vendor repair and workbenches"} else {"Touch repair, mods and workbenches"},
+            note: if cfg!(target_os="ios") {"Finger taps and list dragging in vendor repair/workbenches. Pip-Boy repair and mod installation use their original menus."} else {"Finger taps and list dragging in ordinary vendor repair/workbenches; Pip-Boy donor/mod lists keep their touch UI. Turn off for ordinary controls; on by default on Android."},
             switches: "", get: |w| w.resource::<State>().enabled,
             set: |w, enabled| {
                 let changed={
@@ -217,10 +217,10 @@ fn publish(
     let next = if let Some((id, v)) = vendor.as_ref().and_then(|v| v.0.as_ref()).and_then(|v| v.touch_view()) {
         if matches!(state.source.as_deref(), Some(Source::Vendor(old_id, old)) if *old_id == id && old == v) { return; }
         Some(Source::Vendor(id, v.clone()))
-    } else if let Some(s) = repair.as_ref().and_then(|r| r.0.as_ref()) {
+    } else if let Some(s) = repair.as_ref().and_then(|r| r.0.as_ref()).filter(|_| !cfg!(target_os="ios")) {
         if matches!(state.source.as_deref(), Some(Source::Repair(old)) if old == s) { return; }
         Some(Source::Repair(s.clone()))
-    } else if let Some(s) = modding.as_ref().and_then(|m| m.0.as_ref()) {
+    } else if let Some(s) = modding.as_ref().and_then(|m| m.0.as_ref()).filter(|_| !cfg!(target_os="ios")) {
         if matches!(state.source.as_deref(), Some(Source::Mod(old)) if old == s) { return; }
         Some(Source::Mod(s.clone()))
     } else { None };

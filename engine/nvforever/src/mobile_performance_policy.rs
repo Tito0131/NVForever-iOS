@@ -398,9 +398,16 @@ impl ThermalWorkload {
             else if status==1 {1}
             else {0};
         if floor>self.rank { self.rank=floor; self.cool_since=None; }
-        // Only discretionary work recovers slowly; FPS recovery is independent
-        // of workload telemetry, so missing GPU samples cannot trap it at 45.
-        if status==0 && self.rank>0 && !self.pressure_active {
+        // Recovery of discretionary work is evaluated after the newest
+        // workload observation, independently of the OS safety ceiling.
+        if status!=0 || self.rank==0 || self.pressure_active { self.cool_since=None; }
+    }
+
+    /// Called only for a newly completed foreground measurement window.
+    /// A quiet latch alone (or a stale sample) is not evidence of cooling.
+    pub fn recover_discretionary(&mut self, now:u64, status:i32) {
+        let quiet=self.complete_quiet_windows>=2 || self.low_windows>=4;
+        if status==0 && self.rank>0 && !self.pressure_active && quiet {
             let since=*self.cool_since.get_or_insert(now);
             if now.saturating_sub(since)>=120_000 {
                 self.rank-=1;
@@ -501,7 +508,11 @@ mod tests {
         assert!(p.pressure_active);
         p.observe_pressure(Some(0.9),Some(8.0),60,0);
         assert!(!p.pressure_active);
-        for t in (142_000..=262_000).step_by(2000) {p.update(t,true,Some(0));}
+        for t in (142_000..=262_000).step_by(5000) {
+            p.update(t,true,Some(0));
+            p.observe_pressure(Some(0.9),Some(8.0),60,0);
+            p.recover_discretionary(t,0);
+        }
         assert_eq!(p.rank,0);
         p.observe_pressure(None,None,60,0);
         assert_eq!(p.high_windows,0);
@@ -549,6 +560,19 @@ mod tests {
         p.update(120_000,true,Some(0));
         p.update(122_000,true,Some(0));
         assert_eq!(p.rank,1);
+        assert_eq!(p.cap(60),60);
+    }
+    #[test]
+    fn nominal_without_fresh_workload_windows_cannot_restore_extras() {
+        let mut p=ThermalWorkload::default();
+        p.update(0,true,Some(3));
+        p.update(2000,true,Some(0));
+        assert_eq!(p.cap(60),60);
+        for t in (4000..=244_000).step_by(2000) {p.update(t,true,Some(0));}
+        assert_eq!(p.rank,2);
+        p.observe_pressure(None,None,60,0);
+        p.recover_discretionary(244_000,0);
+        assert_eq!(p.rank,2);
         assert_eq!(p.cap(60),60);
     }
     #[test]

@@ -322,7 +322,13 @@ pub fn info_of(r: &Row, combat: Option<&crate::combat::Combat>, sim: &mut SimSta
     let hidden = tweaks.hide_quest_item_figures && (r.quest || r.kind == Some(ItemKind::Key));
     let mut i = Info {
         weight: r.weight.filter(|_| !hidden).and_then(|w| figure(w * n, true)),
-        value: r.value.filter(|_| !hidden).and_then(|v| figure(v as f32 * n, false)),
+        value: (!hidden).then(|| {
+            if r.kind == Some(ItemKind::Weapon) {
+                // Match barter's pre-multiplier unit value, including the
+                // current condition and the undepreciated attached mods.
+                r.worth(&crate::menu::barter::Prices::from_settings(&sim.forms))
+            } else { r.value.map(|v| v as f32) }
+        }).flatten().and_then(|v| figure(v * n, false)),
         condition: r.condition.filter(|_| matches!(r.kind, Some(ItemKind::Weapon | ItemKind::Armor))),
         ..Info::default()
     };
@@ -1145,6 +1151,25 @@ mod tests {
 
     fn row(kind: Option<fnv_sim::forms::ItemKind>) -> Row {
         Row { item: FormId(1), at: None, name: "Thing".into(), count: 1, weight: None, value: None, kind, equipped: false, quest: false, condition: None, icon: None, price: None, bartered: false, loaded: false, dim: false, mods: 0, mods_value: 0, folder: None, reference: None, live: false, ysi: None }
+    }
+
+    #[test]
+    fn weapon_value_card_tracks_condition_and_attached_mods() {
+        let mut sim = SimState::over_placed([]);
+        let mut r = row(Some(fnv_sim::forms::ItemKind::Weapon));
+        r.value = Some(1000);
+        r.condition = Some(1.0);
+        let full = info_of(&r, None, &mut sim, None, None).value.unwrap().parse::<i32>().unwrap();
+        r.condition = Some(0.5);
+        let worn = info_of(&r, None, &mut sim, None, None).value.unwrap().parse::<i32>().unwrap();
+        assert!(worn < full);
+        r.mods = 1;
+        r.mods_value = 300;
+        let modified = info_of(&r, None, &mut sim, None, None).value.unwrap().parse::<i32>().unwrap();
+        assert_eq!(modified, worn + 300);
+        r.mods = 0;
+        r.mods_value = 0;
+        assert_eq!(info_of(&r, None, &mut sim, None, None).value.unwrap(), worn.to_string());
     }
 
     #[test]

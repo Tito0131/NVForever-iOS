@@ -115,6 +115,8 @@ pub struct Console {
     /// The pause menu's Console entry asked for it (the player's Replace Help With Console
     /// tweak): it opens as soon as the world is played again.
     pub open_asked: bool,
+    /// Mobile users can hide the keyboard without closing the console.
+    pub keyboard_hidden: bool,
     input: String,
     history: Vec<String>,
     /// The history line being shown (Up/Down), counted from the newest.
@@ -434,7 +436,7 @@ enum Part {
 }
 
 #[derive(Component, Clone, Copy, PartialEq, Eq)]
-enum MobileConsoleAction { Run, Close, Earlier, Later }
+enum MobileConsoleAction { Run, Close, Keyboard, Earlier, Later }
 
 pub struct ConsolePlugin;
 
@@ -495,6 +497,7 @@ fn toggle(
         if free && (pressed || by_aid || c.open_asked) {
             c.open = true;
             c.open_asked = false;
+            c.keyboard_hidden = false;
             // Already `Menu` under the free camera: no change of state, which would close it.
             NextState::set_if_different(&mut *next, PlayState::Menu);
             spawn(&mut commands, tweaks.as_ref().is_some_and(|t| t.console_text_shadow));
@@ -570,6 +573,7 @@ fn typing(
                 return;
             }
             MobileConsoleAction::Run => run_tapped=true,
+            MobileConsoleAction::Keyboard => c.keyboard_hidden = !c.keyboard_hidden,
             MobileConsoleAction::Earlier => c.scroll=(c.scroll+1).min(c.lines.len().saturating_sub(console_shown())),
             MobileConsoleAction::Later => c.scroll=c.scroll.saturating_sub(1),
         }
@@ -1483,7 +1487,7 @@ fn spawn(commands: &mut Commands, shadow: bool) {
                     column_gap:Val::Px(6.0),flex_shrink:0.0,..default()}).with_children(|row|{
                     row.spawn((Text::new("CONSOLE"),font(13.0),TextColor(green),Pickable::IGNORE));
                     for (action,label) in [(MobileConsoleAction::Run,"Run"),(MobileConsoleAction::Close,"Close"),
-                        (MobileConsoleAction::Earlier,"Up"),(MobileConsoleAction::Later,"Down")] {
+                        (MobileConsoleAction::Keyboard,"Keyboard"),(MobileConsoleAction::Earlier,"Up"),(MobileConsoleAction::Later,"Down")] {
                         row.spawn((crate::ui_pointer::Button,action,Node{
                             min_width:Val::Px(48.0),min_height:Val::Px(32.0),
                             align_items:AlignItems::Center,justify_content:JustifyContent::Center,

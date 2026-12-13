@@ -568,13 +568,16 @@ impl WinitView {
             mtm,
             text.to_string().chars().flat_map(|c| {
                 let text = smol_str::SmolStr::from_iter([c]);
+                // UIKit's software Return arrives through insertText, not a
+                // hardware key event. Consumers expect a named Enter key.
+                let is_return = matches!(c, '\n' | '\r');
                 // Emit both press and release events
                 [ElementState::Pressed, ElementState::Released].map(|state| {
                     EventWrapper::StaticEvent(Event::WindowEvent {
                         window_id,
                         event: WindowEvent::KeyboardInput {
                             event: KeyEvent {
-                                text: if state == ElementState::Pressed {
+                                text: if state == ElementState::Pressed && !is_return {
                                     Some(text.clone())
                                 } else {
                                     None
@@ -582,10 +585,10 @@ impl WinitView {
                                 state,
                                 location: KeyLocation::Standard,
                                 repeat: false,
-                                logical_key: Key::Character(text.clone()),
-                                physical_key: PhysicalKey::Unidentified(
-                                    NativeKeyCode::Unidentified,
-                                ),
+                                logical_key: if is_return { Key::Named(NamedKey::Enter) }
+                                    else { Key::Character(text.clone()) },
+                                physical_key: if is_return { PhysicalKey::Code(KeyCode::Enter) }
+                                    else { PhysicalKey::Unidentified(NativeKeyCode::Unidentified) },
                                 platform_specific: KeyEventExtra {},
                             },
                             is_synthetic: false,

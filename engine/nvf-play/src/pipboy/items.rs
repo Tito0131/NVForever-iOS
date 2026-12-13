@@ -196,14 +196,19 @@ pub fn skill_badge(skill: &str) -> Option<&'static str> {
 
 /// Effective damage per attack at the selected weapon instance's condition.
 pub(crate) fn weapon_damage(w: &fnv_combat::data::WeaponStats, condition: f32) -> f32 {
-    // Total damage per attack, before skill, ammo, target armour and criticals.
-    // Split Beam is represented separately from base_damage in combat data.
-    w.base_damage.max(0) as f32 * w.split_beam_mult.unwrap_or(1.0)
-        * fnv_combat::damage::condition_mult(condition)
+    weapon_damage_with(&fnv_combat::Rules::defaults(), w, condition)
+}
+
+pub(crate) fn weapon_damage_with(r: &fnv_combat::Rules, w: &fnv_combat::data::WeaponStats, condition: f32) -> f32 {
+    fnv_combat::damage::weapon_condition_damage(r, w, condition).max(0.0)
 }
 
 /// Effective attack damage times the weapon's attacks per second.
 pub fn weapon_dps(w: &fnv_combat::data::WeaponStats, condition: f32) -> f32 {
+    weapon_dps_with(&fnv_combat::Rules::defaults(), w, condition)
+}
+
+pub(crate) fn weapon_dps_with(r: &fnv_combat::Rules, w: &fnv_combat::data::WeaponStats, condition: f32) -> f32 {
     let per_second = if w.automatic && w.fire_rate > 0.0 {
         w.fire_rate
     } else if w.attack_shots_per_sec > 0.0 {
@@ -211,7 +216,7 @@ pub fn weapon_dps(w: &fnv_combat::data::WeaponStats, condition: f32) -> f32 {
     } else {
         1.0
     };
-    weapon_damage(w, condition) * per_second
+    weapon_damage_with(r, w, condition) * per_second
 }
 
 /// One card of the figures, canvas units inside the figures' rectangle.
@@ -351,25 +356,33 @@ pub fn info_of(r: &Row, combat: Option<&crate::combat::Combat>, sim: &mut SimSta
         Some(ItemKind::Weapon) => {
             if let Some(w) = cf.and_then(|f| f.weapons.get(&r.item)).map(|w| w.modded(r.mods)) {
                 let w = &w;
+                let rules = &combat.expect("weapon stats came from combat").rules;
+                let condition = r.condition.or(r.at).unwrap_or(1.0);
                 // A mod that reduces weight changes the selected instance's card too.
                 if !hidden && r.weight.is_some() {
-                    i.weight = figure(w.weight * n, true);
+                    i.weight = sim.forms.item(r.item).and_then(|it| it.weight_with_mods(r.mods))
+                        .or(Some(w.weight)).and_then(|weight| figure(weight * n, true));
                 }
                 // Binoculars and the like are weapons without damage: no DAM or STR
                 // [hypothesis].
-                i.first = (w.base_damage > 0).then(|| (FirstStat::Damage, built_in_label("sInventoryDamage"), format!("{:.0}", weapon_damage(w, r.condition.or(r.at).unwrap_or(1.0)))));
+                i.first = (w.base_damage > 0).then(|| (FirstStat::Damage, built_in_label("sInventoryDamage"), format!("{:.0}", weapon_damage_with(rules, w, condition))));
                 i.strength = (w.strength_req > 0).then_some(w.strength_req);
                 i.badge = w.skill.as_deref().and_then(skill_badge).map(str::to_string);
                 i.skill_req = i.badge.is_some().then_some(w.skill_req);
                 if w.base_damage > 0 {
-                    i.dps = Some(format!("{:.0}", weapon_dps(w, r.condition.or(r.at).unwrap_or(1.0))));
+                    i.dps = Some(format!("{:.0}", weapon_dps_with(rules, w, condition)));
                 }
-                // The player's tweak compares with the weapon in hand, both whole [design: docs/design/tweaks.md].
-                if tweaks.compare_weapons && w.base_damage > 0 {
-                    let held = sim.world.equipment(FormId::PLAYER_REF).unwrap_or_default().into_iter().find(|&e| sim.forms.item(e).is_some_and(|it| it.kind == ItemKind::Weapon));
-                    if let Some(cur) = held.filter(|&e| e != r.item).and_then(|e| cf.and_then(|f| f.weapons.get(&e))) {
-                        let dam = (weapon_damage(w, 1.0) - weapon_damage(cur, 1.0)).round() as i64;
-                        let dps = weapon_dps(w, 1.0) - weapon_dps(cur, 1.0);
+                // Compare the actual selected and equipped instances, including
+                // copies of the same base weapon with different condition/mods.
+                if tweaks.compare_weapons && w.base_damage > 0 && !r.equipped {
+                    let held = sim.world.peek(FormId::PLAYER_REF).and_then(|s|s.inventory.as_ref())
+                        .and_then(|inv| inv.equipped_iter().find_map(|id| {
+                            let base=cf?.weapons.get(&id)?;
+                            Some((base.modded(inv.mods_in_use(id)),inv.condition_in_use(id).unwrap_or(1.0)))
+                        }));
+                    if let Some((cur, held_condition)) = held {
+                        let dam = (weapon_damage_with(rules, w, condition) - weapon_damage_with(rules, &cur, held_condition)).round() as i64;
+                        let dps = weapon_dps_with(rules, w, condition) - weapon_dps_with(rules, &cur, held_condition);
                         if let Some((_, _, v)) = i.first.as_mut() {
                             *v = format!("{v} ({dam:+})");
                         }
@@ -411,11 +424,16 @@ pub fn info_of(r: &Row, combat: Option<&crate::combat::Combat>, sim: &mut SimSta
                 i.first = Some((FirstStat::Threshold, built_in_label("sInventoryDamageThreshold"), dt_text));
                 // The player's tweak compares with the worn pieces in the same slots, which
                 // it would replace (DR is 0 on New Vegas armour, so DT only) [design: docs/design/tweaks.md].
-                let worn = sim.world.equipment(FormId::PLAYER_REF).unwrap_or_default();
-                if tweaks.compare_armor && a.slots != 0 && !worn.contains(&r.item) {
-                    let replaced: f32 = worn.iter().filter_map(|e| cf.and_then(|f| f.armor.get(e))).filter(|o| o.slots & a.slots != 0).map(|o| o.dt).sum();
-                    if let Some((_, _, v)) = i.first.as_mut() {
-                        *v = format!("{v} ({:+.0})", a.dt - replaced);
+                if tweaks.compare_armor && a.slots != 0 && !r.equipped {
+                    if let Some(inv)=sim.world.peek(FormId::PLAYER_REF).and_then(|s|s.inventory.as_ref()) {
+                        let replaced: f32 = inv.equipped_iter().filter_map(|id| {
+                            let other=cf?.armor.get(&id)?;
+                            (other.slots & a.slots != 0).then(|| other.dt *
+                                fnv_combat::condition::armor_mult_with(inv.condition_in_use(id).unwrap_or(1.0),penalty))
+                        }).sum();
+                        if let Some((_, _, v)) = i.first.as_mut() {
+                            *v = format!("{v} ({:+.1})", effective_dt - replaced);
+                        }
                     }
                 }
             }
@@ -738,7 +756,8 @@ pub fn draw(
     // The repair list in place of the page's body (`super::repair`).
     if let Some(s) = repair.0.as_ref() {
         let mut c = Ctx::new(&mut kit, data.as_deref(), &mut images, formats.as_deref(), &glyphs);
-        commands.entity(body).despawn_children().with_children(|p| super::repair::draw_list(p, &mut c, s, combat.as_deref()));
+        let penalty=script.as_deref().and_then(|s|s.rt.as_ref()).map_or(1.0,|rt|rt.game.tweaks.armor_condition_penalty as f32);
+        commands.entity(body).despawn_children().with_children(|p| super::repair::draw_list_with_penalty(p, &mut c, s, combat.as_deref(),penalty));
         return;
     }
     let Some(m) = active.0.as_ref().filter(|m| m.mode == Mode::Inventory) else { return };

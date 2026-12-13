@@ -560,10 +560,14 @@ pub fn hint_word(o: Option<&Offer>) -> (&'static str, bool) {
 /// The figure a card shows for an item at a condition: damage or DT by our condition
 /// rules (combat-rules.md §17).
 pub(crate) fn stat(combat: Option<&crate::combat::Combat>, o: &Offer, condition: f32) -> Option<(&'static str, i32)> {
-    let c = combat?;
+    stat_with_penalty(combat,o,condition,1.0)
+}
+
+pub(crate) fn stat_with_penalty(combat: Option<&crate::combat::Combat>, o: &Offer, condition: f32, penalty:f32) -> Option<(&'static str,i32)> {
+    let c=combat?;
     match o.gear {
-        Gear::Weapon => c.forms.weapons.get(&o.item).filter(|w| w.base_damage > 0).map(|w| (super::labels::built_in_label("sInventoryDamage"), super::items::weapon_damage(&w.modded(o.extra.mods), condition).round() as i32)),
-        Gear::Armor => c.forms.armor.get(&o.item).map(|a| (super::labels::built_in_label("sInventoryDamageThreshold"), (a.dt * fnv_combat::condition::armor_mult(condition)).round() as i32)),
+        Gear::Weapon => c.forms.weapons.get(&o.item).filter(|w| w.base_damage > 0).map(|w| (super::labels::built_in_label("sInventoryDamage"), super::items::weapon_damage_with(&c.rules,&w.modded(o.extra.mods),condition).round() as i32)),
+        Gear::Armor => c.forms.armor.get(&o.item).map(|a| (super::labels::built_in_label("sInventoryDamageThreshold"), (a.dt * fnv_combat::condition::armor_mult_with(condition,penalty)).round() as i32)),
     }
 }
 
@@ -574,6 +578,9 @@ fn bar(p: &mut ChildSpawnerCommands, r: Rect, fill: f32, color: Color) {
 
 /// The repair list in place of the ITEMS page's body.
 pub fn draw_list(p: &mut ChildSpawnerCommands, c: &mut Ctx, s: &Session, combat: Option<&crate::combat::Combat>) {
+    draw_list_with_penalty(p,c,s,combat,1.0);
+}
+pub(crate) fn draw_list_with_penalty(p: &mut ChildSpawnerCommands, c: &mut Ctx, s: &Session, combat: Option<&crate::combat::Combat>, penalty:f32) {
     let bright = c.bright();
     let line = amber(LINE);
     let o = &s.offer;
@@ -621,7 +628,7 @@ pub fn draw_list(p: &mut ChildSpawnerCommands, c: &mut Ctx, s: &Session, combat:
         frame::card(p, c, cr.min.x, y, half - 5.0, super::labels::built_in_label("sInventoryCondition"), "");
         let m = Rect::new(cr.min.x + half - 5.0 - METER.x - 15.0, y + 17.0, cr.min.x + half - 5.0 - 15.0, y + 17.0 + METER.y);
         bar(p, m, cond, bright);
-        let (t, v) = stat(combat, o, cond).map_or(("", String::new()), |(t, v)| (t, v.to_string()));
+        let (t, v) = stat_with_penalty(combat, o, cond,penalty).map_or(("", String::new()), |(t, v)| (t, v.to_string()));
         frame::card(p, c, cr.min.x + half + 5.0, y, half - 5.0, t, &v);
     };
     cards(p, c, cr.min.y, o.condition);
@@ -631,7 +638,7 @@ pub fn draw_list(p: &mut ChildSpawnerCommands, c: &mut Ctx, s: &Session, combat:
         let ay = cr.min.y + (cr.height() - ARROW) / 2.0 - 5.0;
         c.image(p, "interface\\shared\\arrow\\repair_arrow_down.dds", at(cr.min.x + (cr.width() - ARROW) / 2.0, ay, ARROW, ARROW), bright);
         c.text(p, 4, &format!("+{}%", gain_percent(o.condition, to)), cr.min.x + cr.width() / 4.0, ay + 30.0, Align::Centre, bright);
-        let gain = stat(combat, o, to).zip(stat(combat, o, o.condition)).map_or(0, |(a, b)| a.1 - b.1);
+        let gain = stat_with_penalty(combat, o, to,penalty).zip(stat_with_penalty(combat, o, o.condition,penalty)).map_or(0, |(a, b)| a.1 - b.1);
         c.text(p, 4, &format!("+{gain}"), cr.min.x + cr.width() * 0.75, ay + 30.0, Align::Centre, bright);
         cards(p, c, cr.max.y - CARD_H, to);
     }

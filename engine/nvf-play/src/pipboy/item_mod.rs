@@ -466,16 +466,19 @@ pub fn detach(inv: &mut fnv_sim::inventory::Inventory, weapon: FormId, unit: Ext
 /// The figure a mod's effect changes, as a card's title and value, and as a number for
 /// the gain (`None` for one without: Silence).
 pub fn figure(effect: Option<&str>, w: &WeaponStats, condition: f32) -> Option<(&'static str, String, Option<f32>)> {
+    figure_with(&fnv_combat::Rules::defaults(),effect,w,condition)
+}
+fn figure_with(rules:&fnv_combat::Rules,effect: Option<&str>, w: &WeaponStats, condition: f32) -> Option<(&'static str, String, Option<f32>)> {
     let n = |title, v: f32, decimals: bool| Some((title, if decimals { format!("{v:.2}") } else { format!("{v:.0}") }, Some(v)));
     match effect? {
-        "Increase Weapon Damage" => n(super::labels::built_in_label("sInventoryDamage"), super::items::weapon_damage(w, condition), false),
+        "Increase Weapon Damage" => n(super::labels::built_in_label("sInventoryDamage"), super::items::weapon_damage_with(rules,w, condition), false),
         "Increase Clip Capacity" => n("Clip", w.clip_size as f32, false),
         "Decrease Spread" => n("Spread", w.min_spread, true),
         "Decrease Weight" => n(super::labels::built_in_label("sInventoryWeightUpper"), w.weight, true),
         "Increase Max. Condition" => n("Max CND", w.health as f32, false),
-        "Increase Rate of Fire" => n("DPS", super::items::weapon_dps(w, condition), false),
+        "Increase Rate of Fire" => n("DPS", super::items::weapon_dps_with(rules,w, condition), false),
         "Increase Zoom" => n("Zoom", w.sight_fov, false),
-        "Split Beam" => n(super::labels::built_in_label("sInventoryDamage"), super::items::weapon_damage(w, condition), false),
+        "Split Beam" => n(super::labels::built_in_label("sInventoryDamage"), super::items::weapon_damage_with(rules,w, condition), false),
         "Silence" | "Suppressor" => Some(("Noise", w.sound_level.clone().unwrap_or_default(), None)),
         "Increase Projectile Speed" => n("Projectile speed ×", w.projectile_speed_mult.unwrap_or(1.0), true),
         "Regenerate Ammo (shots)" => Some(("Ammo recycling", if w.free_fourth_shot {"Every fourth shot".into()} else {"Off".into()}, None)),
@@ -565,8 +568,9 @@ pub fn draw_list(p: &mut ChildSpawnerCommands, c: &mut Ctx, s: &Session, combat:
         }
     }
     // The figures: the weapon as it is, and on a mod after attaching or removing it.
-    let Some(w) = combat.and_then(|cb| cb.forms.weapons.get(&o.item)) else { return };
-    let cmp = compare(s, w);
+    let Some(cb)=combat else{return;};
+    let Some(w)=cb.forms.weapons.get(&o.item) else{return;};
+    let cmp = compare_with(&cb.rules,s,w);
     let cr = Rect::from_corners(MAIN.min + COMPARE.min, MAIN.min + COMPARE.max);
     let half = cr.width() / 2.0;
     let cards = |p: &mut ChildSpawnerCommands, c: &mut Ctx, y: f32, stat: &Option<(&'static str, String)>| {
@@ -603,6 +607,9 @@ pub struct Compare {
 
 /// [`Compare`] for the session's chosen row, by the weapon's stats `w`.
 pub fn compare(s: &Session, w: &WeaponStats) -> Compare {
+    compare_with(&fnv_combat::Rules::defaults(),s,w)
+}
+pub(crate) fn compare_with(rules:&fnv_combat::Rules,s: &Session, w: &WeaponStats) -> Compare {
     let o = &s.offer;
     let chosen = s.selected.checked_sub(1).and_then(|i| o.choices.get(i));
     let now = w.modded(o.extra.mods);
@@ -610,13 +617,13 @@ pub fn compare(s: &Session, w: &WeaponStats) -> Compare {
     let effect = chosen.and_then(|ch| w.mods.iter().find(|m| m.slot == ch.slot)).and_then(|m| m.effect.clone());
     let stat = |ws: &WeaponStats| {
         if effect.is_some() {
-            figure(effect.as_deref(), ws, condition).map(|(t, v, _)| (t, v))
+            figure_with(rules,effect.as_deref(), ws, condition).map(|(t, v, _)| (t, v))
         } else {
-            (ws.base_damage > 0).then(|| (super::labels::built_in_label("sInventoryDamage"), format!("{:.0}", super::items::weapon_damage(ws, condition))))
+            (ws.base_damage > 0).then(|| (super::labels::built_in_label("sInventoryDamage"), format!("{:.0}", super::items::weapon_damage_with(rules,ws, condition))))
         }
     };
     let after = chosen.map(|ch| w.modded(o.extra.mods ^ mod_flag(ch.slot)));
-    let gain = after.as_ref().and_then(|after| match (figure(effect.as_deref(), &now, condition), figure(effect.as_deref(), after, condition)) {
+    let gain = after.as_ref().and_then(|after| match (figure_with(rules,effect.as_deref(), &now, condition), figure_with(rules,effect.as_deref(), after, condition)) {
         (Some((_, _, Some(a))), Some((_, _, Some(b)))) => Some(gain_text(a, b)),
         _ => None,
     });

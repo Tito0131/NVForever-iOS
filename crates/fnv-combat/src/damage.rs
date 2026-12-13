@@ -333,6 +333,21 @@ pub fn crit_chance(r: &Rules, w: &WeaponStats, a: &Attacker, attacker: &dyn Perk
     target.enemy_crit_chance(c)
 }
 
+/// Modified base damage before condition, skill, ammunition, and target effects.
+pub fn weapon_base_damage(r: &Rules, w: &WeaponStats) -> f32 {
+    w.base_damage as f32 * w.split_beam_mult.unwrap_or(1.0) * r.damage_weapon_mult
+}
+
+/// Condition factor shared by combat and item cards.
+pub fn weapon_condition_multiplier(r: &Rules, condition: f32) -> f32 {
+    1.0 - (r.condition_damage_threshold - condition.clamp(0.0, 1.0)).max(0.0) * r.condition_damage_penalty
+}
+
+/// The condition-adjusted weapon contribution, before actor and target effects.
+pub fn weapon_condition_damage(r: &Rules, w: &WeaponStats, condition: f32) -> f32 {
+    weapon_base_damage(r, w) * weapon_condition_multiplier(r, condition)
+}
+
 /// One hit. `crit_roll` is uniform in [0, 1).
 #[allow(clippy::too_many_arguments)]
 pub fn hit(
@@ -348,8 +363,8 @@ pub fn hit(
     let w = h.weapon;
     let kind = AttackKind::of(w);
     let n = h.projectiles.max(1) as f32;
-    let weapon_base = w.base_damage as f32 * w.split_beam_mult.unwrap_or(1.0) * r.damage_weapon_mult;
-    let cond = 1.0 - (r.condition_damage_threshold - h.condition.clamp(0.0, 1.0)).max(0.0) * r.condition_damage_penalty;
+    let weapon_base = weapon_base_damage(r, w);
+    let cond = weapon_condition_multiplier(r, h.condition);
     // Crippled-arm penalty for melee and unarmed [documented].
     let arm = weapon_base * (r.damage_arm_condition_base - 1.0 + r.damage_arm_condition_mult * a.arm_condition.clamp(0.0, 1.0)) / 2.0;
     let base = match kind {

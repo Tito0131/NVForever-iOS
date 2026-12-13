@@ -588,7 +588,7 @@ fn pass(p: &mut ModPage<'_, '_>, late: bool) -> Option<Result<TileId, String>> {
     p.tiles.open = true;
     let session = session?;
     let device = pip.frame == Frame::Device;
-    let cmp = p.combat.as_deref().and_then(|c| c.forms.weapons.get(&session.offer.item)).map(|w| model::compare(session, w));
+    let cmp = p.combat.as_deref().and_then(|c| c.forms.weapons.get(&session.offer.item).map(|w| model::compare_with(&c.rules,session,w)));
     if p.forms.is_none() {
         *p.forms = p.play.as_ref().map(|w| Forms::new(w.lo, w.schema));
     }

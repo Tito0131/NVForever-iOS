@@ -627,7 +627,8 @@ fn pass(p: &mut RepairPage<'_>, late: bool) -> Option<Result<TileId, String>> {
     }
     p.tiles.waiting = false;
     p.tiles.follow_model(session.selected);
-    let stat_at = |c: f32| crate::pipboy::repair::stat(combat, &session.offer, c);
+    let penalty=game.tweaks.armor_condition_penalty as f32;
+    let stat_at = |c: f32| crate::pipboy::repair::stat_with_penalty(combat, &session.offer, c,penalty);
     let mut shown = Shown::of(session, p.tiles.on_rows, p.tiles.pointer_pick, p.tiles.navigated, &stat_at, &Words::read(game));
     let add_icons = game.ysi_add_inventory_icons();
     shown.ysi_icons = add_icons;

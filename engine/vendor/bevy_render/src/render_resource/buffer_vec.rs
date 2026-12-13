@@ -64,8 +64,32 @@ impl<T: NoUninit> RawBufferVec<T> {
             return;
         };
         let bytes: &[u8] = &must_cast_slice(&self.values)[..self.item_size * self.values.len()];
-        if self.last_buffer == Some(buffer.id()) && self.last_written == bytes && same_writes_skipped() {
-            return;
+        let same_buffer = self.last_buffer == Some(buffer.id());
+        if same_buffer && same_writes_skipped() {
+            if self.last_written == bytes {
+                return;
+            }
+            // This API already requires CPU-exclusive ownership. On iOS
+            // preserve unchanged prefix/suffix and issue at most one aligned
+            // queue write. Do not fragment a frame into many upload commands.
+            #[cfg(target_os = "ios")]
+            if platinum_dirty_raw_uploads_enabled() && bytes.len() % 4 == 0 {
+                let range = dirty_raw_range(&self.last_written, bytes);
+                if let Some(range) = range {
+                    queue.write_buffer(buffer, range.start as u64, &bytes[range.clone()]);
+                    RAW_UPLOAD_BYTES_SKIPPED.fetch_add((bytes.len() - range.len()) as u64, core::sync::atomic::Ordering::Relaxed);
+                    RAW_PARTIAL_UPLOADS.fetch_add(u64::from(range.len() < bytes.len()), core::sync::atomic::Ordering::Relaxed);
+                    // Update only the modified span in the retained CPU copy.
+                    self.last_written.resize(bytes.len(), 0);
+                    self.last_written[range.clone()].copy_from_slice(&bytes[range]);
+                } else {
+                    // A shorter unchanged prefix needs no GPU write. A later
+                    // regrowth will upload the newly exposed tail.
+                    self.last_written.truncate(bytes.len());
+                    RAW_UPLOAD_BYTES_SKIPPED.fetch_add(bytes.len() as u64, core::sync::atomic::Ordering::Relaxed);
+                }
+                return;
+            }
         }
         queue.write_buffer(buffer, 0, bytes);
         self.last_written.clear();
@@ -208,6 +232,8 @@ impl<T: NoUninit> RawBufferVec<T> {
             let range = 0..self.item_size * self.values.len();
             let bytes: &[u8] = must_cast_slice(&self.values);
             queue.write_buffer(buffer, 0, &bytes[range]);
+            // Other write APIs must invalidate the retained byte proof.
+            self.last_buffer = None;
         }
     }
 
@@ -235,6 +261,7 @@ impl<T: NoUninit> RawBufferVec<T> {
             // Cast only the bytes we need to write
             let bytes: &[u8] = must_cast_slice(&self.values[range.start..range.end]);
             render_queue.write_buffer(buffer, (range.start * self.item_size) as u64, bytes);
+            self.last_buffer = None;
             Ok(())
         } else {
             Err(WriteBufferRangeError::BufferNotInitialized)
@@ -1046,6 +1073,59 @@ mod tests {
         assert_eq!(size_of::<Padded>(), 12);
         let buffer = UninitBufferVec::<Padded>::new(BufferUsages::STORAGE);
         assert_eq!(buffer.item_size, 16);
+    }
+}
+
+// A single enclosing aligned dirty span. Comparing byte content (not
+// component change ticks) preserves exact GPU data, including reordered items.
+#[cfg(any(target_os = "ios", test))]
+fn dirty_raw_range(old: &[u8], new: &[u8]) -> Option<Range<usize>> {
+    let common = old.len().min(new.len());
+    let first = old[..common].iter().zip(&new[..common]).position(|(a, b)| a != b).unwrap_or(common);
+    if first == new.len() {
+        return None;
+    }
+    let end = if new.len() > old.len() {
+        new.len()
+    } else {
+        // Only compare matching offsets. The old tail beyond a shrink
+        // is irrelevant; never shift the comparison to the wrong items.
+        (first..new.len()).rev().find(|&i| old[i] != new[i]).map_or(first, |i| i + 1)
+    };
+    Some((first / 4 * 4)..(end.div_ceil(4) * 4).min(new.len()))
+}
+
+#[cfg(target_os = "ios")]
+fn platinum_dirty_raw_uploads_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("NVF_PLATINUM_DIRTY_RAW_UPLOADS").as_deref() != Some(std::ffi::OsStr::new("0")))
+}
+#[cfg(target_os = "ios")]
+static RAW_UPLOAD_BYTES_SKIPPED: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+#[cfg(target_os = "ios")]
+static RAW_PARTIAL_UPLOADS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+#[cfg(target_os = "ios")]
+pub fn platinum_raw_upload_totals() -> (u64, u64) {
+    use core::sync::atomic::Ordering::Relaxed;
+    (RAW_PARTIAL_UPLOADS.load(Relaxed), RAW_UPLOAD_BYTES_SKIPPED.load(Relaxed))
+}
+
+#[cfg(test)]
+mod platinum_raw_upload_tests {
+    use super::dirty_raw_range;
+    #[test]
+    fn aligned_dirty_span_and_unchanged_prefix() {
+        let old = [0u8; 16];
+        let mut next = old;
+        next[5] = 1;
+        assert_eq!(dirty_raw_range(&old, &next), Some(4..8));
+        next[12] = 2;
+        assert_eq!(dirty_raw_range(&old, &next), Some(4..16));
+        assert_eq!(dirty_raw_range(&old, &old[..8]), None);
+        assert_eq!(dirty_raw_range(&old[..8], &old), Some(8..16));
+        assert_eq!(dirty_raw_range(&old, &old), None);
+        assert_eq!(dirty_raw_range(&[], &old), Some(0..16));
+        assert_eq!(dirty_raw_range(&old, &[]), None);
     }
 }
 

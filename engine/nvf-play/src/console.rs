@@ -433,6 +433,9 @@ enum Part {
     Selected,
 }
 
+#[derive(Component, Clone, Copy, PartialEq, Eq)]
+enum MobileConsoleAction { Run, Close, Earlier, Later }
+
 pub struct ConsolePlugin;
 
 impl Plugin for ConsolePlugin {
@@ -547,6 +550,7 @@ fn typing(
     mut next: ResMut<NextState<PlayState>>,
     mut commands: Commands,
     roots: Query<Entity, With<ConsoleRoot>>,
+    buttons: Query<(&MobileConsoleAction, &PointerState), Changed<PointerState>>,
     mut clicks: Local<Vec<Vec2>>,
     (mut index, play, mut poker, location): (ResMut<SearchIndex>, Res<PlayWorld>, MessageWriter<crate::poker::OpenPoker>, Option<Res<crate::Location>>),
     (mut saves, mut loads, save_cfg, mut save_log): (MessageWriter<crate::save::SaveRequest>, MessageWriter<crate::save::LoadRequest>, Res<crate::save::SaveConfig>, ResMut<crate::save::SaveLog>),
@@ -556,6 +560,19 @@ fn typing(
     let typed: Vec<KeyboardInput> = typed.read().filter(|e| switching.as_ref().is_none_or(|s| s.allows(e))).cloned().collect();
     if !c.open {
         return;
+    }
+    let mut run_tapped=false;
+    for (action,state) in &buttons {
+        if *state != PointerState::Pressed {continue;}
+        match action {
+            MobileConsoleAction::Close => {
+                close(&mut c,&mut next,&mut commands,&roots);
+                return;
+            }
+            MobileConsoleAction::Run => run_tapped=true,
+            MobileConsoleAction::Earlier => c.scroll=(c.scroll+1).min(c.lines.len().saturating_sub(console_shown())),
+            MobileConsoleAction::Later => c.scroll=c.scroll.saturating_sub(1),
+        }
     }
     index.start(&play.0, sim.refs);
     for l in std::mem::take(&mut save_log.0) {
@@ -613,8 +630,8 @@ fn typing(
                 };
                 c.input = c.recall.map(|i| c.history[n - 1 - i].clone()).unwrap_or_default();
             }
-            Key::PageUp => c.scroll = (c.scroll + SHOWN / 2).min(c.lines.len().saturating_sub(SHOWN)),
-            Key::PageDown => c.scroll = c.scroll.saturating_sub(SHOWN / 2),
+            Key::PageUp => c.scroll = (c.scroll + (console_shown()/2).max(1)).min(c.lines.len().saturating_sub(console_shown())),
+            Key::PageDown => c.scroll = c.scroll.saturating_sub((console_shown()/2).max(1)),
             _ => {
                 if let Some(t) = k.text.as_deref().filter(|t| !t.is_empty() && t.chars().all(|ch| !ch.is_control() && ch != '`') && fnv_util::text::encodable(t)) {
                     c.input.push_str(t);
@@ -622,6 +639,9 @@ fn typing(
             }
         }
     }
+    // A native Return and an on-screen Run in the same frame cannot submit
+    // the same text twice: both consume the same input buffer.
+    if run_tapped { submit.push(std::mem::take(&mut c.input)); }
     // Each line once in the history, then its statements one by one.
     let mut runs: std::collections::VecDeque<String> = std::collections::VecDeque::new();
     for line in submit {
@@ -1422,6 +1442,10 @@ fn step_along(along: &[u32], current: u32, by: i32) -> Option<u32> {
     Some(along[(i as i64 + by as i64).rem_euclid(n) as usize])
 }
 
+fn console_shown() -> usize {
+    if cfg!(target_os="ios") { 3 } else { SHOWN }
+}
+
 fn console_root_node(soft_keyboard: bool) -> Node {
     let mut node = Node {
         position_type: PositionType::Absolute,
@@ -1448,6 +1472,33 @@ fn spawn(commands: &mut Commands, shadow: bool) {
     // The player's tweak: the scrollback a darker green over a faint shadow [design: docs/design/tweaks.md].
     let green = if shadow { Color::srgb(0.6, 0.85, 0.6) } else { Color::srgb(0.75, 1.0, 0.75) };
     let shade = TextShadow { offset: Vec2::splat(1.5), color: Color::srgba(0.0, 0.0, 0.0, if shadow { 0.8 } else { 0.0 }) };
+    if cfg!(target_os="ios") {
+        // Put the input and actions before scrollback, so a long reply cannot
+        // push the only Run or Close control underneath the keyboard.
+        commands.spawn((ConsoleRoot,PointerState::None,
+            Node{left:Val::Percent(6.0),width:Val::Percent(88.0),..console_root_node(true)},
+            BackgroundColor(Color::srgba(0.0,0.0,0.0,0.94)),GlobalZIndex(120)))
+            .with_children(|p|{
+                p.spawn(Node{width:Val::Percent(100.0),align_items:AlignItems::Center,
+                    column_gap:Val::Px(6.0),flex_shrink:0.0,..default()}).with_children(|row|{
+                    row.spawn((Text::new("CONSOLE"),font(13.0),TextColor(green),Pickable::IGNORE));
+                    for (action,label) in [(MobileConsoleAction::Run,"Run"),(MobileConsoleAction::Close,"Close"),
+                        (MobileConsoleAction::Earlier,"Up"),(MobileConsoleAction::Later,"Down")] {
+                        row.spawn((crate::ui_pointer::Button,action,Node{
+                            min_width:Val::Px(48.0),min_height:Val::Px(32.0),
+                            align_items:AlignItems::Center,justify_content:JustifyContent::Center,
+                            padding:UiRect::horizontal(Val::Px(6.0)),..default()},
+                            BackgroundColor(Color::srgb(0.15,0.15,0.15))))
+                            .with_children(|b|{b.spawn((Text::new(label),font(13.0),TextColor(green),Pickable::IGNORE));});
+                    }
+                });
+                p.spawn((Part::Input,Text::new("> "),font(14.0),TextColor(Color::WHITE),
+                    Node{flex_shrink:0.0,..default()}));
+                p.spawn((Part::Selected,Text::new(""),font(11.0),TextColor(green)));
+                p.spawn((Part::Scroll,Text::new(""),font(12.0),TextColor(green),shade));
+            });
+        return;
+    }
     commands.spawn((
         ConsoleRoot,
         PointerState::None,
@@ -1468,7 +1519,7 @@ fn draw(c: Res<Console>, mut texts: Query<(&Part, &mut Text)>, time: Res<Time<Re
         return;
     }
     let end = c.lines.len().saturating_sub(c.scroll);
-    let start = end.saturating_sub(SHOWN);
+    let start = end.saturating_sub(console_shown());
     let caret = if time.elapsed_secs().fract() < 0.5 { "_" } else { " " };
     for (part, mut t) in &mut texts {
         let want = match part {

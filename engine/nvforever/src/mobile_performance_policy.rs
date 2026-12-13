@@ -272,7 +272,12 @@ impl Sustained {
 #[cfg(any(target_os="ios",test))]
 #[derive(Clone, Debug, Default)]
 pub(super) struct ThermalWorkload {
+    // Workload rank controls discretionary work, never the gameplay cap.
     pub rank: u8,
+    pub protection_ceiling: u32,
+    pub protection_transitions: u64,
+    pub pressure_escalations: u64,
+    pub quiet_recoveries: u64,
     pub fair_ms: u64,
     pub serious_ms: u64,
     pub high_windows: u8,
@@ -357,9 +362,18 @@ impl ThermalWorkload {
         if self.pressure_active {
             // Telemetry alone may only trim discretionary work at 60 FPS.
             // Only Serious/Critical OS states may trigger a gameplay cap.
-            let floor=if status==1 || (status==0 && self.high_windows>=6) {2}
+            // Rank 3 uses the existing stronger discretionary streaming
+            // budget, without imposing the former rank-linked 45 FPS cap.
+            // Require sustained measurements before advancing beyond rank 2.
+            let floor=if (status==1 && self.high_windows>=6)
+                || (status==0 && self.high_windows>=12) {3}
+                else if status==1 || (status==0 && self.high_windows>=6) {2}
                 else if status==0 {1} else {0};
-            if floor>self.rank {self.rank=floor;self.cool_since=None;}
+            if floor>self.rank {
+                self.rank=floor;
+                self.pressure_escalations=self.pressure_escalations.saturating_add(1);
+                self.cool_since=None;
+            }
         }
     }
     pub fn update(&mut self, now:u64, enabled:bool, status:Option<i32>) {
@@ -384,12 +398,18 @@ impl ThermalWorkload {
         self.last=Some((now,status));
         if status==1 { self.fair_ms=self.fair_ms.saturating_add(gap); }
         if status>=3 { self.serious_ms=self.serious_ms.saturating_add(gap); }
-        // Fair is a discretionary workload signal, never an FPS cap.
-        // A fresh OS Fair/Nominal reading releases a protective cap immediately,
-        // but retain rank 2's workload savings and gradually restore extras.
-        // Missing readings and lifecycle interruptions still retain protection.
-        if matches!(status, 0 | 1) && self.rank>=3 {
-            self.rank=2;
+        // Only fresh OS thermal feedback owns the gameplay ceiling.
+        // Missing readings and lifecycle interruptions retain protection.
+        // Release the ceiling immediately on Fair/Nominal, but keep the
+        // strongest non-emergency workload tier until measured quiet recovery.
+        let ceiling=if status>=6 || self.serious_ms>=60_000 {30}
+            else if status>=3 {45} else {0};
+        if self.protection_ceiling!=ceiling {
+            self.protection_ceiling=ceiling;
+            self.protection_transitions=self.protection_transitions.saturating_add(1);
+        }
+        if matches!(status,0|1) && self.rank>3 {
+            self.rank=3;
             self.cool_since=None;
         }
         let floor=if status>=6 || self.serious_ms>=60_000 {4}
@@ -411,13 +431,14 @@ impl ThermalWorkload {
             let since=*self.cool_since.get_or_insert(now);
             if now.saturating_sub(since)>=120_000 {
                 self.rank-=1;
+                self.quiet_recoveries=self.quiet_recoveries.saturating_add(1);
                 self.cool_since=Some(now);
             }
         } else { self.cool_since=None; }
     }
     pub fn cap(&self, requested:u32)->u32 {
-        let ceiling = match self.rank { 4.. => 30, 3 => 45, _ => return requested };
-        if requested==0 {ceiling} else {requested.min(ceiling)}
+        let ceiling=self.protection_ceiling;
+        if ceiling==0 {requested} else if requested==0 {ceiling} else {requested.min(ceiling)}
     }
 }
 
@@ -464,7 +485,7 @@ mod tests {
         p.update(200_000,true,None);
         assert_eq!(p.cap(60),30,"suspension or missing feedback cannot release safety");
         p.update(202_000,true,Some(1));
-        assert_eq!(p.rank,2);
+        assert_eq!(p.rank,3);
         for cap in [20,30,45,60] {assert_eq!(p.cap(cap),cap);}
         p.update(204_000,true,Some(3));
         assert_eq!(p.cap(60),45,"a new serious event immediately reapplies safety");
@@ -569,10 +590,10 @@ mod tests {
         p.update(2000,true,Some(0));
         assert_eq!(p.cap(60),60);
         for t in (4000..=244_000).step_by(2000) {p.update(t,true,Some(0));}
-        assert_eq!(p.rank,2);
+        assert_eq!(p.rank,3);
         p.observe_pressure(None,None,60,0);
         p.recover_discretionary(244_000,0);
-        assert_eq!(p.rank,2);
+        assert_eq!(p.rank,3);
         assert_eq!(p.cap(60),60);
     }
     #[test]
@@ -590,7 +611,7 @@ mod tests {
         assert_eq!(p.cap(60),30);
         p.update(664_000,true,Some(1));
         assert_eq!(p.cap(60),60);
-        assert_eq!(p.rank,2);
+        assert_eq!(p.rank,3);
         for t in (666_000..=1_000_000).step_by(2000) {
             p.observe_pressure(Some(1.4),Some(15.0),60,1);
             p.update(t,true,Some(1));
@@ -611,7 +632,27 @@ mod tests {
         p.update(6000,true,Some(0));
         assert_eq!(p.cap(60),60);
         assert_eq!(p.cap(30),30);
-        assert_eq!(p.rank,2);
+        assert_eq!(p.rank,3);
+    }
+    #[test]
+    fn sustained_pressure_can_use_rank_three_without_a_protective_cap() {
+        for (status, windows) in [(0,12),(1,6)] {
+            let mut p=ThermalWorkload::default();
+            for _ in 0..windows {
+                p.observe_pressure(Some(1.6),Some(14.0),60,status);
+                assert_eq!(p.cap(60),60);
+                assert_eq!(p.protection_ceiling,0);
+            }
+            assert_eq!(p.rank,3);
+            p.update(1000,true,Some(3));
+            assert_eq!(p.cap(60),45);
+            p.update(2000,true,None);
+            assert_eq!(p.cap(60),45);
+            p.update(3000,true,Some(1));
+            assert_eq!(p.cap(60),60);
+            assert_eq!(p.rank,3);
+            assert_eq!(p.protection_transitions,2);
+        }
     }
     #[test]
     fn sustainable_cap_applies_before_heat_and_preserves_lower_limits() {

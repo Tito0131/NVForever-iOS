@@ -618,8 +618,8 @@ impl ThermalRuntime {
     }
     #[cfg(target_os="ios")]
     pub(crate) fn thermal_diagnostics(&self)->String {
-        format!("thermal_workload independent_rank={} fair_ms={} serious_ms={} notifications={} pressure_active={} high_windows={} low_windows={} sampled_cpu_cores={:?} sampled_graph_ms={:?}\nsustained_workload rank={} measured_update_fps={:?} fair_ms={} automatic_cap={}\nthermal_policy level={:?} menu_power_saving={} critical_cap={} adaptive_rank={} resolution_policy={} observed_state_ms_nominal_fair_serious_critical={:?} observed_transitions={} quiet_menu_enabled={} quiet_menu_transitions={}",
-            self.workload.rank,self.workload.fair_ms,self.workload.serious_ms,self.thermal_notification_seen,self.workload.pressure_active,self.workload.high_windows,self.workload.low_windows,self.workload.cpu_cores,self.workload.graph_ms,self.sustained.rank,self.sustained.fps,self.sustained.fair_ms,self.automatic_cap,self.policy.level,self.ios_menu_saving,self.ios_critical,if self.resolution_auto { self.resolution_policy.fsr_rank(0).max(self.sustained.rank) } else {0},if self.resolution_auto{"automatic"}else{"manual"},self.ios_thermal_ms,self.ios_thermal_transitions,quiet_menu_enabled(),self.ios_quiet_transitions)
+        format!("thermal_workload independent_rank={} fair_ms={} serious_ms={} notifications={} pressure_active={} high_windows={} low_windows={} sampled_cpu_cores={:?} sampled_graph_ms={:?}\nsustained_workload rank={} measured_update_fps={:?} fair_ms={} automatic_cap={}\nthermal_policy level={:?} menu_power_saving={} critical_cap={} adaptive_rank={} resolution_policy={} observed_state_ms_nominal_fair_serious_critical={:?} observed_transitions={} quiet_menu_enabled={} quiet_menu_transitions={}\nthermal_control_independent protection_ceiling={} protection_transitions={} measured_pressure_escalations={} quiet_workload_recoveries={} meaning=zero_ceiling_no_os_protection",
+            self.workload.rank,self.workload.fair_ms,self.workload.serious_ms,self.thermal_notification_seen,self.workload.pressure_active,self.workload.high_windows,self.workload.low_windows,self.workload.cpu_cores,self.workload.graph_ms,self.sustained.rank,self.sustained.fps,self.sustained.fair_ms,self.automatic_cap,self.policy.level,self.ios_menu_saving,self.ios_critical,if self.resolution_auto { self.resolution_policy.fsr_rank(0).max(self.sustained.rank) } else {0},if self.resolution_auto{"automatic"}else{"manual"},self.ios_thermal_ms,self.ios_thermal_transitions,quiet_menu_enabled(),self.ios_quiet_transitions,self.workload.protection_ceiling,self.workload.protection_transitions,self.workload.pressure_escalations,self.workload.quiet_recoveries)
     }
     pub(crate) fn render_request(
         &self,
@@ -826,6 +826,7 @@ fn thermal_update(
     {
         let consent = runtime.resolution_auto;
         let previous_workload=runtime.workload.rank;
+        let previous_ceiling=runtime.workload.protection_ceiling;
         // Safety is independent of saved preferences and benchmark mode.
         // Benchmark comparisons must opt into telemetry-driven adaptation.
         // Persisted automatic settings cannot silently enable it for an A/B.
@@ -862,8 +863,8 @@ fn thermal_update(
             }
             wgpu::hal::metal::platinum_set_thermal_graph_pacing(false);
         }
-        if previous_workload!=runtime.workload.rank {
-            info!("native thermal workload: rank {} -> {}, resolution_auto={consent}",previous_workload,runtime.workload.rank);
+        if previous_workload!=runtime.workload.rank || previous_ceiling!=runtime.workload.protection_ceiling {
+            info!("native thermal workload: rank {} -> {}, protection ceiling {} -> {}, resolution_auto={consent}",previous_workload,runtime.workload.rank,previous_ceiling,runtime.workload.protection_ceiling);
         }
         runtime.resolution_policy.update(
             elapsed.as_millis().try_into().unwrap_or(u64::MAX),
@@ -925,7 +926,7 @@ fn thermal_status(world: &World) -> String {
     #[cfg(target_os="ios")]
     if runtime.ios_critical { return format!("Critical - {} FPS", runtime_cap(world, world.resource::<FramePace>().cap)); }
     #[cfg(target_os="ios")]
-    if runtime.workload.rank >= 3 { return format!("Thermal protection - {} FPS", runtime_cap(world, world.resource::<FramePace>().cap)); }
+    if runtime.workload.protection_ceiling != 0 { return format!("Thermal protection - {} FPS", runtime_cap(world, world.resource::<FramePace>().cap)); }
     #[cfg(target_os="ios")]
     if runtime.workload.rank>0 { return format!("Thermal workload stage {} - {} FPS",runtime.workload.rank,runtime_cap(world,world.resource::<FramePace>().cap)); }
     if !settings.automatic && !settings.resolution_auto {

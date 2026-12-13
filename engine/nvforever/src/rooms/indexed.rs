@@ -35,11 +35,14 @@ pub(super) type ChangedRoomMesh = (
     )>,
 );
 
+// ParamSet retains its inner parameter types when Bevy rebinds the outer
+// world/state lifetimes. Keep those query marker lifetimes static; pN()
+// still returns a query borrowed for the current invocation.
 pub(super) type RoomMeshQueries<'w, 's> = ParamSet<'w, 's, (
-    Query<'w, 's, RoomMesh, Without<Unroomed>>,
-    Query<'w, 's, Entity, ChangedRoomMesh>,
-    Query<'w, 's, (Entity, Option<&'static RenderLayers>), With<RoomHidden>>,
-    Query<'w, 's, (Entity, Option<&'static RenderLayers>), (With<RoomHidden>, Or<(Without<InRooms>, Without<GameBounds>, Without<GlobalTransform>, Without<Aabb>, With<Unroomed>)>)>,
+    Query<'static, 'static, RoomMesh, Without<Unroomed>>,
+    Query<'static, 'static, Entity, ChangedRoomMesh>,
+    Query<'static, 'static, (Entity, Option<&'static RenderLayers>), With<RoomHidden>>,
+    Query<'static, 'static, (Entity, Option<&'static RenderLayers>), (With<RoomHidden>, Or<(Without<InRooms>, Without<GameBounds>, Without<GlobalTransform>, Without<Aabb>, With<Unroomed>)>)>,
 )>;
 
 #[derive(SystemParam)]

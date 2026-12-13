@@ -25,6 +25,8 @@
 #![warn(dead_code)]
 
 use std::{borrow::Cow, sync::atomic::AtomicBool};
+#[cfg(target_os="ios")]
+use std::sync::atomic::Ordering;
 
 use bevy::camera::{CameraMainTextureUsages, MainPassResolutionOverride};
 use bevy::core_pipeline::{

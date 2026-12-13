@@ -194,10 +194,7 @@ pub fn skill_badge(skill: &str) -> Option<&'static str> {
     })
 }
 
-/// Damage a second of a weapon at `condition`: the damage a shot does at that condition
-/// times its shots a second (the fire rate of an automatic weapon, else its attack shots a
-/// second, else one) [hypothesis: the GECK's DPS calculator uses the damage and an
-/// automatic weapon's fire rate, GECK wiki Weapons].
+/// Effective damage per attack at the selected weapon instance's condition.
 pub(crate) fn weapon_damage(w: &fnv_combat::data::WeaponStats, condition: f32) -> f32 {
     // Total damage per attack, before skill, ammo, target armour and criticals.
     // Split Beam is represented separately from base_damage in combat data.
@@ -205,6 +202,7 @@ pub(crate) fn weapon_damage(w: &fnv_combat::data::WeaponStats, condition: f32) -
         * fnv_combat::damage::condition_mult(condition)
 }
 
+/// Effective attack damage times the weapon's attacks per second.
 pub fn weapon_dps(w: &fnv_combat::data::WeaponStats, condition: f32) -> f32 {
     let per_second = if w.automatic && w.fire_rate > 0.0 {
         w.fire_rate
@@ -357,7 +355,6 @@ pub fn info_of(r: &Row, combat: Option<&crate::combat::Combat>, sim: &mut SimSta
                 // Binoculars and the like are weapons without damage: no DAM or STR
                 // [hypothesis].
                 i.first = (w.base_damage > 0).then(|| (FirstStat::Damage, built_in_label("sInventoryDamage"), format!("{:.0}", weapon_damage(w, r.condition.or(r.at).unwrap_or(1.0)))));
-                i.weight = (!hidden).then(|| figure(w.weight * n, true)).flatten();
                 i.strength = (w.strength_req > 0).then_some(w.strength_req);
                 i.badge = w.skill.as_deref().and_then(skill_badge).map(str::to_string);
                 i.skill_req = i.badge.is_some().then_some(w.skill_req);

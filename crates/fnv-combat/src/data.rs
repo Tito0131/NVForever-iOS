@@ -354,6 +354,14 @@ impl WeaponStats {
         self.mods.iter().find(|m| m.item == Some(item) && mod_flag(m.slot) != 0)
     }
 
+    /// Maximum condition of an installed-mod combination. This is also
+    /// used on the wear path; it must not clone an entire WeaponStats per shot.
+    pub fn health_with_mods(&self, flags:u8)->i32 {
+        self.mods.iter().filter(|m| flags & mod_flag(m.slot)!=0
+            && m.effect.as_deref()==Some("Increase Max. Condition"))
+            .fold(self.health, |health,m|health.saturating_add(m.value_a.round() as i32))
+    }
+
     /// The weapon with the mods `flags` names on: each slot's effect applied by its
     /// values as the GECK wiki's "Weapon Mod Effects" describes them
     /// (docs/spec-notes/weapon-mods.md §2, weapon-data-fields.md §5). Effects NVForever
@@ -361,6 +369,7 @@ impl WeaponStats {
     /// they are.
     pub fn modded(&self, flags: u8) -> WeaponStats {
         let mut w = self.clone();
+        w.health=self.health_with_mods(flags);
         for m in self.mods.iter().filter(|m| flags & mod_flag(m.slot) != 0) {
             let (a, b) = (m.value_a, m.value_b);
             match m.effect.as_deref() {
@@ -374,7 +383,7 @@ impl WeaponStats {
                 }
                 Some("Decrease Spread") => w.min_spread = (w.min_spread - a).max(0.0),
                 Some("Decrease Weight") => w.weight = (w.weight - a).max(0.0),
-                Some("Increase Max. Condition") => w.health += a.round() as i32,
+                Some("Increase Max. Condition") => {},
                 // [hypothesis: "rate of fire" speeds both an automatic's fire rate and
                 // the attack]
                 Some("Increase Rate of Fire") => {

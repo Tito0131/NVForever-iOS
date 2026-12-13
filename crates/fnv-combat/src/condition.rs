@@ -207,7 +207,7 @@ impl CombatForms {
     /// durability mods. Keep base item_health for record-level queries.
     pub fn item_health_with_mods(&self, item: FormId, mods: u8) -> i32 {
         if mods == 0 { return self.item_health(item); }
-        self.weapons.get(&item).map_or_else(|| self.item_health(item), |w| w.modded(mods).health)
+        self.weapons.get(&item).map_or_else(|| self.item_health(item), |w| w.health_with_mods(mods))
     }
 
     /// [`CombatForms::item_health`] using a caller-supplied effective [`ArmorStats`] lookup

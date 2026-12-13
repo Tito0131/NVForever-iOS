@@ -677,6 +677,7 @@ pub(crate) fn sample_performance(
     let (dirty_skin,dirty_skin_bytes,dirty_skin_writes)=bevy::pbr::platinum_dirty_skin_totals();
     let _=writeln!(line,"skin_dirty_upload enabled={dirty_skin} cumulative_logical_live_bytes_skipped={dirty_skin_bytes} cumulative_whole_uploads_skipped={dirty_skin_writes}");
     let (idle_jobs, empty_jobs)=bevy::render::batching::gpu_preprocessing::platinum_idle_buffer_jobs_totals();
+    let _=writeln!(line,"geometry_upload_tasks cumulative={:?} order=[legacy_indirect_task_slots,actual_indirect_tasks,scene_metadata_tasks_avoided,empty_component_operations] meaning=scheduled_tasks_not_hardware_wakeups",bevy::render::batching::gpu_preprocessing::platinum_upload_task_totals());
     let (idle_bindings, empty_binding_phases)=bevy::pbr::platinum_idle_mesh_binding_totals();
     let _=writeln!(line,"idle_mesh_bindings enabled={idle_bindings} cumulative_empty_phases_skipped={empty_binding_phases}");
     let _=writeln!(line,"idle_render skin_enabled={idle_skin} cumulative_skin_uploads_skipped={skin_uploads} cumulative_skin_bytes_skipped={skin_bytes} cumulative_joint_scans_skipped={skin_scans} buffer_jobs_enabled={idle_jobs} cumulative_empty_jobs_skipped={empty_jobs}");

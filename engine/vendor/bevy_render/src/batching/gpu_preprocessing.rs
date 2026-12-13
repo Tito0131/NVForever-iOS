@@ -2996,6 +2996,54 @@ static PLATINUM_EMPTY_BUFFER_JOBS: core::sync::atomic::AtomicU64 = core::sync::a
 pub fn platinum_idle_buffer_jobs_totals() -> (bool, u64) {
     (platinum_idle_buffer_jobs_enabled(), PLATINUM_EMPTY_BUFFER_JOBS.load(core::sync::atomic::Ordering::Relaxed))
 }
+// Count actual task submissions separately from operations performed inside
+// those tasks. A skipped task is not evidence of a hardware thread wakeup.
+#[cfg(target_os = "ios")]
+static PLATINUM_UPLOAD_TASKS: [core::sync::atomic::AtomicU64; 4] =
+    [const { core::sync::atomic::AtomicU64::new(0) }; 4];
+#[cfg(target_os = "ios")]
+pub fn platinum_upload_task_totals() -> [u64; 4] {
+    core::array::from_fn(|i| PLATINUM_UPLOAD_TASKS[i].load(Ordering::Relaxed))
+}
+#[cfg(target_os = "ios")]
+fn note_upload_tasks(values: [u64; 4]) {
+    for (counter, value) in PLATINUM_UPLOAD_TASKS.iter().zip(values) {
+        if value != 0 { counter.fetch_add(value, Ordering::Relaxed); }
+    }
+}
+
+// These three operations have no cross-class dependencies, but each class
+// must complete all its writes before the existing scoped join returns.
+#[cfg(any(target_os = "ios", test))]
+fn upload_task_plan(draws: bool, metadata: bool, batch_sets: bool) -> (u64, u64) {
+    let active = u64::from(draws) + u64::from(metadata) + u64::from(batch_sets);
+    (u64::from(active != 0), 3 - active)
+}
+
+#[cfg(target_os = "ios")]
+impl<IP: MeshClassIndirectParameters> MeshClassIndirectParametersBuffers<IP> {
+    fn platinum_upload_plan(&self) -> (u64, u64) {
+        upload_task_plan(!self.indirect_draw_parameters.is_empty(),
+            !self.metadata.is_empty(), !self.batch_sets.is_empty())
+    }
+    fn platinum_upload_group(&mut self, device: &RenderDevice, queue: &RenderQueue) {
+        self.indirect_draw_parameters.write_buffer(device);
+        self.metadata.write_buffer(device, queue);
+        // GPU may write this data: never use an unchanged-CPU-byte shortcut.
+        self.batch_sets.write_buffer(device, queue);
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn platinum_upload_group_plans_preserve_every_nonempty_component() {
+    for mask in 0u32..8 {
+        let (tasks, empty) = upload_task_plan(mask & 1 != 0, mask & 2 != 0, mask & 4 != 0);
+        assert_eq!(tasks, u64::from(mask != 0));
+        assert_eq!(empty, 3 - u64::from(mask.count_ones()));
+    }
+}
+
 /// Upload the populated instance and work-item buffers.
 pub fn write_batched_instance_buffers<GFBD>(
     render_device: Res<RenderDevice>,
@@ -3103,6 +3151,21 @@ pub fn write_batched_instance_buffers<GFBD>(
             }
         }
 
+        #[cfg(target_os = "ios")]
+        if skip_empty {
+            let bin = &mut bin_unpacking_buffers.bin_unpacking_metadata;
+            let uniform = &mut bin_unpacking_buffers.uniform_allocation_metadata;
+            let empty = u64::from(bin.is_empty()) + u64::from(uniform.is_empty());
+            let tasks = u64::from(empty < 2);
+            note_upload_tasks([0, 0, 2 - tasks, empty]);
+            if tasks != 0 {
+                scope.spawn(async move {
+                    bin.write_buffer(render_device, render_queue);
+                    uniform.write_buffer(render_device, render_queue);
+                });
+            }
+            return;
+        }
         scope.spawn(async {
             bin_unpacking_buffers
                 .bin_unpacking_metadata
@@ -3391,6 +3454,30 @@ pub fn write_indirect_parameters_buffers(
     let render_queue = &*render_queue;
     ComputeTaskPool::get().scope(|scope| {
         for phase_indirect_parameters_buffers in indirect_parameters_buffers.values_mut() {
+            #[cfg(target_os = "ios")]
+            if platinum_idle_buffer_jobs_enabled() {
+                let indexed = &mut phase_indirect_parameters_buffers.indexed;
+                let non_indexed = &mut phase_indirect_parameters_buffers.non_indexed;
+                let (indexed_tasks, indexed_empty) = indexed.platinum_upload_plan();
+                let (non_indexed_tasks, non_indexed_empty) = non_indexed.platinum_upload_plan();
+                let tasks = indexed_tasks + non_indexed_tasks;
+                note_upload_tasks([6, tasks, 0, indexed_empty + non_indexed_empty]);
+                if indexed_tasks != 0 {
+                    scope.spawn(async move {
+                        #[cfg(feature = "trace")]
+                        let _span = bevy_log::info_span!("indexed_upload_group").entered();
+                        indexed.platinum_upload_group(render_device, render_queue);
+                    });
+                }
+                if non_indexed_tasks != 0 {
+                    scope.spawn(async move {
+                        #[cfg(feature = "trace")]
+                        let _span = bevy_log::info_span!("non_indexed_upload_group").entered();
+                        non_indexed.platinum_upload_group(render_device, render_queue);
+                    });
+                }
+                continue;
+            }
             scope.spawn(async {
                 #[cfg(feature = "trace")]
                 let _span = bevy_log::info_span!("indexed_data").entered();

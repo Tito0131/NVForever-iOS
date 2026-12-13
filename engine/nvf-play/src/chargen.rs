@@ -445,7 +445,7 @@ fn input(
             } else if m.code == menus::TAG_SKILLS && !m.attributes() {
                 tags.as_deref_mut().filter(|t| t.menu.is_some() && t.is_for(st.generation)).map(|t| t as &mut dyn crate::tiles::selection_menu::SelectionInput)
             } else { None };
-            let touch_steps=if m.code==menus::TRAITS {selection.as_ref().filter(|s|s.active()).map_or(0,|s|s.steps)} else {0};
+            let touch_steps=if m.code==menus::TRAITS || (m.code==menus::TAG_SKILLS && !m.attributes()) {selection.as_ref().filter(|s|s.active()).map_or(0,|s|s.steps)} else {0};
             let tiled = tiles.is_some();
             let page = tiles.as_ref().map_or(m.visible() as i32, |t| t.page_rows());
             let keys_on = tiles.as_ref().is_none_or(|t| t.takes().is_some());

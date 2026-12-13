@@ -175,6 +175,7 @@ struct CreatorTouchContact {
     origin_px: Vec2,
     last_px: Vec2,
     start_hit: Option<HitWhat>,
+    exceeded_tap_slop: bool,
     mode: CreatorTouchMode,
     scroll_accum: f32,
 }
@@ -621,6 +622,7 @@ fn input(
                         origin_px: t.position,
                         last_px: t.position,
                         start_hit: under,
+                        exceeded_tap_slop: false,
                         mode,
                         scroll_accum: 0.0,
                     });
@@ -648,6 +650,7 @@ fn input(
                     }
                     let Some(c) = st_ref.touch.primary.as_mut().filter(|c| c.id == t.id) else { continue };
                     let total = t.position - c.origin_px;
+                    c.exceeded_tap_slop |= total.length()>16.0;
                     let step = t.position - c.last_px;
                     if c.mode == CreatorTouchMode::Pending {
                         match c.start_hit {
@@ -695,8 +698,8 @@ fn input(
                     }
                     let Some(c) = st_ref.touch.primary.filter(|c| c.id == t.id) else { continue };
                     st_ref.touch.clear();
-                    if c.mode == CreatorTouchMode::Pending && (t.position - c.origin_px).length() <= 16.0 {
-                        let target = under.filter(|u| *u == c.start_hit.unwrap_or(*u)).or(c.start_hit);
+                    if c.mode == CreatorTouchMode::Pending && !c.exceeded_tap_slop && (t.position - c.origin_px).length() <= 16.0 {
+                        let target = under.filter(|u| Some(*u)==c.start_hit);
                         match target {
                             Some(HitWhat::Tab(i)) => ops.push((Op::Tab(m.tabs()[i]), "touch")),
                             Some(HitWhat::Arrow(i, by)) => ops.push((Op::AdjustRow(i, by), "touch")),

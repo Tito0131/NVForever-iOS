@@ -1127,7 +1127,16 @@ pub(crate) fn feed(
     }
     let service_at=(*inputs.service_event).map(|n|to_menu_units(n.point,n.frame.size,anchor));
     let trait_taking=inputs.traits.as_ref().and_then(|t|t.takes()).is_some_and(|m|taking.last()==Some(&m));
-    let selection_at=devices.selection.as_ref().filter(|s|trait_taking && !sleeping && s.active()).and_then(|s|s.tap).and_then(|p|devices.windows.single().ok().map(|w|to_menu_units(p,Vec2::new(w.width(),w.height()),anchor)));
+    let tag_taking=inputs.tags.as_ref().and_then(|t|t.takes()).is_some_and(|m|taking.last()==Some(&m));
+    let selection_at=devices.selection.as_ref().filter(|s|(trait_taking || tag_taking) && !sleeping && s.active()).and_then(|s|{
+        let w=devices.windows.single().ok()?;
+        let size=Vec2::new(w.width(),w.height());
+        let start=to_menu_units(s.tap_origin?,size,anchor);
+        let end=to_menu_units(s.tap?,size,anchor);
+        let a=fnv_ui::input::hit(&rt.game.ui_tree,&taking,start,&no_measure)?;
+        let b=fnv_ui::input::hit(&rt.game.ui_tree,&taking,end,&no_measure)?;
+        (a.tile==b.tile).then_some(end)
+    });
     let at = (*inputs.normal_event).map(|n|to_menu_units(n.point,n.frame.size,anchor)).or(service_at).or(selection_at).or_else(cursor);
     let mut input = Input {
         at,

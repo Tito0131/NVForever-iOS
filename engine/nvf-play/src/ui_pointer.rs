@@ -81,7 +81,7 @@ impl TouchUiCapture {
 // could toggle a trait/perk before the finger had a chance to scroll.
 // One contact owns the gesture; only a short release produces a click.
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum SelectionPage { Traits(u64), Perks(i32) }
+enum SelectionPage { Traits(u64), Tags(u64), Perks(i32) }
 #[derive(Clone, Copy)]
 struct SelectionContact { id:u64, start:Vec2, sent:i32, moved:bool }
 #[derive(Resource, Default)]
@@ -89,12 +89,13 @@ pub(crate) struct SelectionTouch {
     page:Option<SelectionPage>,
     contact:Option<SelectionContact>,
     pub(crate) tap:Option<Vec2>,
+    pub(crate) tap_origin:Option<Vec2>,
     pub(crate) steps:i32,
 }
 impl SelectionTouch {
     pub(crate) fn active(&self)->bool {self.page.is_some()}
     fn update(&mut self, page:Option<SelectionPage>, touches:&Touches, allowed:impl Fn(u64)->bool, hardware:bool) {
-        self.tap=None; self.steps=0;
+        self.tap=None; self.tap_origin=None; self.steps=0;
         if self.page!=page || hardware {self.contact=None;}
         self.page=page;
         if page.is_none() || hardware {return;}
@@ -118,7 +119,7 @@ impl SelectionTouch {
             c.sent=c.sent.saturating_add(self.steps);
         }
         if ended.is_some() {
-            if !c.moved {self.tap=Some(t.position());}
+            if !c.moved {self.tap=Some(t.position()); self.tap_origin=Some(c.start);}
             self.contact=None;
         } else {self.contact=Some(c);}
     }
@@ -274,6 +275,7 @@ fn update_pointer_state(
     let hardware=mouse.pressed(MouseButton::Left) || mouse.just_pressed(MouseButton::Left) || mouse.just_released(MouseButton::Left);
     let page=if cfg!(target_os="ios") && !sleeping && !paused.as_ref().is_some_and(|p|p.0) && !console.as_ref().is_some_and(|c|c.open) {
         chargen.as_ref().and_then(|s|s.traits_open()).filter(|s|!s.answered).map(|s|SelectionPage::Traits(s.generation))
+            .or_else(||chargen.as_ref().and_then(|s|s.tags_open()).filter(|s|!s.answered).map(|s|SelectionPage::Tags(s.generation)))
             .or_else(||levelup.as_ref().and_then(|s|s.perk_touch_level()).map(SelectionPage::Perks))
     } else {None};
     if let Some(s)=selection.as_deref_mut(){s.update(page,&touches,&touch_allowed,hardware);}
@@ -305,6 +307,17 @@ fn update_pointer_state(
         })
         .collect();
 
+    // A release must also hit its original position on the same control.
+    // Work in the same camera coordinate system as the release point.
+    let origin_cursor: EntityHashMap<Vec2> = if selection_active && !hardware {
+        let start=selection.as_ref().and_then(|s|s.tap_origin);
+        cameras.iter().filter_map(|(entity,camera,target)| {
+            let Some(NormalizedRenderTarget::Window(window))=target.normalize(primary_window) else{return None;};
+            let window=windows.get(window.entity()).ok()?;
+            let origin=camera.physical_viewport_rect().map(|r|r.min.as_vec2()).unwrap_or_default();
+            start.map(|p|(entity,p*window.scale_factor()-origin))
+        }).collect()
+    } else {EntityHashMap::default()};
     // Each drawn node's place, top of the stack first.
     places.clear();
     let mut under_pointer: Vec<Entity> = Vec::new();
@@ -344,7 +357,10 @@ fn update_pointer_state(
     for (entity, mut state) in &mut states {
         let place = places.get(&entity).copied().unwrap_or(Place::Untouched);
         let reset = resets.contains(&entity);
-        let (v, wrote, reset_next) = next_state(*state, Frame { place, clicked, released, reset });
+        let same_start = origin_cursor.is_empty() || nodes.get(entity).ok().is_some_and(|(node,transform,camera,_,clip,_)|
+            camera.get().and_then(|c|origin_cursor.get(&c)).is_some_and(|p|
+                node.contains_point(*transform,*p) && clip.is_none_or(|c|c.contains_point(*p))));
+        let (v, wrote, reset_next) = next_state(*state, Frame { place, clicked:clicked && same_start, released, reset });
         if wrote {
             *state = v;
         }

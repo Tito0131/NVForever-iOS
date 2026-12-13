@@ -729,7 +729,8 @@ pub fn draw(
     let mut c = Ctx::new(&mut kit, data.as_deref(), &mut images, formats.as_deref(), &glyphs);
     // The rows' heights and the first row drawn: the selection is always drawn, rows of
     // two lines taking more room (owner's playtest list 7 item 15).
-    let heights = drawn.row_layout.heights(&c, m, crate::cjk_font::revision());
+    drawn.row_layout.prepare(&c, m, crate::cjk_font::revision());
+    let heights = &drawn.row_layout.heights;
     let first = scroll.as_mut().map(|s| s.bypass_change_detection().resolve(m, heights, LIST.height())).unwrap_or_else(|| {
         if m.pointer_pick { m.scroll[Side::Player as usize].min(heights.len()) } else { first_shown(heights, m.scroll[Side::Player as usize], m.selected[Side::Player as usize], LIST.height()) }
     });
@@ -744,7 +745,7 @@ pub fn draw(
             Card::new(CAPS.0, CAPS.1, built_in_label("sInventoryCaps"), caps.to_string()),
         ];
         frame::heading(p, &mut c, Page::Items.title(), &cards);
-        list(p, &mut c, m, first, heights, pip.tab(),scroll.as_ref().map_or(0.0,|s|s.offset()));
+        list(p, &mut c, m, first, &drawn.row_layout, pip.tab(),scroll.as_ref().map_or(0.0,|s|s.offset()));
         // The hotkey panel hides the picture, the badge and the hints (`IM_ButtonRect`).
         if let (true, Some(k)) = (panel, hold.slot) {
             info!("pipboy hotkeys: panel drawn, key {} chosen{}", k + 1, hold.said.as_ref().map_or_else(String::new, |s| format!(", says {s:?}")));
@@ -914,37 +915,42 @@ struct RowLayoutCache {
     key: Option<(u32, u32)>,
     labels: Vec<String>,
     heights: Vec<f32>,
+    lines: Vec<Vec<fnv_font::Line>>,
 }
 
 impl RowLayoutCache {
-    fn heights(&mut self, c: &Ctx, m: &MenuModel, font_revision: u32) -> &[f32] {
+    fn prepare(&mut self, c: &Ctx, m: &MenuModel, font_revision: u32) {
         let rows = &m.list(Side::Player).rows;
         let wrap = WRAP - if rows.iter().any(|r| r.ysi.is_some()) { YSI_ICON_ADVANCE } else { 0.0 };
         let key = (font_revision, wrap.to_bits());
         if self.key != Some(key) {
             self.labels.clear();
             self.heights.clear();
+            self.lines.clear();
             self.key = Some(key);
         }
         // Cache only the current list; the exact rendered label is the identity,
         // including stack counts and translated/ySI names.
         self.labels.truncate(rows.len());
         self.heights.truncate(rows.len());
+        self.lines.truncate(rows.len());
         for (i, row) in rows.iter().enumerate() {
             let label = row_text(row);
             if self.labels.get(i) == Some(&label) {
                 continue;
             }
-            let height = ROW_H + LINE_PITCH * c.lines(2, &label, Some(wrap)).len().saturating_sub(1) as f32;
+            let lines = c.lines(2, &label, Some(wrap));
+            let height = ROW_H + LINE_PITCH * lines.len().saturating_sub(1) as f32;
             if i < self.labels.len() {
                 self.labels[i] = label;
                 self.heights[i] = height;
+                self.lines[i] = lines;
             } else {
                 self.labels.push(label);
                 self.heights.push(height);
+                self.lines.push(lines);
             }
         }
-        &self.heights
     }
 }
 
@@ -952,19 +958,25 @@ impl RowLayoutCache {
 /// there to the selection do not fit in `room` (rows of two lines take more of it than the
 /// model's nine rows a page count on).
 pub fn first_shown(heights: &[f32], first: usize, selected: usize, room: f32) -> usize {
-    let mut first = first.min(heights.len());
+    let first = first.min(heights.len());
     let last = selected.min(heights.len().saturating_sub(1));
-    while first < last && heights[first..=last].iter().sum::<f32>() > room {
-        first += 1;
+    if first >= last { return first; }
+    // Inventory heights are positive integral UI units. Walk back from the
+    // selected row only as far as fits; no repeated suffix sums on long jumps.
+    let mut start = last;
+    let mut used = heights[last];
+    while start > first && used + heights[start - 1] <= room {
+        start -= 1;
+        used += heights[start];
     }
-    first
+    start
 }
 
 /// A dim row's strength: half, as the original draws ammo the weapon cannot fire
 /// [observed: observer check 288, text about half as bright].
 const DIM_ROW: f32 = 0.5;
 
-fn list(p: &mut ChildSpawnerCommands, c: &mut Ctx, m: &MenuModel, first: usize, heights: &[f32], tab: usize, offset:f32) {
+fn list(p: &mut ChildSpawnerCommands, c: &mut Ctx, m: &MenuModel, first: usize, layout: &RowLayoutCache, tab: usize, offset:f32) {
     let bright = c.bright();
     let line = amber(LINE);
     let x0 = MAIN.min.x + LIST.min.x + ROW_X;
@@ -973,7 +985,6 @@ fn list(p: &mut ChildSpawnerCommands, c: &mut Ctx, m: &MenuModel, first: usize, 
     let rows = &m.list(Side::Player).rows;
     let icon_advance = if rows.iter().any(|r| r.ysi.is_some()) { YSI_ICON_ADVANCE } else { 0.0 };
     let name_x = NAME_X + icon_advance;
-    let wrap = WRAP - icon_advance;
     let selected = m.selected[Side::Player as usize];
     let mut fit = 0;
     p.spawn((Node{overflow:Overflow::clip(),..at(0.0,top,super::TARGET.x as f32,LIST.height())},Pickable::IGNORE)).with_children(|p| {
@@ -981,8 +992,7 @@ fn list(p: &mut ChildSpawnerCommands, c: &mut Ctx, m: &MenuModel, first: usize, 
         let r = &rows[i];
         // Ammo the weapon cannot fire at half brightness (`Row::dim`, #3442).
         let bright = if r.dim { bright.with_alpha(bright.alpha() * DIM_ROW) } else { bright };
-        let lines = c.lines(2, &row_text(r), Some(wrap));
-        let h = heights[i];
+        let h = layout.heights[i];
         if if cfg!(target_os="ios"){y>=LIST.height()}else{y+h>LIST.height()} {
             break;
         }
@@ -999,7 +1009,7 @@ fn list(p: &mut ChildSpawnerCommands, c: &mut Ctx, m: &MenuModel, first: usize, 
         if let Some(icon) = r.ysi.as_ref().and_then(|d| d.icon.as_deref()) {
             c.image(p, icon, at(x0 + NAME_X, y + 14.0, 24.0, 24.0), bright);
         }
-        for (k, l) in lines.iter().enumerate() {
+        for (k, l) in layout.lines[i].iter().enumerate() {
             c.set(p, 2, l, x0 + name_x, y + NAME_Y - THICK + LINE_PITCH * k as f32, Align::Left, bright);
         }
         p.spawn((at(x0, y, ROW_W, h), RowButton(i), Pickable::default())).observe(on_row_over).observe(on_touch_row_press).observe(on_row_click);
@@ -1285,6 +1295,16 @@ mod tests {
         // A selection above the first row is not moved here (the model scrolls up).
         assert_eq!(first_shown(&heights, 3, 2, room), 3);
         assert_eq!(first_shown(&[], 0, 0, room), 0);
+    }
+
+    #[test]
+    fn long_selection_jumps_keep_the_same_row_window() {
+        let heights: Vec<f32> = (0..1000).map(|i| ROW_H + LINE_PITCH * (i % 3) as f32).collect();
+        for selected in [0, 3, 25, 500, 999] {
+            let mut expected = 0;
+            while expected < selected && heights[expected..=selected].iter().sum::<f32>() > LIST.height() { expected += 1; }
+            assert_eq!(first_shown(&heights, 0, selected, LIST.height()), expected);
+        }
     }
 
     #[test]

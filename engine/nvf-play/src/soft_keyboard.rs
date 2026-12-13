@@ -129,6 +129,14 @@ mod tests {
         app.insert_resource(console);
         app.update();
         assert!(ime(&app, window), "the console's line is a text field too");
+        app.world_mut().resource_mut::<crate::console::Console>().keyboard_hidden = true;
+        app.update();
+        assert!(!ime(&app, window), "hide the keyboard while keeping the console open");
+        app.update();
+        assert!(!ime(&app, window), "the keyboard stays hidden");
+        app.world_mut().resource_mut::<crate::console::Console>().keyboard_hidden = false;
+        app.update();
+        assert!(ime(&app, window), "explicit keyboard request reopens it");
         app.world_mut().resource_mut::<crate::console::Console>().open = false;
         app.update();
         assert!(!ime(&app, window));

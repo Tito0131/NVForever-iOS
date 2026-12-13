@@ -254,10 +254,13 @@ impl<T: NoUninit> RawBufferVec<T> {
         if self.values.is_empty() {
             return Err(WriteBufferRangeError::NoValuesToUpload);
         }
-        if range.end > self.item_size * self.capacity {
+        // This API takes element indices, not byte offsets. Validate both
+        // the live CPU values and physical GPU capacity before slicing.
+        if range.start > range.end || range.end > self.values.len() || range.end > self.capacity {
             return Err(WriteBufferRangeError::RangeBiggerThanBuffer);
         }
         if let Some(buffer) = &self.buffer {
+            if range.is_empty() { return Ok(()); }
             // Cast only the bytes we need to write
             let bytes: &[u8] = must_cast_slice(&self.values[range.start..range.end]);
             render_queue.write_buffer(buffer, (range.start * self.item_size) as u64, bytes);
@@ -1081,7 +1084,15 @@ mod tests {
 #[cfg(any(target_os = "ios", test))]
 fn dirty_raw_range(old: &[u8], new: &[u8]) -> Option<Range<usize>> {
     let common = old.len().min(new.len());
-    let first = old[..common].iter().zip(&new[..common]).position(|(a, b)| a != b).unwrap_or(common);
+    // Scan equal blocks with slice equality (optimized by the standard
+    // library) instead of a byte-at-a-time branch across large stable tables.
+    const BLOCK: usize = 64;
+    let mut first = 0;
+    while first + BLOCK <= common && old[first..first + BLOCK] == new[first..first + BLOCK] {
+        first += BLOCK;
+    }
+    first += old[first..common].iter().zip(&new[first..common])
+        .position(|(a,b)| a != b).unwrap_or(common-first);
     if first == new.len() {
         return None;
     }
@@ -1090,7 +1101,11 @@ fn dirty_raw_range(old: &[u8], new: &[u8]) -> Option<Range<usize>> {
     } else {
         // Only compare matching offsets. The old tail beyond a shrink
         // is irrelevant; never shift the comparison to the wrong items.
-        (first..new.len()).rev().find(|&i| old[i] != new[i]).map_or(first, |i| i + 1)
+        let mut end = new.len();
+        while end - first >= BLOCK && old[end - BLOCK..end] == new[end - BLOCK..end] {
+            end -= BLOCK;
+        }
+        (first..end).rev().find(|&i| old[i] != new[i]).map_or(first, |i| i + 1)
     };
     Some((first / 4 * 4)..(end.div_ceil(4) * 4).min(new.len()))
 }
@@ -1113,6 +1128,20 @@ pub fn platinum_raw_upload_totals() -> (u64, u64) {
 #[cfg(test)]
 mod platinum_raw_upload_tests {
     use super::dirty_raw_range;
+    #[test]
+    fn block_scan_preserves_exact_aligned_bounds_for_grow_shrink_and_edits() {
+        let original = vec![0u8; 256];
+        for size in [4usize, 60, 64, 68, 128, 252, 256, 260, 320] {
+            for edit in [0usize, 3, 60, 63, 64, 65, 127, 128, 251, 255, 259] {
+                let mut next = vec![0u8; size];
+                if edit < size { next[edit] = 1; }
+                let first = (0..size).find(|&i| original.get(i) != Some(&next[i]));
+                let last = (0..size).rfind(|&i| original.get(i) != Some(&next[i]));
+                let expected = first.zip(last).map(|(a,b)| a/4*4..(b+1).div_ceil(4)*4);
+                assert_eq!(dirty_raw_range(&original,&next),expected,"size={size} edit={edit}");
+            }
+        }
+    }
     #[test]
     fn aligned_dirty_span_and_unchanged_prefix() {
         let old = [0u8; 16];

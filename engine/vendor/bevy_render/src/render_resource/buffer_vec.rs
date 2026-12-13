@@ -712,12 +712,13 @@ where
             return Err(WriteBufferRangeError::NoValuesToUpload);
         }
         let item_size = u64::from(T::min_size()) as usize;
-        if range.end > item_size * self.capacity {
-            return Err(WriteBufferRangeError::RangeBiggerThanBuffer);
-        }
+        // Like RawBufferVec, the public range is in elements. The encoded
+        // CPU storage is bytes, so convert both ends before slicing.
+        let bytes = structured_upload_range(range, item_size, self.capacity, self.data.len())
+            .ok_or(WriteBufferRangeError::RangeBiggerThanBuffer)?;
         if let Some(buffer) = &self.buffer {
-            let bytes = &self.data[range.start..range.end];
-            render_queue.write_buffer(buffer, (range.start * item_size) as u64, bytes);
+            if bytes.is_empty() { return Ok(()); }
+            render_queue.write_buffer(buffer, bytes.start as u64, &self.data[bytes]);
             Ok(())
         } else {
             Err(WriteBufferRangeError::BufferNotInitialized)
@@ -733,6 +734,26 @@ where
     pub fn clear(&mut self) {
         self.data.clear();
     }
+}
+
+// Convert element indices to the exact encoded byte span, checking both
+// allocated GPU elements and the initialized CPU byte payload.
+fn structured_upload_range(range: Range<usize>, item_size: usize, capacity: usize, data_len: usize) -> Option<Range<usize>> {
+    if range.start > range.end || range.end > capacity { return None; }
+    let start = range.start.checked_mul(item_size)?;
+    let end = range.end.checked_mul(item_size)?;
+    (end <= data_len).then_some(start..end)
+}
+
+#[cfg(test)]
+#[test]
+fn structured_upload_uses_matching_source_and_destination_byte_offsets() {
+    assert_eq!(structured_upload_range(2..4, 16, 8, 96), Some(32..64));
+    assert_eq!(structured_upload_range(3..3, 16, 8, 96), Some(48..48));
+    assert_eq!(structured_upload_range(4..2, 16, 8, 96), None);
+    assert_eq!(structured_upload_range(5..7, 16, 8, 96), None);
+    assert_eq!(structured_upload_range(3..5, 16, 4, 96), None);
+    assert_eq!(structured_upload_range(0..usize::MAX, 16, usize::MAX, usize::MAX), None);
 }
 
 /// Like a [`BufferVec`], but only reserves space on the GPU for elements

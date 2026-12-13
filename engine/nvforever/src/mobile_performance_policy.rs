@@ -738,11 +738,20 @@ mod tests {
         for n in 1..=250 {
             p.update(6020+n*25,25.0,false,true,Some(3),1,45);
         }
+        // The transition itself contributed one 20 ms frame to the new
+        // window, followed by 200 frames of 25 ms. Measure the actual
+        // mixed cadence, then require a full uniform window at 40 FPS.
+        let transition_fps=201.0_f32*1000.0/5020.0;
+        assert!(p.fps.is_some_and(|fps|(fps-transition_fps).abs()<0.01));
+        assert_eq!(p.rank,0);
+        for n in 251..=400 {
+            p.update(6020+n*25,25.0,false,true,Some(3),1,45);
+        }
         assert!(p.fps.is_some_and(|fps|(fps-40.0).abs()<0.01));
         assert_eq!(p.rank,0);
-        p.update(13000,25.0,false,false,Some(3),1,45);
+        p.update(17000,25.0,false,false,Some(3),1,45);
         assert!(p.fps.is_none());
-        p.update(13025,25.0,true,true,Some(3),1,45);
+        p.update(17025,25.0,true,true,Some(3),1,45);
         assert_eq!(p.rank,4);
         assert!(p.fps.is_none());
     }

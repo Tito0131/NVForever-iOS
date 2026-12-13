@@ -916,6 +916,55 @@ pub fn effect_clip(file: &NifFile, dec: &Decoded, base: Option<Clip>) -> Option<
 /// A mesh with its material, ready to spawn.
 pub type MeshAndMaterial = (Handle<Mesh>, Handle<NifMaterial>);
 
+// Completion notices carry keys only; the Task continues to own the result
+// (and panic propagation). A notice is emitted even if preparation unwinds.
+#[cfg(any(target_os = "ios", test))]
+type ModelCompletionQueue = Arc<std::sync::Mutex<Vec<String>>>;
+#[cfg(any(target_os = "ios", test))]
+struct ModelCompletionNotice {
+    queue: ModelCompletionQueue,
+    key: Option<String>,
+}
+#[cfg(any(target_os = "ios", test))]
+impl Drop for ModelCompletionNotice {
+    fn drop(&mut self) {
+        if let Some(key) = self.key.take() {
+            self.queue.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(key);
+        }
+    }
+}
+
+#[cfg(target_os = "ios")]
+fn indexed_model_completion_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("NVF_PLATINUM_INDEXED_MODEL_COMPLETION").as_deref() != Some(std::ffi::OsStr::new("0")))
+}
+#[cfg(target_os = "ios")]
+static MODEL_POLLS_AVOIDED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+#[cfg(target_os = "ios")]
+static MODEL_NOTICE_POLLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+#[cfg(target_os = "ios")]
+pub fn platinum_model_completion_totals() -> (bool, u64, u64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    (indexed_model_completion_enabled(), MODEL_POLLS_AVOIDED.load(Relaxed), MODEL_NOTICE_POLLS.load(Relaxed))
+}
+
+#[cfg(test)]
+mod platinum_model_completion_tests {
+    use super::*;
+    #[test]
+    fn notice_preserves_key_on_unwind() {
+        let queue = ModelCompletionQueue::default();
+        let worker_queue = queue.clone();
+        let result = std::panic::catch_unwind(move || {
+            let _notice = ModelCompletionNotice { queue: worker_queue, key: Some("model".into()) };
+            panic!("simulated task failure");
+        });
+        assert!(result.is_err());
+        assert_eq!(queue.lock().unwrap().as_slice(), &["model".to_string()]);
+    }
+}
+
 /// Prepared models by archive path; `None` remembers a failure.
 #[derive(Resource, Default)]
 pub struct ModelCache {
@@ -938,6 +987,8 @@ pub struct ModelCache {
     /// work under way, and the work done that waits for [`ModelCtx::take_fetched`].
     fetching: HashMap<String, Task<Fetched>>,
     fetched: HashMap<String, Fetched>,
+    #[cfg(target_os = "ios")]
+    completion_keys: ModelCompletionQueue,
     /// The copy of the texture cache's list last sent to workers, with the cache's
     /// generation then; reused while a worker still holds it and the cache is unchanged.
     snapshot: Option<(u64, std::sync::Weak<TextureSnapshot>)>,
@@ -1601,7 +1652,15 @@ impl ModelCtx<'_> {
         }
         let (cached, providers) = shared.clone().expect("made above");
         let mut sink = self.deferred_with(cached, providers);
+        #[cfg(target_os = "ios")]
+        let notice = indexed_model_completion_enabled().then(|| ModelCompletionNotice {
+            queue: self.cache.completion_keys.clone(), key: Some(key.clone()),
+        });
         let task = crate::read_pool::read_pool().spawn(async move {
+            // Bind the captured notice to this future's lifetime, including
+            // unwind/cancellation. No detached task or second worker is added.
+            #[cfg(target_os = "ios")]
+            let _notice = notice;
             let m = prepare_into(&mut sink, &path, keep_cpu, false, &swaps);
             (m, sink.out)
         });
@@ -1712,13 +1771,45 @@ impl ModelCtx<'_> {
     pub fn take_fetched(&mut self, now: f64, budget: Option<std::time::Duration>) -> usize {
         let t0 = std::time::Instant::now();
         let cache = &mut *self.cache;
-        cache.fetching.retain(|key, task| match check_ready(task) {
-            Some(f) => {
-                cache.fetched.insert(key.clone(), f);
-                false
+        #[cfg(target_os = "ios")]
+        let indexed = indexed_model_completion_enabled();
+        #[cfg(not(target_os = "ios"))]
+        let indexed = false;
+        #[cfg(target_os = "ios")]
+        if indexed {
+            use std::sync::atomic::Ordering::Relaxed;
+            let keys = {
+                let mut queue = cache.completion_keys.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                std::mem::take(&mut *queue)
+            };
+            MODEL_POLLS_AVOIDED.fetch_add(cache.fetching.len().saturating_sub(keys.len()) as u64, Relaxed);
+            MODEL_NOTICE_POLLS.fetch_add(keys.len() as u64, Relaxed);
+            let mut retry = Vec::new();
+            for key in keys {
+                let Some(task) = cache.fetching.get_mut(&key) else { continue };
+                match check_ready(task) {
+                    Some(f) => {
+                        cache.fetching.remove(&key);
+                        cache.fetched.insert(key, f);
+                    }
+                    // The notice can precede the task executor's final Ready
+                    // publication. Never lose that key or block waiting on it.
+                    None => retry.push(key),
+                }
             }
-            None => true,
-        });
+            if !retry.is_empty() {
+                cache.completion_keys.lock().unwrap_or_else(std::sync::PoisonError::into_inner).extend(retry);
+            }
+        }
+        if !indexed {
+            cache.fetching.retain(|key, task| match check_ready(task) {
+                Some(f) => {
+                    cache.fetched.insert(key.clone(), f);
+                    false
+                }
+                None => true,
+            });
+        }
         // After the work done is collected: its textures are all in the shared list.
         self.textures.take_workers(&mut self.images, now);
         let mut n = 0;

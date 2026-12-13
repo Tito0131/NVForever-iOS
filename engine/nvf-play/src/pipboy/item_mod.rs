@@ -285,7 +285,7 @@ pub fn effect_text(effect: Option<&str>, a: f32) -> Option<String> {
         "Increase Max. Condition" => format!("Maximum condition + {}", n(a)),
         "Increase Rate of Fire" => format!("Rate of fire + {}%", n(a * 100.0)),
         "Increase Zoom" => "Zoom increased".to_string(),
-        "Split Beam" => format!("Beams + {}", n(a)),
+        "Split Beam" => if a == 0.0 { "Damage + 30%".to_string() } else { format!("Damage + 30%; beams + {}", n(a)) },
         "Silence" | "Suppressor" => "Silenced".to_string(),
         "Increase Projectile Speed" => format!("Projectile speed x {}", n(a)),
         "Regenerate Ammo (shots)" => "Every fourth shot is free".to_string(),
@@ -468,14 +468,14 @@ pub fn detach(inv: &mut fnv_sim::inventory::Inventory, weapon: FormId, unit: Ext
 pub fn figure(effect: Option<&str>, w: &WeaponStats, condition: f32) -> Option<(&'static str, String, Option<f32>)> {
     let n = |title, v: f32, decimals: bool| Some((title, if decimals { format!("{v:.2}") } else { format!("{v:.0}") }, Some(v)));
     match effect? {
-        "Increase Weapon Damage" => n(super::labels::built_in_label("sInventoryDamage"), w.base_damage as f32, false),
+        "Increase Weapon Damage" => n(super::labels::built_in_label("sInventoryDamage"), super::items::weapon_damage(w, condition), false),
         "Increase Clip Capacity" => n("Clip", w.clip_size as f32, false),
         "Decrease Spread" => n("Spread", w.min_spread, true),
         "Decrease Weight" => n(super::labels::built_in_label("sInventoryWeightUpper"), w.weight, true),
         "Increase Max. Condition" => n("Max CND", w.health as f32, false),
         "Increase Rate of Fire" => n("DPS", super::items::weapon_dps(w, condition), false),
         "Increase Zoom" => n("Zoom", w.sight_fov, false),
-        "Split Beam" => n("Beams", w.projectile_count.max(1) as f32, false),
+        "Split Beam" => n(super::labels::built_in_label("sInventoryDamage"), super::items::weapon_damage(w, condition), false),
         "Silence" | "Suppressor" => Some(("Noise", w.sound_level.clone().unwrap_or_default(), None)),
         _ => None,
     }
@@ -609,7 +609,7 @@ pub fn compare(s: &Session, w: &WeaponStats) -> Compare {
         if effect.is_some() {
             figure(effect.as_deref(), ws, condition).map(|(t, v, _)| (t, v))
         } else {
-            (ws.base_damage > 0).then(|| (super::labels::built_in_label("sInventoryDamage"), ws.base_damage.to_string()))
+            (ws.base_damage > 0).then(|| (super::labels::built_in_label("sInventoryDamage"), format!("{:.0}", super::items::weapon_damage(ws, condition))))
         }
     };
     let after = chosen.map(|ch| w.modded(o.extra.mods ^ mod_flag(ch.slot)));
@@ -742,6 +742,7 @@ mod tests {
         assert_eq!(effect_text(Some("Decrease Weight"), 1.5).as_deref(), Some("Weight - 1.5"));
         assert_eq!(effect_text(Some("Increase Rate of Fire"), 0.2).as_deref(), Some("Rate of fire + 20%"));
         assert_eq!(effect_text(Some("Increase Weapon Damage"), 5.0).as_deref(), Some("Damage + 5"));
+        assert_eq!(effect_text(Some("Split Beam"), 0.0).as_deref(), Some("Damage + 30%"));
         assert_eq!(effect_text(None, 1.0), None);
     }
 

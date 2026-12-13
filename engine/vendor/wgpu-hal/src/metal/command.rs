@@ -191,6 +191,12 @@ impl Encoder<'_> {
 }
 
 impl super::CommandEncoder {
+    #[cfg(target_os = "ios")]
+    pub fn platinum_can_pack_camera_passes(&self) -> bool {
+        self.shared.settings.retain_command_buffer_references
+            && self.queue_shared.relay.get().is_none()
+    }
+
     // Raw access is an escape hatch for external native recording; never
     // infer that a buffer exposed through it is empty.
     pub fn raw_command_buffer(&self) -> Option<&ProtocolObject<dyn MTLCommandBuffer>> {

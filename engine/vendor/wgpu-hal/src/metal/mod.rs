@@ -37,6 +37,38 @@ mod library_from_metallib;
 mod surface;
 mod time;
 
+#[cfg(target_os = "ios")]
+pub const PLATINUM_PACKED_CAMERA_LABEL: &str = "platinum ordered camera";
+
+#[cfg(target_os = "ios")]
+pub fn platinum_metal_pass_packing_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var_os("NVF_PLATINUM_METAL_PASS_PACKING").as_deref()
+            == Some(std::ffi::OsStr::new("1"))
+    })
+}
+
+#[cfg(target_os = "ios")]
+static PLATINUM_PACKED_PASSES: atomic::AtomicU64 = atomic::AtomicU64::new(0);
+#[cfg(target_os = "ios")]
+static PLATINUM_APPENDED_PASSES: atomic::AtomicU64 = atomic::AtomicU64::new(0);
+
+#[cfg(target_os = "ios")]
+pub fn platinum_record_packed_pass(appended: bool) {
+    PLATINUM_PACKED_PASSES.fetch_add(1, atomic::Ordering::Relaxed);
+    if appended {
+        PLATINUM_APPENDED_PASSES.fetch_add(1, atomic::Ordering::Relaxed);
+    }
+}
+
+#[cfg(target_os = "ios")]
+pub fn platinum_pass_packing_totals() -> (bool, u64, u64) {
+    (platinum_metal_pass_packing_enabled(),
+        PLATINUM_PACKED_PASSES.load(atomic::Ordering::Relaxed),
+        PLATINUM_APPENDED_PASSES.load(atomic::Ordering::Relaxed))
+}
+
 use alloc::{
     string::{String, ToString as _},
     sync::Arc,

@@ -1561,6 +1561,18 @@ Windows swapchain acquire-fence timeout and diagnostics (marked `NVForever (2026
   `DeviceError::Unexpected` so any remaining unexpected driver error code is preserved in run
   logs.
 
+## wgpu-core 30.0.1 (MIT OR Apache-2.0, the gfx-rs developers)
+
+Source is the matching crates.io archive, SHA-256
+`14c018fce9b6270aa203c2fdd56f3cce996713534bd757e4ea58c8560b121f14`.
+The iOS camera encoder can record consecutive validated passes in one native
+Metal command buffer. This uses the tracked resource ordering of the retained
+Metal queue and preserves wgpu resource tracker updates and submit-time memory
+initialization. Attachment discards, queries, indirect validation and explicit
+buffers keep their original recording boundaries. The comparison is opt-in with
+`"metal_pass_packing": true` in Mojave-Benchmark.json. Native commit counts and
+appended-pass counts are reported independently.
+
 ## naga 30.0.1 (MIT OR Apache-2.0, the gfx-rs developers)
 
 wgpu's shader translator, for the Vulkan SPIR-V of `@builtin(sample_mask)` (#2413). Vulkan

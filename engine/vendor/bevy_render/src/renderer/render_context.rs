@@ -704,6 +704,12 @@ impl RenderContextState {
         let inner = &mut *self.0;
         let render_device = inner.render_device.as_ref()
             .expect("RenderDevice must be set before accessing command_encoder");
+        #[cfg(target_os = "ios")]
+        let label = if inner.platinum_leased && wgpu::hal::metal::platinum_metal_pass_packing_enabled() {
+            wgpu::hal::metal::PLATINUM_PACKED_CAMERA_LABEL
+        } else {
+            label
+        };
         inner.command_encoder.get_or_insert_with(|| {
             render_device
                 .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some(label) })
@@ -910,13 +916,7 @@ impl<'w, 's> RenderContext<'w, 's> {
         self.ensure_device();
         self.begin_encoder_span();
 
-        let command_encoder = self.state.0.command_encoder.get_or_insert_with(|| {
-            self.render_device
-                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                    label: Some(self.system_name.as_str()),
-                })
-        });
-
+        let command_encoder = self.state.command_encoder(self.system_name.as_str());
         let render_pass = command_encoder.begin_render_pass(&descriptor);
         TrackedRenderPass::new(&self.render_device, render_pass)
     }

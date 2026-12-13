@@ -1218,8 +1218,8 @@ fn early_gpu_preprocess_record(
         // whose shader cannot run. Current frustum tests remain active.
         let use_depth_pyramid = match platinum_occlusion_history_reset(depth_path) {
             Some(true) => false,
-            Some(false) => preprocess_pipelines.late_gpu_occlusion_culling_preprocess
-                .pipeline_id.is_some_and(|id| pipeline_cache.get_compute_pipeline(id).is_some())
+            Some(false) => preprocess_pipelines.late_gpu_occlusion_culling_preprocess.is_loaded(pipeline_cache)
+                && preprocess_pipelines.late_phase.is_loaded(pipeline_cache)
                 && depth_pyramid.is_some_and(|pyramid| pyramid.has_camera_reduction(frame.wrapping_sub(1))),
             None => true,
         };

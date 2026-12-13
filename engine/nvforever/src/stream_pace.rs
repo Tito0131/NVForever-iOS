@@ -152,6 +152,16 @@ impl StreamPace {
         self.mobile_budget
     }
 
+    /// Speculation can be trimmed independently of required streaming work.
+    /// Desktop, benchmark rollback and loading retain their established path.
+    pub(crate) fn speculative_rank(&self) -> u8 {
+        #[cfg(target_os="ios")]
+        if self.mobile_budget && crate::ios_platform::thermal_speculation_enabled() {
+            return self.thermal_rank;
+        }
+        0
+    }
+
     #[cfg(target_os = "ios")]
     pub(crate) fn mobile_budget_diagnostics(&self) -> (bool, u64, u64) {
         (self.mobile_budget, self.capped, self.frames)

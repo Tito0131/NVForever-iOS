@@ -553,7 +553,7 @@ pub fn hint_word(o: Option<&Offer>) -> (&'static str, bool) {
 pub(crate) fn stat(combat: Option<&crate::combat::Combat>, o: &Offer, condition: f32) -> Option<(&'static str, i32)> {
     let c = combat?;
     match o.gear {
-        Gear::Weapon => c.forms.weapons.get(&o.item).filter(|w| w.base_damage > 0).map(|w| (super::labels::built_in_label("sInventoryDamage"), (w.base_damage as f32 * fnv_combat::damage::condition_mult(condition)).round() as i32)),
+        Gear::Weapon => c.forms.weapons.get(&o.item).filter(|w| w.base_damage > 0).map(|w| (super::labels::built_in_label("sInventoryDamage"), super::items::weapon_damage(&w.modded(o.extra.mods), condition).round() as i32)),
         Gear::Armor => c.forms.armor.get(&o.item).map(|a| (super::labels::built_in_label("sInventoryDamageThreshold"), (a.dt * fnv_combat::condition::armor_mult(condition)).round() as i32)),
     }
 }

@@ -27,13 +27,19 @@
 use std::{borrow::Cow, sync::atomic::AtomicBool};
 
 use bevy::camera::{CameraMainTextureUsages, MainPassResolutionOverride};
+use bevy::core_pipeline::{
+    mip_generation::experimental::depth::platinum_early_depth_reuse_enabled,
+    prepass::{DeferredPrepass, DepthPrepass, DepthPrepassDoubleBuffer},
+    PlatinumLateSpatial,
+};
 use bevy::diagnostic::FrameCount;
 use bevy::prelude::*;
 use bevy::render::{
     camera::{MipBias, TemporalJitter},
+    occlusion_culling::OcclusionCulling,
     renderer::RenderDevice,
     sync_world::RenderEntity,
-    view::{prepare_view_targets, ExtractedView, ViewTarget},
+    view::{prepare_view_targets, ExtractedView, NoIndirectDrawing, ViewTarget},
     Extract, ExtractSchedule, Render, RenderApp, RenderSystems,
 };
 use wgpu::util::DeviceExt;
@@ -431,10 +437,17 @@ pub(crate) fn prepare(
         &mut TemporalJitter, &mut MipBias, Option<&mut PreparedUpscale>, Option<&mut crate::ssao::AmbientOcclusion>,
         Has<UnsuitableViewWarned>, Has<bevy::pbr::NvfAmbientOcclusionBindings>,
         Option<&MainPassResolutionOverride>,
+        (
+            Option<&PlatinumLateSpatial>, Has<DepthPrepass>, Has<DeferredPrepass>,
+            Has<DepthPrepassDoubleBuffer>, Has<OcclusionCulling>, Has<NoIndirectDrawing>,
+            Has<bevy::pbr::SkipGpuPreprocess>,
+        ),
     )>,
 ) {
     let mut first: Option<DrawnUpscale> = None;
-    for (entity, view, camera, msaa, mut usages, mut jitter, mut bias, old, ao, warned, ao_lighting, resolution_override) in &mut views {
+    for (entity, view, camera, msaa, mut usages, mut jitter, mut bias, old, ao, warned, ao_lighting, resolution_override,
+        (depth_path, depth_prepass, deferred, double_buffered_depth, occlusion_culling,
+            no_indirect_drawing, skip_gpu_preprocess)) in &mut views {
         let choice = camera.settings.choice();
         if *msaa != Msaa::Off || view.target_format != wgpu::TextureFormat::Rgba16Float || view.viewport.xy() != UVec2::ZERO {
             first.get_or_insert(drawn(choice, None, view.viewport.zw(), false));
@@ -507,7 +520,19 @@ pub(crate) fn prepare(
                 ao.render_scale = Vec4::new(render_size.x as f32, render_size.y as f32, output_size.x as f32, output_size.y as f32);
             }
         }
-        match (transition(old.as_deref().map(|old| (&old.camera, old.render_size, old.output_size)), camera, render_size, output_size), old) {
+        let transition = transition(
+            old.as_deref().map(|old| (&old.camera, old.render_size, old.output_size)),
+            camera, render_size, output_size,
+        );
+        if platinum_early_depth_reuse_enabled() && depth_prepass && occlusion_culling
+            && !deferred && !double_buffered_depth && !no_indirect_drawing && !skip_gpu_preprocess
+            && matches!(camera.settings, UpscaleSettings::Sgsr2(_))
+        {
+            if let Some(path) = depth_path {
+                path.prepare_occlusion_history(!matches!(transition, Transition::Keep { reset: false }));
+            }
+        }
+        match (transition, old) {
             (Transition::Keep { reset }, Some(mut old)) => {
                 old.reset = reset;
                 old.camera = *camera;

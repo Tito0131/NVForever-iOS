@@ -13,8 +13,11 @@ use bevy_render::{
     view::{ExtractedView, NoIndirectDrawing, ViewDepthStencilTexture, ViewUniformOffset},
 };
 
-use crate::prepass::background_motion_vectors::{
-    BackgroundMotionVectorsBindGroup, BackgroundMotionVectorsPipelineId,
+use crate::{
+    mip_generation::experimental::depth::platinum_occlusion_history_reset,
+    prepass::background_motion_vectors::{
+        BackgroundMotionVectorsBindGroup, BackgroundMotionVectorsPipelineId,
+    },
 };
 
 use super::{
@@ -93,17 +96,20 @@ pub fn early_prepass(
     // uses exactly the same phase resources and replaces that snapshot
     // before MainPass and post effects. Normal and motion attachments are
     // separate and remain stored across the two prepasses. Only the
-    // game-specific SGSR2 contract can defer the snapshot, and the final
-    // late snapshot is always published.
+    // game-specific SGSR2 contract can defer the snapshot. The last depth
+    // pass publishes the completed snapshot.
+    let depth_path = world.get::<crate::PlatinumLateSpatial>(view_entity);
     let defer_depth_copy = platinum_final_prepass_enabled()
         && occlusion_culling && !no_indirect_drawing
+        // On a cut all frustum-visible meshes are prepared in the early phase.
+        // Publish the depth and background motion here before skipping late.
+        && platinum_occlusion_history_reset(depth_path) != Some(true)
         && deferred_prepass.is_none()
         && view_prepass_textures.deferred.is_none()
         && view_depth_texture.texture().sample_count() == 1
         && view_prepass_textures.depth.as_ref().is_some_and(|depth|
             depth.previous_frame_texture.is_none())
-        && world.get::<crate::PlatinumLateSpatial>(view_entity)
-            .is_some_and(|path| path.final_prepass_only());
+        && depth_path.is_some_and(|path| path.final_prepass_only());
 
     run_prepass_system(
         world,
@@ -148,7 +154,9 @@ pub fn late_prepass(
         (occlusion_culling, no_indirect_drawing),
     ) = view.into_inner();
 
-    if !occlusion_culling || no_indirect_drawing {
+    if !occlusion_culling || no_indirect_drawing
+        || platinum_occlusion_history_reset(world.get::<crate::PlatinumLateSpatial>(view_entity)) == Some(true)
+    {
         return;
     }
 

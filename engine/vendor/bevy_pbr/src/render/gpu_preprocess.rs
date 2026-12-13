@@ -12,15 +12,20 @@ use bevy_app::{App, Plugin};
 use bevy_asset::{embedded_asset, load_embedded_asset, Handle};
 use bevy_core_pipeline::{
     deferred::node::late_deferred_prepass,
-    mip_generation::experimental::depth::{early_downsample_depth, ViewDepthPyramid},
+    mip_generation::experimental::depth::{
+        early_downsample_depth, platinum_early_depth_reuse_enabled,
+        platinum_occlusion_history_reset, ViewDepthPyramid,
+    },
     prepass::{
         node::{early_prepass, late_prepass},
         DeferredPrepass, DepthPrepass, MotionVectorPrepass, NormalPrepass, PreviousViewData,
         PreviousViewUniformOffset, PreviousViewUniforms,
     },
     schedule::{Core3d, Core3dSystems},
+    PlatinumLateSpatial,
 };
 use bevy_derive::{Deref, DerefMut};
+use bevy_diagnostic::FrameCount;
 use bevy_ecs::{
     component::Component,
     entity::Entity,
@@ -53,7 +58,7 @@ use bevy_render::{
         binding_types::{storage_buffer, storage_buffer_read_only, texture_2d, uniform_buffer},
         BindGroup, BindGroupEntries, BindGroupEntry, BindGroupLayout, BindGroupLayoutDescriptor,
         BindGroupLayoutEntries, BindGroupLayoutId, BindingResource, Buffer, BufferBinding,
-        BufferId, BufferVec, CachedComputePipelineId, ComputePassDescriptor,
+        BufferId, BufferVec, CachedComputePipelineId, ComputePass, ComputePassDescriptor,
         ComputePipelineDescriptor, DynamicBindGroupLayoutEntries, PartialBufferVec, PipelineCache,
         RawBufferVec, ShaderStages, ShaderType, SparseBufferUpdateBindGroups,
         SparseBufferUpdateJobs, SparseBufferUpdatePipelines, SpecializedComputePipeline,
@@ -1131,18 +1136,27 @@ fn unpack_bins_record(
     pass_span.end(&mut compute_pass);
 }
 
+type EarlyPreprocessView = (
+    &'static ExtractedView,
+    Option<&'static PreprocessBindGroups>,
+    Option<&'static ViewUniformOffset>,
+    Has<NoIndirectDrawing>,
+    Has<OcclusionCulling>,
+    Option<&'static ViewDepthPyramid>,
+    Option<&'static PlatinumLateSpatial>,
+);
+
+fn set_occlusion_immediates(pass: &mut ComputePass<'_>, late_offset: u32, use_depth_pyramid: bool) {
+    if platinum_early_depth_reuse_enabled() {
+        pass.set_immediates(0, bytemuck::bytes_of(&[late_offset, u32::from(use_depth_pyramid)]));
+    } else {
+        pass.set_immediates(0, bytemuck::bytes_of(&late_offset));
+    }
+}
+
 pub fn early_gpu_preprocess(
     current_view: ViewQuery<Option<&ViewLightEntities>, Without<SkipGpuPreprocess>>,
-    view_query: Query<
-        (
-            &ExtractedView,
-            Option<&PreprocessBindGroups>,
-            Option<&ViewUniformOffset>,
-            Has<NoIndirectDrawing>,
-            Has<OcclusionCulling>,
-        ),
-        Without<SkipGpuPreprocess>,
-    >,
+    view_query: Query<EarlyPreprocessView, Without<SkipGpuPreprocess>>,
     light_query: Query<&LightEntity>,
     // NVForever held shadow maps (light.rs `HoldDirectionalShadowMaps`).
     hold_directional: Option<Res<crate::HoldDirectionalShadowMaps>>,
@@ -1151,30 +1165,24 @@ pub fn early_gpu_preprocess(
     batched_instance_buffers: Res<BatchedInstanceBuffers<MeshUniform, MeshInputUniform>>,
     pipeline_cache: Res<PipelineCache>,
     preprocess_pipelines: Res<PreprocessPipelines>,
+    frame: Res<FrameCount>,
     mut ctx: RenderContext,
 ) {
     let view_entity = current_view.entity();
     let shadow_cascade_views = current_view.into_inner();
     let all_views =
         gather_shadow_cascades_for_view(view_entity, shadow_cascade_views, &light_query, hold_directional.as_deref(), nvf_shared.as_deref());
-    early_gpu_preprocess_record(&all_views, &view_query, &batched_instance_buffers, &pipeline_cache, &preprocess_pipelines, &mut ctx);
+    early_gpu_preprocess_record(&all_views, &view_query, &batched_instance_buffers, &pipeline_cache, &preprocess_pipelines,
+        frame.0, &mut ctx);
 }
 
 fn early_gpu_preprocess_record(
     all_views: &[Entity],
-    view_query: &Query<
-        (
-            &ExtractedView,
-            Option<&PreprocessBindGroups>,
-            Option<&ViewUniformOffset>,
-            Has<NoIndirectDrawing>,
-            Has<OcclusionCulling>,
-        ),
-        Without<SkipGpuPreprocess>,
-    >,
+    view_query: &Query<EarlyPreprocessView, Without<SkipGpuPreprocess>>,
     batched_instance_buffers: &BatchedInstanceBuffers<MeshUniform, MeshInputUniform>,
     pipeline_cache: &PipelineCache,
     preprocess_pipelines: &PreprocessPipelines,
+    frame: u32,
     ctx: &mut RenderContext,
 ) {
     let diagnostics = ctx.diagnostic_recorder();
@@ -1193,8 +1201,8 @@ fn early_gpu_preprocess_record(
 
     // Run the compute passes.
     for view_entity in all_views.iter().copied() {
-        let Ok((view, bind_groups, view_uniform_offset, no_indirect_drawing, occlusion_culling)) =
-            view_query.get(view_entity)
+        let Ok((view, bind_groups, view_uniform_offset, no_indirect_drawing, occlusion_culling,
+            depth_pyramid, depth_path)) = view_query.get(view_entity)
         else {
             continue;
         };
@@ -1204,6 +1212,11 @@ fn early_gpu_preprocess_record(
         };
         let Some(view_uniform_offset) = view_uniform_offset else {
             continue;
+        };
+        let use_depth_pyramid = match platinum_occlusion_history_reset(depth_path) {
+            Some(true) => false,
+            Some(false) => depth_pyramid.is_some_and(|pyramid| pyramid.has_camera_reduction(frame.wrapping_sub(1))),
+            None => true,
         };
 
         // Select the right pipeline, depending on whether GPU culling is in
@@ -1303,9 +1316,8 @@ fn early_gpu_preprocess_record(
                             ..
                         } = *work_item_buffers
                         {
-                            compute_pass.set_immediates(
-                                0,
-                                bytemuck::bytes_of(&late_indirect_parameters_indexed_offset),
+                            set_occlusion_immediates(
+                                &mut compute_pass, late_indirect_parameters_indexed_offset, use_depth_pyramid,
                             );
                         }
 
@@ -1327,9 +1339,8 @@ fn early_gpu_preprocess_record(
                             ..
                         } = *work_item_buffers
                         {
-                            compute_pass.set_immediates(
-                                0,
-                                bytemuck::bytes_of(&late_indirect_parameters_non_indexed_offset),
+                            set_occlusion_immediates(
+                                &mut compute_pass, late_indirect_parameters_non_indexed_offset, use_depth_pyramid,
                             );
                         }
 
@@ -1361,16 +1372,7 @@ fn platinum_early_mesh_steps(
     indirect_parameters_buffers: Option<Res<IndirectParametersBuffers>>,
     build_indirect_parameters_uniform_indices: Res<BuildIndirectParametersMetadata>,
     view_query: Query<&ExtractedView, Without<SkipGpuPreprocess>>,
-    preprocess_view_query: Query<
-        (
-            &ExtractedView,
-            Option<&PreprocessBindGroups>,
-            Option<&ViewUniformOffset>,
-            Has<NoIndirectDrawing>,
-            Has<OcclusionCulling>,
-        ),
-        Without<SkipGpuPreprocess>,
-    >,
+    preprocess_view_query: Query<EarlyPreprocessView, Without<SkipGpuPreprocess>>,
     light_query: Query<&LightEntity>,
     hold_directional: Option<Res<crate::HoldDirectionalShadowMaps>>,
     nvf_shared: Option<Res<crate::NvfSharedShadowViews>>,
@@ -1379,7 +1381,7 @@ fn platinum_early_mesh_steps(
     preprocess_pipelines: Res<PreprocessPipelines>,
     uniform_allocation_bind_groups: Res<UniformAllocationBindGroups>,
     bin_unpacking_bind_groups: Res<BinUnpackingBindGroups>,
-    (mut ctx, icb_inputs): (RenderContext, PlatinumMainIcbInputs),
+    (mut ctx, icb_inputs, frame): (RenderContext, PlatinumMainIcbInputs, Res<FrameCount>),
 ) {
     let view_entity = current_view.entity();
     let (shadow_views, view, skip_preprocess) = current_view.into_inner();
@@ -1393,7 +1395,7 @@ fn platinum_early_mesh_steps(
         unpack_bins_record(&all_views, &view_query, &batched_instance_buffers,
             &pipeline_cache, &preprocess_pipelines, &bin_unpacking_bind_groups, &mut ctx);
         early_gpu_preprocess_record(&all_views, &preprocess_view_query, &batched_instance_buffers,
-            &pipeline_cache, &preprocess_pipelines, &mut ctx);
+            &pipeline_cache, &preprocess_pipelines, frame.0, &mut ctx);
     }
     // The old early indirect system used a global any-match condition, NOT
     // the current view's skip flag. Keep that behavior for hosted views.
@@ -1464,7 +1466,7 @@ pub fn late_gpu_preprocess(
 ) {
     let (view, bind_groups, view_uniform_offset) = current_view.into_inner();
     late_gpu_preprocess_record(view, bind_groups, view_uniform_offset,
-        &batched_instance_buffers, &pipeline_cache, &preprocess_pipelines, &mut ctx);
+        &batched_instance_buffers, &pipeline_cache, &preprocess_pipelines, true, &mut ctx);
 }
 
 fn late_gpu_preprocess_record(
@@ -1474,6 +1476,7 @@ fn late_gpu_preprocess_record(
     batched_instance_buffers: &BatchedInstanceBuffers<MeshUniform, MeshInputUniform>,
     pipeline_cache: &PipelineCache,
     preprocess_pipelines: &PreprocessPipelines,
+    use_depth_pyramid: bool,
     ctx: &mut RenderContext,
 ) {
     // Fetch the pipeline BEFORE starting diagnostic spans to avoid panic on early return
@@ -1561,9 +1564,8 @@ fn late_gpu_preprocess_record(
 
         // Transform and cull indexed meshes if there are any.
         if let Some(late_indexed_bind_group) = maybe_late_indexed_bind_group {
-            compute_pass.set_immediates(
-                0,
-                bytemuck::bytes_of(late_indirect_parameters_indexed_offset),
+            set_occlusion_immediates(
+                &mut compute_pass, *late_indirect_parameters_indexed_offset, use_depth_pyramid,
             );
 
             compute_pass.set_bind_group(0, late_indexed_bind_group, &dynamic_offsets);
@@ -1576,9 +1578,8 @@ fn late_gpu_preprocess_record(
 
         // Transform and cull non-indexed meshes if there are any.
         if let Some(late_non_indexed_bind_group) = maybe_late_non_indexed_bind_group {
-            compute_pass.set_immediates(
-                0,
-                bytemuck::bytes_of(late_indirect_parameters_non_indexed_offset),
+            set_occlusion_immediates(
+                &mut compute_pass, *late_indirect_parameters_non_indexed_offset, use_depth_pyramid,
             );
 
             compute_pass.set_bind_group(0, late_non_indexed_bind_group, &dynamic_offsets);
@@ -1597,7 +1598,7 @@ fn late_gpu_preprocess_record(
 // the late preprocessing writes. Only the command-buffer boundary is removed.
 #[cfg(target_os = "ios")]
 fn platinum_late_mesh_steps(
-    current_view: ViewQuery<&ExtractedView>,
+    current_view: ViewQuery<(&ExtractedView, Option<&PlatinumLateSpatial>, Option<&ViewDepthPyramid>)>,
     late_views: Query<(&ExtractedView, &PreprocessBindGroups, &ViewUniformOffset), (
         Without<SkipGpuPreprocess>, Without<NoIndirectDrawing>,
         With<OcclusionCulling>, With<DepthPrepass>,
@@ -1613,14 +1614,25 @@ fn platinum_late_mesh_steps(
     build_indirect_params_bind_groups: Option<Res<BuildIndirectParametersBindGroups>>,
     indirect_parameters_buffers: Option<Res<IndirectParametersBuffers>>,
     build_indirect_parameters_uniform_indices: Res<BuildIndirectParametersMetadata>,
+    frame: Res<FrameCount>,
     mut ctx: RenderContext,
     icb_inputs: PlatinumMainIcbInputs,
 ) {
     let entity = current_view.entity();
-    let view = current_view.into_inner();
+    let (view, depth_path, depth_pyramid) = current_view.into_inner();
+    let history_reset = platinum_occlusion_history_reset(depth_path);
+    if history_reset == Some(true) {
+        bevy_render::renderer::platinum_icb_begin_phase(
+            ctx.render_device(), bevy_render::renderer::PlatinumIcbPhase::LateDepth,
+        );
+        return;
+    }
     if let Ok((late_view, bind_groups, uniform_offset)) = late_views.get(entity) {
+        // Missing current-frame depth must keep all deferred candidates.
+        let use_depth_pyramid = history_reset.is_none()
+            || depth_pyramid.is_some_and(|pyramid| pyramid.has_camera_reduction(frame.0));
         late_gpu_preprocess_record(late_view, bind_groups, uniform_offset,
-            &batched_instance_buffers, &pipeline_cache, &preprocess_pipelines, &mut ctx);
+            &batched_instance_buffers, &pipeline_cache, &preprocess_pipelines, use_depth_pyramid, &mut ctx);
     }
     // Preserve the old independent global run condition even if the current
     // view did not match the late preprocessing query.
@@ -2213,8 +2225,13 @@ impl SpecializedComputePipeline for PreprocessPipeline {
             shader_defs.push("INDIRECT".into());
             shader_defs.push("FRUSTUM_CULLING".into());
         }
-        if key.contains(PreprocessPipelineKey::OCCLUSION_CULLING) {
+        let occlusion = key.contains(PreprocessPipelineKey::OCCLUSION_CULLING);
+        let depth_history = occlusion && platinum_early_depth_reuse_enabled();
+        if occlusion {
             shader_defs.push("OCCLUSION_CULLING".into());
+            if depth_history {
+                shader_defs.push("PLATINUM_DEPTH_HISTORY".into());
+            }
             if cfg!(target_os = "ios") {
                 shader_defs.push("PLATINUM_SELECTIVE_OCCLUSION".into());
             }
@@ -2245,8 +2262,8 @@ impl SpecializedComputePipeline for PreprocessPipeline {
                 .into(),
             ),
             layout: vec![self.bind_group_layout.clone()],
-            immediate_size: if key.contains(PreprocessPipelineKey::OCCLUSION_CULLING) {
-                4
+            immediate_size: if occlusion {
+                4 * (1 + u32::from(depth_history))
             } else {
                 0
             },

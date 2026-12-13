@@ -80,6 +80,9 @@ struct Immediates {
     /// The offset into the `late_preprocess_work_item_indirect_parameters`
     /// buffer.
     late_preprocess_work_item_indirect_offset: u32,
+    // 0 when the camera depth for this phase is unavailable or invalid.
+    @if(PLATINUM_DEPTH_HISTORY)
+    use_depth_pyramid: u32,
 }
 
 /// The current frame's `MeshInput`.
@@ -255,9 +258,6 @@ fn main(@builtin(global_invocation_id) global_invocation_id: vec3<u32>) {
 @if(EARLY_PHASE)
     let previous_world_from_local_affine_transpose =
         previous_mesh_transform(input_index, world_from_local_affine_transpose);
-@if(EARLY_PHASE)
-    let previous_world_from_local =
-        maths::affine3_to_square(previous_world_from_local_affine_transpose);
 
     // Occlusion cull if necessary. This is done by calculating the screen-space
     // axis-aligned bounding box (AABB) of the mesh and testing it against the
@@ -269,7 +269,15 @@ fn main(@builtin(global_invocation_id) global_invocation_id: vec3<u32>) {
     // NVForever: first-person meshes and other explicitly exempt meshes
     // must not be occlusion culled. Skip their entire bounding-box projection
     // and depth-pyramid lookup, rather than ignoring the result afterward.
-    if ((current_input[input_index].flags & MESH_FLAGS_NO_FRUSTUM_CULLING_BIT) == 0u) {
+    @if(PLATINUM_DEPTH_HISTORY)
+    let depth_available = immediates.use_depth_pyramid != 0u;
+    @else
+    let depth_available = true;
+    if (depth_available
+        && (current_input[input_index].flags & MESH_FLAGS_NO_FRUSTUM_CULLING_BIT) == 0u) {
+        @if(EARLY_PHASE)
+        let previous_world_from_local =
+            maths::affine3_to_square(previous_world_from_local_affine_transpose);
         let aabb_center = mesh_culling_data[input_index].aabb_center.xyz;
         let aabb_half_extents = mesh_culling_data[input_index].aabb_half_extents.xyz;
 

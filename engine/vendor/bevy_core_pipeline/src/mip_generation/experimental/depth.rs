@@ -4,12 +4,14 @@
 //! for occlusion culling.
 
 use core::array;
+use core::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
-use crate::mip_generation::DownsampleShaders;
+use crate::{mip_generation::DownsampleShaders, PlatinumLateSpatial};
 
 use bevy_asset::Handle;
 use bevy_camera::MainPassResolutionOverride;
 use bevy_derive::{Deref, DerefMut};
+use bevy_diagnostic::FrameCount;
 use bevy_ecs::{
     component::Component,
     entity::Entity,
@@ -65,6 +67,31 @@ fn platinum_persistent_hiz_enabled() -> bool {
         && std::env::var_os("NVF_PLATINUM_PERSISTENT_HIZ").as_deref()
             != Some(std::ffi::OsStr::new("0")))
 }
+
+pub fn platinum_early_depth_reuse_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| platinum_persistent_hiz_enabled()
+        && std::env::var_os("NVF_PLATINUM_REUSE_EARLY_DEPTH_PYRAMID").as_deref()
+            == Some(std::ffi::OsStr::new("1")))
+}
+
+/// None selects the original pipeline. An admitted view can start without
+/// history on a cut or use the previous frame only as an occlusion prediction.
+pub fn platinum_occlusion_history_reset(view: Option<&PlatinumLateSpatial>) -> Option<bool> {
+    if platinum_early_depth_reuse_enabled() {
+        view.and_then(PlatinumLateSpatial::occlusion_history_reset)
+    } else {
+        None
+    }
+}
+
+#[cfg(target_os = "ios")]
+pub fn platinum_depth_reuse_totals() -> (bool, u64, u64) {
+    (platinum_early_depth_reuse_enabled(), DEPTH_CUTS.load(Relaxed), LATE_PYRAMIDS_REUSED.load(Relaxed))
+}
+
+static DEPTH_CUTS: AtomicU64 = AtomicU64::new(0);
+static LATE_PYRAMIDS_REUSED: AtomicU64 = AtomicU64::new(0);
 #[cfg(target_os = "ios")]
 static PLATINUM_HIZ_ALLOCATIONS: core::sync::atomic::AtomicU64 =
     core::sync::atomic::AtomicU64::new(0);
@@ -112,6 +139,7 @@ pub fn early_downsample_depth(
         &ViewDownsampleDepthBindGroup,
         &ViewDepthStencilTexture,
         Option<&OcclusionCullingSubviewEntities>,
+        Option<&PlatinumLateSpatial>,
     )>,
     shadow_view_query: Query<
         (&ViewDepthPyramid, &ViewDownsampleDepthBindGroup, &OcclusionCullingSubview,
@@ -120,6 +148,7 @@ pub fn early_downsample_depth(
     >,
     downsample_depth_pipelines: Option<Res<DownsampleDepthPipelines>>,
     pipeline_cache: Res<PipelineCache>,
+    frame: Res<FrameCount>,
     mut ctx: RenderContext,
 ) {
     let Some(downsample_depth_pipelines) = downsample_depth_pipelines.as_deref() else {
@@ -131,7 +160,13 @@ pub fn early_downsample_depth(
         view_downsample_depth_bind_group,
         view_depth_texture,
         maybe_view_light_entities,
+        depth_path,
     ) = view.into_inner();
+    let history_reset = platinum_occlusion_history_reset(depth_path);
+    let skip_camera_pyramid = history_reset == Some(true);
+    if skip_camera_pyramid && maybe_view_light_entities.is_none_or(|views| views.0.is_empty()) {
+        return;
+    }
 
     let diagnostics = ctx.diagnostic_recorder();
     let diagnostics = diagnostics.as_deref();
@@ -141,7 +176,7 @@ pub fn early_downsample_depth(
     );
 
     // Downsample depth for the main Z-buffer.
-    downsample_depth(
+    if !skip_camera_pyramid && downsample_depth(
         "early_downsample_depth",
         &mut ctx,
         downsample_depth_pipelines,
@@ -149,7 +184,9 @@ pub fn early_downsample_depth(
         view_depth_pyramid,
         view_downsample_depth_bind_group,
         view_depth_texture.texture().sample_count(),
-    );
+    ) && history_reset.is_some() {
+        view_depth_pyramid.record_camera_reduction(frame.0);
+    }
 
     // Downsample depth for shadow maps that have occlusion culling enabled.
     if let Some(view_light_entities) = maybe_view_light_entities {
@@ -200,6 +237,7 @@ pub fn late_downsample_depth(
         &ViewDownsampleDepthBindGroup,
         &ViewDepthStencilTexture,
         Option<&OcclusionCullingSubviewEntities>,
+        Option<&PlatinumLateSpatial>,
     )>,
     shadow_view_query: Query<
         (&ViewDepthPyramid, &ViewDownsampleDepthBindGroup, &OcclusionCullingSubview,
@@ -208,6 +246,7 @@ pub fn late_downsample_depth(
     >,
     downsample_depth_pipelines: Option<Res<DownsampleDepthPipelines>>,
     pipeline_cache: Res<PipelineCache>,
+    frame: Res<FrameCount>,
     mut ctx: RenderContext,
 ) {
     let Some(downsample_depth_pipelines) = downsample_depth_pipelines.as_deref() else {
@@ -219,10 +258,16 @@ pub fn late_downsample_depth(
         view_downsample_depth_bind_group,
         view_depth_texture,
         maybe_view_light_entities,
+        depth_path,
     ) = view.into_inner();
 
-    // Downsample depth for the main Z-buffer.
-    downsample_depth(
+    let history_reset = platinum_occlusion_history_reset(depth_path);
+    // The early reduction is already complete for this frame. It can seed
+    // the next early prediction because every historical rejection is
+    // checked against fresh current-frame occluders in the late phase.
+    if history_reset == Some(false) && view_depth_pyramid.has_camera_reduction(frame.0) {
+        LATE_PYRAMIDS_REUSED.fetch_add(1, Relaxed);
+    } else if downsample_depth(
         "late_downsample_depth",
         &mut ctx,
         downsample_depth_pipelines,
@@ -230,7 +275,12 @@ pub fn late_downsample_depth(
         view_depth_pyramid,
         view_downsample_depth_bind_group,
         view_depth_texture.texture().sample_count(),
-    );
+    ) && history_reset.is_some() {
+        view_depth_pyramid.record_camera_reduction(frame.0);
+        if history_reset == Some(true) {
+            DEPTH_CUTS.fetch_add(1, Relaxed);
+        }
+    }
 
     // Downsample depth for shadow maps that have occlusion culling enabled.
     if let Some(view_light_entities) = maybe_view_light_entities {
@@ -624,9 +674,18 @@ pub struct ViewDepthPyramid {
     persistent_owner: Option<RetainedViewEntity>,
     persistent_texture: Option<Texture>,
     shadow_history_source: std::sync::Mutex<Option<TextureViewId>>,
+    camera_reduction_frame: AtomicU64,
 }
 
 impl ViewDepthPyramid {
+    pub fn has_camera_reduction(&self, frame: u32) -> bool {
+        self.camera_reduction_frame.load(Relaxed) == u64::from(frame) + 1
+    }
+
+    fn record_camera_reduction(&self, frame: u32) {
+        self.camera_reduction_frame.store(u64::from(frame) + 1, Relaxed);
+    }
+
     fn can_reuse_held_shadow(&self, held: Option<&PlatinumHeldShadowDepth>, source: TextureViewId) -> bool {
         self.persistent_texture.is_some()
             && held.is_some_and(|held| held.held && held.source == source)
@@ -695,6 +754,7 @@ impl ViewDepthPyramid {
                 persistent_texture: old.persistent_texture.clone(),
                 shadow_history_source: std::sync::Mutex::new(
                     *old.shadow_history_source.lock().unwrap_or_else(|e| e.into_inner())),
+                camera_reduction_frame: AtomicU64::new(old.camera_reduction_frame.load(Relaxed)),
             };
         }
 
@@ -737,6 +797,7 @@ impl ViewDepthPyramid {
                 persistent_owner: None,
                 persistent_texture: None,
                 shadow_history_source: std::sync::Mutex::new(None),
+                camera_reduction_frame: AtomicU64::new(0),
             };
         }
 
@@ -770,6 +831,7 @@ impl ViewDepthPyramid {
             persistent_owner,
             persistent_texture: persistent_owner.map(|_| depth_pyramid.texture),
             shadow_history_source: std::sync::Mutex::new(None),
+            camera_reduction_frame: AtomicU64::new(0),
         }
     }
 

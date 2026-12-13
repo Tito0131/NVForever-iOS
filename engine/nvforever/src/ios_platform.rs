@@ -716,7 +716,8 @@ pub(crate) fn sample_performance(
     let (direct_writes,direct_elements,direct_indices)=bevy::render::render_resource::platinum_direct_sparse_totals();
     let _=writeln!(line,"geometry_direct_sparse cumulative_direct_writes={direct_writes} cumulative_elements={direct_elements} cumulative_index_bytes_avoided={direct_indices}");
     let (raw_partial,raw_saved)=bevy::render::render_resource::platinum_raw_upload_totals();
-    let _=writeln!(line,"geometry_raw_uploads cumulative_partial_writes={raw_partial} cumulative_logical_upload_bytes_skipped={raw_saved}");
+    let _=writeln!(line,"geometry_raw_uploads cumulative_partial_writes={raw_partial} cumulative_logical_upload_bytes_skipped={raw_saved} cumulative_whole_uploads_skipped={} includes_exact_byte_matches=true",bevy::render::render_resource::platinum_raw_whole_uploads_skipped());
+    let _=writeln!(line,"geometry_build_job_uploads cumulative={:?} order=[nonempty_tables,requested_logical_bytes,avoided_logical_bytes,whole_uploads_avoided] meaning=read_only_uniform_tables_not_indirect_output",bevy::render::batching::gpu_preprocessing::platinum_build_job_upload_totals());
     let (rigid_residency, rigid_inputs, rigid_bounds, empty_mesh_tasks)=bevy::pbr::platinum_rigid_residency_totals();
     let _=writeln!(line,"geometry_residency enabled={rigid_residency} cumulative_identical_rigid_inputs_retained={rigid_inputs} cumulative_identical_bounds_retained={rigid_bounds} cumulative_empty_worker_jobs_skipped={empty_mesh_tasks}");
     let (persistent_hiz, hiz_allocations, hiz_reuses, held_hiz_skips)=bevy::core_pipeline::mip_generation::experimental::depth::platinum_hiz_totals();

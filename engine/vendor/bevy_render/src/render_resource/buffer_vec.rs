@@ -56,18 +56,30 @@ impl<T: NoUninit> RawBufferVec<T> {
     /// CPU writes. Each `queue.write_buffer` is a copy with its own barrier at the start of
     /// the frame's submission, and the GPU waits for idle at each.
     pub fn write_buffer_if_changed(&mut self, device: &RenderDevice, queue: &RenderQueue) {
+        self.write_buffer_if_changed_counted(device, queue);
+    }
+
+    /// Same CPU-exclusive ownership contract as write_buffer_if_changed.
+    /// Returns logical bytes omitted from the requested write, not bus traffic.
+    pub fn write_buffer_if_changed_counted(&mut self, device: &RenderDevice, queue: &RenderQueue) -> u64 {
         if self.values.is_empty() {
-            return;
+            return 0;
         }
         self.reserve(self.values.len(), device);
         let Some(buffer) = &self.buffer else {
-            return;
+            return 0;
         };
         let bytes: &[u8] = &must_cast_slice(&self.values)[..self.item_size * self.values.len()];
         let same_buffer = self.last_buffer == Some(buffer.id());
         if same_buffer && same_writes_skipped() {
             if self.last_written == bytes {
-                return;
+                let avoided = bytes.len() as u64;
+                #[cfg(target_os = "ios")]
+                {
+                    RAW_UPLOAD_BYTES_SKIPPED.fetch_add(avoided, core::sync::atomic::Ordering::Relaxed);
+                    RAW_WHOLE_UPLOADS_SKIPPED.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+                }
+                return avoided;
             }
             // This API already requires CPU-exclusive ownership. On iOS
             // preserve unchanged prefix/suffix and issue at most one aligned
@@ -75,26 +87,32 @@ impl<T: NoUninit> RawBufferVec<T> {
             #[cfg(target_os = "ios")]
             if platinum_dirty_raw_uploads_enabled() && bytes.len() % 4 == 0 {
                 let range = dirty_raw_range(&self.last_written, bytes);
-                if let Some(range) = range {
+                let avoided = if let Some(range) = range {
                     queue.write_buffer(buffer, range.start as u64, &bytes[range.clone()]);
-                    RAW_UPLOAD_BYTES_SKIPPED.fetch_add((bytes.len() - range.len()) as u64, core::sync::atomic::Ordering::Relaxed);
+                    let avoided = (bytes.len() - range.len()) as u64;
+                    RAW_UPLOAD_BYTES_SKIPPED.fetch_add(avoided, core::sync::atomic::Ordering::Relaxed);
                     RAW_PARTIAL_UPLOADS.fetch_add(u64::from(range.len() < bytes.len()), core::sync::atomic::Ordering::Relaxed);
                     // Update only the modified span in the retained CPU copy.
                     self.last_written.resize(bytes.len(), 0);
                     self.last_written[range.clone()].copy_from_slice(&bytes[range]);
+                    avoided
                 } else {
                     // A shorter unchanged prefix needs no GPU write. A later
                     // regrowth will upload the newly exposed tail.
                     self.last_written.truncate(bytes.len());
-                    RAW_UPLOAD_BYTES_SKIPPED.fetch_add(bytes.len() as u64, core::sync::atomic::Ordering::Relaxed);
-                }
-                return;
+                    let avoided = bytes.len() as u64;
+                    RAW_UPLOAD_BYTES_SKIPPED.fetch_add(avoided, core::sync::atomic::Ordering::Relaxed);
+                    RAW_WHOLE_UPLOADS_SKIPPED.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+                    avoided
+                };
+                return avoided;
             }
         }
         queue.write_buffer(buffer, 0, bytes);
         self.last_written.clear();
         self.last_written.extend_from_slice(bytes);
         self.last_buffer = Some(buffer.id());
+        0
     }
 
     /// Creates a new [`RawBufferVec`] with the given [`BufferUsages`].
@@ -1140,6 +1158,12 @@ fn platinum_dirty_raw_uploads_enabled() -> bool {
 static RAW_UPLOAD_BYTES_SKIPPED: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 #[cfg(target_os = "ios")]
 static RAW_PARTIAL_UPLOADS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+#[cfg(target_os = "ios")]
+static RAW_WHOLE_UPLOADS_SKIPPED: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+#[cfg(target_os = "ios")]
+pub fn platinum_raw_whole_uploads_skipped() -> u64 {
+    RAW_WHOLE_UPLOADS_SKIPPED.load(core::sync::atomic::Ordering::Relaxed)
+}
 #[cfg(target_os = "ios")]
 pub fn platinum_raw_upload_totals() -> (u64, u64) {
     use core::sync::atomic::Ordering::Relaxed;

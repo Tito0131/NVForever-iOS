@@ -2905,15 +2905,26 @@ pub fn collect_buffers_for_phase<PI, GFBD>(
 /// into one range. The indirect parameters building shader handles each batch
 /// index on its own, so one dispatch over the merged range does the same work as
 /// one dispatch per range, without a barrier between each.
-fn coalesce_batch_ranges(ranges: &[Range<u32>]) -> Vec<Range<u32>> {
-    let mut merged: Vec<Range<u32>> = Vec::with_capacity(ranges.len());
-    for range in ranges {
-        match merged.last_mut() {
-            Some(last) if last.end == range.start => last.end = range.end,
-            _ => merged.push(range.clone()),
+fn coalesce_batch_ranges(ranges: &[Range<u32>]) -> impl Iterator<Item = Range<u32>> + '_ {
+    // Stream contiguous ranges instead of allocating a temporary Vec for
+    // every (view, phase, mesh class) each frame. Preserve producer order.
+    let mut ranges = ranges.iter().peekable();
+    core::iter::from_fn(move || {
+        let mut merged = ranges.next()?.clone();
+        while ranges.peek().is_some_and(|next| merged.end == next.start) {
+            merged.end = ranges.next().expect("peeked range").end;
         }
-    }
-    merged
+        Some(merged)
+    })
+}
+
+#[cfg(test)]
+#[test]
+fn platinum_streamed_ranges_preserve_original_coalescing() {
+    assert_eq!(coalesce_batch_ranges(&[]).collect::<Vec<_>>(), Vec::<Range<u32>>::new());
+    assert_eq!(coalesce_batch_ranges(&[0..3, 3..5, 5..5, 8..10, 10..12, 2..4])
+        .collect::<Vec<_>>(), vec![0..5, 8..12, 2..4]);
+    assert_eq!(coalesce_batch_ranges(&[5..8, 7..9, 9..10]).collect::<Vec<_>>(), vec![5..8, 7..10]);
 }
 
 /// A system, part of the render world, that gathers up the batch ranges from
@@ -3532,6 +3543,16 @@ pub fn write_indirect_parameters_buffers(
     });
 }
 
+// CPU-owned, read-only uniform data; unlike the indirect output and
+// metadata counters, the shader never modifies this table.
+#[cfg(target_os = "ios")]
+static PLATINUM_BUILD_JOB_UPLOADS: [core::sync::atomic::AtomicU64; 4] =
+    [const { core::sync::atomic::AtomicU64::new(0) }; 4];
+#[cfg(target_os = "ios")]
+pub fn platinum_build_job_upload_totals() -> [u64; 4] {
+    core::array::from_fn(|i| PLATINUM_BUILD_JOB_UPLOADS[i].load(Ordering::Relaxed))
+}
+
 /// A render-world system that writes the dynamic uniform buffer containing all
 /// [`IndirectParametersBuildJob`]s to the GPU.
 pub fn write_indirect_parameters_build_jobs(
@@ -3539,6 +3560,20 @@ pub fn write_indirect_parameters_build_jobs(
     render_queue: Res<RenderQueue>,
     mut indirect_parameters_build_jobs: ResMut<IndirectParametersBuildJobs>,
 ) {
+    #[cfg(target_os = "ios")]
+    if platinum_persistent_scene_enabled() {
+        let buffer = &mut indirect_parameters_build_jobs.buffer;
+        let bytes = (buffer.len() * size_of::<IndirectParametersBuildJob>()) as u64;
+        if bytes != 0 {
+            let avoided = buffer.write_buffer_if_changed_counted(&render_device, &render_queue);
+            for (counter, value) in PLATINUM_BUILD_JOB_UPLOADS.iter().zip([
+                1, bytes, avoided, u64::from(avoided == bytes)
+            ]) {
+                if value != 0 { counter.fetch_add(value, Ordering::Relaxed); }
+            }
+        }
+        return;
+    }
     indirect_parameters_build_jobs
         .buffer
         .write_buffer(&render_device, &render_queue);

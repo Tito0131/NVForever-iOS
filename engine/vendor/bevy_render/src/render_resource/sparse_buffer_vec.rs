@@ -624,8 +624,56 @@ where
         if self.should_perform_full_reupload(render_device) {
             self.write_entire_buffer(render_queue);
         } else {
+            #[cfg(target_os = "ios")]
+            if platinum_direct_sparse_enabled() && self.try_direct_sparse_upload(render_queue) {
+                return;
+            }
             self.prepare_sparse_upload(render_device, render_queue);
         }
+    }
+
+    // A contiguous dirty run needs neither index staging nor a GPU scatter
+    // dispatch. Only overwrite the exact changed elements: never bridge
+    // clean gaps or assume the GPU contents of those elements.
+    #[cfg(target_os = "ios")]
+    fn try_direct_sparse_upload(&mut self, render_queue: &RenderQueue) -> bool {
+        if self.needs_full_reupload || self.sparse_update_scheduled
+            || !self.staging_buffers.source_data.is_empty() || !self.staging_buffers.indices.is_empty()
+        {
+            return false;
+        }
+        let Some(range) = contiguous_dirty_range(&self.summary, &self.dirty_bits, self.values.len()) else {
+            return false;
+        };
+        let Some(buffer) = self.data_buffer.as_ref() else { return false; };
+        let stride = size_of::<T::Blob>();
+        if stride == 0 || stride % 4 != 0 {
+            return false;
+        }
+        let bytes = range.len() * stride;
+        let offset = range.start * stride;
+        // Same atomic blob representation and exclusive &mut access as
+        // write_entire_buffer. Queue order precedes the graph's consumers.
+        unsafe {
+            render_queue.write_buffer(buffer, offset as u64,
+                slice::from_raw_parts(self.values[range.clone()].as_ptr().cast::<u8>(), bytes));
+        }
+        // Admission proved these are all the dirty elements. Clear only
+        // summary-selected words rather than scanning the entire backing array.
+        for (summary_index, word) in self.summary.iter().enumerate() {
+            let bits = word.load(Ordering::Relaxed);
+            for bit in BitIter::new(bits) {
+                self.dirty_bits[summary_index * BITS_PER_WORD as usize + bit as usize]
+                    .store(0, Ordering::Relaxed);
+            }
+            word.store(0, Ordering::Relaxed);
+        }
+        DIRECT_SPARSE_WRITES.fetch_add(1, Ordering::Relaxed);
+        DIRECT_SPARSE_ELEMENTS.fetch_add(range.len() as u64, Ordering::Relaxed);
+        // At least one u32 index per element is no longer staged, excluding
+        // the additional metadata upload and GPU scatter traffic.
+        DIRECT_SPARSE_INDEX_BYTES.fetch_add(range.len() as u64 * 4, Ordering::Relaxed);
+        true
     }
 
     /// Returns true if the sparse buffer should perform a full reupload, either
@@ -963,6 +1011,67 @@ fn count_dirty_elements(summary: &[AtomicU64], dirty_bits: &[AtomicU64]) -> u32 
     }
 
     changed_element_count
+}
+
+// Use the existing two-level dirty bitset, visiting only marked words.
+ // Count equality with the enclosing span proves there are no clean gaps.
+#[cfg(any(target_os = "ios", test))]
+fn contiguous_dirty_range(summary: &[AtomicU64], dirty_bits: &[AtomicU64], len: usize) -> Option<core::ops::Range<usize>> {
+    let mut first = usize::MAX;
+    let mut end = 0usize;
+    let mut count = 0usize;
+    for (summary_index, word) in summary.iter().enumerate() {
+        for bit in BitIter::new(word.load(Ordering::Relaxed)) {
+            let word_index = summary_index * BITS_PER_WORD as usize + bit as usize;
+            let bits = dirty_bits.get(word_index)?.load(Ordering::Relaxed);
+            if bits == 0 { continue; }
+            let base = word_index * BITS_PER_WORD as usize;
+            first = first.min(base + bits.trailing_zeros() as usize);
+            end = end.max(base + BITS_PER_WORD as usize - bits.leading_zeros() as usize);
+            count += bits.count_ones() as usize;
+        }
+    }
+    if count > 0 && end <= len && end - first == count {
+        Some(first..end)
+    } else {
+        None
+    }
+}
+
+#[cfg(target_os = "ios")]
+fn platinum_direct_sparse_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("NVF_PLATINUM_DIRECT_SPARSE").as_deref() != Some(std::ffi::OsStr::new("0")))
+}
+#[cfg(target_os = "ios")]
+static DIRECT_SPARSE_WRITES: AtomicU64 = AtomicU64::new(0);
+#[cfg(target_os = "ios")]
+static DIRECT_SPARSE_ELEMENTS: AtomicU64 = AtomicU64::new(0);
+#[cfg(target_os = "ios")]
+static DIRECT_SPARSE_INDEX_BYTES: AtomicU64 = AtomicU64::new(0);
+#[cfg(target_os = "ios")]
+pub fn platinum_direct_sparse_totals() -> (u64, u64, u64) {
+    (DIRECT_SPARSE_WRITES.load(Ordering::Relaxed), DIRECT_SPARSE_ELEMENTS.load(Ordering::Relaxed),
+        DIRECT_SPARSE_INDEX_BYTES.load(Ordering::Relaxed))
+}
+
+#[cfg(test)]
+mod platinum_direct_sparse_tests {
+    use super::*;
+    #[test]
+    fn contiguous_updates_cross_dirty_word_boundaries() {
+        let summary = [AtomicU64::new(3)];
+        let dirty = [AtomicU64::new(0xf000000000000000), AtomicU64::new(0xf)];
+        assert_eq!(contiguous_dirty_range(&summary, &dirty, 128), Some(60..68));
+        assert_eq!(contiguous_dirty_range(&summary, &dirty, 67), None);
+        dirty[1].store(0b1011, Ordering::Relaxed);
+        assert_eq!(contiguous_dirty_range(&summary, &dirty, 128), None);
+        dirty[0].store(0, Ordering::Relaxed);
+        dirty[1].store(1, Ordering::Relaxed);
+        assert_eq!(contiguous_dirty_range(&summary, &dirty, 128), Some(64..65));
+        dirty[1].store(0, Ordering::Relaxed);
+        assert_eq!(contiguous_dirty_range(&summary, &dirty, 128), None);
+    }
 }
 
 /// Prepares all GPU resources necessary to perform a sparse buffer update,

@@ -646,7 +646,7 @@ pub(crate) fn sample_performance(
     // asynchronously; a present commit is not proof of a displayed frame.
     let (commits_now,_)=wgpu::hal::metal::platinum_metal_operations();
     let (graph_now,_)=wgpu::hal::metal::platinum_graph_spans();
-    let (scope_now,_,_)=wgpu::hal::metal::platinum_gpu_labels();
+    let scope_now=wgpu::hal::metal::platinum_gpu_buffer_counts();
     if let Some((old_commits,old_graph,old_scope))=s.native_work_window.replace((commits_now,graph_now,scope_now)) {
         let commits:[u64;5]=core::array::from_fn(|i|commits_now[i].saturating_sub(old_commits[i]));
         let scopes:[u64;4]=core::array::from_fn(|i|scope_now[i].saturating_sub(old_scope[i]));

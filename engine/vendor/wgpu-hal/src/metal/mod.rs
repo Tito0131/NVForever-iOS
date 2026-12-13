@@ -904,8 +904,11 @@ mod platinum_gpu {
     // [valid, invalid, sum us, max us, pending].
     static LABELS: Mutex<Vec<(String, [u64; 5])>> = Mutex::new(Vec::new());
     static UNTRACKED_LABELS: atomic::AtomicU64 = atomic::AtomicU64::new(0);
+    pub(super) fn buffer_counts() -> [u64; 4] {
+        core::array::from_fn(|i| BUFFERS[i].load(Relaxed))
+    }
     pub(super) fn labels() -> ([u64; 4], Vec<(String, [u64; 5])>, u64) {
-        (core::array::from_fn(|i| BUFFERS[i].load(Relaxed)),
+        (buffer_counts(),
          LABELS.lock().clone(), UNTRACKED_LABELS.load(Relaxed))
     }
     static SAMPLES: Mutex<[[u64; 2]; 4]> = Mutex::new([[0; 2]; 4]);
@@ -1157,6 +1160,12 @@ pub fn platinum_empty_graph_elided() -> u64 { platinum_gpu::empty_elided() }
 #[cfg(target_os = "ios")]
 pub fn platinum_metal_operations() -> ([u64; 5], [u64; 7]) {
     platinum_gpu::operations()
+}
+
+/// Actual user command buffer counts without cloning or locking graph labels.
+#[cfg(target_os = "ios")]
+pub fn platinum_gpu_buffer_counts() -> [u64; 4] {
+    platinum_gpu::buffer_counts()
 }
 
 /// Actual user command buffer counts by submit scope and bounded sampled graph labels.

@@ -827,10 +827,13 @@ fn thermal_update(
         let consent = runtime.resolution_auto;
         let previous_workload=runtime.workload.rank;
         // Safety is independent of saved preferences and benchmark mode.
-        // Discretionary telemetry changes are isolated from benchmark runs
-        // when the automatic setting was explicitly turned off.
+        // Benchmark comparisons must opt into telemetry-driven adaptation.
+        // Persisted automatic settings cannot silently enable it for an A/B.
+        // OS thermal ceilings below remain independent of this selection.
         let enabled=true;
-        let discretionary=runtime.automatic_cap || settings.automatic || crate::ios_platform::benchmark_sustained_workload();
+        let discretionary=!crate::ios_platform::benchmark_active()
+            || crate::ios_platform::benchmark_sustained_workload()
+            || crate::ios_platform::thermal_speculation_enabled();
         let now=elapsed.as_millis().try_into().unwrap_or(u64::MAX);
         let gameplay=play.as_ref().is_some_and(|s|*s.get()==nvf_play::PlayState::Playing)
             && !loading.as_ref().is_some_and(|loading|loading.active())
@@ -847,7 +850,11 @@ fn thermal_update(
             wgpu::hal::metal::platinum_set_thermal_graph_pacing(runtime.workload.pace_graph(cap,status));
         } else {
             thermal_probe.reset();
-            if discretionary && !boundary && !runtime.suspended && gameplay {
+            if discretionary {
+                // Menu/loading gaps, missing readings and suspended probes are
+                // not cooling evidence. Invalidate sample comparisons and
+                // freeze discretionary recovery, retaining confirmed pressure.
+                // Explicit lifecycle interruption already resets the latch.
                 runtime.workload.restart_pressure_window();
             } else {
                 runtime.workload.clear_pressure();

@@ -189,6 +189,10 @@ pub struct WorkerTextures {
     /// Failed keys remain remembered after their one diagnostic is collected. Worker
     /// snapshots contain successes only, so removing failures would retry them forever.
     failed: Mutex<HashMap<(String, TextureUsage), Option<String>>>,
+    // Producers enqueue only new publications, never cache hits. Keep the
+    // directories for canonical handle lookup and negative caching.
+    #[cfg(any(target_os = "ios", test))]
+    pending: Mutex<PendingWorkerTextures>,
     /// Only workers loading the same resolved texture wait for each other. Weak entries
     /// do not keep a lock alive after its producer and waiters finish.
     loading: Mutex<TextureLoadGates>,
@@ -203,6 +207,31 @@ pub struct WorkerTextures {
     /// Authored material sets' scalar files and warnings (`crate::authored::find`), shared
     /// by the main thread and the workers.
     pub(crate) authored: crate::authored::Memo,
+}
+
+#[cfg(any(target_os = "ios", test))]
+#[derive(Default)]
+struct PendingWorkerTextures {
+    images: Vec<(String, TextureUsage)>,
+    failures: Vec<(String, TextureUsage)>,
+}
+
+#[cfg(target_os = "ios")]
+fn indexed_worker_publication_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("NVF_PLATINUM_INDEXED_TEXTURE_PUBLICATION").as_deref() != Some(std::ffi::OsStr::new("0")))
+}
+#[cfg(all(test, not(target_os = "ios")))]
+fn indexed_worker_publication_enabled() -> bool { true }
+
+#[cfg(target_os = "ios")]
+static TEXTURE_IDLE_COLLECTIONS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+#[cfg(target_os = "ios")]
+static TEXTURE_PUBLICATION_KEYS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+#[cfg(target_os = "ios")]
+pub fn platinum_texture_publication_totals() -> (bool,u64,u64) {
+    (indexed_worker_publication_enabled(), TEXTURE_IDLE_COLLECTIONS.load(Ordering::Relaxed),
+        TEXTURE_PUBLICATION_KEYS.load(Ordering::Relaxed))
 }
 
 struct WorkerTexture {
@@ -319,11 +348,23 @@ impl WorkerTextures {
         let decoded = match load(&key.0) {
             Ok(decoded) => decoded,
             Err(error) => {
-                self.failed.lock().expect("worker textures").insert(key, Some(error));
+                let mut failed = self.failed.lock().expect("worker textures");
+                #[cfg(any(target_os = "ios", test))]
+                if indexed_worker_publication_enabled() {
+                    // Publish the key before releasing the directory lock.
+                    // The consumer releases the pending lock before looking
+                    // in either directory, so the lock order cannot invert.
+                    self.pending.lock().expect("pending worker textures").failures.push(key.clone());
+                }
+                failed.insert(key, Some(error));
                 return None;
             }
         };
         let mut entries = self.entries.lock().expect("worker textures");
+        #[cfg(any(target_os = "ios", test))]
+        if indexed_worker_publication_enabled() && !entries.contains_key(&key) {
+            self.pending.lock().expect("pending worker textures").images.push(key.clone());
+        }
         let w = entries.entry(key).or_insert_with(|| WorkerTexture {
             handle: images.reserve_handle().typed::<Image>(),
             format: decoded.image.texture_descriptor.format,
@@ -811,6 +852,10 @@ impl TextureCache {
     /// the main thread loaded meanwhile keeps its own; the worker's copy stays for the
     /// materials made with it); the number put in. `now`: real seconds.
     pub fn take_workers(&mut self, images: &mut Assets<Image>, now: f64) -> usize {
+        #[cfg(any(target_os = "ios", test))]
+        if indexed_worker_publication_enabled() {
+            return self.take_pending_workers(images, now);
+        }
         let mut n = 0;
         let mut entries = self.workers.entries.lock().expect("worker textures");
         for (key, w) in entries.iter_mut() {
@@ -829,6 +874,51 @@ impl TextureCache {
             let Some(e) = error.take() else { continue };
             texture_failed(&mut self.failures, &key.0, &e);
             self.map.entry(key.clone()).or_insert(None);
+        }
+        self.generation += u64::from(n > 0);
+        n
+    }
+
+    // Drain pending keys before locking either directory. A producer racing
+    // this drain is either included now or leaves its key for the next call.
+    // A synchronously adopted texture may leave a stale key: image.take()
+    // and error.take() still make publication idempotent.
+    #[cfg(any(target_os = "ios", test))]
+    fn take_pending_workers(&mut self, images: &mut Assets<Image>, now: f64) -> usize {
+        let pending = {
+            let mut queue = self.workers.pending.lock().expect("pending worker textures");
+            if queue.images.is_empty() && queue.failures.is_empty() {
+                #[cfg(target_os = "ios")]
+                TEXTURE_IDLE_COLLECTIONS.fetch_add(1, Ordering::Relaxed);
+                return 0;
+            }
+            std::mem::take(&mut *queue)
+        };
+        #[cfg(target_os = "ios")]
+        TEXTURE_PUBLICATION_KEYS.fetch_add((pending.images.len()+pending.failures.len()) as u64, Ordering::Relaxed);
+        let mut n = 0;
+        if !pending.images.is_empty() {
+            let mut entries = self.workers.entries.lock().expect("worker textures");
+            for key in pending.images {
+                let Some(w) = entries.get_mut(&key) else { continue };
+                let Some(mut image) = w.image.take() else { continue };
+                filtering::publish(&mut image);
+                if images.insert(w.handle.id(), image).is_ok() {
+                    #[cfg(target_os = "ios")]
+                    observe_platinum_image(w.handle.id(), images, key.1);
+                    self.map.entry(key).or_insert_with(|| Some((w.handle.clone(), w.lacks_alpha)));
+                    n += 1;
+                }
+                w.stored_at = Some(now);
+            }
+        }
+        if !pending.failures.is_empty() {
+            let mut failed = self.workers.failed.lock().expect("worker textures");
+            for key in pending.failures {
+                let Some(e) = failed.get_mut(&key).and_then(Option::take) else { continue };
+                texture_failed(&mut self.failures, &key.0, &e);
+                self.map.entry(key).or_insert(None);
+            }
         }
         self.generation += u64::from(n > 0);
         n
@@ -2248,10 +2338,14 @@ pub(crate) mod bc5_tests {
         assert!(handles.iter().all(|h| *h == handles[0]));
         assert!(handles[0].2);
         assert_eq!(cache.workers.entries.lock().unwrap().len(), 1);
+        if indexed_worker_publication_enabled() {
+            assert_eq!(cache.workers.pending.lock().unwrap().images.len(), 1);
+        }
         // Main adoption runs before take_workers, using the worker's exact identity.
         let normal = cache.normal("signed.dds", &owned.data, &mut images, None).unwrap();
         assert_eq!(normal, (handles[0].0.clone(), true));
         assert_eq!(cache.take_workers(&mut images, 1.0), 0);
+        assert!(cache.workers.pending.lock().unwrap().images.is_empty());
         let snapshot = cache.snapshot(&images);
         assert_eq!(snapshot[&("textures\\signed.dds".into(), TextureUsage::Normal)], handles[0]);
         let isolated = WorkerTextures::default();

@@ -346,8 +346,14 @@ impl Cycle {
         matches!(self.phase, Phase::Reloading { .. } | Phase::ReloadOpen { .. } | Phase::ReloadRound { .. } | Phase::ReloadClose { .. })
     }
 
-    fn has_round(&self) -> bool {
-        self.no_ammo || self.magazine >= self.ammo_use
+    fn next_shot_free(&self) -> bool {
+        self.free_fourth && self.shots % 4 == 3
+    }
+
+    /// The ammunition gate must agree with the actual shot consumption,
+    /// including a recycled fourth shot with fewer than ammo_use rounds.
+    pub fn has_round(&self) -> bool {
+        self.no_ammo || self.next_shot_free() || self.magazine >= self.ammo_use
     }
 
     fn can_reload(&self, carried: u32) -> bool {
@@ -392,7 +398,7 @@ impl Cycle {
     /// Mobile accessibility: a held trigger may request the next semi-auto shot at
     /// the existing Ready boundary, never earlier or with an empty magazine.
     pub fn repeat_held_semi_auto(&mut self) {
-        if !self.automatic && !self.no_ammo && matches!(self.phase, Phase::Ready) && self.magazine >= self.ammo_use && self.magazine > 0 { self.held = false; }
+        if !self.automatic && !self.no_ammo && matches!(self.phase, Phase::Ready) && self.has_round() && (self.magazine > 0 || self.next_shot_free()) { self.held = false; }
     }
 
     pub fn step(&mut self, t: &CombatTuning, i: Input) -> Vec<Event> {
@@ -486,7 +492,7 @@ impl Cycle {
                         break;
                     }
                     dt -= left;
-                    let free = self.free_fourth && (self.shots + 1).is_multiple_of(4);
+                    let free = self.next_shot_free();
                     // The magazine emptied after the pull (an Ammo Swap, its rounds taken
                     // from the inventory): no shot, and the pull is answered as one on an
                     // empty magazine.
@@ -496,7 +502,7 @@ impl Cycle {
                         click = true;
                         continue;
                     }
-                    self.shots += 1;
+                    self.shots = self.shots.wrapping_add(1);
                     let rounds = if self.no_ammo || free { 0 } else { self.ammo_use };
                     self.magazine -= rounds;
                     out.push(Event::Fired { rounds });

@@ -203,6 +203,13 @@ impl CombatForms {
         self.item_health_with(item, |id| self.armor.get(&id).cloned())
     }
 
+    /// Maximum health of the particular weapon instance, including its installed
+    /// durability mods. Keep base item_health for record-level queries.
+    pub fn item_health_with_mods(&self, item: FormId, mods: u8) -> i32 {
+        if mods == 0 { return self.item_health(item); }
+        self.weapons.get(&item).map_or_else(|| self.item_health(item), |w| w.modded(mods).health)
+    }
+
     /// [`CombatForms::item_health`] using a caller-supplied effective [`ArmorStats`] lookup
     /// (for live `SetObjectHealth` and `TempCloneForm` armour).
     pub fn item_health_with(&self, item: FormId, armor_lookup: impl Fn(FormId) -> Option<crate::data::ArmorStats>) -> i32 {

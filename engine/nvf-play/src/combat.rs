@@ -4032,7 +4032,7 @@ pub(crate) fn fire(
     // owner's playtest 2026-11-10: let go at once, the throw was seen twice, the clip from
     // its start in the mode's slow time and the rest of it after the mode; design.]
     if let Some(point) = vats_shot {
-        if cycle.reloading() || cycle.jammed() || (!cycle.no_ammo && cycle.magazine < cycle.ammo_use) {
+        if cycle.reloading() || cycle.jammed() || !cycle.has_round() {
             info!("combat: the VATS mode shot could not leave (reloading, jammed or empty)");
             if let Some(v) = vats.as_deref_mut() {
                 v.throw_left();
@@ -4132,7 +4132,7 @@ pub(crate) fn fire(
         && mobile.as_deref().is_some_and(|m| m.firearm_held && m.weapon == Some(id.0))
         && !vats.as_deref().is_some_and(|v| v.holds_input()) && vats_shot.is_none()
         && !c.self_ammo && !cycle.no_ammo && cycle.regen.is_none()
-        && matches!(cycle.phase, Phase::Ready) && cycle.magazine < cycle.ammo_use
+        && matches!(cycle.phase, Phase::Ready) && !cycle.has_round()
         && cycle.magazine < cycle.clip_size && carried > 0
         && (!empty_only || cycle.magazine == 0);
     let events = cycle.step(&c.tuning, Input { trigger, reload: (reload || touch_reload) && !god, dt: own_dt, carried });
@@ -4201,7 +4201,7 @@ pub(crate) fn fire(
                 anim.attacks += 1;
                 c.last_shot = c.time;
                 stats.shots += 1;
-                if rounds > 0 && !god {
+                if rounds > 0 && !god && cycle.regen.is_none() {
                     if let Some(a) = c.ammo {
                         let _ = sim.world.remove_item(FormId::PLAYER_REF, a, rounds as i32);
                         spent_ammo_item(&mut c.spent_rng, &mut stats, script.as_deref_mut(), &mut sim, &c.forms, id, a);
@@ -4728,8 +4728,9 @@ pub fn wear_weapon(
     if forms.weapons.get(&item).is_some_and(|w| w.embedded) {
         return None;
     }
-    let health = forms.item_health(item);
-    let w = condition::wear_item(sim.world.inventory_mut(actor).ok()?, item, points, health)?;
+    let inv = sim.world.inventory_mut(actor).ok()?;
+    let health = forms.item_health_with_mods(item, inv.mods_in_use(item));
+    let w = condition::wear_item(inv, item, points, health)?;
     if actor == FormId::PLAYER_REF {
         stats.weapon_wear += (w.before - w.after) * health as f32;
     }
@@ -4811,10 +4812,13 @@ fn wear_actor_weapon(
     if actor == FormId::PLAYER_REF || points <= 0.0 || !npc_weapon_wears(forms, item) {
         return;
     }
+    // Capture capacity before wear can break and drop the actual weapon.
+    let mods = sim.world.peek(actor).and_then(|s|s.inventory.as_ref()).map_or(0,|inv|inv.mods_in_use(item));
+    let health = forms.item_health_with_mods(item, mods);
     let Some(w) = wear_weapon(forms, sim, stats, None, Some(broken), script, actor, item, points, Some(at)) else { return };
     let e = stats.npc_weapon_wear.entry((actor.0, item.0)).or_insert(NpcWeaponWear { first: w.before, ..NpcWeaponWear::default() });
     e.attacks += 1;
-    e.points += (w.before - w.after) * forms.item_health(item) as f32;
+    e.points += (w.before - w.after) * health as f32;
     e.last = w.after;
 }
 

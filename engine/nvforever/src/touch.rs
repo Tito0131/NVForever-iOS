@@ -2152,6 +2152,8 @@ fn mobile_back(
     active_menu: Option<Res<nvf_play::menu::ActiveMenu>>,
     container_tiles: Option<Res<nvf_play::tiles::container_menu::ContainerTiles>>,
     barter_tiles: Option<Res<nvf_play::tiles::barter_menu::BarterTiles>>,
+    repair: Option<Res<nvf_play::pipboy::repair::PipRepair>>,
+    modding: Option<Res<nvf_play::pipboy::item_mod::PipItemMod>>,
 ) {
     let (Ok(w),Ok((mut node,mut visible)))=(window.single(),button.single_mut()) else {return;};
     let safe=safe.as_deref().copied().unwrap_or_default();
@@ -2166,7 +2168,8 @@ fn mobile_back(
     let item_owns_back=active_menu.as_deref().and_then(|m|m.0.as_ref()).is_some_and(|m|
         matches!(m.mode,nvf_play::menu::model::Mode::Container(_) | nvf_play::menu::model::Mode::Barter(_)) && m.quantity.is_none())
         && !item_tiled;
-    let show=state.mobile_item_menu && !item_owns_back && !state.suspended && w.focused && layout.editor.is_none();
+    let original_maintenance=repair.as_ref().is_some_and(|r| r.is_open()) || modding.as_ref().is_some_and(|m| m.is_open());
+    let show=state.mobile_item_menu && !item_owns_back && !original_maintenance && !state.suspended && w.focused && layout.editor.is_none();
     visible.set_if_neq(if show {Visibility::Inherited} else {Visibility::Hidden});
     if show && touches.iter_just_released().any(|t| bounds.contains(t.start_position()) && bounds.contains(t.position()) && t.position().distance(t.start_position())<18.0) {
         close.write(nvf_play::menu::MenuInput(nvf_play::menu::model::Command::Close));

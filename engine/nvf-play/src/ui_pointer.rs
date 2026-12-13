@@ -77,9 +77,56 @@ impl TouchUiCapture {
     pub fn pointer_suppressed(&self) -> bool { self.pointer_suppressed }
 }
 
+// The selection menus used to activate rows on touch-down, so a drag
+// could toggle a trait/perk before the finger had a chance to scroll.
+// One contact owns the gesture; only a short release produces a click.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SelectionPage { Traits(u64), Perks(i32) }
+#[derive(Clone, Copy)]
+struct SelectionContact { id:u64, start:Vec2, sent:i32, moved:bool }
+#[derive(Resource, Default)]
+pub(crate) struct SelectionTouch {
+    page:Option<SelectionPage>,
+    contact:Option<SelectionContact>,
+    pub(crate) tap:Option<Vec2>,
+    pub(crate) steps:i32,
+}
+impl SelectionTouch {
+    pub(crate) fn active(&self)->bool {self.page.is_some()}
+    fn update(&mut self, page:Option<SelectionPage>, touches:&Touches, allowed:impl Fn(u64)->bool, hardware:bool) {
+        self.tap=None; self.steps=0;
+        if self.page!=page || hardware {self.contact=None;}
+        self.page=page;
+        if page.is_none() || hardware {return;}
+        if let Some(t)=touches.iter_just_pressed().find(|t|allowed(t.id())) {
+            if self.contact.is_none() && t.start_position().is_finite() {
+                self.contact=Some(SelectionContact{id:t.id(),start:t.start_position(),sent:0,moved:false});
+            }
+        }
+        let Some(mut c)=self.contact else{return;};
+        if !allowed(c.id) || touches.iter_just_canceled().any(|t|t.id()==c.id) {
+            self.contact=None; return;
+        }
+        let ended=touches.iter_just_released().find(|t|t.id()==c.id);
+        let Some(t)=ended.or_else(||touches.get_pressed(c.id)) else {self.contact=None;return;};
+        let delta=t.position()-c.start;
+        if !delta.is_finite() {self.contact=None;return;}
+        c.moved |= delta.length()>14.0;
+        if c.moved && delta.y.abs()>=delta.x.abs() {
+            let total=(-delta.y/40.0).trunc() as i32;
+            self.steps=(total.saturating_sub(c.sent)).clamp(-16,16);
+            c.sent=c.sent.saturating_add(self.steps);
+        }
+        if ended.is_some() {
+            if !c.moved {self.tap=Some(t.position());}
+            self.contact=None;
+        } else {self.contact=Some(c);}
+    }
+}
+
 impl Plugin for UiPointerPlugin {
     fn build(&self, app: &mut App) {
-        app.add_systems(PreUpdate, update_pointer_state.in_set(UiSystems::Focus).after(InputSystems));
+        app.init_resource::<SelectionTouch>().add_systems(PreUpdate, update_pointer_state.in_set(UiSystems::Focus).after(InputSystems));
     }
 }
 
@@ -184,10 +231,12 @@ fn update_pointer_state(
     mut states: Query<(Entity, &mut PointerState)>,
     (pad_pointer, platform): (Option<Res<crate::pad::pointer::PadPointer>>, Option<Res<crate::pad::PlatformInputGate>>),
     touch_owner: Option<Res<TouchUiCapture>>,
+    (mut selection, chargen, levelup, paused, console): (Option<ResMut<SelectionTouch>>, Option<Res<crate::chargen::ChargenMenus>>, Option<Res<crate::levelup::LevelUpMenu>>, Option<Res<crate::pause::Paused>>, Option<Res<crate::console::Console>>),
 ) {
     #[cfg(target_os="ios")]
     let _ios_profile=crate::ios_diagnostics::span(8);
     if platform.as_ref().is_some_and(|g| !g.allows_actions()) {
+        if let Some(s)=selection.as_deref_mut() {*s=SelectionTouch::default();}
         to_reset.clear(); places.clear();
         for (_, mut state) in &mut states { state.set_if_neq(PointerState::None); }
         return;
@@ -199,8 +248,16 @@ fn update_pointer_state(
     let primary_window = primary_window.iter().next();
     let touch_allowed = |id| platform.as_ref().is_none_or(|g| g.allows_touch(id))
         && touch_owner.as_ref().is_none_or(|owner| owner.allows(id));
-    let released = mouse.just_released(MouseButton::Left) || touches.iter_just_released().any(|t| touch_allowed(t.id()));
-    let clicked = mouse.just_pressed(MouseButton::Left) || touches.iter_just_pressed().any(|t| touch_allowed(t.id()));
+    let hardware=mouse.pressed(MouseButton::Left) || mouse.just_pressed(MouseButton::Left) || mouse.just_released(MouseButton::Left);
+    let page=if cfg!(target_os="ios") && !sleeping && !paused.as_ref().is_some_and(|p|p.0) && !console.as_ref().is_some_and(|c|c.open) {
+        chargen.as_ref().and_then(|s|s.traits_open()).filter(|s|!s.answered).map(|s|SelectionPage::Traits(s.generation))
+            .or_else(||levelup.as_ref().and_then(|s|s.perk_touch_level()).map(SelectionPage::Perks))
+    } else {None};
+    if let Some(s)=selection.as_deref_mut(){s.update(page,&touches,touch_allowed,hardware);}
+    let selection_active=selection.as_ref().is_some_and(|s|s.active());
+    let tap=selection.as_ref().and_then(|s|s.tap);
+    let released = mouse.just_released(MouseButton::Left) || if selection_active {tap.is_some()} else {touches.iter_just_released().any(|t| touch_allowed(t.id()))};
+    let clicked = mouse.just_pressed(MouseButton::Left) || if selection_active {tap.is_some()} else {touches.iter_just_pressed().any(|t| touch_allowed(t.id()))};
 
     // The pointer in each window camera's viewport, in physical pixels.
     let cursor: EntityHashMap<Vec2> = cameras
@@ -212,9 +269,9 @@ fn update_pointer_state(
             let window = windows.get(window.entity()).ok()?;
             let origin = camera.physical_viewport_rect().map(|r| r.min.as_vec2()).unwrap_or_default();
             let mouse_position = window.physical_cursor_position().filter(|_| !sleeping);
-            let touch_position = || touches.iter().chain(touches.iter_just_pressed())
+            let touch_position = || if selection_active {tap.map(|p|p*window.scale_factor())} else {touches.iter().chain(touches.iter_just_pressed())
                 .chain(touches.iter_just_released()).find(|t| touch_allowed(t.id()))
-                .map(|t| t.position() * window.scale_factor());
+                .map(|t| t.position() * window.scale_factor())};
             // A passive retained mouse coordinate is not a fresh touch's position.
             // An admitted mouse hold/press/release keeps its existing priority.
             let mouse_active = mouse.pressed(MouseButton::Left)

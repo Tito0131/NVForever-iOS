@@ -69,6 +69,9 @@ pub struct LevelUpMenu {
 }
 
 impl LevelUpMenu {
+    pub(crate) fn perk_touch_level(&self)->Option<i32> {
+        self.open.as_ref().filter(|m| !self.answered && m.page==model::Page::Perks).map(|m|m.level)
+    }
     /// [design, #2403 / file refs] Read-only page, list position and allocation
     /// progress (`model::LevelUp`); hover and redraw flags do not count.
     pub fn progress(&self) -> Option<impl std::fmt::Debug + '_> {
@@ -276,6 +279,7 @@ fn input(
     sim: Option<ResMut<SimState>>,
     mut sounds: MessageWriter<UiSound>,
     tweaks: Option<Res<crate::tweaks::TweakSettings>>,
+    selection: Option<Res<crate::ui_pointer::SelectionTouch>>,
 ) {
     let keys = keys.snapshot();
     use KeyCode::*;
@@ -320,6 +324,9 @@ fn input(
         let wheel_sets = tweaks.as_ref().is_some_and(|t| t.levelup_wheel);
         let on_skills = st.open.as_ref().is_some_and(|m| m.page == model::Page::Skills);
         let hovered_part = st.open.as_ref().and_then(|m| m.hover);
+        if !on_skills {
+            if let Some(s)=selection.as_ref().filter(|s|s.active() && s.steps!=0) {ops.push((Op::Scroll(s.steps),"touch swipe"));}
+        }
         for op in levelup_wheel_ops(wheel, wheel_sets, on_skills, hovered_part) {
             ops.push((op, "wheel"));
         }

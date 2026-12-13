@@ -1308,6 +1308,17 @@ fn draw(
     }
 }
 
+/// The quantized visible meter state, independent of changes smaller than a tick.
+#[derive(Clone, Copy, PartialEq)]
+struct PipPaint {
+    hp: usize,
+    ap: usize,
+    enemy: (usize, usize),
+    after: Option<(usize, usize)>,
+    hp_colour: Color,
+    ap_colour: Color,
+}
+
 /// Set the bars' ticks on whole pixels when the view's size changes, and light those the
 /// values call for.
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
@@ -1324,14 +1335,17 @@ fn pips(
     real: Res<Time<Real>>,
     mut set_for: Local<Option<(f32, f32)>>,
     mut tick: Local<Option<Option<Handle<Image>>>>,
+    mut painted: Local<Option<PipPaint>>,
     (tweaks, mut rebuild): (Option<Res<crate::tweaks::TweakSettings>>, crate::interface::HudRebuild),
 ) {
     // The HUD made again (`draw`): its new rows get their ticks.
     if rebuild.stale() {
         *set_for = None;
+        *painted = None;
         return;
     }
     if !view.shown && !view.enemy_shown {
+        *painted = None;
         return;
     }
     let Ok(window) = windows.single() else { return };
@@ -1362,41 +1376,47 @@ fn pips(
             });
         }
         *set_for = Some(key);
+        *painted = None; // paint the newly spawned entities on the next frame
         return;
     }
     let enemy = target.0.as_ref().map_or(0.0, |t| t.health);
     // The player's tweak: the HP and AP bars red when low [design: docs/design/tweaks.md].
     let (red_hp, red_ap) = tweaks.as_ref().map_or((0.0, 0.0), |t| (t.red_hp_below, t.red_ap_below));
     let low = |value: f32, below: f32| below > 0.0 && value < below;
-    let (hp_red, ap_red) = (low(view.health, red_hp), low(view.action_points, red_ap));
-    // In VATS the ticks the damage in sight would take are faint (`TargetHealth::after`):
-    // the bar empties towards its middle, so they are its outer lit ticks.
-    let after = target.0.as_ref().and_then(|t| t.after).map(|a| lit_middle(a, ENEMY_PIPS));
-    for (pip, mut v, mut image, mut fill) in &mut ticks {
-        let red = match pip.bar {
-            Bar::Health => Some(hp_red),
-            Bar::ActionPoints => Some(ap_red),
-            Bar::Enemy => None,
-        };
-        if let Some(red) = red {
-            set_tick_colour(image.as_deref_mut(), fill.as_deref_mut(), if red { crime_colour() } else { amber(METER_BRIGHTNESS) });
-        }
+    let meter_colour = |red| if red { crime_colour() } else { amber(METER_BRIGHTNESS) };
+    let next = PipPaint {
+        hp: lit(view.health, PIPS),
+        ap: lit(view.action_points, PIPS),
+        enemy: lit_middle(enemy, ENEMY_PIPS),
+        after: target.0.as_ref().and_then(|t| t.after).map(|a| lit_middle(a, ENEMY_PIPS)),
+        hp_colour: meter_colour(low(view.health, red_hp)),
+        ap_colour: meter_colour(low(view.action_points, red_ap)),
+    };
+    // VATS damage previews retain the original real-time blink.
+    let animated = next.after.is_some();
+    if *painted == Some(next) && !animated {
+        return;
+    }
+    let alpha = if animated { sight_alpha(real.elapsed_secs()) } else { 1.0 };
+    for (pip, mut v, image, fill) in &mut ticks {
         let on = match pip.bar {
-            Bar::Health => pip.index < lit(view.health, PIPS),
-            Bar::ActionPoints => PIPS - 1 - pip.index < lit(view.action_points, PIPS),
+            Bar::Health => {
+                set_tick_colour(image, fill, next.hp_colour);
+                pip.index < next.hp
+            }
+            Bar::ActionPoints => {
+                set_tick_colour(image, fill, next.ap_colour);
+                PIPS - 1 - pip.index < next.ap
+            }
             Bar::Enemy => {
-                let (from, to) = lit_middle(enemy, ENEMY_PIPS);
-                (from..to).contains(&pip.index)
+                let strength = if next.after.is_some_and(|(from, to)| !(from..to).contains(&pip.index)) { alpha } else { 1.0 };
+                set_tick_alpha(image, fill, strength);
+                (next.enemy.0..next.enemy.1).contains(&pip.index)
             }
         };
         v.set_if_neq(if on { Visibility::Inherited } else { Visibility::Hidden });
-        if pip.bar == Bar::Enemy {
-            // They blink, from faint to whole and back, in real time (the world may stand
-            // still).
-            let alpha = if after.is_some_and(|(from, to)| !(from..to).contains(&pip.index)) { sight_alpha(real.elapsed_secs()) } else { 1.0 };
-            set_tick_alpha(image, fill, alpha);
-        }
     }
+    *painted = Some(next);
 }
 
 /// `colour` at a brightness (0 to 255, as the interface files give it), its alpha kept.
@@ -1433,14 +1453,14 @@ fn set_tick_alpha(image: Option<impl DerefMut<Target = ImageNode>>, fill: Option
 /// [`set_tick_alpha`]. Painting a pictured tick's transparent background too made a solid
 /// block that hid `hud_tick_mark.dds`'s fade towards the top [observed: owner's
 /// screenshot 2026-11-18, #2951; from #1892 on].
-fn set_tick_colour(image: Option<&mut ImageNode>, fill: Option<&mut BackgroundColor>, colour: Color) {
+fn set_tick_colour(image: Option<impl DerefMut<Target = ImageNode>>, fill: Option<impl DerefMut<Target = BackgroundColor>>, colour: Color) {
     match (image, fill) {
-        (Some(image), _) => {
+        (Some(mut image), _) => {
             if image.color != colour {
                 image.color = colour;
             }
         }
-        (None, Some(fill)) => {
+        (None, Some(mut fill)) => {
             if fill.0 != colour {
                 fill.0 = colour;
             }
@@ -1459,7 +1479,7 @@ fn texts(
     mut images: ResMut<Assets<Image>>,
     formats: Option<Res<CompressedImageFormatSupport>>,
     mut face_: Local<Option<Face>>,
-    mut shown: Local<(Option<String>, Option<String>, Option<(Sneak, Option<String>)>, Option<String>)>,
+    mut shown: Local<(Option<(Option<(u32, u32)>, String, bool)>, Option<String>, Option<(Sneak, Option<String>)>, Option<String>)>,
     ammo: Query<Entity, With<AmmoText>>,
     name: Query<Entity, With<EnemyName>>,
     stats: Query<Entity, With<EnemyStats>>,
@@ -1478,14 +1498,13 @@ fn texts(
     }
     let face_ = face_.get_or_insert_with(|| face(FONT, plain_font(36.0, 15.0), data.as_deref(), &mut images, bc_supported(formats.as_deref())));
     let font = &face_.font;
-    let text = ammo_text(view.weapon.ammo);
+    let count = view.weapon.ammo;
     let abbrev = view.weapon.abbrev.as_deref().unwrap_or("");
-    // Both texts make the key: swapping ammo of the same count changes only the label.
-    // The player's tweak: the ammo's label under the count [design: docs/design/tweaks.md].
+    // Compare source values before formatting. Same-count ammo swaps still repaint.
     let under = tweaks.as_ref().is_some_and(|t| t.ammo_label_under);
-    let key = format!("{abbrev}|{text}|{under}");
-    if shown.0.as_deref() != Some(key.as_str()) {
+    if !shown.0.as_ref().is_some_and(|(n, label, below)| *n == count && label.as_str() == abbrev && *below == under) {
         if let Ok(e) = ammo.single() {
+            let text = ammo_text(count);
             let places = Places::new(font);
             commands.entity(e).despawn_related::<Children>().with_children(|p| {
                 if let Some(line) = font.lines(&text, None).into_iter().next() {
@@ -1499,18 +1518,18 @@ fn texts(
                     }
                 }
             });
-            shown.0 = Some(key);
+            shown.0 = Some((count, abbrev.to_owned(), under));
         }
     }
-    let enemy = target.0.as_ref().map(|t| t.name.clone());
-    if shown.1 != enemy {
+    let enemy = target.0.as_ref().map(|t| t.name.as_str());
+    if shown.1.as_deref() != enemy {
         if let Ok(e) = name.single() {
             commands.entity(e).despawn_related::<Children>().with_children(|p| {
-                if let Some(line) = enemy.as_deref().and_then(|n| font.lines(n, None).into_iter().next()) {
+                if let Some(line) = enemy.and_then(|n| font.lines(n, None).into_iter().next()) {
                     set_line(p, face_, &line, centred_x(font, &line, ENEMY_MIDDLE), ENEMY_NAME_BASE, crime_colour());
                 }
             });
-            shown.1 = enemy;
+            shown.1 = enemy.map(str::to_owned);
         }
     }
     // Living Anatomy: "Health … DT …" centred under the name, in its colour.
@@ -1525,8 +1544,8 @@ fn texts(
             shown.3 = anatomy;
         }
     }
-    let sneak_now = view.sneak.map(|s| (s, view.detected_by.clone().filter(|_| s == Sneak::Detected)));
-    if shown.2 != sneak_now {
+    let sneak_now = view.sneak.map(|s| (s, view.detected_by.as_deref().filter(|_| s == Sneak::Detected)));
+    if shown.2.as_ref().map(|(s, by)| (*s, by.as_deref())) != sneak_now {
         if let Ok(e) = sneak.single() {
             commands.entity(e).despawn_related::<Children>().with_children(|p| {
                 if let Some((s, by)) = &sneak_now {
@@ -1537,7 +1556,7 @@ fn texts(
                     }
                 }
             });
-            shown.2 = sneak_now;
+            shown.2 = sneak_now.map(|(s, by)| (s, by.map(str::to_owned)));
         }
     }
 }
@@ -1723,7 +1742,7 @@ mod tests {
             assert_eq!(image.color, colour);
             assert_eq!(fill.0, Color::NONE);
             let mut block = BackgroundColor(Color::WHITE);
-            set_tick_colour(None, Some(&mut block), colour);
+            set_tick_colour(None::<&mut ImageNode>, Some(&mut block), colour);
             assert_eq!(block.0, colour);
         }
     }

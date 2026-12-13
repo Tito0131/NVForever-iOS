@@ -216,8 +216,14 @@ pub fn camera_driver(
     // wgpu records HAL draws at finish(), not when a render pass is
     // dropped. Finish any preceding root work before publishing receipts.
     #[cfg(target_os = "ios")]
-    if bevy_render::renderer::platinum_icb_enabled() {
+    // Snapshot admission for this driver invocation. A fatal error may turn
+    // the bridge off mid-camera, but outstanding receipts still need retirement.
+    // Parked lanes can only reopen during the next begin_frame.
+    let icb_camera_barrier = bevy_render::renderer::platinum_icb_camera_barrier_required();
+    #[cfg(target_os = "ios")]
+    if icb_camera_barrier {
         world.resource_mut::<PendingCommandBuffers>().platinum_finish_icb_camera();
+        PLATINUM_ICB_CAMERA_BOUNDARIES[0].fetch_add(1, core::sync::atomic::Ordering::Relaxed);
     }
     for root_view in root_views {
         let mut run_schedule = true;
@@ -311,9 +317,12 @@ pub fn camera_driver(
             // but the next view may reuse the same indirect buffer and range.
             // Encode this camera's draws now, without submitting the queue.
             #[cfg(target_os = "ios")]
-            if bevy_render::renderer::platinum_icb_enabled() {
+            if icb_camera_barrier {
                 world.resource_mut::<PendingCommandBuffers>().platinum_finish_icb_camera();
                 bevy_render::renderer::platinum_icb_end_camera(world.resource::<RenderDevice>());
+                PLATINUM_ICB_CAMERA_BOUNDARIES[1].fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+            } else {
+                PLATINUM_ICB_CAMERA_BOUNDARIES[2].fetch_add(1, core::sync::atomic::Ordering::Relaxed);
             }
         }
     }
@@ -330,6 +339,15 @@ pub fn camera_driver(
 
 #[cfg(target_os = "ios")]
 static PLATINUM_MISSING_TARGET_SKIPS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+#[cfg(target_os = "ios")]
+static PLATINUM_ICB_CAMERA_BOUNDARIES: [core::sync::atomic::AtomicU64; 3] =
+    [const { core::sync::atomic::AtomicU64::new(0) }; 3];
+
+#[cfg(target_os = "ios")]
+pub fn platinum_icb_camera_boundary_totals() -> [u64; 3] {
+    core::array::from_fn(|i| PLATINUM_ICB_CAMERA_BOUNDARIES[i].load(core::sync::atomic::Ordering::Relaxed))
+}
 
 #[cfg(target_os = "ios")]
 pub fn platinum_missing_target_skips() -> u64 {

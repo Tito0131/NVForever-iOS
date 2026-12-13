@@ -208,6 +208,12 @@ static SHARED_CONTEXTS: core::sync::atomic::AtomicU64 = core::sync::atomic::Atom
 static SHARED_REUSES: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 #[cfg(target_os = "ios")]
 static SHARED_SEALS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+#[cfg(target_os = "ios")]
+static CROSS_CAMERA_TAILS_RECLAIMED: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+#[cfg(target_os = "ios")]
+pub fn platinum_cross_camera_tails_reclaimed() -> u64 {
+    CROSS_CAMERA_TAILS_RECLAIMED.load(core::sync::atomic::Ordering::Relaxed)
+}
 
 /// Ordered recording is selected at startup by the device profile or the
 /// explicit benchmark override. Keep full encoder tracing on its separate
@@ -262,7 +268,7 @@ fn platinum_cross_camera_enabled() -> bool {
     // Native ICB receipts must be consumed before the next camera's producer
     // can retire or replace them. Never share a tail across those cameras.
     platinum_shared_camera_enabled() && platinum_batch_finish_enabled()
-        && !super::platinum_icb_enabled()
+        && !super::platinum_icb_camera_barrier_required()
         && *ENABLED.get_or_init(|| std::env::var_os("NVF_PLATINUM_CROSS_CAMERA_ENCODER").as_deref()
             != Some(std::ffi::OsStr::new("0")))
 }
@@ -289,6 +295,9 @@ pub fn platinum_record_camera(world: &mut World, schedule: impl bevy_ecs::schedu
     let tail = if cross_camera {
         world.resource_mut::<PendingCommandBuffers>().platinum_take_camera_tail()
     } else { None };
+    if tail.is_some() {
+        CROSS_CAMERA_TAILS_RECLAIMED.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+    }
     PLATINUM_RECORDING.with(|s| {
         let mut state = s.borrow_mut();
         assert!(state.is_none(), "nested shared camera recording");

@@ -741,6 +741,7 @@ pub(crate) fn sample_performance(
     let (rate_rejects,expired_targets,deadline_fallbacks,headroom_us)=winit::platform::ios::platinum_display_timing_totals();
     let _=writeln!(line,"native_display_timing cumulative_rate_rejects={rate_rejects} cumulative_expired_targets={expired_targets} cumulative_deadline_fallbacks={deadline_fallbacks} last_admission_headroom_us={headroom_us} meaning=display_target_not_gpu_completion");
     let _=writeln!(line,"late_flush_merge cumulative_merged={} requested={}",bevy::render::renderer::platinum_merged_finalizations(),std::env::var_os("NVF_PLATINUM_MERGE_LATE_FLUSH").as_deref()==Some(std::ffi::OsStr::new("1")));
+    let _=writeln!(line,"native_icb_camera_boundaries cumulative={:?} order=[root_finish_barriers,camera_finish_barriers,camera_barriers_avoided] cross_camera_tails_reclaimed={} meaning=cpu_recording_boundaries_not_gpu_commits",bevy::core_pipeline::schedule::platinum_icb_camera_boundary_totals(),bevy::render::renderer::platinum_cross_camera_tails_reclaimed());
     let (direct_timeouts,deferred_reconfigures)=bevy::render::view::window::platinum_direct_recovery_totals();
     let _=writeln!(line,"presentation_recovery cumulative_direct_timeouts={direct_timeouts} cumulative_deferred_reconfigures={deferred_reconfigures} cumulative_missing_target_camera_skips={}",bevy::core_pipeline::schedule::platinum_missing_target_skips());
     if let (Some(g),Some(v))=(graphics.as_deref(),status.as_deref()) {let _=writeln!(line,"upscaler_status={}",v.describe(g.upscaler));}

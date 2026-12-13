@@ -12,6 +12,13 @@ pub use wgpu::hal::metal::{PlatinumIcbPhase, PlatinumIcbPipeline, platinum_depth
     platinum_main_icb_enabled, platinum_icb_phase_enabled, platinum_icb_note_producer_skip};
 pub fn platinum_icb_enabled() -> bool { wgpu::hal::metal::platinum_icb_enabled() }
 
+/// Session configuration is not evidence that a producer can publish a receipt.
+/// Admission can reopen at the next frame boundary; keep begin_frame polling
+/// even when both lanes are currently parked.
+pub fn platinum_icb_camera_barrier_required() -> bool {
+    platinum_main_icb_enabled() || platinum_depth_icb_enabled()
+}
+
 pub struct PlatinumIndexedIcbBatch<'a> {
     pub arguments: &'a Buffer,
     pub indices: &'a Buffer,

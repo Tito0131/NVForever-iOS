@@ -198,6 +198,13 @@ pub fn skill_badge(skill: &str) -> Option<&'static str> {
 /// times its shots a second (the fire rate of an automatic weapon, else its attack shots a
 /// second, else one) [hypothesis: the GECK's DPS calculator uses the damage and an
 /// automatic weapon's fire rate, GECK wiki Weapons].
+pub(crate) fn weapon_damage(w: &fnv_combat::data::WeaponStats, condition: f32) -> f32 {
+    // Total damage per attack, before skill, ammo, target armour and criticals.
+    // Split Beam is represented separately from base_damage in combat data.
+    w.base_damage.max(0) as f32 * w.split_beam_mult.unwrap_or(1.0)
+        * fnv_combat::damage::condition_mult(condition)
+}
+
 pub fn weapon_dps(w: &fnv_combat::data::WeaponStats, condition: f32) -> f32 {
     let per_second = if w.automatic && w.fire_rate > 0.0 {
         w.fire_rate
@@ -206,7 +213,7 @@ pub fn weapon_dps(w: &fnv_combat::data::WeaponStats, condition: f32) -> f32 {
     } else {
         1.0
     };
-    w.base_damage.max(0) as f32 * fnv_combat::damage::condition_mult(condition) * per_second
+    weapon_damage(w, condition) * per_second
 }
 
 /// One card of the figures, canvas units inside the figures' rectangle.
@@ -326,7 +333,11 @@ pub fn info_of(r: &Row, combat: Option<&crate::combat::Combat>, sim: &mut SimSta
             if r.kind == Some(ItemKind::Weapon) {
                 // Match barter's pre-multiplier unit value, including the
                 // current condition and the undepreciated attached mods.
-                r.worth(&crate::menu::barter::Prices::from_settings(&sim.forms))
+                let prices = crate::menu::barter::Prices::from_settings(&sim.forms);
+                let mods_value = if r.mods == 0 { 0 } else if sim.forms.item(r.item).is_some() {
+                    sim.forms.mods_value(r.item, r.mods)
+                } else { r.mods_value };
+                r.value.map(|v| prices.value_at(v, r.condition.or(r.at)) + mods_value as f32)
             } else { r.value.map(|v| v as f32) }
         }).flatten().and_then(|v| figure(v * n, false)),
         condition: r.condition.filter(|_| matches!(r.kind, Some(ItemKind::Weapon | ItemKind::Armor))),
@@ -345,18 +356,19 @@ pub fn info_of(r: &Row, combat: Option<&crate::combat::Combat>, sim: &mut SimSta
                 let w = &w;
                 // Binoculars and the like are weapons without damage: no DAM or STR
                 // [hypothesis].
-                i.first = (w.base_damage > 0).then(|| (FirstStat::Damage, built_in_label("sInventoryDamage"), w.base_damage.to_string()));
+                i.first = (w.base_damage > 0).then(|| (FirstStat::Damage, built_in_label("sInventoryDamage"), format!("{:.0}", weapon_damage(w, r.condition.or(r.at).unwrap_or(1.0)))));
+                i.weight = (!hidden).then(|| figure(w.weight * n, true)).flatten();
                 i.strength = (w.strength_req > 0).then_some(w.strength_req);
                 i.badge = w.skill.as_deref().and_then(skill_badge).map(str::to_string);
                 i.skill_req = i.badge.is_some().then_some(w.skill_req);
                 if w.base_damage > 0 {
-                    i.dps = Some(format!("{:.0}", weapon_dps(w, r.condition.unwrap_or(1.0))));
+                    i.dps = Some(format!("{:.0}", weapon_dps(w, r.condition.or(r.at).unwrap_or(1.0))));
                 }
                 // The player's tweak compares with the weapon in hand, both whole [design: docs/design/tweaks.md].
                 if tweaks.compare_weapons && w.base_damage > 0 {
                     let held = sim.world.equipment(FormId::PLAYER_REF).unwrap_or_default().into_iter().find(|&e| sim.forms.item(e).is_some_and(|it| it.kind == ItemKind::Weapon));
                     if let Some(cur) = held.filter(|&e| e != r.item).and_then(|e| cf.and_then(|f| f.weapons.get(&e))) {
-                        let dam = i64::from(w.base_damage) - i64::from(cur.base_damage);
+                        let dam = (weapon_damage(w, 1.0) - weapon_damage(cur, 1.0)).round() as i64;
                         let dps = weapon_dps(w, 1.0) - weapon_dps(cur, 1.0);
                         if let Some((_, _, v)) = i.first.as_mut() {
                             *v = format!("{v} ({dam:+})");
@@ -1291,6 +1303,16 @@ mod tests {
         assert_eq!(HINTS.x, MAIN.width());
         // The key room stays inside the canvas (checked when the test compiles).
         const { assert!(MAIN.max.x + frame::HINT_KEY_ROOM <= crate::pipboy::CANVAS.x) };
+    }
+
+    #[test]
+    fn condition_and_split_beam_both_change_displayed_attack_damage() {
+        let base = fnv_combat::data::WeaponStats { base_damage: 65, ..Default::default() };
+        let modified = fnv_combat::data::WeaponStats { split_beam_mult: Some(1.3), ..base.clone() };
+        assert_eq!(weapon_damage(&base, 1.0), 65.0);
+        assert!((weapon_damage(&modified, 1.0) - 84.5).abs() < 0.001);
+        assert!(weapon_damage(&modified, 0.5) < weapon_damage(&modified, 1.0));
+        assert!(weapon_damage(&modified, 0.5) > weapon_damage(&base, 0.5));
     }
 
     #[test]

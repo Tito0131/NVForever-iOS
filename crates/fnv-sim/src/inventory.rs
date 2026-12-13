@@ -595,6 +595,31 @@ impl Inventory {
         true
     }
 
+    /// Consume exactly the offered donor and repair the exact target, as one
+    /// validated transaction. A kit (donor_extra=None) can use any free unit.
+    /// Validate both groups before mutating: never consume the target as a
+    /// donor or lose a donor if the target no longer exists.
+    pub fn repair_one_with(&mut self, item: FormId, from: Extra, donor: FormId,
+                           donor_extra: Option<Extra>, condition: f32) -> bool {
+        if from.live || !condition.is_finite() || condition <= from.condition_or_whole() {return false;}
+        if !self.items.get(&item).is_some_and(|s|s.groups.iter().any(|g|g.0==from && g.1>0)) {return false;}
+        let Some(s)=self.items.get(&donor) else {return false;};
+        let candidate=s.groups.iter().filter(|g|{
+            !g.0.live && !g.0.equipped && donor_extra.is_none_or(|e|e==g.0)
+                && g.1 > i32::from(item==donor && g.0==from)
+        }).min_by_key(|g|!g.0.is_plain()).map(|g|g.0);
+        let Some(extra)=candidate else {return false;};
+        // Exact group, not the broader condition/mod pick (which can select
+        // another owner's or the target's copy).
+        let s=self.items.get_mut(&donor).expect("validated donor");
+        let g=s.groups.iter_mut().find(|g|g.0==extra && g.1>0).expect("validated donor group");
+        g.1-=1;
+        s.groups.retain(|g|g.1>0);
+        if s.groups.is_empty() {self.items.remove(&donor);}
+        // Target was validated above and the donor count excludes that unit.
+        self.set_condition_one(item,from,condition)
+    }
+
     /// Give one unit of the group `from` of `item` another condition (a fraction), keeping
     /// its owner and whether it is worn: a repair. A condition of 1 or more is whole and
     /// kept as none. Returns false when no unit of `item` has that extra data.
@@ -981,6 +1006,24 @@ mod tests {
         assert!(!inv.clear_equipped(gun));
         assert_eq!(serde_json::to_string(&inv).unwrap(), r#"{"0x00000020":2}"#);
         assert!(!Inventory::new().set_equipped(gun));
+    }
+
+    #[test]
+    fn repair_consumes_the_exact_donor_and_never_loses_it_on_stale_target() {
+        let item=FormId(1);
+        let target=Extra {condition:Some(0.4),owner:Some(FormId(9)),..Extra::default()};
+        let donor=Extra {condition:Some(0.4),owner:Some(FormId(8)),..Extra::default()};
+        let mut inv=Inventory::new();
+        inv.add_extra(item,1,target);
+        inv.add_extra(item,1,donor);
+        let old=inv.clone();
+        assert!(!inv.repair_one_with(item, target, item, Some(target), 0.6));
+        assert_eq!(inv,old);
+        assert!(!inv.repair_one_with(item, Extra::default(), item, Some(donor), 0.6));
+        assert_eq!(inv,old);
+        assert!(inv.repair_one_with(item,target,item,Some(donor),0.6));
+        assert_eq!(inv.count(item),1);
+        assert_eq!(inv.groups().next().unwrap().1,Extra{condition:Some(0.6),..target});
     }
 
     #[test]

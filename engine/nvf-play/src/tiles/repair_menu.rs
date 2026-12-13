@@ -811,7 +811,9 @@ pub(crate) fn feed(mut script: ResMut<ScriptState>, switch: Res<TileMenus>, from
                 row_acted = true;
                 tiles.on_rows = true;
                 tiles.asked = Some(index);
-                RepairInput::Click(index)
+                if mobile.tap && matches!(c.by, fnv_ui::input::By::Pointer) {
+                    RepairInput::TouchUse(index)
+                } else {RepairInput::Click(index)}
             }
             RepairTile::Repair => RepairInput::Use,
             RepairTile::Cancel => RepairInput::Cancel,
@@ -844,7 +846,11 @@ pub(crate) fn feed(mut script: ResMut<ScriptState>, switch: Res<TileMenus>, from
     // `super::stats_menu::feed`).
     let under = at.and_then(|at| fnv_ui::input::hit(ui, &[menu], at, &fnv_ui::input::no_measure)).and_then(|h| tiles.clicked(ui, h.tile));
     let under_row = if let Some(RepairTile::Row(i)) = under { tiles.row_at(i) } else { None };
-    match follow_hover(&mut state.acted, under_row, settled) {
+    // A released touch already carries the donor index. A transient missing
+    // mouse pointer must not undo it or require another tap.
+    match if mobile.native && !mobile.held && !mobile.tap {
+        None
+    } else {follow_hover(&mut state.acted, under_row, settled)} {
         Some(Some(i)) => {
             tiles.on_rows = true;
             tiles.asked = Some(i);

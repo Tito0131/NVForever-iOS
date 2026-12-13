@@ -93,6 +93,9 @@ pub enum RepairInput {
     Hover(usize),
     /// A click on the row at this place: chooses it, or uses the part already chosen.
     Click(usize),
+    /// A validated touch release on a donor. Selection and use are one step,
+    /// independent of whether a preceding hover was delivered.
+    TouchUse(usize),
 }
 
 /// A row of the repair list under the pointer.
@@ -122,7 +125,9 @@ fn on_row_over(over: On<PointerOver>, rows: Query<&RepairRow>, repair: Res<PipRe
 
 fn on_row_click(click: On<PointerClick>, rows: Query<&RepairRow>, mut out: MessageWriter<RepairInput>) {
     if let Ok(r) = rows.get(click.entity) {
-        out.write(RepairInput::Click(r.0));
+        out.write(if click.pointer_id == super::touch_items::POINTER {
+            RepairInput::TouchUse(r.0)
+        } else { RepairInput::Click(r.0) });
     }
 }
 
@@ -405,7 +410,12 @@ pub fn keys(
         if let RepairInput::Click(i) = step {
             info!("pipboy repair: clicked row {i}");
         }
-        let step = resolve(repair.0.as_ref().map(|s| s.selected), step);
+        let step = if let RepairInput::TouchUse(index)=step {
+            let Some(s)=repair.0.as_mut() else {continue;};
+            if index > s.offer.parts.len() {continue;}
+            s.selected=index;
+            if index==0 {RepairInput::Hover(0)} else {RepairInput::Use}
+        } else {resolve(repair.0.as_ref().map(|s| s.selected), step)};
         match (repair.0.as_mut(), step) {
             (None, RepairInput::Open) => {
                 // The player's tweak: repairing only at a workbench [design: docs/design/tweaks.md].
@@ -464,7 +474,7 @@ pub fn keys(
                 s.first = crate::menu::model::keep_in_view(s.first, s.selected, s.offer.parts.len() + 1, SHOWN);
             }
             (Some(s), RepairInput::Hover(i)) => s.selected = i.min(s.offer.parts.len()),
-            (Some(_), RepairInput::Click(_)) => {}
+            (Some(_), RepairInput::Click(_) | RepairInput::TouchUse(_)) => {}
             (Some(_), RepairInput::Cancel) => {
                 info!("pipboy repair: cancel");
                 sounds.write(UiSound { menu: UiMenu::Repair, event: UiEvent::Back });
@@ -480,9 +490,8 @@ pub fn keys(
                 let to = s.after(&part);
                 let o = &s.offer;
                 let done = sim.world.inventory_mut(FormId::PLAYER_REF).is_ok_and(|inv| {
-                    let pick = if part.kit { Pick::ANY } else { Pick::row(Some(part.condition), part.extra.mods) };
-                    let taken: i32 = inv.take_at(part.item, 1, pick).iter().map(|g| g.1).sum();
-                    taken == 1 && inv.set_condition_one(o.item, o.extra, to)
+                    inv.repair_one_with(o.item, o.extra, part.item,
+                        if part.kit {None} else {Some(part.extra)}, to)
                 });
                 let mut next = None;
                 if done {
@@ -919,6 +928,17 @@ mod tests {
         assert_eq!(resolve(Some(0), RepairInput::Click(0)), RepairInput::Hover(0));
         assert_eq!(resolve(None, RepairInput::Click(1)), RepairInput::Hover(1));
         assert_eq!(resolve(Some(1), RepairInput::Down), RepairInput::Down);
+    }
+
+    #[test]
+    fn touch_release_repairs_without_a_prior_hover() {
+        let mut app=key_app(false,0.5,2);
+        app.world_mut().resource_mut::<PipRepair>().0.as_mut().unwrap().selected=0;
+        app.world_mut().write_message(RepairInput::TouchUse(1));
+        app.update();
+        assert!(repaired_unit(&mut app).condition_or_whole()>0.5);
+        let mut sim=app.world_mut().resource_mut::<SimState>();
+        assert_eq!(sim.world.inventory_mut(FormId::PLAYER_REF).unwrap().count(FormId(1)),2);
     }
 
     #[test]

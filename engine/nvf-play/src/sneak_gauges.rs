@@ -197,6 +197,7 @@ fn draw(
     mut root: Query<&mut Visibility, With<GaugeRoot>>,
     mut segments: Query<(&Segment, &mut BackgroundColor, &mut Outline)>,
     windows: Query<&Window, With<bevy::window::PrimaryWindow>>,
+    mut painted: Local<Option<([usize; 2], Option<usize>, Color, Color, Val, Val)>>,
 ) {
     let show = gauges.on && view.shown && view.sneak.is_some();
     let Ok(mut vis) = root.single_mut() else { return };
@@ -208,6 +209,7 @@ fn draw(
         }
     }
     if !show {
+        *painted = None;
         return;
     }
     let dt = time.delta_secs();
@@ -230,11 +232,21 @@ fn draw(
         let f = w.scale_factor();
         (Val::Px(wd / f), Val::Px(off / f))
     });
+    let counts = g.shown.map(|value| (0..SEGMENTS).take_while(|&k| (k as f32 + 0.5) / SEGMENTS as f32 <= value).count());
+    let bright = amber(255.0);
+    let dim = amber(60.0);
+    let key = (counts, mark, bright, dim, width, offset);
+    // Smoothing and telemetry continue every frame; only the paint is retained.
+    // A scale rebuild creates a hidden root, which re-enters above on its first paint.
+    if *painted == Some(key) && !vis.is_changed() {
+        return;
+    }
+    *painted = Some(key);
+    let mark_colour = cover_colour();
     for (s, mut c, mut o) in &mut segments {
-        let lit = (s.k as f32 + 0.5) / SEGMENTS as f32 <= g.shown[s.bar];
-        c.0 = amber(if lit { 255.0 } else { 60.0 });
+        c.set_if_neq(BackgroundColor(if s.k < counts[s.bar] { bright } else { dim }));
         let marked = s.bar == 1 && mark == Some(s.k);
-        let want = if marked { cover_colour() } else { Color::NONE };
+        let want = if marked { mark_colour } else { Color::NONE };
         if o.color != want || (marked && (o.width != width || o.offset != offset)) {
             o.color = want;
             o.width = width;

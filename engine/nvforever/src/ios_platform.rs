@@ -423,6 +423,7 @@ pub(crate) struct PerformanceSample {
     durations: Vec<f32>, cpu_at: Option<f64>, thread_at: Option<f64>, cpu_wall_at:Option<std::time::Instant>, events: String,
     swap_totals:Option<(u64,u64,u64,u64)>,
     native_draw_totals: Option<[[u64;5];8]>,
+    native_work_window: Option<([u64;5],[u64;8],[u64;4])>,
     icb_failure_examples_count: usize,
     state_changes:u32,
     camera_samples:u32, skyward_frames:u32, camera_forward_y_bounds:Option<(f32,f32)>,
@@ -493,7 +494,7 @@ pub(crate) fn sample_performance(
     let Ok(w)=windows.single() else {return;};
     let dt=time.delta_secs();
     if !w.focused || !dt.is_finite() || dt<=0.0 || dt>3.0 {
-        s.elapsed=0.0;s.frames=0;s.peak=0.0;s.slow=0;s.durations.clear();s.cpu_at=None;s.thread_at=None;s.cpu_wall_at=None;s.native_draw_totals=None;s.camera_samples=0;s.skyward_frames=0;s.camera_forward_y_bounds=None;phases.sums=[0.0;6];phases.frames=0;let _=crate::crash::alloc_snapshot();return;
+        s.elapsed=0.0;s.frames=0;s.peak=0.0;s.slow=0;s.durations.clear();s.cpu_at=None;s.thread_at=None;s.cpu_wall_at=None;s.native_draw_totals=None;s.native_work_window=None;s.camera_samples=0;s.skyward_frames=0;s.camera_forward_y_bounds=None;phases.sums=[0.0;6];phases.frames=0;let _=crate::crash::alloc_snapshot();return;
     }
     let now_state=play.as_deref().map(|v|*v.get());
     if now_state!=s.state {
@@ -639,6 +640,25 @@ pub(crate) fn sample_performance(
         let _=writeln!(line,"native_draw_window_total frames={} encoded_calls={} encoded_calls_per_sampled_frame={:.2} render_passes_per_sampled_frame={:.2}",s.frames,calls,calls as f64/frames,total[0] as f64/frames);
     } else {
         let _=writeln!(line,"native_draw_window baseline_only=true");
+    }
+    // Compare short windows, not lifetime averages that hide thermal
+    // regressions or mix 30/45/60 FPS phases. Queue counters are sampled
+    // asynchronously; a present commit is not proof of a displayed frame.
+    let (commits_now,_)=wgpu::hal::metal::platinum_metal_operations();
+    let (graph_now,_)=wgpu::hal::metal::platinum_graph_spans();
+    let (scope_now,_,_)=wgpu::hal::metal::platinum_gpu_labels();
+    if let Some((old_commits,old_graph,old_scope))=s.native_work_window.replace((commits_now,graph_now,scope_now)) {
+        let commits:[u64;5]=core::array::from_fn(|i|commits_now[i].saturating_sub(old_commits[i]));
+        let scopes:[u64;4]=core::array::from_fn(|i|scope_now[i].saturating_sub(old_scope[i]));
+        let valid=graph_now[1].saturating_sub(old_graph[1]);
+        let rejected=graph_now[2].saturating_sub(old_graph[2]);
+        let span=graph_now[3].saturating_sub(old_graph[3]);
+        let per_present=(commits[3]!=0).then(||commits[0] as f64/commits[3] as f64);
+        let per_second=cpu_window.filter(|v|*v>0.0).map(|v|commits[0] as f64/v);
+        let graph_ms=(valid!=0).then(||span as f64/valid as f64/1000.0);
+        let _=writeln!(line,"native_work_window user_commits={} present_commits={} user_commits_per_present_commit={per_present:?} user_commits_per_second={per_second:?} scope_delta={scopes:?} scope_order=[untagged,graph,copy,finalization] graph_valid_samples={valid} graph_rejected_samples={rejected} mean_graph_span_ms={graph_ms:?} meaning=asynchronous_window_not_displayed_frame_gpu_time",commits[0],commits[3]);
+    } else {
+        let _=writeln!(line,"native_work_window baseline_only=true");
     }
     profiler::report(&mut line,&mut s.swap_totals);
     let n=phases.frames.max(1) as f64;

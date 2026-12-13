@@ -617,8 +617,34 @@ fn cull(
     mut clusters: Local<ClusterFrame>,
     mut shadow_scratch: Local<Vec<Shadow>>,
     mut previous_cell: Local<Option<Option<u32>>>,
+    covered: (Option<Res<State<nvf_play::PlayState>>>, Option<Res<nvf_play::loading::Loading>>,
+        Query<(), With<nvf_play::interface::OpaqueMobileMenu>>,
+        Query<&Camera, With<crate::menu_view::MenuUiCamera>>, Query<&Camera, With<Camera3d>>),
+    mut covered_last: Local<bool>,
 ) {
     let rooms = &mut *rooms;
+    // Only a proven opaque surface with the existing camera hold fully applied
+    // can defer visibility work. Do not infer coverage from PlayState::Menu.
+    let (play, loading, opaque, menu_ui, world_cameras) = covered;
+    let covered_now = cfg!(target_os = "ios")
+        && play.as_ref().is_some_and(|s| *s.get() == nvf_play::PlayState::Menu)
+        && !loading.as_ref().is_some_and(|l| l.active())
+        && !opaque.is_empty()
+        && menu_ui.single().is_ok_and(|cam| cam.is_active)
+        && !world_cameras.iter().any(|cam| cam.is_active);
+    if covered_now {
+        if !*covered_last {
+            *covered_last = true;
+            info!("rooms: retaining visibility while opaque menu holds all 3D cameras");
+        }
+        // Change ticks and removal messages may expire while covered. Force a full
+        // membership/bounds rebuild on return, not an incremental stale update.
+        *previous_cell = None;
+        return;
+    }
+    if std::mem::take(&mut *covered_last) {
+        info!("rooms: refreshing visibility after opaque menu");
+    }
     if rooms.rooms.is_empty() && rooms.planes.is_empty() && rooms.hidden_now == 0 {
         indexed.clear();
         return;

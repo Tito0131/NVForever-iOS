@@ -209,6 +209,121 @@ impl PreparedPart {
     }
 }
 
+// Each kind of actor asset retains its Task and receives completion notices
+// independently, preserving the established publication order.
+#[derive(Default)]
+struct ActorCompletionQueue {
+    #[cfg(any(target_os = "ios", test))]
+    keys: Arc<std::sync::Mutex<Vec<String>>>,
+}
+#[cfg(any(target_os = "ios", test))]
+struct ActorCompletionNotice {
+    keys: Arc<std::sync::Mutex<Vec<String>>>,
+    key: Option<String>,
+}
+#[cfg(any(target_os = "ios", test))]
+impl Drop for ActorCompletionNotice {
+    fn drop(&mut self) {
+        if let Some(key) = self.key.take() {
+            self.keys.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(key);
+        }
+    }
+}
+#[cfg(target_os = "ios")]
+fn indexed_actor_completion_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("NVF_PLATINUM_INDEXED_ACTOR_COMPLETION").as_deref() != Some(std::ffi::OsStr::new("0")))
+}
+#[cfg(all(test, not(target_os = "ios")))]
+fn indexed_actor_completion_enabled() -> bool { true }
+
+#[cfg(target_os = "ios")]
+static ACTOR_POLLS_AVOIDED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+#[cfg(target_os = "ios")]
+static ACTOR_NOTICE_POLLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+#[cfg(target_os = "ios")]
+pub fn platinum_actor_completion_totals() -> (bool,u64,u64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    (indexed_actor_completion_enabled(), ACTOR_POLLS_AVOIDED.load(Relaxed), ACTOR_NOTICE_POLLS.load(Relaxed))
+}
+
+impl ActorCompletionQueue {
+    fn spawn<T: Send + 'static>(&self, key: &str, work: impl FnOnce() -> T + Send + 'static) -> Task<T> {
+        #[cfg(any(target_os = "ios", test))]
+        let notice = indexed_actor_completion_enabled().then(|| ActorCompletionNotice {
+            keys: self.keys.clone(), key: Some(key.to_owned()),
+        });
+        #[cfg(not(any(target_os = "ios", test)))]
+        let _ = key;
+        crate::read_pool::read_pool().spawn(async move {
+            #[cfg(any(target_os = "ios", test))]
+            let _notice = notice;
+            work()
+        })
+    }
+
+    fn collect<T: Send + 'static>(&self, tasks: &mut HashMap<String, Task<T>>) -> Vec<(String,T)> {
+        let mut done = Vec::new();
+        #[cfg(any(target_os = "ios", test))]
+        if indexed_actor_completion_enabled() {
+            let keys = {
+                let mut pending = self.keys.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                std::mem::take(&mut *pending)
+            };
+            #[cfg(target_os = "ios")]
+            {
+                use std::sync::atomic::Ordering::Relaxed;
+                ACTOR_POLLS_AVOIDED.fetch_add(tasks.len().saturating_sub(keys.len()) as u64, Relaxed);
+                ACTOR_NOTICE_POLLS.fetch_add(keys.len() as u64, Relaxed);
+            }
+            let mut retry = Vec::new();
+            for key in keys {
+                // A synchronous clip request may already have consumed or
+                // cancelled the task; stale notices are harmless.
+                let Some(task) = tasks.get_mut(&key) else { continue };
+                match check_ready(task) {
+                    Some(result) => {
+                        tasks.remove(&key);
+                        done.push((key,result));
+                    }
+                    // Notice drop precedes the executor publishing Ready.
+                    // Keep the key until the task has really completed.
+                    None => retry.push(key),
+                }
+            }
+            if !retry.is_empty() {
+                self.keys.lock().unwrap_or_else(std::sync::PoisonError::into_inner).extend(retry);
+            }
+            return done;
+        }
+        tasks.retain(|key,task| match check_ready(task) {
+            Some(result) => { done.push((key.clone(),result)); false }
+            None => true,
+        });
+        done
+    }
+}
+
+#[cfg(test)]
+mod platinum_actor_completion_tests {
+    use super::*;
+    #[test]
+    fn unwind_preserves_notice_and_stale_keys_are_discarded() {
+        if !indexed_actor_completion_enabled() { return; }
+        let queue = ActorCompletionQueue::default();
+        let keys = queue.keys.clone();
+        let caught = std::panic::catch_unwind(move || {
+            let _notice = ActorCompletionNotice { keys, key: Some("clip".into()) };
+            panic!("simulated worker failure");
+        });
+        assert!(caught.is_err());
+        assert_eq!(queue.keys.lock().unwrap().as_slice(), &["clip".to_string()]);
+        let mut tasks: HashMap<String,Task<()>> = HashMap::new();
+        assert!(queue.collect(&mut tasks).is_empty());
+        assert!(queue.keys.lock().unwrap().is_empty());
+    }
+}
+
 /// Prepared skeletons and parts by archive path; `None` remembers a failure. Materials
 /// with a replaced base texture are cached by (path, shape, texture).
 #[derive(Resource, Default)]
@@ -232,6 +347,10 @@ pub struct ActorParts {
     /// nothing (so an actor does not wait for them).
     texture_reads: HashMap<String, Task<TextureFiles>>,
     textures_unread: std::collections::HashSet<String>,
+    part_completion: ActorCompletionQueue,
+    skeleton_completion: ActorCompletionQueue,
+    texture_completion: ActorCompletionQueue,
+    clip_completion: ActorCompletionQueue,
     pub failures: Vec<String>,
 }
 
@@ -339,14 +458,7 @@ impl ActorParts {
     /// stores, the part into the cache) and skeletons read; drop skeletons nobody took in
     /// time. The number taken in.
     pub fn take_fetched(&mut self, models: &mut ModelCtx, now: f64) -> usize {
-        let mut prepared = Vec::new();
-        self.preparing.retain(|path, task| match check_ready(task) {
-            Some(p) => {
-                prepared.push((path.clone(), p));
-                false
-            }
-            None => true,
-        });
+        let prepared = self.part_completion.collect(&mut self.preparing);
         let mut n = prepared.len();
         for (path, (part, assets, failures)) in prepared {
             // Prepared on the main thread meanwhile (its actor was drawn first): the
@@ -368,14 +480,7 @@ impl ActorParts {
             self.parts.insert(path, part);
         }
         let textures = &mut *models.textures;
-        let mut done = Vec::new();
-        self.fetching.retain(|path, task| match check_ready(task) {
-            Some(f) => {
-                done.push((path.clone(), f));
-                false
-            }
-            None => true,
-        });
+        let done = self.skeleton_completion.collect(&mut self.fetching);
         n += done.len();
         for (path, f) in done {
             for (t, bytes) in f.textures {
@@ -384,14 +489,7 @@ impl ActorParts {
             self.fetched.insert(path, (f.nif, now));
         }
         self.fetched.retain(|_, (_, at)| now - *at < FETCHED_KEEP_SECS);
-        let mut read = Vec::new();
-        self.texture_reads.retain(|path, task| match check_ready(task) {
-            Some(files) => {
-                read.push((path.clone(), files));
-                false
-            }
-            None => true,
-        });
+        let read = self.texture_completion.collect(&mut self.texture_reads);
         for (path, files) in read {
             if !files.iter().any(|(p, _)| *p == path) {
                 self.textures_unread.insert(path);
@@ -402,14 +500,7 @@ impl ActorParts {
         }
         // Harvest finished background KF clip prefetches into `self.clips` so subsequent
         // `ActorCtx::clip` calls hit cache with zero main-thread disk I/O [design].
-        let mut clips_done = Vec::new();
-        self.clip_reads.retain(|path, task| match check_ready(task) {
-            Some(read) => {
-                clips_done.push((path.clone(), read));
-                false
-            }
-            None => true,
-        });
+        let clips_done = self.clip_completion.collect(&mut self.clip_reads);
         n += clips_done.len();
         for (path, read) in clips_done {
             self.store_clip(path, read);
@@ -429,7 +520,7 @@ impl ActorParts {
             return;
         }
         let (data, job) = (data.clone(), key.clone());
-        let task = crate::read_pool::read_pool().spawn(async move { read_clip(&data, &job) });
+        let task = self.clip_completion.spawn(&key, move || read_clip(&data, &job));
         self.clip_reads.insert(key, task);
     }
 
@@ -736,7 +827,7 @@ impl ActorCtx<'_, '_> {
             }
             let mut sink = self.models.deferred();
             let job = key.clone();
-            let task = crate::read_pool::read_pool().spawn(async move {
+            let task = self.cache.part_completion.spawn(&key, move || {
                 let mut failures = Vec::new();
                 let nif = decode(sink.data(), &job);
                 let part = crate::guard::guarded(|| prepare_part_into(&mut sink, &job, nif, &mut failures));
@@ -749,7 +840,7 @@ impl ActorCtx<'_, '_> {
             ready = false;
             if !self.cache.fetching.contains_key(&key) {
                 let (data, job) = ((*self.models.data).clone(), key.clone());
-                let task = crate::read_pool::read_pool().spawn(async move { fetch(&data, &job) });
+                let task = self.cache.skeleton_completion.spawn(&key, move || fetch(&data, &job));
                 self.cache.fetching.insert(key, task);
             }
         }
@@ -776,7 +867,7 @@ impl ActorCtx<'_, '_> {
             }
             let normal = fnv_vfs::normal_map_beside(&path).filter(|n| vfs.exists(n) && !self.models.textures.has_or_ahead(n));
             let (data, job) = ((*self.models.data).clone(), path.clone());
-            let task = crate::read_pool::read_pool().spawn(async move { [Some(job), normal].into_iter().flatten().filter_map(|p| data.read(&p).map(|b| (p, b))).collect() });
+            let task = self.cache.texture_completion.spawn(&path, move || [Some(job), normal].into_iter().flatten().filter_map(|p| data.read(&p).map(|b| (p, b))).collect());
             self.cache.texture_reads.insert(path, task);
         }
         ready
@@ -858,7 +949,7 @@ impl ActorCtx<'_, '_> {
             return true;
         }
         let (data, job) = ((*self.models.data).clone(), key.clone());
-        let task = crate::read_pool::read_pool().spawn(async move { read_clip(&data, &job) });
+        let task = self.cache.clip_completion.spawn(&key, move || read_clip(&data, &job));
         self.cache.clip_reads.insert(key, task);
         false
     }

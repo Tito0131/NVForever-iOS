@@ -1260,6 +1260,13 @@ impl CommandEncoder {
                 // object holds an `&mut dyn hal::DynCommandEncoder`. By
                 // convention, a bare HAL encoder reference in
                 // [`EncodingState`] must always be an open encoder.
+                // A standalone copy, clear or explicit resource transition
+                // is a boundary for packed render/compute runs. Keep it in
+                // the original order without depending on implicit state
+                // carried across an adjacent native pass.
+                if pack_metal_passes {
+                    cmd_buf_data.encoder.close_if_open()?;
+                }
                 let raw_encoder = cmd_buf_data.encoder.open_if_closed()?;
                 let mut state = EncodingState {
                     device,
@@ -1339,6 +1346,9 @@ impl CommandEncoder {
                     | ArcCommand::ResolveQuerySet { .. } => {
                         unreachable!()
                     }
+                }
+                if pack_metal_passes {
+                    cmd_buf_data.encoder.close_if_open()?;
                 }
             }
         }

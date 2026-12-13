@@ -13,13 +13,28 @@ static CALLBACKS: AtomicU64 = AtomicU64::new(0);
 static ADMITTED: AtomicU64 = AtomicU64::new(0);
 static FALLBACKS: AtomicU64 = AtomicU64::new(0);
 const WATCHDOG: Duration = Duration::from_millis(200);
-// Reject callbacks above the requested 60 Hz (e.g. a 120 Hz display).
-// Leave tolerance for normal callback jitter. The link itself requests 60.
-const MIN_INTERVAL: Duration = Duration::from_millis(14);
+// Use the display's target timestamps, not CPU arrival intervals. Allow
+// sub-millisecond timestamp rounding while rejecting extra 120 Hz ticks.
+const MIN_TARGET_INTERVAL: f64 = 1.0 / 60.0 - 0.0005;
+const MAX_EXPIRED_TICKS: u8 = 4;
+static RATE_REJECTS: AtomicU64 = AtomicU64::new(0);
+static EXPIRED_TICKS: AtomicU64 = AtomicU64::new(0);
+static DEADLINE_FALLBACKS: AtomicU64 = AtomicU64::new(0);
+static LAST_HEADROOM_US: AtomicU64 = AtomicU64::new(0);
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Tick { arrival: Instant, target: f64 }
+
+fn valid_target(target: f64, media_now: f64) -> bool {
+    target.is_finite() && media_now.is_finite() && target > media_now
+}
+fn cadence_allows(last: Option<f64>, target: f64) -> bool {
+    last.is_none_or(|last| target - last >= MIN_TARGET_INTERVAL)
+}
 
 type Obj = *mut c_void;
 #[link(name = "QuartzCore", kind = "framework")]
-extern "C" {}
+extern "C" { fn CACurrentMediaTime() -> f64; }
 #[link(name = "Foundation", kind = "framework")]
 extern "C" {
     static NSRunLoopCommonModes: Obj;
@@ -56,22 +71,31 @@ unsafe fn void2(o: Obj, s: &std::ffi::CStr, a: Obj, b: Obj) {
     let f: unsafe extern "C" fn(Obj, Obj, Obj, Obj) = unsafe { std::mem::transmute(objc_msgSend as *const ()) };
     unsafe { f(o, sel_registerName(s.as_ptr()), a, b) }
 }
+unsafe fn double0(o: Obj, s: &std::ffi::CStr) -> f64 {
+    let f: unsafe extern "C" fn(Obj, Obj) -> f64 = unsafe { std::mem::transmute(objc_msgSend as *const ()) };
+    unsafe { f(o, sel_registerName(s.as_ptr())) }
+}
 unsafe fn set_range(o: Obj) {
     let f: unsafe extern "C" fn(Obj, Obj, FrameRateRange) = unsafe { std::mem::transmute(objc_msgSend as *const ()) };
     unsafe { f(o, sel_registerName(c"setPreferredFrameRateRange:".as_ptr()), FrameRateRange { minimum: 60.0, maximum: 60.0, preferred: 60.0 }) }
 }
 
 thread_local! {
-    static LAST_TICK: Cell<Option<Instant>> = const { Cell::new(None) };
+    static LAST_TICK: Cell<Option<Tick>> = const { Cell::new(None) };
+    static LIFECYCLE_EPOCH: Cell<u64> = const { Cell::new(0) };
     static LINK: RefCell<Option<DisplayLink>> = const { RefCell::new(None) };
     static FAILED: Cell<bool> = const { Cell::new(false) };
 }
-unsafe extern "C" fn display_tick(_target: Obj, _selector: Obj, _link: Obj) {
+unsafe extern "C" fn display_tick(_target: Obj, _selector: Obj, link: Obj) {
     // No engine calls, event-loop re-entry, allocation or backlog in this callback.
-    let _ = LAST_TICK.try_with(|tick| tick.set(Some(Instant::now())));
+    let target = unsafe { double0(link, c"targetTimestamp") };
+    let _ = LAST_TICK.try_with(|tick| tick.set(Some(Tick { arrival: Instant::now(), target })));
     CALLBACKS.fetch_add(1, Relaxed);
 }
-struct DisplayLink { object: Obj, created: Instant, consumed: Option<Instant>, admitted: Option<Instant> }
+struct DisplayLink {
+    object: Obj, created: Instant, consumed: Option<Tick>,
+    admitted_target: Option<f64>, expired_in_a_row: u8,
+}
 impl DisplayLink {
     fn new(_main: MainThreadMarker) -> Option<Self> {
         unsafe {
@@ -97,7 +121,7 @@ impl DisplayLink {
             if !object.is_null() { let _ = obj0(object, c"retain"); }
             void0(target, c"release");
             if object.is_null() { return None; }
-            let result = Self { object, created: Instant::now(), consumed: None, admitted: None };
+            let result = Self { object, created: Instant::now(), consumed: None, admitted_target: None, expired_in_a_row: 0 };
             // iOS 16+ deployment target; preferredFrameRateRange is available from iOS 15.
             set_range(object);
             let runloop = obj0(objc_getClass(c"NSRunLoop".as_ptr()), c"mainRunLoop");
@@ -122,13 +146,23 @@ pub(crate) fn owns_frame() -> bool { REQUESTED.load(Relaxed) && OWNS_FRAME.load(
 pub(crate) fn totals() -> (u64, u64, u64) {
     (CALLBACKS.load(Relaxed), ADMITTED.load(Relaxed), FALLBACKS.load(Relaxed))
 }
+pub(crate) fn timing_totals() -> (u64,u64,u64,u64) {
+    (RATE_REJECTS.load(Relaxed), EXPIRED_TICKS.load(Relaxed),
+        DEADLINE_FALLBACKS.load(Relaxed), LAST_HEADROOM_US.load(Relaxed))
+}
 pub(crate) fn step(eligible: bool) -> Option<(bool, Instant)> {
     OWNS_FRAME.store(false, Relaxed);
     let main = MainThreadMarker::new()?;
+    let epoch = super::event_loop::platinum_lifecycle_stamp();
+    let changed = LIFECYCLE_EPOCH.with(|previous| previous.replace(epoch) != epoch);
     LINK.with(|slot| {
         let mut slot = slot.borrow_mut();
-        if !eligible || !REQUESTED.load(Relaxed) {
+        if changed || !eligible || !REQUESTED.load(Relaxed) || epoch & 7 != 1 {
             if slot.take().is_some() { LAST_TICK.with(|tick| tick.set(None)); }
+            FAILED.with(|f| f.set(false));
+            LAST_HEADROOM_US.store(0, Relaxed);
+        }
+        if !eligible || !REQUESTED.load(Relaxed) || epoch & 7 != 1 {
             return None;
         }
         if FAILED.with(Cell::get) { return None; }
@@ -145,7 +179,7 @@ pub(crate) fn step(eligible: bool) -> Option<(bool, Instant)> {
         let link = slot.as_mut().unwrap();
         let tick = LAST_TICK.with(Cell::get);
         let now = Instant::now();
-        let deadline = tick.unwrap_or(link.created) + WATCHDOG;
+        let deadline = tick.map_or(link.created, |t| t.arrival) + WATCHDOG;
         if now >= deadline {
             // Fail open to the established timer/handoff path. Never leave the
             // app waiting indefinitely for a lost native source.
@@ -156,17 +190,56 @@ pub(crate) fn step(eligible: bool) -> Option<(bool, Instant)> {
             tracing::warn!("Platinum CADisplayLink watchdog expired; retaining timer pacing");
             return None;
         }
-        let fresh = tick.is_some() && tick != link.consumed;
         let mut admit = false;
-        if fresh {
-            link.consumed = tick;
-            admit = link.admitted.is_none_or(|last| now.saturating_duration_since(last) >= MIN_INTERVAL);
-            if admit {
-                link.admitted = Some(now);
-                ADMITTED.fetch_add(1, Relaxed);
-                OWNS_FRAME.store(true, Relaxed);
+        if let Some(tick) = tick.filter(|tick| Some(*tick) != link.consumed) {
+            link.consumed = Some(tick);
+            let media_now = unsafe { CACurrentMediaTime() };
+            if !valid_target(tick.target, media_now) {
+                EXPIRED_TICKS.fetch_add(1, Relaxed);
+                LAST_HEADROOM_US.store(0, Relaxed);
+                link.expired_in_a_row = link.expired_in_a_row.saturating_add(1);
+                if link.expired_in_a_row >= MAX_EXPIRED_TICKS {
+                    *slot = None;
+                    LAST_TICK.with(|t| t.set(None));
+                    FAILED.with(|f| f.set(true));
+                    DEADLINE_FALLBACKS.fetch_add(1, Relaxed);
+                    tracing::warn!("Platinum CADisplayLink repeatedly missed its target; retaining timer pacing");
+                    return None;
+                }
+            } else {
+                link.expired_in_a_row = 0;
+                if cadence_allows(link.admitted_target, tick.target) {
+                    link.admitted_target = Some(tick.target);
+                    LAST_HEADROOM_US.store(((tick.target-media_now)*1_000_000.0) as u64, Relaxed);
+                    ADMITTED.fetch_add(1, Relaxed);
+                    OWNS_FRAME.store(true, Relaxed);
+                    admit = true;
+                } else {
+                    RATE_REJECTS.fetch_add(1, Relaxed);
+                }
             }
         }
         Some((admit, deadline))
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn native_targets_admit_sixty_and_reject_extra_120_hz_ticks() {
+        let t = 100.0;
+        assert!(cadence_allows(None,t));
+        assert!(!cadence_allows(Some(t),t + 1.0/120.0));
+        assert!(cadence_allows(Some(t),t + 1.0/60.0));
+        assert!(cadence_allows(Some(t),t + 1.0/30.0));
+        assert!(!cadence_allows(Some(t),t));
+    }
+    #[test]
+    fn expired_and_invalid_targets_are_not_admitted() {
+        assert!(valid_target(1.016,1.0));
+        assert!(!valid_target(1.0,1.0));
+        assert!(!valid_target(1.0,1.016));
+        assert!(!valid_target(f64::NAN,1.0));
+    }
 }

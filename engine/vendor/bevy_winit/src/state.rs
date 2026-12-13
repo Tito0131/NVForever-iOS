@@ -549,6 +549,13 @@ impl WinitAppRunnerState {
         #[cfg(target_os = "ios")]
         if let Some((admit, deadline)) = native_display {
             if !admit {
+                // Exit is not frame work. Never defer an already requested
+                // shutdown behind the native display source or its watchdog.
+                if let Some(app_exit) = self.app.should_exit() {
+                    self.app_exit = Some(app_exit);
+                    event_loop.exit();
+                    return;
+                }
                 // Touch and other events remain buffered until the next display
                 // tick. Do not schedule a second reactive timer or self-redraw.
                 event_loop.set_control_flow(ControlFlow::WaitUntil(deadline));

@@ -75,7 +75,7 @@ impl Sources<'_> {
             Kind::Barter
         } else if maintenance_enabled && self.vendor.as_ref().is_some_and(|v| v.0.is_some()) { Kind::Vendor }
         else if maintenance_enabled && self.recipe.as_ref().is_some_and(|r| r.is_open()) { Kind::Workbench }
-        else if maintenance_enabled && self.pip.as_ref().is_some_and(|p| p.phase == Phase::Up && p.page == Page::Items)
+        else if !cfg!(target_os="ios") && maintenance_enabled && self.pip.as_ref().is_some_and(|p| p.phase == Phase::Up && p.page == Page::Items)
             && model.is_some_and(|m| m.mode == Mode::Inventory && m.quantity.is_none()) {
             if self.repair.as_ref().is_some_and(|r| r.is_open()) { Kind::Repair }
             else if self.modding.as_ref().is_some_and(|m| m.is_open()) { Kind::Mod }

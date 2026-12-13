@@ -106,6 +106,9 @@ pub fn write(ui: &mut Ui, root: &str, info: Option<&Info>) {
     show(ui, root, "ValueInfo", Some(i.value.as_deref().unwrap_or("--")));
     let strength = i.strength.map(|s| s.to_string());
     show(ui, root, "StrengthReqInfo", strength.as_deref());
+    if cfg!(target_os="ios") {
+        set(ui, root, "StrengthReqInfo", "_Title", Value::Str(crate::pipboy::items::strength_card_label().into()));
+    }
     set(ui, root, "StrengthReqInfo", "alpha", Value::Num(255.0));
     let weapon = i.dps.is_some() || i.strength.is_some() || matches!(&i.first, Some((FirstStat::Damage, _, _)));
     show(ui, root, "ConditionInfo", i.condition.map(|_| ""));

@@ -1489,6 +1489,7 @@ fn labels(mut commands: Commands, mut images: ResMut<Assets<Image>>) {
                         ..default()
                     },
                     TextColor(Color::WHITE),
+                    TextLayout::new(Justify::Center, LineBreak::NoWrap),
                     Node {
                         position_type: PositionType::Absolute,
                         top: percent(102.0),
@@ -1798,7 +1799,23 @@ fn show_labels(
                 }
                 !cfg!(target_os = "ios") && !editing && !controller
             }
-            TouchVisual::Caption => !state.controls_hidden && (editing || (layout.config.hints && hint_alpha > 0.0) || (cfg!(target_os = "ios") && text.as_ref().is_some_and(|t| !t.0.is_empty()))),
+            TouchVisual::Caption => {
+                if cfg!(target_os="ios") {
+                    if let Some(TouchVisual::Button(i))=parent.and_then(|p|parents.get(p.parent()).ok()) {
+                        let target=Target::Button(*i);
+                        let center=layout.config.center(target,size);
+                        let geometry=layout.config.appearance.geometry(layout.config.diameter(target,size));
+                        // Caption is independent of the button's hit area. Center a
+                        // full single-line label, keeping it inside the window.
+                        let width=136.0_f32.min(size.x);
+                        let left=(center.x-width*0.5).clamp(0.0,(size.x-width).max(0.0));
+                        let offset=px(left-(center.x-geometry.width*0.5));
+                        if node.width!=px(width){node.width=px(width);}
+                        if node.left!=offset{node.left=offset;}
+                    }
+                }
+                !state.controls_hidden && (editing || (layout.config.hints && hint_alpha > 0.0) || (cfg!(target_os = "ios") && text.as_ref().is_some_and(|t| !t.0.is_empty())))
+            },
             TouchVisual::Glyph => !state.controls_hidden,
             TouchVisual::Stick => {
                 rect = Some(Rect::from_center_size(

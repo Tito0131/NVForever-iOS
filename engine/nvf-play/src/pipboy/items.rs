@@ -235,6 +235,10 @@ pub struct Tile {
 /// condition and beside it the ammunition two cards and 10 wide; effects across the
 /// three cards and 20 (hypothesis: on the first free row, as on the owner's apparel and
 /// aid screenshots)].
+pub(crate) fn strength_card_label() -> &'static str {
+    if cfg!(target_os="ios") { "STR Req." } else { built_in_label("sInventoryStrReq") }
+}
+
 pub fn info_tiles(i: &Info) -> Vec<Tile> {
     tiles_in(i, INFO.size())
 }
@@ -242,7 +246,9 @@ pub fn info_tiles(i: &Info) -> Vec<Tile> {
 /// [`info_tiles`] in a figures' rectangle of `size` (the container and barter menus'
 /// is 530 × 120, `crate::menu::look`; the same `item_stats_display.xml`).
 pub fn tiles_in(i: &Info, size: Vec2) -> Vec<Tile> {
-    let (w, h) = (size.x / 3.0, size.y / 3.0);
+    // Include both gutters in the rectangle instead of extending the last
+    // card 20 units outside its allotted area.
+    let (w, h) = ((size.x - 20.0).max(0.0) / 3.0, size.y / 3.0);
     let col = |n: f32| n * (w + 10.0);
     let tile = |x: f32, y: f32, width: f32, title: &str, value: String| Tile { rect: Rect::new(x, y, x + width, y + h), title: title.into(), value, meter: None };
     let mut out = Vec::new();
@@ -252,7 +258,7 @@ pub fn tiles_in(i: &Info, size: Vec2) -> Vec<Tile> {
     out.push(tile(col(1.0), 0.0, w, built_in_label("sInventoryWeightUpper"), i.weight.clone().unwrap_or_else(|| "--".into())));
     out.push(tile(col(2.0), 0.0, w, built_in_label("sInventoryValue"), i.value.clone().unwrap_or_else(|| "--".into())));
     if let Some(s) = i.strength {
-        out.push(tile(col(2.0), -h, w, built_in_label("sInventoryStrReq"), s.to_string()));
+        out.push(tile(col(2.0), -h, w, strength_card_label(), s.to_string()));
     }
     if let Some(d) = &i.dps {
         out.push(tile(0.0, -h, w, built_in_label("sInventoryDamagePerSecond"), d.clone()));
@@ -1429,7 +1435,7 @@ mod tests {
 
     #[test]
     fn the_figures_are_laid_out_as_the_file() {
-        let (w, h) = (INFO.width() / 3.0, INFO.height() / 3.0);
+        let (w, h) = ((INFO.width()-20.0) / 3.0, INFO.height() / 3.0);
         // A weapon: DAM, WG, VAL; STR over VAL; CND and the ammunition.
         let weapon = Info {
             first: Some((FirstStat::Damage, "DAM", "72".into())),
@@ -1447,7 +1453,8 @@ mod tests {
         };
         let t = info_tiles(&weapon);
         let titles: Vec<&str> = t.iter().map(|t| t.title.as_str()).collect();
-        assert_eq!(titles, ["DAM", "WEIGHT", "Value", "Strength Req.", "DPS", "Condition", "40mm Grenade (1/19)"]);
+        assert_eq!(titles, ["DAM", "WEIGHT", "Value", strength_card_label(), "DPS", "Condition", "40mm Grenade (1/19)"]);
+        assert!(t.iter().all(|tile|tile.rect.max.x<=INFO.width()+0.001));
         assert_eq!(t[4].rect.min, Vec2::new(0.0, -h));
         assert_eq!(t[1].rect.min, Vec2::new(w + 10.0, 0.0));
         assert_eq!(t[3].rect.min, Vec2::new(2.0 * (w + 10.0), -h));

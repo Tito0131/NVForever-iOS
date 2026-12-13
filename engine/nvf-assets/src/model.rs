@@ -1270,6 +1270,47 @@ pub(crate) fn is_lod_model(path: &str) -> bool {
     fnv_vfs::normalize(path).starts_with("meshes\\landscape\\lod\\")
 }
 
+#[cfg(target_os = "ios")]
+static SHARED_OBJECT_LOD_MATERIALS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+#[cfg(target_os = "ios")]
+pub fn shared_object_lod_materials() -> u64 {
+    SHARED_OBJECT_LOD_MATERIALS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+#[cfg(any(target_os = "ios", test))]
+fn same_baked_lod_material(a: &NifMaterial, b: &NifMaterial) -> bool {
+    use bevy::reflect::PartialReflect;
+    // StandardMaterial intentionally excludes cull_mode from reflection.
+    // Compare it explicitly, and fail closed on unknown field equality.
+    a.base.cull_mode == b.base.cull_mode
+        && a.base.reflect_partial_eq(&b.base) == Some(true)
+        && a.extension.reflect_partial_eq(&b.extension) == Some(true)
+}
+
+#[cfg(target_os = "ios")]
+fn publish_baked_lod_material(
+    sink: &mut impl ModelSink,
+    material: NifMaterial,
+    owners: &mut Vec<(NifMaterial, Handle<NifMaterial>)>,
+) -> Handle<NifMaterial> {
+    for (existing, handle) in owners.iter() {
+        if existing.base.base_color_texture == material.base.base_color_texture
+            && existing.base.alpha_mode == material.base.alpha_mode
+            && same_baked_lod_material(existing, &material)
+        {
+            SHARED_OBJECT_LOD_MATERIALS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            return handle.clone();
+        }
+    }
+    if owners.len() >= 32 {
+        return sink.material(material);
+    }
+    let handle = sink.material(material.clone());
+    owners.push((material, handle.clone()));
+    handle
+}
+
 /// A model prepared on a worker thread, waiting for the main thread.
 type Fetched = (Result<PreparedModel, String>, DeferredAssets);
 
@@ -1775,6 +1816,15 @@ fn prepare_unguarded(sink: &mut impl ModelSink, path: &str, keep_cpu: bool, firs
     };
 
     let mut out = PreparedModel::default();
+    #[cfg(target_os = "ios")]
+    let mut baked_lod_materials = Vec::new();
+    // Object LOD blocks are render-only: no placed-reference material
+    // controllers or per-object overrides. Share within one decoded block
+    // before separate material handles can exist.
+    #[cfg(target_os = "ios")]
+    let share_baked_lod_materials = keep_cpu && is_lod_model(path) && path.contains("\\blocks\\")
+        && std::env::var_os("NVF_STATIC_LOD_BATCHING").as_deref() != Some(std::ffi::OsStr::new("0"))
+        && std::env::var_os("NVF_PLATINUM_GAMEPLAY_RENDERER").as_deref() != Some(std::ffi::OsStr::new("0"));
     let mut shape_objects = HashMap::new();
     let (mut nodes, node_index) = model_nodes(&objects);
     for (block, i) in &node_index {
@@ -2114,6 +2164,17 @@ fn prepare_unguarded(sink: &mut impl ModelSink, path: &str, keep_cpu: bool, firs
         // Only consume the bounded publication cache on the supported opaque/cutout subset.
         let diagnostic_static = diagnostic_static && matches!(material.base.alpha_mode, AlphaMode::Opaque | AlphaMode::Mask(_));
         let diagnostic_diffuse = if diagnostic_static { material.base.base_color_texture.as_ref().map(|h|h.id()) } else { None };
+        #[cfg(target_os = "ios")]
+        let material = if share_baked_lod_materials && diagnostic_static && !out.particles
+            && !props.external_emittance() && !props.animated_alpha && !props.animated_emissive
+            && material.extension.legacy.is_none() && material.extension.solid_core.is_none()
+            && !material.extension.decal && !material.extension.refract
+        {
+            publish_baked_lod_material(sink, material, &mut baked_lod_materials)
+        } else {
+            sink.material(material)
+        };
+        #[cfg(not(target_os = "ios"))]
         let material = sink.material(material);
         let cpu = keep_cpu.then(|| Arc::new(mesh.clone()));
         // Ranges into the mesh's triangles: only when `build_mesh` kept every one.
@@ -2211,6 +2272,28 @@ fn prepare_unguarded(sink: &mut impl ModelSink, path: &str, keep_cpu: bool, firs
 mod tests {
     use super::*;
     use fnv_nif::scene::Transform as NifTransform;
+
+    #[test]
+    fn baked_lod_materials_require_matching_culling_texture_and_cutoff() {
+        let mut images = Assets::<Image>::default();
+        let mut first = NifMaterial::default();
+        first.base.base_color_texture = Some(images.add(Image::default()));
+        first.base.alpha_mode = AlphaMode::Mask(0.5);
+        assert!(same_baked_lod_material(&first, &first.clone()));
+
+        let mut different = first.clone();
+        different.base.cull_mode = None;
+        assert!(!same_baked_lod_material(&first, &different));
+        different = first.clone();
+        different.base.base_color_texture = Some(images.add(Image::default()));
+        assert!(!same_baked_lod_material(&first, &different));
+        different = first.clone();
+        different.base.alpha_mode = AlphaMode::Mask(0.25);
+        assert!(!same_baked_lod_material(&first, &different));
+        different = first.clone();
+        different.extension.shade_light = !first.extension.shade_light;
+        assert!(!same_baked_lod_material(&first, &different));
+    }
 
     #[test]
     fn shapes_sharing_a_driven_material_get_its_tracks() {

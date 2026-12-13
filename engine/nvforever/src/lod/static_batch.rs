@@ -3,6 +3,7 @@
 //! or local transforms. Keep the original draw on uncertainty. The near-world
 //! RefVisual entities and their gameplay mutation paths are not touched.
 use super::*;
+use bevy::asset::AssetId;
 
 const MAX_VERTICES: usize = 16_384;
 const MAX_INDICES: usize = 49_152;
@@ -73,14 +74,6 @@ fn eligible_material(m: &NifMaterial) -> bool {
         && m.extension.legacy.is_none() && m.extension.facegen_offset.is_none()
 }
 
-fn same_material(materials: &Assets<NifMaterial>, a: &Handle<NifMaterial>, b: &Handle<NifMaterial>) -> bool {
-    // Separate material assets can diverge later through global graphics or
-    // authored-surface updates. An equality snapshot is not lifetime identity.
-    // Retain the original material owner for each batch, including alpha-tested
-    // object LOD (most baked New Vegas blocks use a cutout atlas).
-    a.id() == b.id() && materials.get(a).is_some_and(eligible_material)
-}
-
 struct Group<'a> {
     part: Part<'a>,
     members: usize,
@@ -96,14 +89,33 @@ struct Plan<'a> {
     indices: usize,
 }
 
-fn combine<'a>(parts: Vec<Part<'a>>, materials: &Assets<NifMaterial>) -> Vec<Group<'a>> {
+#[derive(Default)]
+struct Admission {
+    inputs: u64,
+    geometry_rejected: u64,
+    material_rejected: u64,
+}
+
+fn combine<'a>(parts: Vec<Part<'a>>, materials: &Assets<NifMaterial>) -> (Vec<Group<'a>>, Admission) {
+    let mut admission = Admission { inputs: parts.len() as u64, ..Default::default() };
     let mut plans: Vec<Plan<'a>> = Vec::with_capacity(parts.len());
+    // Find nearby plans owned by the exact material asset, even when a block
+    // interleaves many atlases. Separate material owners may diverge later.
+    let mut by_material: HashMap<AssetId<NifMaterial>, Vec<usize>> = HashMap::new();
     for part in parts {
         let b = part.geometry.as_deref().and_then(|mesh| bounds(mesh, &part.transform));
         let vertices = part.geometry.as_deref().map_or(0, Mesh::count_vertices);
         let indices = part.geometry.as_deref().and_then(Mesh::indices).map_or(0, Indices::len);
-        let candidate = if let (Some(b), Some(mesh)) = (b, part.geometry.as_deref()) {
-            plans.iter_mut().rev().take(LOOKBACK).find_map(|g| {
+        let material = part.material.id();
+        let can_merge = materials.get(&part.material).is_some_and(eligible_material);
+        if b.is_none() {
+            admission.geometry_rejected += 1;
+        } else if !can_merge {
+            admission.material_rejected += 1;
+        }
+        let candidate = if let (true, Some(b), Some(mesh)) = (can_merge, b, part.geometry.as_deref()) {
+            by_material.get(&material).into_iter().flatten().rev().take(LOOKBACK).find_map(|&index| {
+                let g = &plans[index];
                 let first = &g.parts[0];
                 if g.parts.len() >= MAX_PARTS || first.transform != part.transform { return None; }
                 let (Some(gb), Some(old)) = (g.bounds, first.geometry.as_deref()) else { return None; };
@@ -111,17 +123,20 @@ fn combine<'a>(parts: Vec<Part<'a>>, materials: &Assets<NifMaterial>) -> Vec<Gro
                 if !union.bounded()
                     || g.vertices.saturating_add(vertices) > MAX_VERTICES
                     || g.indices.saturating_add(indices) > MAX_INDICES
-                    || !same_material(materials, &first.material, &part.material)
                     || !same_layout(old, mesh) { return None; }
-                Some((g, union))
+                Some((index, union))
             })
         } else { None };
-        if let Some((g, union)) = candidate {
+        if let Some((index, union)) = candidate {
+            let g = &mut plans[index];
             g.parts.push(part);
             g.bounds = Some(union);
             g.vertices += vertices;
             g.indices += indices;
         } else {
+            if b.is_some() && can_merge {
+                by_material.entry(material).or_default().push(plans.len());
+            }
             plans.push(Plan { parts: vec![part], bounds: b, vertices, indices });
         }
     }
@@ -148,17 +163,19 @@ fn combine<'a>(parts: Vec<Part<'a>>, materials: &Assets<NifMaterial>) -> Vec<Gro
             groups.push(Group { part, members: 1 });
         }
     }
-    groups
+    (groups, admission)
 }
 
 #[cfg(target_os = "ios")]
-static AVOIDED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static TOTALS: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
 #[cfg(target_os = "ios")]
-pub(crate) fn avoided() -> u64 { AVOIDED.load(std::sync::atomic::Ordering::Relaxed) }
+pub(crate) fn totals() -> [u64; 4] {
+    TOTALS.each_ref().map(|total| total.load(std::sync::atomic::Ordering::Relaxed))
+}
 
 #[cfg(target_os = "ios")]
 pub(super) fn publish(parts: Vec<Part<'_>>, meshes: &mut Assets<Mesh>, materials: &Assets<NifMaterial>) -> Vec<(Handle<Mesh>, Handle<NifMaterial>, Transform)> {
-    let groups = combine(parts, materials);
+    let (groups, admission) = combine(parts, materials);
     let mut out = Vec::with_capacity(groups.len());
     let mut avoided = 0u64;
     for g in groups {
@@ -173,7 +190,9 @@ pub(super) fn publish(parts: Vec<Part<'_>>, meshes: &mut Assets<Mesh>, materials
         avoided += (g.members - 1) as u64;
         out.push((handle, material, transform));
     }
-    AVOIDED.fetch_add(avoided, std::sync::atomic::Ordering::Relaxed);
+    for (total, value) in TOTALS.iter().zip([avoided, admission.inputs, admission.geometry_rejected, admission.material_rejected]) {
+        total.fetch_add(value, std::sync::atomic::Ordering::Relaxed);
+    }
     out
 }
 
@@ -193,7 +212,7 @@ mod tests {
     fn nearby_compatible_pieces_merge_preserving_triangles() {
         let mut materials = Assets::default();
         let m = materials.add(nif_material(StandardMaterial::default()));
-        let groups = combine(vec![part(triangle(0.), &m, Transform::IDENTITY), part(triangle(10.), &m, Transform::IDENTITY)], &materials);
+        let (groups, _) = combine(vec![part(triangle(0.), &m, Transform::IDENTITY), part(triangle(10.), &m, Transform::IDENTITY)], &materials);
         assert_eq!(groups.len(), 1);
         assert_eq!(groups[0].members, 2);
         let mesh = groups[0].part.geometry.as_deref().unwrap();
@@ -217,14 +236,14 @@ mod tests {
             part(triangle(1.), &different, Transform::IDENTITY),
             part(triangle(1.), &separate_equal, Transform::IDENTITY),
         ] {
-            assert_eq!(combine(vec![part(triangle(0.), &m, Transform::IDENTITY), other], &materials).len(), 2);
+            assert_eq!(combine(vec![part(triangle(0.), &m, Transform::IDENTITY), other], &materials).0.len(), 2);
         }
     }
     #[test]
     fn cutout_lod_with_the_same_material_can_batch() {
         let mut materials = Assets::default();
         let m = materials.add(nif_material(StandardMaterial { alpha_mode: AlphaMode::Mask(0.5), ..default() }));
-        let groups = combine(vec![part(triangle(0.), &m, Transform::IDENTITY), part(triangle(10.), &m, Transform::IDENTITY)], &materials);
+        let (groups, _) = combine(vec![part(triangle(0.), &m, Transform::IDENTITY), part(triangle(10.), &m, Transform::IDENTITY)], &materials);
         assert_eq!(groups.len(), 1);
         assert_eq!(groups[0].members, 2);
     }
@@ -234,8 +253,24 @@ mod tests {
         let mut materials = Assets::default();
         let m = materials.add(nif_material(StandardMaterial::default()));
         let parts = (0..MAX_PARTS+1).map(|i| part(triangle(i as f32), &m, Transform::IDENTITY)).collect();
-        let groups = combine(parts, &materials);
+        let (groups, _) = combine(parts, &materials);
         assert_eq!(groups.len(), 2);
         assert_eq!(groups.iter().map(|g| g.members).sum::<usize>(), MAX_PARTS+1);
+    }
+
+    #[test]
+    fn unrelated_materials_do_not_evict_a_compatible_spatial_plan() {
+        let mut materials = Assets::default();
+        let shared = materials.add(nif_material(StandardMaterial::default()));
+        let mut parts = vec![part(triangle(0.), &shared, Transform::IDENTITY)];
+        for _ in 0..=LOOKBACK {
+            let unrelated = materials.add(nif_material(StandardMaterial::default()));
+            parts.push(part(triangle(1.), &unrelated, Transform::IDENTITY));
+        }
+        parts.push(part(triangle(2.), &shared, Transform::IDENTITY));
+        let (groups, admission) = combine(parts, &materials);
+        assert_eq!(admission.inputs, (LOOKBACK + 3) as u64);
+        assert_eq!(groups[0].members, 2);
+        assert_eq!(groups.len(), LOOKBACK + 2);
     }
 }

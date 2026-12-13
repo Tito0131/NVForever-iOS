@@ -71,6 +71,8 @@ use fnv_world::transform::ref_rotation;
 use nvf_play::RefVisual;
 use std::collections::{HashMap, HashSet, VecDeque};
 
+mod indexed;
+
 /// The render layer culled meshes are moved to: seen by no camera or light.
 pub const CULL_LAYER: usize = 29;
 /// Room boxes are grown by this much for membership, game units [engineering choice: a
@@ -182,7 +184,7 @@ pub struct Rooms {
 
 /// The spaces a mesh belongs to ([`MARGIN`]): the rooms it touches, and whether it is also
 /// in the unbounded space (it touches none, or it reaches out of every room it touches).
-#[derive(Component, Debug, Clone, Default)]
+#[derive(Component, Debug, Clone, Default, PartialEq, Eq, Hash)]
 pub struct InRooms(pub Vec<usize>, pub bool);
 
 impl InRooms {
@@ -609,13 +611,16 @@ fn cull(
     time: Res<Time<Real>>,
     mut rooms: ResMut<Rooms>,
     camera: Query<(&Camera, &GlobalTransform), With<nvf_play::PlayerCamera>>,
-    mut meshes: Query<(Entity, &mut InRooms, &mut GameBounds, Ref<GlobalTransform>, Ref<Aabb>, Has<RoomHidden>, Option<&RenderLayers>)>,
+    mut meshes: indexed::RoomMeshQueries,
+    mut indexed: Local<indexed::RoomGroups>,
+    mut removed: indexed::RoomRemovals,
     mut clusters: Local<ClusterFrame>,
     mut shadow_scratch: Local<Vec<Shadow>>,
     mut previous_cell: Local<Option<Option<u32>>>,
 ) {
     let rooms = &mut *rooms;
     if rooms.rooms.is_empty() && rooms.planes.is_empty() && rooms.hidden_now == 0 {
+        indexed.clear();
         return;
     }
     let now = time.elapsed_secs();
@@ -658,35 +663,36 @@ fn cull(
     let mut hidden = 0usize;
     let mut by_planes = 0usize;
     let mut total = 0usize;
-    clusters.begin();
-    let use_clusters = clusters_enabled() && shadows.len() >= 4;
+    let hierarchy = clusters_enabled();
+    let use_clusters = hierarchy && shadows.len() >= 4;
     let cell_changed = *previous_cell != Some(rooms.cell);
     *previous_cell = Some(rooms.cell);
-    for (e, mut in_rooms, mut bounds, gt, aabb, was_hidden, layers) in &mut meshes {
-        total += 1;
-        if gt.is_changed() || aabb.is_changed() || cell_changed {
-            let (min, max) = game_bounds(&gt, &aabb);
-            *bounds = GameBounds(min, max);
-            *in_rooms = InRooms::of(&rooms.rooms, min, max);
-        }
-        let valid = bounds.0.is_finite() && bounds.1.is_finite() && bounds.0.cmple(bounds.1).all();
-        let in_view = !valid || visible.as_ref().is_none_or(|v| in_rooms.seen_in(v));
-        let behind_plane = valid && in_view && clusters.hidden(shadows, bounds.0, bounds.1, use_clusters);
-        let show = in_view && !behind_plane;
-        if !show {
-            hidden += 1;
-        }
-        if behind_plane {
-            by_planes += 1;
-        }
-        match (show, was_hidden) {
-            (false, false) if layers.is_none() => {
-                commands.entity(e).insert((RenderLayers::layer(CULL_LAYER), RoomHidden));
+    if hierarchy && !rooms.rooms.is_empty() && shadows.is_empty() {
+        hidden = indexed.cull(
+            &mut commands, &mut meshes, &mut removed, &rooms.rooms, visible.as_ref(),
+            cell_changed, rooms.visible != visible,
+        );
+    } else {
+        indexed.clear();
+        clusters.begin();
+        for (e, mut in_rooms, mut bounds, gt, aabb, was_hidden, layers) in &mut meshes.p0() {
+            total += 1;
+            if gt.is_changed() || aabb.is_changed() || cell_changed {
+                let (min, max) = game_bounds(&gt, &aabb);
+                *bounds = GameBounds(min, max);
+                *in_rooms = InRooms::of(&rooms.rooms, min, max);
             }
-            (true, true) => {
-                commands.entity(e).remove::<(RenderLayers, RoomHidden)>();
+            let valid = bounds.0.is_finite() && bounds.1.is_finite() && bounds.0.cmple(bounds.1).all();
+            let in_view = !valid || visible.as_ref().is_none_or(|v| in_rooms.seen_in(v));
+            let behind_plane = valid && in_view && clusters.hidden(shadows, bounds.0, bounds.1, use_clusters);
+            let show = in_view && !behind_plane;
+            if !show {
+                hidden += 1;
             }
-            _ => {}
+            if behind_plane {
+                by_planes += 1;
+            }
+            set_room_visibility(&mut commands, e, show, was_hidden, layers);
         }
     }
     #[cfg(target_os = "ios")]
@@ -734,6 +740,27 @@ fn cull(
     }
     rooms.visible = visible;
 }
+
+fn set_room_visibility(
+    commands: &mut Commands, entity: Entity, show: bool, was_hidden: bool, layers: Option<&RenderLayers>,
+) {
+    match (show, was_hidden) {
+        (false, false) if layers.is_none() => {
+            commands.entity(entity).insert((RenderLayers::layer(CULL_LAYER), RoomHidden));
+        }
+        (true, true) => {
+            let mut entity = commands.entity(entity);
+            entity.remove::<RoomHidden>();
+            if layers.is_some_and(|layers| *layers == RenderLayers::layer(CULL_LAYER)) {
+                entity.remove::<RenderLayers>();
+            }
+        }
+        _ => {}
+    }
+}
+
+#[cfg(target_os = "ios")]
+pub(crate) fn room_group_totals() -> [u64; 4] { indexed::totals() }
 
 fn report(mut exit: MessageReader<AppExit>, rooms: Res<Rooms>) {
     if exit.read().last().is_none() {

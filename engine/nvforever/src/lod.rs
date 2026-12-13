@@ -122,7 +122,7 @@ type Pieces = Vec<Vec<(Handle<Mesh>, Handle<NifMaterial>, Transform)>>;
 #[cfg(any(target_os = "ios", test))]
 mod static_batch;
 #[cfg(target_os = "ios")]
-pub(crate) fn static_lod_pieces_avoided() -> u64 { static_batch::avoided() }
+pub(crate) fn static_lod_batch_totals() -> [u64; 4] { static_batch::totals() }
 
 /// Distances that choose what distant LOD is drawn (game units). The defaults are the
 /// owner's `FalloutPrefs.ini` values (the game's "Very High" preset, which ships as

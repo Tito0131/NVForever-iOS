@@ -335,6 +335,11 @@ pub(crate) struct PreparedUpscale {
     // Full-output depth is only needed when an early upscale is followed by
     // depth-dependent effects. Allocate on first use, and retain until resize.
     expanded_depth: std::sync::OnceLock<(wgpu::Texture, wgpu::TextureView)>,
+    // Reduced-size raw depth, not the first-person-corrected temporal input.
+    #[cfg(target_os="ios")]
+    compact_depth: std::sync::OnceLock<(wgpu::Texture, wgpu::TextureView)>,
+    #[cfg(target_os="ios")]
+    compact_depth_binding: std::sync::Mutex<Option<(wgpu::BindGroupLayout, wgpu::BindGroup)>>,
     // One source texture and layout per view. All contents are still refreshed
     // by the existing depth passes; only binding/view objects are retained.
     depth_binding: std::sync::Mutex<Option<(wgpu::Texture, wgpu::BindGroupLayout, wgpu::BindGroup)>>,
@@ -381,6 +386,10 @@ impl PreparedUpscale {
             render_size, output_size, camera, reset: true,
             corrected_depth,
             expanded_depth,
+            #[cfg(target_os="ios")]
+            compact_depth: std::sync::OnceLock::new(),
+            #[cfg(target_os="ios")]
+            compact_depth_binding: std::sync::Mutex::new(None),
             depth_binding: std::sync::Mutex::new(None),
             #[cfg(target_os="ios")]
             fallback_bindings: std::sync::Mutex::new(Vec::with_capacity(2)),
@@ -580,6 +589,8 @@ pub(crate) struct Pipelines {
     pub(crate) fallback_layout: wgpu::BindGroupLayout,
     prepare_depth: wgpu::RenderPipeline,
     expand_depth: wgpu::RenderPipeline,
+    #[cfg(target_os="ios")]
+    snapshot_depth: std::sync::OnceLock<wgpu::RenderPipeline>,
     depth_as_color: wgpu::RenderPipeline,
     fallback: wgpu::RenderPipeline,
     spatial: wgpu::RenderPipeline,
@@ -609,6 +620,8 @@ impl Pipelines {
         Self {
             prepare_depth: fullscreen_pipeline(device, "fsr_prepare_depth", include_str!("../fsr_depth.wgsl"), &depth_layout, "prepare_depth", &[]),
             expand_depth: fullscreen_pipeline(device, "fsr_expand_depth", include_str!("../fsr_depth.wgsl"), &depth_layout, "expand_depth", &[]),
+            #[cfg(target_os="ios")]
+            snapshot_depth: std::sync::OnceLock::new(),
             depth_as_color: fullscreen_pipeline(device, "fsr_depth_as_color", include_str!("../fsr_depth.wgsl"), &depth_layout, "depth_as_color", &[(wgpu::TextureFormat::R32Float, wgpu::ColorWrites::ALL)]),
             fallback: fullscreen_pipeline(device, "fsr_spatial_fallback", include_str!("../fsr_fallback.wgsl"), &fallback_layout, "fragment", &rgba),
             spatial: fullscreen_pipeline(device, "platinum_spatial_scaling", include_str!("../fsr_fallback.wgsl"), &fallback_layout, "spatial", &rgba),
@@ -695,10 +708,64 @@ impl Pipelines {
         pass.draw(0..3, 0..1);
     }
 
+    // Replace the full-size intermediate + full-size blit with a smaller raw
+    // snapshot and a direct output-depth draw. The source and destination
+    // never alias within a pass, and the original encoding (including the
+    // first-person range) is unchanged. Keep the existing path as rollback.
+    #[cfg(target_os="ios")]
+    fn expand_depth_compact(&self, device: &wgpu::Device, encoder: &mut wgpu::CommandEncoder, prepared: &PreparedUpscale, depth: &wgpu::Texture) -> bool {
+        static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let enabled = *ENABLED.get_or_init(|| std::env::var_os("NVF_PLATINUM_COMPACT_DEPTH_EXPANSION").as_deref() != Some(std::ffi::OsStr::new("0")));
+        if !enabled || !crate::ios_platform::platinum_gameplay_renderer_enabled()
+            || !matches!(prepared.camera.settings, UpscaleSettings::Sgsr2(_))
+            || !compact_depth_extent(prepared.render_size, prepared.output_size)
+            || depth.format() != wgpu::TextureFormat::Depth32Float
+            || depth.dimension() != wgpu::TextureDimension::D2
+            || depth.sample_count() != 1 || depth.mip_level_count() != 1
+            || depth.depth_or_array_layers() != 1
+            || depth.width() != prepared.output_size.x || depth.height() != prepared.output_size.y
+            || !depth.usage().contains(wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::RENDER_ATTACHMENT)
+        {
+            return false;
+        }
+        let (_, raw_view) = prepared.compact_depth.get_or_init(|| {
+            let raw = Allocation { label: "platinum_raw_depth_snapshot", size: prepared.render_size,
+                format: wgpu::TextureFormat::Depth32Float,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::RENDER_ATTACHMENT }.create(device);
+            let view = raw.create_view(&default());
+            (raw, view)
+        });
+        let snapshot = self.snapshot_depth.get_or_init(|| fullscreen_pipeline(
+            device, "platinum_snapshot_raw_depth",
+            concat!(include_str!("../fsr_depth.wgsl"), "\n@fragment fn snapshot_raw_depth(@builtin(position) p: vec4<f32>) -> @builtin(frag_depth) f32 { return textureLoad(source, vec2<i32>(p.xy), 0); }\n"),
+            &self.depth_layout, "snapshot_raw_depth", &[]));
+        let source = self.source_depth_group(device, prepared, depth);
+        Self::draw_depth(encoder, raw_view, snapshot, &source);
+        let group = {
+            let mut cached = prepared.compact_depth_binding.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some((_, group)) = cached.as_ref().filter(|(layout, _)| layout == &self.depth_layout) {
+                group.clone()
+            } else {
+                let group = self.depth_group(device, prepared, raw_view);
+                *cached = Some((self.depth_layout.clone(), group.clone()));
+                group
+            }
+        };
+        let destination = depth.create_view(&default());
+        Self::draw_depth(encoder, &destination, &self.expand_depth, &group);
+        COMPACT_DEPTH_FRAMES.fetch_add(1, Ordering::Relaxed);
+        // Difference in intermediate payload, not measured memory traffic.
+        let pixels = |size: UVec2| u64::from(size.x) * u64::from(size.y);
+        COMPACT_DEPTH_BYTES.fetch_add((pixels(prepared.output_size) - pixels(prepared.render_size)) * 4, Ordering::Relaxed);
+        true
+    }
+
     /// The depth prepass drawn at the render size expanded to the display size by nearest
     /// texels and copied back over it, for the screen-space effects after the upscaler.
     pub(crate) fn expand_depth(&self, device: &wgpu::Device, encoder: &mut wgpu::CommandEncoder, prepared: &PreparedUpscale, depth: &wgpu::Texture) {
         if prepared.render_size == prepared.output_size { return; }
+        #[cfg(target_os="ios")]
+        if self.expand_depth_compact(device, encoder, prepared, depth) { return; }
         let (expanded,view) = prepared.expanded_depth.get_or_init(|| {
             let texture = common_textures(prepared.render_size,prepared.output_size)[1].create(device);
             let view = texture.create_view(&default());
@@ -744,10 +811,38 @@ impl Pipelines {
     }
 }
 
+// Admit only a substantially smaller snapshot, avoiding extra fragment
+// processing in near-native modes. No change to the selected render size.
+#[cfg(any(target_os="ios", test))]
+fn compact_depth_extent(render: UVec2, output: UVec2) -> bool {
+    let pixels = |size: UVec2| u64::from(size.x) * u64::from(size.y);
+    render.min_element() > 0 && output.min_element() > 0 && render.cmple(output).all()
+        && pixels(render) <= pixels(output) / 2
+}
+
+#[cfg(target_os="ios")]
+static COMPACT_DEPTH_FRAMES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+#[cfg(target_os="ios")]
+static COMPACT_DEPTH_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+#[cfg(target_os="ios")]
+pub(crate) fn compact_depth_totals() -> (u64, u64) {
+    (COMPACT_DEPTH_FRAMES.load(Ordering::Relaxed), COMPACT_DEPTH_BYTES.load(Ordering::Relaxed))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use UpscaleQuality::*;
+
+    #[test]
+    fn compact_depth_requires_a_substantially_smaller_valid_rectangle() {
+        let output = UVec2::new(2000, 1000);
+        assert!(compact_depth_extent(UVec2::new(1200, 600), output));
+        assert!(!compact_depth_extent(UVec2::new(1800, 900), output));
+        assert!(!compact_depth_extent(UVec2::new(2001, 100), output));
+        assert!(!compact_depth_extent(UVec2::ZERO, output));
+        assert!(!compact_depth_extent(output, output));
+    }
 
     fn camera(settings: UpscaleSettings, frame: u32) -> UpscaleCamera {
         UpscaleCamera { settings, translation: Vec3::ZERO, rotation: Quat::IDENTITY, near: 5.0, fov: 1.0, frame, delta_ms: 16.0, loading_generation: 0, play_state: None, screen_mark: false }

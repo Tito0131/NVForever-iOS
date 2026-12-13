@@ -64,6 +64,9 @@ pub(crate) fn menu_allows(kind: Kind, game: Option<&fnv_game::Game<'_>>) -> bool
     })
 }
 impl Source {
+    fn allows_sheet(&self) -> bool {
+        !cfg!(target_os = "ios") || matches!(self, Self::Vendor(..))
+    }
     fn same_scroll_source(&self, next: &Self) -> bool {
         match (self, next) {
             (Self::Repair(a), Self::Repair(b)) => a.offer == b.offer && a.skill == b.skill && a.settings == b.settings && a.selected == b.selected && a.preview == b.preview,
@@ -146,7 +149,7 @@ impl State {
     fn for_platform(android: bool) -> Self {
         Self { enabled: android, source: None, context: None, allowed: false, hardware_hidden: false, contact: None, retired: Vec::new(), queue: VecDeque::new(), generation: 0, painted: None }
     }
-    pub(crate) fn visible(&self) -> bool { self.enabled && self.allowed && !self.hardware_hidden && self.source.is_some() && self.context.is_some() }
+    pub(crate) fn visible(&self) -> bool { self.enabled && self.allowed && !self.hardware_hidden && self.source.as_deref().is_some_and(Source::allows_sheet) && self.context.is_some() }
     fn retire(&mut self) {
         if let Some(c) = self.contact.take() {
             if !self.retired.contains(&c.id) { self.retired.push(c.id); }
@@ -155,6 +158,7 @@ impl State {
         self.generation = self.generation.wrapping_add(1);
     }
     fn set_source(&mut self, next: Option<Source>) {
+        let next = next.filter(Source::allows_sheet);
         if self.source.as_deref() == next.as_ref() { return; }
         let same_kind = self.source.as_ref().zip(next.as_ref()).is_some_and(|(old, new)| old.kind() == new.kind());
         // A scroll is allowed to keep its finger while the actual first row advances.
@@ -241,7 +245,7 @@ impl Bridge<'_> {
     }
     pub fn captures_touch(&self) -> bool { self.state.visible() }
     /// Includes hidden presentation, so the common router can offer action-free return.
-    pub fn available(&self) -> bool { self.state.enabled && self.state.allowed && self.state.context.is_some() && self.state.source.is_some() }
+    pub fn available(&self) -> bool { self.state.enabled && self.state.allowed && self.state.context.is_some() && self.state.source.as_deref().is_some_and(Source::allows_sheet) }
     /// Retired ownership survives source/modal/hardware cancellation until real neutral.
     pub fn owns(&self, id: u64) -> bool { self.state.retired.contains(&id) || self.state.contact.as_ref().is_some_and(|c| c.id == id) }
     /// Parent's actual Touches witness: no held, pressed, release or cancel-edge
@@ -260,7 +264,7 @@ impl Bridge<'_> {
             if matches!(event.phase, TouchPhase::Ended | TouchPhase::Canceled) { s.retired.retain(|id| *id != event.id); }
             return true;
         }
-        if !admitted || !s.enabled || !s.allowed || s.context.is_none() || s.source.is_none() {
+        if !admitted || !s.enabled || !s.allowed || s.context.is_none() || !s.source.as_deref().is_some_and(Source::allows_sheet) {
             let owned = s.contact.as_ref().is_some_and(|c| c.id == event.id);
             s.retire();
             if matches!(event.phase, TouchPhase::Ended | TouchPhase::Canceled) { s.retired.retain(|id| *id != event.id); }

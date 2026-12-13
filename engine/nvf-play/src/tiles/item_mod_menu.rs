@@ -670,6 +670,27 @@ pub fn takes(tiles: &ItemModTiles, switch: TileMenus, pip: &PipBoy, open: bool, 
     tiles.shown.filter(|&m| game.ui_files.is_some() && game.ui_tree.is_live(m))
 }
 
+/// A native touch is committed only if its painted tile and semantic row
+/// still match the current maintenance session at release.
+pub(crate) fn touch_target(tiles:&ItemModTiles,ui:&Ui,menu:TileId,at:Vec2,session:&Session)->Option<crate::pipboy::touch_scroll::NativeTarget> {
+    use crate::pipboy::touch_scroll::{NativeRow,NativeTarget};
+    let owner=(session.offer.item,session.offer.extra.condition.map(f32::to_bits),session.offer.extra.mods);
+    NativeTarget::at(ui,menu,at,|tile| {
+        let index=match tiles.clicked(ui,tile)? {
+            ModTile::Row(i)=>tiles.row_at(i)?,
+            ModTile::Mod=>session.selected,
+            ModTile::Cancel | ModTile::Bar(_)=>0,
+            ModTile::Other=>return None,
+        };
+        let (row,slot)=if index==0 {(owner,None)} else {
+            let p=session.offer.choices.get(index-1)?;
+            if tiles.written.rows.get(index)?.key!=(p.item,Some(p.slot)) {return None;}
+            ((p.item,None,u8::from(p.attached)),Some(p.slot))
+        };
+        Some(NativeRow::Maintenance{kind:1,owner,row,index,slot})
+    }, |_|None, |row|row.is_some()).map(|t|t.with_control(|tile|matches!(tiles.clicked(ui,tile),Some(ModTile::Bar(list::BarPiece::Marker)))))
+}
+
 /// What the page's input keeps between frames.
 #[derive(Default)]
 pub(crate) struct Feed {
@@ -689,6 +710,8 @@ pub(crate) struct FeedPip<'w> {
     aid: Res<'w, PipBoyAid>,
     paused: Option<Res<'w, crate::pause::Paused>>,
     modding: Res<'w, PipItemMod>,
+    touch: Option<Res<'w, crate::pipboy::touch_items::TouchItems>>,
+    admission: crate::pipboy::touch_items::Admission<'w>,
 }
 
 /// The page's tile input, on a frame it takes it ([`takes`]): see the module notes.
@@ -696,7 +719,7 @@ pub(crate) fn feed(mut script: ResMut<ScriptState>, switch: Res<TileMenus>, from
     if !switch.item_mod {
         return;
     }
-    let FeedPip { pip, screen, aid, paused, modding } = from;
+    let FeedPip { pip, screen, aid, paused, modding, touch, admission } = from;
     let Some(rt) = script.rt.as_mut() else { return };
     let game = &mut rt.game;
     let open = modding.0.as_ref();
@@ -710,7 +733,15 @@ pub(crate) fn feed(mut script: ResMut<ScriptState>, switch: Res<TileMenus>, from
         *state = Feed::default();
         return;
     };
-    let pointer = screen.as_ref().and_then(|s| s.pointer);
+    let mut mobile=crate::pipboy::touch_scroll::native_frame(touch.as_deref(),&devices.mouse);
+    if !admission.allows_contact(touch.as_ref().and_then(|t|t.contact_id())) {mobile=Default::default();}
+    if mobile.tap || (mobile.control && mobile.started) {
+        let target=mobile.at.and_then(|at|touch_target(&tiles,&game.ui_tree,menu,at,session));
+        let valid=touch.as_ref().is_some_and(|t|t.native_release_valid(target));
+        mobile.tap &= valid;
+        mobile.started &= valid && target.is_some_and(|t|t.control());
+    }
+    let pointer = mobile.at.or_else(||screen.as_ref().and_then(|s| s.pointer));
     if state.taking != Some(pip.frame) {
         *state = Feed { taking: Some(pip.frame), drawn_at: pointer, ..Default::default() };
     }
@@ -720,11 +751,11 @@ pub(crate) fn feed(mut script: ResMut<ScriptState>, switch: Res<TileMenus>, from
     let settled = state.drawn_at.is_none() || pointer.is_none();
     // The test aid's click (`crate::pipboy::drive_pointer`): 1 is its press's frame.
     let aid_press = aid.click == 1 && !aid.right;
-    let held = aid_press || devices.mouse.pressed(MouseButton::Left);
+    let held = mobile.held || aid_press || devices.mouse.pressed(MouseButton::Left);
     let at = pointer.map(|p| (f64::from(p.x), f64::from(p.y)));
     let mut input = fnv_ui::input::Input {
         at,
-        press: aid_press || devices.mouse.just_pressed(MouseButton::Left),
+        press: mobile.press() || aid_press || devices.mouse.just_pressed(MouseButton::Left),
         shift: devices.keys.pressed(KeyCode::ShiftLeft) || devices.keys.pressed(KeyCode::ShiftRight),
         ..Default::default()
     };

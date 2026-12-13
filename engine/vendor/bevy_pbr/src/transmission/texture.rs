@@ -28,6 +28,8 @@ pub struct ViewTransmissionTexture {
     pub sampler: Sampler,
     /// A transparent shader needs the opaque copy but no transmissive item reads it.
     pub late_copy_only: bool,
+    /// Every late reader in this view has an audited viewport-clamped shader.
+    pub platinum_viewport_copy_safe: bool,
 }
 
 // These counts are per view, not GPU execution timings.
@@ -35,6 +37,13 @@ static COPY_PLAN: [core::sync::atomic::AtomicU64; 3] =
     [const { core::sync::atomic::AtomicU64::new(0) }; 3];
 pub fn platinum_transmission_totals() -> [u64; 3] {
     core::array::from_fn(|i| COPY_PLAN[i].load(core::sync::atomic::Ordering::Relaxed))
+}
+
+// First blocking reader per view, not a count of transparent draws.
+static LATE_READER_REASON: [core::sync::atomic::AtomicU64; 4] =
+    [const { core::sync::atomic::AtomicU64::new(0) }; 4];
+pub fn platinum_late_reader_totals() -> [u64; 4] {
+    core::array::from_fn(|i| LATE_READER_REASON[i].load(core::sync::atomic::Ordering::Relaxed))
 }
 
 fn copy_plan(steps: usize, real_reader: bool, late_reader: bool) -> (bool, bool) {
@@ -83,14 +92,30 @@ pub fn prepare_core_3d_transmission_textures(
         let real_reader = transmissive_3d_phase.items.last().is_some_and(|(_, item)| !item.before_copy);
         // Use the actual retained phase, not just newly queued meshes. A missing
         // material is conservatively a reader. No second whole-scene visibility scan.
-        let late_reader = demand_enabled && transmission.steps > 0 && !real_reader
-            && transparent_3d_phases.get(&view.retained_view_entity).is_some_and(|phase| {
-                phase.items.values().any(|item| {
-                    render_material_instances.instances.get(&item.entity.1)
-                        .and_then(|instance| render_materials.get(instance.asset_id))
-                        .is_none_or(|material| material.reads_transmission_in_transparent_pass)
-                })
-            });
+        let mut late_reader = false;
+        let mut viewport_copy_safe = true;
+        let mut blocker = 0usize;
+        if demand_enabled && transmission.steps > 0 && !real_reader {
+            if let Some(phase) = transparent_3d_phases.get(&view.retained_view_entity) {
+                for item in phase.items.values() {
+                    let (reason, safe) = match render_material_instances.instances.get(&item.entity.1) {
+                        None => (2, false),
+                        Some(instance) => match render_materials.get(instance.asset_id) {
+                            None => (3, false),
+                            Some(material) if material.reads_transmission_in_transparent_pass =>
+                                (1, material.platinum_late_transmission_viewport_safe),
+                            Some(_) => continue,
+                        },
+                    };
+                    late_reader = true;
+                    if blocker == 0 || !safe { blocker = reason; }
+                    viewport_copy_safe &= safe;
+                    // Once a full copy is necessary, later items cannot make it smaller.
+                    if !viewport_copy_safe { break; }
+                }
+                LATE_READER_REASON[blocker].fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+            }
+        }
         let (needed, late_copy_only) = copy_plan(transmission.steps, real_reader, late_reader);
         if demand_enabled {
             let slot = if !needed { 0 } else if late_copy_only { 1 } else { 2 };
@@ -148,6 +173,7 @@ pub fn prepare_core_3d_transmission_textures(
             view: cached_texture.default_view,
             sampler,
             late_copy_only,
+            platinum_viewport_copy_safe: late_copy_only && viewport_copy_safe,
         });
     }
 }

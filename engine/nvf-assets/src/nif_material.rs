@@ -979,12 +979,21 @@ fn terrain_layer_def(descriptor: &mut RenderPipelineDescriptor) {
     }
 }
 
+// Both NIF material layouts specialize the same fragment shader. Its only
+// opaque-scene readers are REFRACT and display-space addition (not ADD_LINEAR).
+pub(crate) fn nif_scene_copy_required(refract: bool, add_linear: bool, alpha_mode: AlphaMode) -> bool {
+    refract || (matches!(alpha_mode, AlphaMode::Add) && !add_linear)
+}
+
 impl MaterialExtension for NifSurface {
     fn reads_transmission_in_transparent_pass(&self, alpha_mode: AlphaMode) -> bool {
-        // nif_material.wesl samples the opaque scene for display-space additive
-        // blending (not ADD_LINEAR) and REFRACT. Ordinary alpha blending and
-        // multiply effects use the destination blend instead.
-        self.refract || (matches!(alpha_mode, AlphaMode::Add) && !self.add_linear)
+        nif_scene_copy_required(self.refract, self.add_linear, alpha_mode)
+    }
+
+    fn platinum_late_transmission_viewport_safe(&self) -> bool {
+        // Every sample of view_transmission_texture uses transmission_uv,
+        // which clamps to the active viewport's texel centers.
+        true
     }
 
     fn fragment_shader() -> ShaderRef {

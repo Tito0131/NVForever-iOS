@@ -52,6 +52,11 @@ pub trait MaterialExtension: Asset + AsBindGroup + Clone + Sized {
         true
     }
 
+    /// Only audited shaders may opt into copying the active scene rectangle.
+    fn platinum_late_transmission_viewport_safe(&self) -> bool {
+        false
+    }
+
     /// Blend into the picture sampled by transmissive materials.
     fn render_before_transmission(&self) -> bool {
         false
@@ -272,6 +277,13 @@ impl<B: Material, E: MaterialExtension> Material for ExtendedMaterial<B, E> {
     fn reads_transmission_in_transparent_pass(&self) -> bool {
         self.base.reads_transmission_in_transparent_pass()
             || self.extension.reads_transmission_in_transparent_pass(self.alpha_mode())
+    }
+
+    fn platinum_late_transmission_viewport_safe(&self) -> bool {
+        (!self.base.reads_transmission_in_transparent_pass()
+            || self.base.platinum_late_transmission_viewport_safe())
+            && (!self.extension.reads_transmission_in_transparent_pass(self.alpha_mode())
+                || self.extension.platinum_late_transmission_viewport_safe())
     }
 
     fn render_before_transmission(&self) -> bool {

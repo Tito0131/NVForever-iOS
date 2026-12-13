@@ -720,6 +720,15 @@ impl NifSurfaceBlendColour {
     }
 }
 impl MaterialExtension for NifSurfaceBlend {
+    fn reads_transmission_in_transparent_pass(&self, alpha_mode: AlphaMode) -> bool {
+        crate::nif_material::nif_scene_copy_required(self.refract, self.add_linear, alpha_mode)
+    }
+
+    fn platinum_late_transmission_viewport_safe(&self) -> bool {
+        // Same fragment shader and transmission_uv clamp as NifSurface.
+        true
+    }
+
     fn fragment_shader() -> ShaderRef { NifSurface::fragment_shader() }
     fn deferred_fragment_shader() -> ShaderRef { NifSurface::deferred_fragment_shader() }
     fn specialize(pipeline: &MaterialExtensionPipeline, descriptor: &mut RenderPipelineDescriptor, layout: &MeshVertexBufferLayoutRef, key: MaterialExtensionKey<Self>) -> Result<(), SpecializedMeshPipelineError> {

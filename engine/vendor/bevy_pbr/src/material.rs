@@ -195,6 +195,12 @@ pub trait Material: Asset + AsBindGroup + Clone + Sized {
         true
     }
 
+    /// Explicit proof that all late scene-copy samples are confined to the
+    /// active viewport. Unknown/custom shaders must keep the full copy.
+    fn platinum_late_transmission_viewport_safe(&self) -> bool {
+        false
+    }
+
     /// Blend into the scene before copying it for screen-space transmission.
     /// Used for marks on opaque receivers behind a refractive surface.
     #[inline]
@@ -1966,6 +1972,7 @@ pub struct ShadowsDepthOnlyDrawFunction;
 /// Data prepared for a [`Material`] instance.
 pub struct PreparedMaterial {
     pub reads_transmission_in_transparent_pass: bool,
+    pub platinum_late_transmission_viewport_safe: bool,
     pub binding: MaterialBindingId,
     pub properties: Arc<MaterialProperties>,
 }
@@ -2193,6 +2200,7 @@ where
 
         Ok(PreparedMaterial {
             reads_transmission_in_transparent_pass: material.reads_transmission_in_transparent_pass(),
+            platinum_late_transmission_viewport_safe: material.platinum_late_transmission_viewport_safe(),
             binding,
             properties: Arc::new(MaterialProperties {
                 alpha_mode,

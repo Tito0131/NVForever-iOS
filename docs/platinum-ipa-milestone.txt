@@ -65,3 +65,7 @@ Previous successful IPA: build 383 (49029806222). User authorizes native IPA bui
 Native development IPA retry (2026-12-13)
 Source checkpoint: bd7ba2173a42b4c2140d54fc071294670a3c6598
 Build 384 (49064447803) reported one Rust E0599 error registering rooms::cull. Corrected nested camera query data lifetimes using explicit derived SystemParam; reviewed read-only camera accesses, existing ParamSet and room removals, and unchanged locked dependency and target configuration. Build 384 native checkpoint saved successfully. User authorizes next IPA after static compilation audit. Keep cached Intel runner and streamlined mandatory validation; do not request separate fast check or full host validation. Native compilation, linkage and device validation remain unverified.
+
+Native development IPA retry (2026-12-13)
+Source checkpoint: 89bdc5c99ee622aab59313d83697009998489928
+Build 386 (49107621209) still reported E0599 in room-culling registration; corrected the retained RoomMeshQueries ParamSet inner marker lifetimes. User explicitly authorizes next native IPA. Preserve O3, Thin LTO, ios-performance, ARM64 apple-a11, cached Intel runner, mandatory validation and packaging. Optional host checks and separate fast check not requested. Build 386 saved a new cache checkpoint despite a restore timeout. Native compilation and device verification remain pending.

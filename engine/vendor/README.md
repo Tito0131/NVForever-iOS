@@ -1568,10 +1568,12 @@ Source is the matching crates.io archive, SHA-256
 The iOS camera encoder can record consecutive validated passes in one native
 Metal command buffer. This uses the tracked resource ordering of the retained
 Metal queue and preserves wgpu resource tracker updates and submit-time memory
-initialization. Attachment discards, queries, indirect validation and explicit
-buffers keep their original recording boundaries. The comparison is opt-in with
-`"metal_pass_packing": true` in Mojave-Benchmark.json. Native commit counts and
-appended-pass counts are reported independently.
+initialization. Attachment discards, queries, indirect validation and standalone
+transfers keep their original recording boundaries. Guarded packing is now requested
+by default on the A19 gameplay profile, with `"metal_pass_packing": false` in
+Mojave-Benchmark.json as rollback. Full diagnostics and baseline CPU comparisons
+retain the original default unless explicitly overridden. Native commit counts and
+appended-pass counts are reported independently. Native validation is still required.
 
 ## naga 30.0.1 (MIT OR Apache-2.0, the gfx-rs developers)
 

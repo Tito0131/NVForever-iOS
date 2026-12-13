@@ -1692,6 +1692,18 @@ fn show_labels(
             visibility.set_if_neq(Visibility::Hidden);
             continue;
         }
+        // Closed editor widgets are retained, but have no live geometry or captions.
+        // Recompute from the current layout immediately on entering the editor.
+        if !editing && matches!(visual, TouchVisual::EditorShield | TouchVisual::EditorPanel |
+            TouchVisual::EditorAction(_) | TouchVisual::EditorToggle | TouchVisual::EditorDock |
+            TouchVisual::EditorMessage | TouchVisual::AimingValue(_)) {
+            visibility.set_if_neq(Visibility::Hidden);
+            continue;
+        }
+        if cfg!(target_os = "ios") && matches!(visual, TouchVisual::Instructions | TouchVisual::HideToggle | TouchVisual::HideToggleLabel) {
+            visibility.set_if_neq(Visibility::Hidden);
+            continue;
+        }
         if matches!(visual, TouchVisual::Button(i) if !BUTTONS[*i].playing) {
             match (target.map(|target| target.0), dialogue_camera) {
                 (current, Some(camera)) if current != Some(camera) => {
@@ -1727,8 +1739,8 @@ fn show_labels(
                     || (BUTTONS[i].control == Some(Control::CrouchSneak)
                         && control.as_deref().is_some_and(|c| c.sneak));
                 let selected = layout.editor.as_ref().is_some_and(|e| e.selected == target);
-                if let Some(bg) = background.as_deref_mut() {
-                    bg.0 = if vats_confirm && BUTTONS[i].text == "Fire" {
+                if let Some(bg) = background.as_mut() {
+                    let next = if vats_confirm && BUTTONS[i].text == "Fire" {
                         Color::srgba(0.07,0.85,0.19,0.10+0.32*pulse)
                     } else if (pressed && !melee_ammo) || selected {
                         color(palette.pressed, layout.config.opacity * action_alpha)
@@ -1742,6 +1754,7 @@ fn show_labels(
                             },
                         )
                     };
+                    bg.set_if_neq(BackgroundColor(next));
                 }
                 let paused_now = !editing && paused.as_deref().is_some_and(|p| p.0);
                 !aiming_page
@@ -2019,8 +2032,8 @@ fn show_labels(
                 color.set_if_neq(TextColor(if cfg!(target_os="ios"){nvf_play::interface::amber(255.0).with_alpha(alpha)}else{Color::srgba(palette.foreground[0],palette.foreground[1],palette.foreground[2],alpha)}));
             }
             if matches!(visual, TouchVisual::Stick | TouchVisual::Knob) {
-                if let Some(bg) = background.as_deref_mut() {
-                    bg.0 = color(
+                if let Some(bg) = background.as_mut() {
+                    let next = color(
                         palette.background,
                         alpha
                             * if matches!(visual, TouchVisual::Knob) {
@@ -2029,6 +2042,7 @@ fn show_labels(
                                 0.35
                             },
                     );
+                    bg.set_if_neq(BackgroundColor(next));
                 }
             }
         }

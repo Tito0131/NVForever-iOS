@@ -1349,6 +1349,21 @@ mod tests {
     }
 
     #[test]
+    fn card_damage_and_dps_follow_live_condition_rules() {
+        let mut rules=fnv_combat::Rules::defaults();
+        let w=fnv_combat::data::WeaponStats {base_damage:40,split_beam_mult:Some(1.3),
+            automatic:true,fire_rate:2.0,..Default::default()};
+        rules.damage_weapon_mult=1.25;
+        rules.condition_damage_threshold=1.0;
+        rules.condition_damage_penalty=0.5;
+        let expected=40.0*1.3*1.25*0.75;
+        assert!((weapon_damage_with(&rules,&w,0.5)-expected).abs()<0.001);
+        assert!((weapon_dps_with(&rules,&w,0.5)-2.0*expected).abs()<0.001);
+        rules.condition_damage_penalty=0.0;
+        assert!((weapon_damage_with(&rules,&w,0.5)-65.0).abs()<0.001);
+    }
+
+    #[test]
     fn condition_and_split_beam_both_change_displayed_attack_damage() {
         let base = fnv_combat::data::WeaponStats { base_damage: 65, ..Default::default() };
         let modified = fnv_combat::data::WeaponStats { split_beam_mult: Some(1.3), ..base.clone() };

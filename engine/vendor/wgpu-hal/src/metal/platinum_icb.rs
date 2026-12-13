@@ -15,11 +15,28 @@ const MIN: u32 = 32;
 const MAX: u32 = 2048;
 const MAX_SLOTS: usize = 64;
 const MAX_CAPACITY: u32 = 16_384;
-// Depth is an extension of the opt-in main bridge, not a second independent
-// source of runaway conversion. Reserve at least 3/4 of capacity for main.
+// Depth can be useful on devices whose textured main pipelines reject ICBs.
+// Keep its independent, conservative capacity budget regardless of main admission.
 const MAX_DEPTH_CAPACITY: u32 = 4096;
 const MAX_DEPTH_SLOTS: u32 = 16;
-static DEPTH_ADMITTED: atomic::AtomicBool = atomic::AtomicBool::new(false);
+static MAIN_ADMITTED: atomic::AtomicBool = atomic::AtomicBool::new(true);
+static DEPTH_ADMITTED: atomic::AtomicBool = atomic::AtomicBool::new(true);
+static MAIN_SUSPEND_REASON: atomic::AtomicU64 = atomic::AtomicU64::new(0);
+static DEPTH_SUSPEND_REASON: atomic::AtomicU64 = atomic::AtomicU64::new(0);
+
+pub fn platinum_main_icb_enabled() -> bool {
+    platinum_icb_enabled() && MAIN_ADMITTED.load(atomic::Ordering::Relaxed)
+}
+
+pub fn platinum_icb_phase_enabled(phase: PlatinumIcbPhase) -> bool {
+    if phase.is_depth() { platinum_depth_icb_enabled() } else { platinum_main_icb_enabled() }
+}
+
+/// Phase-local admission state, separate from fatal device/kernel suspension.
+pub fn platinum_icb_phase_suspend_reasons() -> (u64, u64) {
+    (MAIN_SUSPEND_REASON.load(atomic::Ordering::Relaxed),
+     DEPTH_SUSPEND_REASON.load(atomic::Ordering::Relaxed))
+}
 pub fn platinum_depth_icb_enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
     platinum_icb_enabled() && DEPTH_ADMITTED.load(atomic::Ordering::Relaxed)
@@ -148,6 +165,10 @@ pub(super) fn note_pipeline_rejection(count: u32) {
     if platinum_icb_enabled() && (MIN..=MAX).contains(&count) {
         PIPELINE_REJECTIONS.fetch_add(1, atomic::Ordering::Relaxed);
     }
+}
+
+fn can_retry_phase(disabled_at_support: Option<u64>, current_support: u64) -> bool {
+    disabled_at_support.is_some_and(|old| current_support > old)
 }
 
 fn next_empty_consumer_frames(previous: u8, prepared: bool, executed: bool) -> u8 {
@@ -347,6 +368,8 @@ pub(super) struct Pool {
     depth_attempted: bool,
     depth_executed: u32,
     depth_empty_frames: u8,
+    main_disabled_at_support: Option<u64>,
+    depth_disabled_at_support: Option<u64>,
     depth_capacity: u32,
     depth_slots: u32,
 }
@@ -358,7 +381,7 @@ impl Device {
     /// Count an eligible producer before HAL buffer conversion, including
     /// rejected or unavailable native resources. Empty candidate sets are idle.
     pub fn platinum_icb_note_attempt(&self, phase: PlatinumIcbPhase) {
-        if !platinum_icb_enabled() { return; }
+        if !platinum_icb_phase_enabled(phase) { return; }
         let mut pool = self.shared.platinum_icb.lock();
         if phase.is_depth() { pool.depth_attempted = true; }
         else { pool.main_attempted = true; }
@@ -377,7 +400,7 @@ impl Device {
     /// encoded GPU work can still reference it. Count retired receipts
     /// here so frame-end accounting cannot count them twice.
     pub fn platinum_icb_begin_phase(&self, phase: PlatinumIcbPhase) {
-        if !platinum_icb_enabled() { return; }
+        if !platinum_icb_phase_enabled(phase) { return; }
         let mut pool = self.shared.platinum_icb.lock();
         let before = pool.pending.len();
         pool.pending.retain(|key, _| key.phase != phase);
@@ -404,10 +427,22 @@ impl Device {
         p.previous_frame_compaction = compaction_worth_trying(p.prepared_this_frame, p.executed_this_frame);
         p.depth_empty_frames = next_empty_consumer_frames(
             p.depth_empty_frames, p.depth_attempted || p.depth_prepared != 0, p.depth_executed != 0);
-        // Main proof is separate; an early/late success cannot mask failure
-        // of the main bridge or continually re-enable a rejected depth path.
-        DEPTH_ADMITTED.store(compaction_worth_trying(p.main_prepared, p.main_executed)
-            && p.depth_empty_frames < MAX_EMPTY_CONSUMER_FRAMES, atomic::Ordering::Relaxed);
+        // Main and depth have independent admission. In particular, a textured
+        // color pipeline rejecting ICB support must not disable compatible
+        // depth-only pipelines. Each failed lane gets a bounded retry only
+        // after Metal confirms support for a newly created pipeline.
+        let support = PIPELINE_SUPPORTED.load(atomic::Ordering::Relaxed);
+        if can_retry_phase(p.main_disabled_at_support, support) {
+            p.main_disabled_at_support = None;
+            p.empty_consumer_frames = 0;
+            p.empty_preparation_frames = 0;
+            MAIN_SUSPEND_REASON.store(0, atomic::Ordering::Relaxed);
+        }
+        if can_retry_phase(p.depth_disabled_at_support, support) {
+            p.depth_disabled_at_support = None;
+            p.depth_empty_frames = 0;
+            DEPTH_SUSPEND_REASON.store(0, atomic::Ordering::Relaxed);
+        }
         p.empty_preparation_frames = next_empty_consumer_frames(
             p.empty_preparation_frames, p.main_attempted, p.main_prepared != 0);
         p.main_attempted = false;
@@ -422,17 +457,23 @@ impl Device {
         p.executed_this_frame = 0;
         p.pending.clear();
         for s in &mut p.slots { s.used = false; }
-        if p.empty_consumer_frames >= MAX_EMPTY_CONSUMER_FRAMES {
-            SUSPEND_REASON.store(2, atomic::Ordering::Relaxed);
-            SUSPENDED.store(true, atomic::Ordering::Relaxed);
-            log::warn!("platinum native ICB suspended: {} main-prepared frames without any main execution; exact receipt misses={}, incompatible pipeline candidates={}; preserving ordinary indirect draws",
-                p.empty_consumer_frames, RECEIPT_MISSES.load(atomic::Ordering::Relaxed),
-                PIPELINE_REJECTIONS.load(atomic::Ordering::Relaxed));
-        } else if p.empty_preparation_frames >= MAX_EMPTY_CONSUMER_FRAMES {
-            SUSPEND_REASON.store(5, atomic::Ordering::Relaxed);
-            SUSPENDED.store(true, atomic::Ordering::Relaxed);
-            log::warn!("platinum native ICB suspended: repeated main preparation or pipeline admission failure; preserving ordinary indirect draws");
+        if p.main_disabled_at_support.is_none() {
+            let reason = if p.empty_consumer_frames >= MAX_EMPTY_CONSUMER_FRAMES { 2 }
+                else if p.empty_preparation_frames >= MAX_EMPTY_CONSUMER_FRAMES { 5 }
+                else { 0 };
+            if reason != 0 {
+                p.main_disabled_at_support = Some(support);
+                MAIN_SUSPEND_REASON.store(reason, atomic::Ordering::Relaxed);
+                log::warn!("platinum main ICB lane suspended: reason={reason}, support_generation={support}; preserving ordinary indirect draws and independent depth admission");
+            }
         }
+        if p.depth_disabled_at_support.is_none() && p.depth_empty_frames >= MAX_EMPTY_CONSUMER_FRAMES {
+            p.depth_disabled_at_support = Some(support);
+            DEPTH_SUSPEND_REASON.store(5, atomic::Ordering::Relaxed);
+            log::warn!("platinum depth ICB lane suspended: support_generation={support}; preserving ordinary indirect draws");
+        }
+        MAIN_ADMITTED.store(p.main_disabled_at_support.is_none(), atomic::Ordering::Relaxed);
+        DEPTH_ADMITTED.store(p.depth_disabled_at_support.is_none(), atomic::Ordering::Relaxed);
     }
 }
 
@@ -442,7 +483,8 @@ impl CommandEncoder {
     /// The caller must use the same queue, preserve graph order, and keep the
     /// owning wgpu buffers valid for this frame.
     pub unsafe fn platinum_prepare_indexed_icbs(&mut self, jobs: &[PlatinumIcbJob]) -> usize {
-        if !platinum_icb_enabled() || jobs.is_empty()
+        if jobs.is_empty() || !platinum_icb_phase_enabled(jobs[0].key.phase)
+            || jobs.iter().any(|job| job.key.phase != jobs[0].key.phase)
             || !self.shared.settings.retain_command_buffer_references
             || !self.shared.device.supportsFamily(MTLGPUFamily::Apple7)
             || self.state.render.is_some() || self.state.compute.is_some()
@@ -608,7 +650,7 @@ impl CommandEncoder {
     pub(super) fn platinum_try_execute_icb(&self, buffer: &Buffer, offset: u64, count: u32, phase: PlatinumIcbPhase, pipeline: PlatinumIcbPipeline) -> bool {
         // Existing ICB-capable pipelines outlive session suspension. Do not
         // lock the pool or report false receipt misses on the fallback path.
-        if !(MIN..=MAX).contains(&count) || !platinum_icb_enabled() { return false; }
+        if !(MIN..=MAX).contains(&count) || !platinum_icb_phase_enabled(phase) { return false; }
         let Some(index) = self.state.index.as_ref() else { return false; };
         let Some(render) = self.state.render.as_ref() else { return false; };
         if index.offset != 0 || !matches!(index.stride, 2 | 4) { return false; }
@@ -678,6 +720,14 @@ mod tests {
         assert_eq!(misses, MAX_EMPTY_CONSUMER_FRAMES);
         assert_eq!(next_empty_consumer_frames(misses, false, false), misses);
         assert_eq!(next_empty_consumer_frames(misses, true, true), 0);
+    }
+
+    #[test]
+    fn phase_retry_requires_new_confirmed_pipeline_support() {
+        assert!(!can_retry_phase(None, 20));
+        assert!(!can_retry_phase(Some(20), 20));
+        assert!(!can_retry_phase(Some(20), 19));
+        assert!(can_retry_phase(Some(20), 21));
     }
 
     #[test]

@@ -1745,7 +1745,7 @@ pub fn main_build_indirect_parameters(
     );
     #[cfg(target_os = "ios")]
     if built && !view.invert_culling
-        && bevy_render::renderer::platinum_icb_enabled()
+        && bevy_render::renderer::platinum_main_icb_enabled()
         && preprocess_pipelines.pipelines_are_loaded(&pipeline_cache, &icb_inputs.support)
     {
         icb_inputs.prepare(view.retained_view_entity,
@@ -1777,8 +1777,8 @@ impl PlatinumMainIcbInputs<'_, '_> {
         pipeline_cache: &PipelineCache, ctx: &mut RenderContext, scope: bevy_render::renderer::PlatinumIcbPhase)
     {
         use bevy_render::render_resource::{CachedPipelineState, Pipeline};
-        use bevy_render::renderer::platinum_icb_enabled;
-        if !platinum_icb_enabled() || ctx.render_device().features().contains(WgpuFeatures::MULTI_DRAW_INDIRECT_COUNT) {
+        use bevy_render::renderer::platinum_icb_phase_enabled;
+        if !platinum_icb_phase_enabled(scope) || ctx.render_device().features().contains(WgpuFeatures::MULTI_DRAW_INDIRECT_COUNT) {
             return;
         }
         let (Some(buffers), Some(groups), Some(metadata)) = (buffers, groups, metadata.get(&view)) else { return; };

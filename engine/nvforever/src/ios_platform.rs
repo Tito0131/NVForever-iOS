@@ -711,6 +711,8 @@ pub(crate) fn sample_performance(
     let _=writeln!(line,"tile_memory cumulative_fused_main_passes={} cumulative_fused_decal_passes={}",bevy::core_pipeline::core_3d::platinum_fused_main_passes(),bevy::core_pipeline::core_3d::platinum_fused_decal_passes());
     let _=writeln!(line,"tile_main_fusion_admission cumulative={:?} order=[disabled,msaa,oit,prepass_contract,missing_scene_contract,scene_or_transmission_proof,missing_phase,empty,admitted]",bevy::core_pipeline::core_3d::platinum_fusion_admission_totals());
     let icb_audit=wgpu::hal::metal::platinum_icb_audit_totals();
+    let (main_icb_reason,depth_icb_reason)=wgpu::hal::metal::platinum_icb_phase_suspend_reasons();
+    let _=writeln!(line,"native_icb_phase_admission main_active={} depth_active={} main_suspend_reason={} depth_suspend_reason={} phase_reason_codes=0:none,2:receipt_failure,5:preparation_or_admission_failure",wgpu::hal::metal::platinum_main_icb_enabled(),wgpu::hal::metal::platinum_depth_icb_enabled(),main_icb_reason,depth_icb_reason);
     let _=writeln!(line,"native_icb_audit active={} depth_admitted={} suspend_reason={} receipt_misses={} pipeline_rejections={} main_execute={} depth_execute={} optimized_batches={} reason_codes=0:none,1:indirect_validation,2:main_receipts,3:kernel,4:unsupported_device_or_queue,5:preparation_or_admission_failure,6:missing_hal_labels",wgpu::hal::metal::platinum_icb_enabled(),wgpu::hal::metal::platinum_depth_icb_enabled(),icb_audit[0],icb_audit[1],icb_audit[2],icb_audit[3],icb_audit[4],icb_audit[5]);
     let (icb_probe, [requested, supported, errors, missing_support, skipped]) =
         wgpu::hal::metal::platinum_icb_pipeline_totals();

@@ -8,7 +8,8 @@ pub const PLATINUM_ICB_MIN_BATCH: u32 = 32;
 pub const PLATINUM_ICB_MAX_BATCH: u32 = 2048;
 pub const PLATINUM_ICB_MAX_JOBS: usize = 64;
 
-pub use wgpu::hal::metal::{PlatinumIcbPhase, PlatinumIcbPipeline, platinum_depth_icb_enabled, platinum_icb_note_producer_skip};
+pub use wgpu::hal::metal::{PlatinumIcbPhase, PlatinumIcbPipeline, platinum_depth_icb_enabled,
+    platinum_main_icb_enabled, platinum_icb_phase_enabled, platinum_icb_note_producer_skip};
 pub fn platinum_icb_enabled() -> bool { wgpu::hal::metal::platinum_icb_enabled() }
 
 pub struct PlatinumIndexedIcbBatch<'a> {
@@ -39,7 +40,7 @@ pub fn platinum_icb_end_camera(device: &RenderDevice) {
 /// Invalidate a superseded producer before rebuilding indirect arguments,
 /// including when the new build has no eligible batches or fails.
 pub fn platinum_icb_begin_phase(device: &RenderDevice, phase: PlatinumIcbPhase) {
-    if !platinum_icb_enabled() || (phase != PlatinumIcbPhase::Main && !platinum_depth_icb_enabled()) { return; }
+    if !platinum_icb_phase_enabled(phase) { return; }
     if let Some(raw) = unsafe { device.wgpu_device().as_hal::<wgpu::hal::api::Metal>() } {
         raw.platinum_icb_begin_phase(phase);
     }
@@ -52,7 +53,7 @@ pub fn platinum_icb_note_attempt(device: &RenderDevice, phase: PlatinumIcbPhase)
 }
 
 pub fn platinum_prepare_indexed_icbs(ctx: &mut RenderContext, batches: &[PlatinumIndexedIcbBatch<'_>]) {
-    if !platinum_icb_enabled() || batches.is_empty() { return; }
+    if batches.is_empty() || !platinum_icb_phase_enabled(batches[0].phase) { return; }
     // Each producer call has one phase. Count it before converting buffers,
     // so rejected resources cannot cause unbounded per-frame preparation.
     platinum_icb_note_attempt(ctx.render_device(), batches[0].phase);

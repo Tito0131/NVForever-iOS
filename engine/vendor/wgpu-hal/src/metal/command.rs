@@ -1786,7 +1786,7 @@ impl crate::CommandEncoder for super::CommandEncoder {
         if let Some(phase) = self.platinum_icb_phase {
             // The vendored HAL is Rust edition 2021; avoid edition-2024 let chains.
             if self.state.raw_primitive_type == MTLPrimitiveType::Triangle
-                && (phase == super::PlatinumIcbPhase::Main || super::platinum_depth_icb_enabled())
+                && super::platinum_icb_phase_enabled(phase)
             {
                 if let Some(pipeline) = self.state.platinum_icb_pipeline {
                     if self.platinum_try_execute_icb(buffer, offset, draw_count, phase, pipeline) {

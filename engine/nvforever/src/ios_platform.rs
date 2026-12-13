@@ -668,6 +668,8 @@ pub(crate) fn sample_performance(
     let (indexed_textures,idle_texture_collects,texture_keys)=nvf_assets::texture::platinum_texture_publication_totals();
     let _=writeln!(line,"cpu_texture_publication indexed={indexed_textures} cumulative_idle_collections_skipped={idle_texture_collects} cumulative_pending_keys={texture_keys}");
     let _=writeln!(line,"thermal_cell_speculation enabled={} cumulative_outer_ring_deferrals={}",thermal_speculation_enabled(),crate::world::thermal_cell_speculation_deferrals());
+    let (model_fanout_cells,model_fanout_entries,model_fanout_resumed)=crate::world::thermal_model_fanout_totals();
+    let _=writeln!(line,"thermal_model_fanout cumulative_cells_deferred={model_fanout_cells} cumulative_model_entries_deferred={model_fanout_entries} cumulative_cells_resumed={model_fanout_resumed}");
     let (npc_ring_deferrals,npc_plans_removed)=crate::readahead::thermal_actor_speculation_totals();
     let _=writeln!(line,"thermal_npc_speculation cumulative_deferral_entries={npc_ring_deferrals} cumulative_unresolved_plans_removed={npc_plans_removed}");
     let (cell_held,cell_peak)=crate::world::foreground_cell_admission_totals();

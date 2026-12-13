@@ -64,6 +64,7 @@ pub enum NativeRow {
         category: [crate::menu::model::Category; 2],
         needs_selection: bool,
     },
+    Maintenance { kind: u8, owner: crate::menu::model::Units, row: crate::menu::model::Units, index: usize, slot: Option<u8> },
     Stats(super::stats::model::RowKey),
     StatsHint { hint: usize, status: usize, limb: Option<usize> },
     DataButton { kind: u8, list: usize, group: u32, key: Option<u32>, context: DataActionContext },
@@ -216,6 +217,8 @@ pub struct Routing<'w> {
     stats: Option<Res<'w, crate::tiles::stats_menu::StatsTiles>>,
     data: Option<Res<'w, crate::tiles::map_menu::MapTiles>>,
     active: Option<Res<'w, crate::menu::ActiveMenu>>,
+    repair_tiles: Option<Res<'w, crate::tiles::repair_menu::RepairTiles>>,
+    mod_tiles: Option<Res<'w, crate::tiles::item_mod_menu::ItemModTiles>>,
     repair: Option<Res<'w, super::repair::PipRepair>>,
     modding: Option<Res<'w, super::item_mod::PipItemMod>>,
     paused: Option<Res<'w, crate::pause::Paused>>,
@@ -298,6 +301,21 @@ impl Routing<'_> {
     }
     pub fn native_at(&self, pip: &PipBoy, at: Option<Vec2>) -> Option<NativeTarget> {
         let at=at?;
+        if cfg!(target_os="ios") && pip.page==Page::Items {
+            let game=&self.script.as_ref()?.rt.as_ref()?.game;
+            let switch=**self.switch.as_ref()?;
+            let paused=self.paused.as_ref().is_some_and(|p|p.0);
+            if let Some(session)=self.repair.as_ref().and_then(|r|r.0.as_ref()) {
+                let tiles=self.repair_tiles.as_deref().filter(|t|!t.others)?;
+                let menu=crate::tiles::repair_menu::takes(tiles,switch,pip,true,game,paused)?;
+                return crate::tiles::repair_menu::touch_target(tiles,&game.ui_tree,menu,at,session);
+            }
+            if let Some(session)=self.modding.as_ref().and_then(|m|m.0.as_ref()) {
+                let tiles=self.mod_tiles.as_deref().filter(|t|!t.others)?;
+                let menu=crate::tiles::item_mod_menu::takes(tiles,switch,pip,true,game,paused)?;
+                return crate::tiles::item_mod_menu::touch_target(tiles,&game.ui_tree,menu,at,session);
+            }
+        }
         let (ui,menu)=self.native_menu(pip)?;
         match pip.page {
             Page::Items => crate::tiles::inventory_menu::touch_target(

@@ -1724,8 +1724,8 @@ fn shadow_lights(
     mut lights: Query<Placed, Casters>,
     moved: Query<MovedCasters, MovedFilter>,
     skinned: Query<Skinned, Without<NotShadowCaster>>,
-    names: Query<&Name>,
-    joints: Query<Ref<GlobalTransform>>,
+    // Group read-only caster queries to keep the iOS system within Bevy's 16-parameter limit.
+    (names, joints): (Query<&Name>, Query<Ref<GlobalTransform>>),
     (mut removed, every): (RemovedComponents<Mesh3d>, Query<EveryCaster, EveryCasterFilter>),
     mut logged: Local<Option<Logged>>,
     #[cfg(target_os="ios")] thermal: Option<Res<crate::mobile_performance::ThermalRuntime>>,

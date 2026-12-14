@@ -810,6 +810,9 @@ fn set_room_visibility(
 #[cfg(target_os = "ios")]
 pub(crate) fn room_group_totals() -> [u64; 4] { indexed::totals() }
 
+#[cfg(target_os = "ios")]
+pub(crate) fn room_group_stable_totals() -> [u64; 3] { indexed::stable_totals() }
+
 fn report(mut exit: MessageReader<AppExit>, rooms: Res<Rooms>) {
     if exit.read().last().is_none() {
         return;

@@ -1662,8 +1662,14 @@ fn show_labels(
         && !pads.is_empty();
     let fade_active = state.playing && !editing && !practice.blocking() && !state.suspended
         && !state.controls_hidden && !controller && !creator_open;
-    hint_fade.tick(time.delta_secs(), fade_active, &mut layout.config.hints);
-    let hint_alpha = hint_fade.alpha(layout.config.hints, editing);
+    // Mutating the field through ResMut would mark the entire layout
+    // changed every frame, including after the fade has stopped.
+    let mut hints = layout.config.hints;
+    hint_fade.tick(time.delta_secs(), fade_active, &mut hints);
+    if layout.config.hints != hints {
+        layout.config.hints = hints;
+    }
+    let hint_alpha = hint_fade.alpha(hints, editing);
     let aiming_page = layout.editor.as_ref().is_some_and(|e| e.aiming);
     let styles_page = layout.editor.as_ref().is_some_and(|e| e.styles);
     let tray_page=layout.tray_editing();
@@ -1688,6 +1694,14 @@ fn show_labels(
     let stick_diameter = layout.config.diameter(Target::Stick, size);
     let dialogue_camera = dialogue_camera.single().ok().filter(|(_, camera)| camera.is_active)
         .map(|(entity, _)| entity);
+    // Snapshot pressed controls once, instead of walking every contact for
+    // each button. This is presentation only, not input admission.
+    let mut pressed_buttons = [false; BUTTONS.len()];
+    for contact in state.contacts.values() {
+        if let Role::Button(i) | Role::SettingsOverlay(i) | Role::DialogueOverlay(i) = contact.role {
+            if let Some(pressed) = pressed_buttons.get_mut(i) { *pressed = true; }
+        }
+    }
     for (entity, target, visual, mut node, mut visibility, mut background, text, image, mut border, mut text_color, parent) in
         &mut visuals
     {
@@ -1733,10 +1747,7 @@ fn show_labels(
                 ));
                 let radius = BorderRadius::all(px(geometry.radius));
                 if node.border_radius != radius { node.border_radius = radius; }
-                let pressed = state
-                    .contacts
-                    .values()
-                    .any(|c| matches!(c.role, Role::Button(j) | Role::SettingsOverlay(j) | Role::DialogueOverlay(j) if j==i))
+                let pressed = pressed_buttons[i]
                     || (i == gyro::BUTTON && gyro_state.active(&gyro_options))
                     || (BUTTONS[i].control == Some(Control::Block) && state.aim_latched)
                     || (BUTTONS[i].control == Some(Control::CrouchSneak)

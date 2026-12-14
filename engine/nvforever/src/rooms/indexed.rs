@@ -79,9 +79,18 @@ pub(super) struct RoomGroups {
     changed: Vec<Entity>,
     groups: HashMap<Arc<InRooms>, RoomGroup>,
     memberships: HashMap<Entity, Arc<InRooms>>,
+    // Same intended-hidden membership count returned by the original group
+    // walk (custom layers retain their existing behavior).
+    hidden_members: usize,
 }
 
 static TOTALS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+static STABLE_TOTALS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+#[cfg(target_os = "ios")]
+pub(super) fn stable_totals() -> [u64; 3] {
+    STABLE_TOTALS.each_ref().map(|total| total.load(Relaxed))
+}
 
 #[cfg(target_os = "ios")]
 pub(super) fn totals() -> [u64; 4] {
@@ -93,6 +102,7 @@ impl RoomGroups {
         if self.active {
             self.groups.clear();
             self.memberships.clear();
+            self.hidden_members = 0;
             self.active = false;
         }
     }
@@ -100,7 +110,9 @@ impl RoomGroups {
     fn remove(&mut self, entity: Entity) {
         let Some(key) = self.memberships.remove(&entity) else { return };
         if let Some(group) = self.groups.get_mut(&key) {
-            group.members.remove(&entity);
+            if group.members.remove(&entity) && group.hidden {
+                self.hidden_members -= 1;
+            }
             if group.members.is_empty() {
                 self.groups.remove(&key);
             }
@@ -116,10 +128,13 @@ impl RoomGroups {
             || Arc::new(rooms.clone()),
             |(key, _)| key.clone(),
         );
-        self.groups.entry(key.clone()).or_insert_with(|| RoomGroup {
+        let group = self.groups.entry(key.clone()).or_insert_with(|| RoomGroup {
             members: HashSet::new(),
             hidden,
-        }).members.insert(entity);
+        });
+        if group.members.insert(entity) && group.hidden {
+            self.hidden_members += 1;
+        }
         self.memberships.insert(entity, key);
     }
 
@@ -183,29 +198,33 @@ impl RoomGroups {
             }
         }
 
-        let mut hidden = 0;
         let mut transitions = 0;
-        for (key, group) in &mut self.groups {
-            let hide = if visibility_changed {
-                visible.is_some_and(|spaces| !key.seen_in(spaces))
-            } else {
-                group.hidden
-            };
-            if group.hidden != hide {
-                group.hidden = hide;
-                transitions += 1;
-                for &entity in &group.members {
-                    if self.changed.binary_search(&entity).is_ok() {
-                        continue;
-                    }
-                    if let Ok((_, _, _, _, _, was_hidden, layers)) = all.get_mut(entity) {
-                        set_room_visibility(commands, entity, !hide, was_hidden, layers);
+        let mut visited = 0;
+        // Membership changes already updated hidden_members. Re-evaluate
+        // group visibility only when the exact visible-space set changes.
+        if visibility_changed {
+            for (key, group) in &mut self.groups {
+                visited += 1;
+                let hide = visible.is_some_and(|spaces| !key.seen_in(spaces));
+                if group.hidden != hide {
+                    if hide { self.hidden_members += group.members.len(); }
+                    else { self.hidden_members -= group.members.len(); }
+                    group.hidden = hide;
+                    transitions += 1;
+                    for &entity in &group.members {
+                        if self.changed.binary_search(&entity).is_ok() {
+                            continue;
+                        }
+                        if let Ok((_, _, _, _, _, was_hidden, layers)) = all.get_mut(entity) {
+                            set_room_visibility(commands, entity, !hide, was_hidden, layers);
+                        }
                     }
                 }
             }
-            if hide {
-                hidden += group.members.len();
-            }
+        } else {
+            STABLE_TOTALS[0].fetch_add(1, Relaxed);
+            STABLE_TOTALS[1].fetch_add(self.groups.len() as u64, Relaxed);
+            if self.changed.is_empty() { STABLE_TOTALS[2].fetch_add(1, Relaxed); }
         }
         let previously_hidden = meshes.p2();
         for entity in detached {
@@ -216,10 +235,10 @@ impl RoomGroups {
             }
         }
         let reused = (self.memberships.len() as u64).saturating_sub(checked);
-        for (total, value) in TOTALS.iter().zip([self.groups.len() as u64, reused, checked, transitions]) {
+        for (total, value) in TOTALS.iter().zip([visited, reused, checked, transitions]) {
             total.fetch_add(value, Relaxed);
         }
-        hidden
+        self.hidden_members
     }
 }
 
@@ -240,9 +259,16 @@ mod tests {
         index.set_membership(b, &room, true);
         index.set_membership(a, &doorway, false);
 
+        assert_eq!(index.hidden_members, 1);
         assert_eq!(index.groups.get(&room).unwrap().members, HashSet::from([b]));
         assert_eq!(index.groups.get(&doorway).unwrap().members, HashSet::from([a]));
         index.remove(b);
         assert!(!index.groups.contains_key(&room));
+        assert_eq!(index.hidden_members, 0);
+        index.active = true;
+        index.set_membership(b, &room, true);
+        assert_eq!(index.hidden_members, 1);
+        index.clear();
+        assert_eq!(index.hidden_members, 0);
     }
 }

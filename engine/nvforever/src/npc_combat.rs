@@ -1593,8 +1593,33 @@ fn settle_for_use(ranged: Option<&mut RangedAttack>) {
 
 /// One frame of every fight (module notes).
 #[allow(clippy::too_many_arguments)]
+// Frame-local lookup data. Retain capacity, never an actor state or a
+// reference from the previous frame. Lookup-only tables can be reused
+// without changing iteration order of the tactical places map.
+#[derive(Default)]
+pub(crate) struct CombatFrameScratch {
+    blocked_blows: Vec<BlockedBlow>,
+    crouched_now: std::collections::HashSet<u32>,
+    guarding: HashMap<FormId, [f32; 2]>,
+    weapons: HashMap<u32, FormId>,
+    strikes_near: std::collections::HashSet<u32>,
+    muzzle_at: HashMap<u32, V3>,
+    still: std::collections::HashSet<u32>,
+    gone: Vec<u32>,
+}
+
+#[cfg(target_os = "ios")]
+static PLATINUM_COMBAT_SCRATCH: [std::sync::atomic::AtomicU64; 4] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+
+#[cfg(target_os = "ios")]
+pub(crate) fn combat_scratch_totals() -> [u64; 4] {
+    PLATINUM_COMBAT_SCRATCH.each_ref().map(|v| v.load(std::sync::atomic::Ordering::Relaxed))
+}
+
 pub(crate) fn fight(
     time: Res<Time>,
+    mut scratch: Local<CombatFrameScratch>,
     mut fighters: ResMut<Fighters>,
     mut combat: ResMut<Combat>,
     mut script: Option<ResMut<ScriptState>>,
@@ -1614,31 +1639,33 @@ pub(crate) fn fight(
     if rt.game.menu.is_some() || rt.game.dialogue.is_some() {
         return;
     }
+    let CombatFrameScratch { blocked_blows, crouched_now, guarding, weapons,
+        strikes_near, muzzle_at, still, gone } = &mut *scratch;
     // Blows blocked since last frame (docs/design/combat-ai.md §14.3).
-    let blocked_blows: Vec<BlockedBlow> = std::mem::take(&mut combat.blocked_blows);
+    blocked_blows.clear();
+    std::mem::swap(blocked_blows, &mut combat.blocked_blows);
     // Who is crouched to fire: their eyes are lower (§14.2).
-    let crouched_now: std::collections::HashSet<u32> = rt.game.awareness.crouching.iter().map(|a| a.0).collect();
-    let mut guarding: HashMap<FormId, [f32; 2]> = HashMap::new();
+    crouched_now.clear();
+    crouched_now.extend(rt.game.awareness.crouching.iter().map(|a| a.0));
+    guarding.clear();
+    still.clear();
+    gone.clear();
     let c = &*combat;
-    // The weapon drawn on each actor: its model's, or a creature's body weapon in use
-    // (`body_weapons.rs`).
-    let weapons: HashMap<u32, FormId> = held.iter().map(|h| (h.reference, h.weapon)).chain(body.iter().map(|b| (b.reference, b.weapon))).collect();
-    // Creatures with a melee body arm: they strike a target too near rather than step
-    // back from it (`body_weapons.rs`).
-    let strikes_near: std::collections::HashSet<u32> = body_melee.iter().map(|r| r.reference).collect();
-    let muzzle_at: HashMap<u32, V3> = muzzles.iter().map(|(m, g)| (m.reference, bevy_to_game(g.translation()).to_array())).collect();
+    // The weapon drawn on each actor: its model's, or a creature's body weapon in use.
+    weapons.clear();
+    weapons.extend(held.iter().map(|h| (h.reference, h.weapon)).chain(body.iter().map(|b| (b.reference, b.weapon))));
+    // Creatures with a melee body arm: they strike a target too near rather than step back.
+    strikes_near.clear();
+    strikes_near.extend(body_melee.iter().map(|r| r.reference));
+    muzzle_at.clear();
+    muzzle_at.extend(muzzles.iter().map(|(m, g)| (m.reference, bevy_to_game(g.translation()).to_array())));
     // A creature's embedded weapon shoots from the node its WEAP names (NNAM), where its
     // skeleton has it (module notes).
-    let rigs: HashMap<u32, &ActorRig> = actors.iter().map(|(rig, ..)| (rig.reference, rig)).collect();
-    let embedded_at = |id: u32, ws: &WeaponStats| -> Option<V3> {
-        let node = ws.embedded_node.as_deref().filter(|_| ws.embedded)?;
-        let rig = rigs.get(&id)?;
-        let i = embedded_node_index(&rig.skel.names, node)?;
-        nodes.get(*rig.nodes.get(i)?).ok().map(|g| bevy_to_game(g.translation()).to_array())
-    };
+    let mut rigs: HashMap<u32, &ActorRig> = HashMap::new();
     // Where everyone is: feet and chest (game space), and size.
     let mut places: HashMap<u32, (V3, V3, f32)> = HashMap::new();
     for (rig, g, vis, _, dying, corpse, ..) in &actors {
+        rigs.insert(rig.reference, rig);
         if vis.get() && !dying && !corpse {
             let feet = bevy_to_game(g.translation()).to_array();
             let scale = g.affine().transform_vector3(Vec3::Z).length().max(0.1);
@@ -1649,6 +1676,12 @@ pub(crate) fn fight(
     if let Some(p) = player.as_deref() {
         places.insert(FormId::PLAYER_REF.0, (p.feet, p.eye(), 1.0));
     }
+    let embedded_at = |id: u32, ws: &WeaponStats| -> Option<V3> {
+        let node = ws.embedded_node.as_deref().filter(|_| ws.embedded)?;
+        let rig = rigs.get(&id)?;
+        let i = embedded_node_index(&rig.skel.names, node)?;
+        nodes.get(*rig.nodes.get(i)?).ok().map(|g| bevy_to_game(g.translation()).to_array())
+    };
     // The gap between an actor's body and its target's, when both are known.
     let bodies = CombatBodies::new(phys.as_deref(), blocks.as_deref());
     let gap = |me: u32, target: u32, feet: V3, tfeet: V3| bodies.gap_at(me, target, feet, tfeet);
@@ -1656,7 +1689,8 @@ pub(crate) fn fight(
     let radii = |me: u32, target: u32| bodies.radii(me, target);
     let f = &mut *fighters;
     f.poses.clear();
-    f.drawn_locks = std::mem::take(&mut f.locks);
+    std::mem::swap(&mut f.drawn_locks, &mut f.locks);
+    f.locks.clear();
     if f.stance_rng == 0 {
         f.stance_rng = 0x2545_F491_4F6C_DD1D;
     }
@@ -1684,7 +1718,6 @@ pub(crate) fn fight(
     let clock = time.elapsed_secs();
     let space = location.as_deref().map(|l| l.interior.map_or(Space::World(l.world), Space::Interior));
     let nav = nav.as_deref().map(|n| &n.graph);
-    let mut still: Vec<u32> = Vec::new();
     // The player's swings (its blows, for those fighting it in close combat).
     let swings = cstats.as_deref().map_or(0, |s| s.swings);
     if swings > f.player_swings {
@@ -1700,7 +1733,7 @@ pub(crate) fn fight(
         rt.game.begin_faction_frame();
         let g = &mut rt.game;
         // Blocked blows: the attacker recoils, the blocker plays its block hit (§14.3).
-        for b in &blocked_blows {
+        for b in blocked_blows.iter() {
             if let Some(x) = f.fighters.get_mut(&b.attacker.0) {
                 x.recoil_until = clock + stance::RECOIL_SECONDS;
                 x.blows.clear();
@@ -1735,7 +1768,7 @@ pub(crate) fn fight(
                     if let Some(x) = f.fighters.get_mut(&id) {
                         hold_for_use(x);
                         g.awareness.crouching.remove(&me);
-                        still.push(id);
+                        still.insert(id);
                     }
                     continue;
                 }
@@ -1767,7 +1800,7 @@ pub(crate) fn fight(
                     if keep_fighter_while_target_absent(x, aw.state, tracked, alive_present, clock) {
                         g.awareness.aiming.remove(&me);
                         g.awareness.crouching.remove(&me);
-                        still.push(id);
+                        still.insert(id);
                     }
                 }
                 continue;
@@ -1775,7 +1808,7 @@ pub(crate) fn fight(
             if let Some(x) = f.fighters.get_mut(&id) {
                 x.target_absent_since = None;
             }
-            still.push(id);
+            still.insert(id);
             // How fast it runs (`pace`).
             // Not for a creature's body weapon: it carries nothing in its hands (§19).
             let two = crate::attack_anims::drawn(hold) && weapons.get(&id).and_then(|w| c.forms.weapons.get(w)).is_some_and(|ws| ws.two_handed() && !ws.embedded);
@@ -3395,8 +3428,8 @@ pub(crate) fn fight(
             grenade_probe.finish_frame(g, clock, deadline, fighting);
         }
         // Actors no longer fighting: no engage distance, no fighter, no post.
-        let gone: Vec<u32> = f.fighters.keys().copied().filter(|id| !still.contains(id)).collect();
-        for id in gone {
+        gone.extend(f.fighters.keys().copied().filter(|id| !still.contains(id)));
+        for id in gone.drain(..) {
             f.fighters.remove(&id);
             g.awareness.engage.remove(&FormId(id));
             g.awareness.aiming.remove(&FormId(id));
@@ -3407,7 +3440,16 @@ pub(crate) fn fight(
     });
     rt.game.end_faction_frame();
     // Who blocks now, for the blows dealt this frame (`nvf_play::combat`).
-    combat.guarding = guarding;
+    std::mem::swap(&mut combat.guarding, guarding);
+    #[cfg(target_os = "ios")]
+    {
+        use std::sync::atomic::Ordering::Relaxed;
+        for (counter, value) in PLATINUM_COMBAT_SCRATCH.iter().zip([
+            1, rigs.len() as u64, still.len() as u64, weapons.len() as u64,
+        ]) {
+            if value != 0 { counter.fetch_add(value, Relaxed); }
+        }
+    }
 }
 
 /// The stance prefix of a melee arm (`1hm`, `2hm`; fists `h2h`), for whether it blocks.

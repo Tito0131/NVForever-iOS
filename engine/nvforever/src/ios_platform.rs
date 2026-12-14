@@ -598,6 +598,8 @@ pub(crate) fn sample_performance(
     let _=writeln!(line,"hierarchical_occlusion cumulative_clusters={groups} reused_cluster_decisions={hits} fine_mesh_tests={fine} meaning=cpu_occlusion_broad_phase_not_draw_count");
     let [room_tests,room_reused,room_mesh_tests,room_transitions]=crate::rooms::room_group_totals();
     let _=writeln!(line,"portal_room_groups cumulative_groups_processed={room_tests} cumulative_shared_mesh_decisions={room_reused} cumulative_mesh_updates={room_mesh_tests} cumulative_group_transitions={room_transitions}");
+    let _=writeln!(line,"portal_stable_groups cumulative={:?} order=[unchanged_visibility_frames,group_visits_avoided,no_dirty_mesh_frames] meaning=group_walks_not_mesh_draws",crate::rooms::room_group_stable_totals());
+    let _=writeln!(line,"npc_combat_frame_scratch cumulative={:?} order=[frames,rig_entries,active_fighters,weapon_entries] meaning=frame_lookup_work_not_cpu_time",crate::npc_combat::combat_scratch_totals());
     let (duplicate,copy_only)=bevy::pbr::platinum_redundant_shadow_pass_totals();
     let _=writeln!(line,"redundant_shadow_passes cumulative_shared_cascade_passes_avoided={duplicate} cumulative_copy_only_passes_avoided={copy_only} meaning=recording_elision_not_gpu_timing");
     let (persistent_scene,[reuse,instances,repacks])=bevy::render::batching::gpu_preprocessing::platinum_persistent_scene_totals();

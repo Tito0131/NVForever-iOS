@@ -1591,8 +1591,6 @@ fn settle_for_use(ranged: Option<&mut RangedAttack>) {
     }
 }
 
-/// One frame of every fight (module notes).
-#[allow(clippy::too_many_arguments)]
 // Frame-local lookup data. Retain capacity, never an actor state or a
 // reference from the previous frame. Lookup-only tables can be reused
 // without changing iteration order of the tactical places map.
@@ -1617,6 +1615,8 @@ pub(crate) fn combat_scratch_totals() -> [u64; 4] {
     PLATINUM_COMBAT_SCRATCH.each_ref().map(|v| v.load(std::sync::atomic::Ordering::Relaxed))
 }
 
+/// One frame of every fight (module notes).
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn fight(
     time: Res<Time>,
     mut scratch: Local<CombatFrameScratch>,

@@ -1951,11 +1951,11 @@ pub(crate) fn run_build_indirect_parameters(
             if phase_needed(phase) { continue; }
             let Some(groups) = build_indirect_params_bind_groups.get(phase) else { continue; };
             if indirect_parameters_buffers.get(phase).is_none() { continue; }
-            let indexed = if groups.reset_indexed_indirect_batch_sets.is_some()
+            let indexed = if (!reset_batch_counts || groups.reset_indexed_indirect_batch_sets.is_some())
                 && groups.build_indexed_indirect.is_some() {
                 indices.indexed.iter().filter(|job| job.batch_count > 0).count()
             } else { 0 };
-            let non_indexed = if groups.reset_non_indexed_indirect_batch_sets.is_some()
+            let non_indexed = if (!reset_batch_counts || groups.reset_non_indexed_indirect_batch_sets.is_some())
                 && groups.build_non_indexed_indirect.is_some() {
                 indices.non_indexed.iter().filter(|job| job.batch_count > 0).count()
             } else { 0 };
@@ -2142,11 +2142,11 @@ pub(crate) fn run_build_indirect_parameters(
 
 // Separate fixed-slot dispatch metrics: not GPU completion or time.
 #[cfg(target_os = "ios")]
-static PLATINUM_FIXED_SLOT_BUILDS: [core::sync::atomic::AtomicU64; 7] =
-    [const { core::sync::atomic::AtomicU64::new(0) }; 7];
+static PLATINUM_FIXED_SLOT_BUILDS: [core::sync::atomic::AtomicU64; 8] =
+    [const { core::sync::atomic::AtomicU64::new(0) }; 8];
 
 #[cfg(target_os = "ios")]
-pub fn platinum_fixed_slot_build_totals() -> [u64; 7] {
+pub fn platinum_fixed_slot_build_totals() -> [u64; 8] {
     core::array::from_fn(|i| PLATINUM_FIXED_SLOT_BUILDS[i].load(core::sync::atomic::Ordering::Relaxed))
 }
 
@@ -2170,21 +2170,35 @@ fn run_fixed_slot_build(
     // Most camera views fit in the inline storage.
     let mut plan: SmallVec<[(&BindGroup, &ComputePipeline, &[MeshClassBuildIndirectParametersMetadata]); 12]> = SmallVec::new();
     let mut visited = 0u64;
+    let mut missing = 0u64;
     for (phase, indices) in metadata.iter() {
         if !phase_needed(phase) { continue; }
         visited += 1;
-        let Some(g) = groups.get(phase) else { continue; };
-        if buffers.get(phase).is_none() { continue; }
+        let indexed = indices.indexed.iter().any(|job| job.batch_count != 0);
+        let non_indexed = indices.non_indexed.iter().any(|job| job.batch_count != 0);
+        if !indexed && !non_indexed { continue; }
+        let Some(g) = groups.get(phase) else {
+            missing += u64::from(indexed) + u64::from(non_indexed);
+            continue;
+        };
+        if buffers.get(phase).is_none() {
+            missing += u64::from(indexed) + u64::from(non_indexed);
+            continue;
+        }
         for (jobs, group, pipeline) in [
             (&indices.indexed, g.build_indexed_indirect.as_ref(),
                 &pipelines.gpu_occlusion_culling_build_indexed_indirect_params),
             (&indices.non_indexed, g.build_non_indexed_indirect.as_ref(),
                 &pipelines.gpu_occlusion_culling_build_non_indexed_indirect_params),
         ] {
-            let Some(group) = group else { continue; };
             if !jobs.iter().any(|job| job.batch_count != 0) { continue; }
+            let Some(group) = group else {
+                missing += 1;
+                continue;
+            };
             let Some(pipeline) = pipeline.pipeline_id.and_then(|id| cache.get_compute_pipeline(id)) else {
                 PLATINUM_FIXED_SLOT_BUILDS[1].fetch_add(1, Relaxed);
+                if missing != 0 { PLATINUM_FIXED_SLOT_BUILDS[7].fetch_add(missing, Relaxed); }
                 return false;
             };
             plan.push((group, pipeline, jobs.as_slice()));
@@ -2192,13 +2206,14 @@ fn run_fixed_slot_build(
     }
     if plan.is_empty() {
         PLATINUM_FIXED_SLOT_BUILDS[0].fetch_add(1, Relaxed);
+        if missing != 0 { PLATINUM_FIXED_SLOT_BUILDS[7].fetch_add(missing, Relaxed); }
         return false;
     }
     let mut pass = ctx.command_encoder().begin_compute_pass(&ComputePassDescriptor {
         label: Some(label), timestamp_writes: None,
     });
     let mut last_pipeline: Option<&ComputePipeline> = None;
-    let mut totals = [0u64, 0, 1, visited, 0, 0, 0];
+    let mut totals = [0u64, 0, 1, visited, 0, 0, 0, missing];
     for (group, pipeline, jobs) in plan {
         if !last_pipeline.is_some_and(|previous| core::ptr::eq(previous, pipeline)) {
             pass.set_pipeline(pipeline);
@@ -2218,7 +2233,9 @@ fn run_fixed_slot_build(
     for (counter, value) in PLATINUM_FIXED_SLOT_BUILDS.iter().zip(totals) {
         if value != 0 { counter.fetch_add(value, Relaxed); }
     }
-    true
+    // Preserve available ordinary indirect work, but never tell the ICB
+    // producer that an incomplete build plan is ready for consumption.
+    missing == 0
 }
 
 impl PreprocessPipelines {

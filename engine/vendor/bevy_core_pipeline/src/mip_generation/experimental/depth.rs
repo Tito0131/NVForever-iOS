@@ -31,7 +31,7 @@ use bevy_render::{
     render_resource::{
         binding_types::{sampler, texture_2d, texture_2d_multisampled, texture_storage_2d},
         BindGroup, BindGroupEntries, BindGroupLayout, BindGroupLayoutDescriptor, BindGroupLayoutId, SamplerId, TextureId, TextureViewId,
-        BindGroupLayoutEntries, CachedComputePipelineId, CachedPipelineState, ComputePassDescriptor, ComputePipeline,
+        BindGroupLayoutEntries, CachedComputePipelineId, ComputePassDescriptor, ComputePipeline,
         ComputePipelineDescriptor, Extent3d, IntoBinding, PipelineCache, Sampler,
         SamplerBindingType, SamplerDescriptor, ShaderStages, SpecializedComputePipeline,
         SpecializedComputePipelines, StorageTextureAccess, TextureAspect, TextureDescriptor,
@@ -42,6 +42,8 @@ use bevy_render::{
     texture::TextureCache,
     view::{ExtractedView, NoIndirectDrawing, RetainedViewEntity, ViewDepthStencilTexture},
 };
+#[cfg(target_os = "ios")]
+use bevy_render::render_resource::CachedPipelineState;
 use bevy_shader::Shader;
 use bevy_utils::default;
 use bitflags::bitflags;

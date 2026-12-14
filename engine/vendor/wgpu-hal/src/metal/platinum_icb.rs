@@ -383,7 +383,9 @@ fn probe_textured_pipelines(shared: &AdapterShared) -> [u8; 4] {
         };
         let descriptor = MTLRenderPipelineDescriptor::new();
         descriptor.setVertexFunction(Some(&vertex));
-        descriptor.setFragmentFunction(Some(&fragment));
+        // Match the objc2 Metal API contract used by production pipeline creation.
+        // The function belongs to this device's library and has a fragment entry.
+        unsafe { descriptor.setFragmentFunction(Some(&fragment)) };
         let colors = descriptor.colorAttachments();
         unsafe { colors.objectAtIndexedSubscript(0) }.setPixelFormat(MTLPixelFormat::RGBA8Unorm);
         if let Err(error) = device.newRenderPipelineStateWithDescriptor_error(&descriptor) {

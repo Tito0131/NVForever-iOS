@@ -2927,6 +2927,47 @@ fn platinum_streamed_ranges_preserve_original_coalescing() {
     assert_eq!(coalesce_batch_ranges(&[5..8, 7..9, 9..10]).collect::<Vec<_>>(), vec![5..8, 7..10]);
 }
 
+// Fixed-slot output is indexed by absolute batch index. For disjoint
+// ranges, ordering is immaterial, unlike atomic counted compaction. Only
+// allocate scratch if producers actually delivered out-of-order ranges.
+// Overlap, malformed ranges, or counted mode retain the original ordering.
+fn fixed_slot_ordered_ranges(ranges: &[Range<u32>]) -> std::borrow::Cow<'_, [Range<u32>]> {
+    if ranges.iter().any(|r| r.start > r.end)
+        || ranges.windows(2).all(|w| w[0].start <= w[1].start) {
+        return std::borrow::Cow::Borrowed(ranges);
+    }
+    let mut sorted = ranges.to_vec();
+    sorted.sort_unstable_by_key(|r| r.start);
+    if sorted.windows(2).any(|w| w[0].end > w[1].start) {
+        return std::borrow::Cow::Borrowed(ranges);
+    }
+    std::borrow::Cow::Owned(sorted)
+}
+
+#[cfg(test)]
+#[test]
+fn fixed_slot_range_ordering_only_merges_disjoint_absolute_slots() {
+    let input = [8..10, 0..3, 3..8, 12..13];
+    let sorted = fixed_slot_ordered_ranges(&input);
+    assert_eq!(coalesce_batch_ranges(&sorted).collect::<Vec<_>>(), vec![0..10, 12..13]);
+    let overlapping = [8..10, 0..9];
+    assert_eq!(fixed_slot_ordered_ranges(&overlapping).as_ref(), &overlapping);
+    let sorted_input = [0..3, 3..6];
+    assert!(matches!(fixed_slot_ordered_ranges(&sorted_input), std::borrow::Cow::Borrowed(_)));
+}
+
+#[cfg(target_os = "ios")]
+static PLATINUM_FIXED_SLOT_RANGES: [core::sync::atomic::AtomicU64; 4] =
+    [const { core::sync::atomic::AtomicU64::new(0) }; 4];
+#[cfg(target_os = "ios")]
+pub fn platinum_fixed_slot_range_totals() -> [u64; 4] {
+    core::array::from_fn(|i| PLATINUM_FIXED_SLOT_RANGES[i].load(Ordering::Relaxed))
+}
+
+fn indirect_build_ranges(ranges: &[Range<u32>], fixed: bool) -> std::borrow::Cow<'_, [Range<u32>]> {
+    if fixed { fixed_slot_ordered_ranges(ranges) } else { std::borrow::Cow::Borrowed(ranges) }
+}
+
 /// A system, part of the render world, that gathers up the batch ranges from
 /// [`IndirectParametersBuffers`] and prepares the
 /// [`BuildIndirectParametersMetadata`] that describes the range of batches that
@@ -2935,7 +2976,10 @@ pub fn prepare_indirect_parameters_build_jobs(
     mut build_indirect_parameters_metadata: ResMut<BuildIndirectParametersMetadata>,
     mut indirect_parameters_build_jobs: ResMut<IndirectParametersBuildJobs>,
     indirect_parameters_buffers: Res<IndirectParametersBuffers>,
+    render_device: Res<RenderDevice>,
 ) {
+    let fixed = cfg!(target_os = "ios") && !render_device.features().contains(wgpu::Features::MULTI_DRAW_INDIRECT_COUNT);
+    let mut range_totals = [0u64; 4];
     // Make sure to clear out the indirect parameters build jobs in preparation
     // for a new frame.
     indirect_parameters_build_jobs.clear();
@@ -2949,7 +2993,19 @@ pub fn prepare_indirect_parameters_build_jobs(
             .view_to_indirect_parameters_batch_ranges
             .iter()
         {
-            for indirect_parameters_range in coalesce_batch_ranges(indirect_parameters_ranges) {
+            let ordered = indirect_build_ranges(indirect_parameters_ranges, fixed);
+            if fixed {
+                range_totals[0] += indirect_parameters_ranges.len() as u64;
+                range_totals[1] += u64::from(matches!(&ordered, std::borrow::Cow::Owned(_)));
+            }
+            for indirect_parameters_range in coalesce_batch_ranges(&ordered) {
+                if fixed {
+                    if indirect_parameters_range.is_empty() {
+                        range_totals[3] += 1;
+                        continue;
+                    }
+                    range_totals[2] += 1;
+                }
                 let uniform_offset = indirect_parameters_build_jobs.push(
                     IndirectParametersBuildJob::new(indirect_parameters_range.clone()),
                 );
@@ -2973,7 +3029,19 @@ pub fn prepare_indirect_parameters_build_jobs(
             .view_to_indirect_parameters_batch_ranges
             .iter()
         {
-            for indirect_parameters_range in coalesce_batch_ranges(indirect_parameters_ranges) {
+            let ordered = indirect_build_ranges(indirect_parameters_ranges, fixed);
+            if fixed {
+                range_totals[0] += indirect_parameters_ranges.len() as u64;
+                range_totals[1] += u64::from(matches!(&ordered, std::borrow::Cow::Owned(_)));
+            }
+            for indirect_parameters_range in coalesce_batch_ranges(&ordered) {
+                if fixed {
+                    if indirect_parameters_range.is_empty() {
+                        range_totals[3] += 1;
+                        continue;
+                    }
+                    range_totals[2] += 1;
+                }
                 let uniform_offset = indirect_parameters_build_jobs.push(
                     IndirectParametersBuildJob::new(indirect_parameters_range.clone()),
                 );
@@ -2991,6 +3059,13 @@ pub fn prepare_indirect_parameters_build_jobs(
             }
         }
     }
+    #[cfg(target_os = "ios")]
+    if fixed {
+        for (counter, value) in PLATINUM_FIXED_SLOT_RANGES.iter().zip(range_totals) {
+            if value != 0 { counter.fetch_add(value, Ordering::Relaxed); }
+        }
+    }
+    let _ = range_totals;
 }
 
 /// A system that writes all instance buffers to the GPU.

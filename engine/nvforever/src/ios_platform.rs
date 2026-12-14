@@ -734,6 +734,8 @@ pub(crate) fn sample_performance(
     let _=writeln!(line,"geometry_preprocess_dispatch cumulative={:?} rows=[uniform_allocation,bin_unpacking,late_mesh_preprocessing] columns=[nonempty_passes,empty_passes_avoided,dispatches,direct_workgroups,pipeline_not_ready] meaning=recorded_compute_not_gpu_completion",bevy::pbr::platinum_preprocess_dispatch_totals());
     let (indirect_scope, skipped_phases, skipped_jobs)=bevy::pbr::platinum_indirect_scope_totals();
     let _=writeln!(line,"geometry_indirect_scope enabled={indirect_scope} cumulative_phase_builds_skipped={skipped_phases} cumulative_build_dispatches_skipped={skipped_jobs}");
+    let _=writeln!(line,"geometry_fixed_slot_build cumulative={:?} order=[empty_plans,required_pipeline_not_ready,encoded_passes,visited_consumer_phases,dispatches,workgroups,pipeline_binds] meaning=encoded_work_not_gpu_completion",bevy::pbr::platinum_fixed_slot_build_totals());
+    let _=writeln!(line,"geometry_fixed_slot_ranges cumulative={:?} order=[input_ranges,reordered_lists,emitted_nonempty_jobs,empty_jobs_elided] meaning=cpu_plan_counts",bevy::render::batching::gpu_preprocessing::platinum_fixed_slot_range_totals());
     let (pass_packing,packed_passes,appended_passes)=wgpu::hal::metal::platinum_pass_packing_totals();
     let _=writeln!(line,"native_metal_pass_packing enabled={pass_packing} cumulative_packed_passes={packed_passes} cumulative_appended_passes={appended_passes}");
     let _=writeln!(line,"native_metal_discard_packing cumulative={:?} order=[render_safe,render_conflict,compute_safe,compute_conflict] meaning=prior_discard_candidates_not_commit_savings",wgpu::hal::metal::platinum_discard_packing_totals());

@@ -1816,7 +1816,9 @@ impl PlatinumMainIcbInputs<'_, '_> {
         let ty = core::any::TypeId::of::<P>();
         let (Some(phase), Some(g), Some(m), Some(buffers)) =
             (phases.get(&view), groups.get(&ty), metadata.get(&ty), buffers.get(&ty)) else { resources[0]+=1; return; };
-        if g.reset_indexed_indirect_batch_sets.is_none() || g.build_indexed_indirect.is_none()
+        // The native ICB bridge uses fixed-slot indirect output and never
+        // consumes reset counters (counted draws are excluded in prepare).
+        if g.build_indexed_indirect.is_none()
             || !m.indexed.iter().any(|m| m.batch_count > 0) { resources[0]+=1; return; }
         let Some(arguments) = buffers.indexed.data_buffer() else { resources[0]+=1; return; };
         let (max_batch, max_jobs) = if scope == bevy_render::renderer::PlatinumIcbPhase::Main {
@@ -1916,41 +1918,6 @@ pub(crate) fn run_build_indirect_parameters(
         return false;
     };
 
-    // Fetch all required pipelines before creating an encoder or compute pass.
-    let (
-        Some(reset_indirect_batch_sets_pipeline_id),
-        Some(build_indexed_indirect_params_pipeline_id),
-        Some(build_non_indexed_indirect_params_pipeline_id),
-    ) = (
-        preprocess_phase_pipelines
-            .reset_indirect_batch_sets
-            .pipeline_id,
-        preprocess_phase_pipelines
-            .gpu_occlusion_culling_build_indexed_indirect_params
-            .pipeline_id,
-        preprocess_phase_pipelines
-            .gpu_occlusion_culling_build_non_indexed_indirect_params
-            .pipeline_id,
-    )
-    else {
-        warn!("The build indirect parameters pipelines weren't ready");
-        return false;
-    };
-
-    let (
-        Some(reset_indirect_batch_sets_pipeline),
-        Some(build_indexed_indirect_params_pipeline),
-        Some(build_non_indexed_indirect_params_pipeline),
-    ) = (
-        pipeline_cache.get_compute_pipeline(reset_indirect_batch_sets_pipeline_id),
-        pipeline_cache.get_compute_pipeline(build_indexed_indirect_params_pipeline_id),
-        pipeline_cache.get_compute_pipeline(build_non_indexed_indirect_params_pipeline_id),
-    )
-    else {
-        // This will happen while the pipeline is being compiled and is fine.
-        return false;
-    };
-
     // Counted multi-draw consumes the GPU-generated batch counter. The
     // fixed-count variant writes every command (including zero-instance
     // commands) and neither reads nor increments this counter. Match the
@@ -2000,6 +1967,51 @@ pub(crate) fn run_build_indirect_parameters(
         PLATINUM_INDIRECT_PHASES_SKIPPED.fetch_add(skipped_phases, Relaxed);
         PLATINUM_INDIRECT_JOBS_SKIPPED.fetch_add(skipped_jobs, Relaxed);
     }
+
+    // Fixed slots never read or increment the batch-set counter. Build a
+    // plan only for this view's actual consumers, preflight the pipelines
+    // it needs, and encode without revisiting every global phase.
+    #[cfg(target_os = "ios")]
+    if !reset_batch_counts {
+        return run_fixed_slot_build(ctx, view_build_indirect_parameters_uniform_indices,
+            build_indirect_params_bind_groups, indirect_parameters_buffers,
+            preprocess_phase_pipelines, pipeline_cache, phase_needed, label);
+    }
+
+    // Fetch all required pipelines before creating an encoder or compute pass.
+    let (
+        Some(reset_indirect_batch_sets_pipeline_id),
+        Some(build_indexed_indirect_params_pipeline_id),
+        Some(build_non_indexed_indirect_params_pipeline_id),
+    ) = (
+        preprocess_phase_pipelines
+            .reset_indirect_batch_sets
+            .pipeline_id,
+        preprocess_phase_pipelines
+            .gpu_occlusion_culling_build_indexed_indirect_params
+            .pipeline_id,
+        preprocess_phase_pipelines
+            .gpu_occlusion_culling_build_non_indexed_indirect_params
+            .pipeline_id,
+    )
+    else {
+        warn!("The build indirect parameters pipelines weren't ready");
+        return false;
+    };
+
+    let (
+        Some(reset_indirect_batch_sets_pipeline),
+        Some(build_indexed_indirect_params_pipeline),
+        Some(build_non_indexed_indirect_params_pipeline),
+    ) = (
+        pipeline_cache.get_compute_pipeline(reset_indirect_batch_sets_pipeline_id),
+        pipeline_cache.get_compute_pipeline(build_indexed_indirect_params_pipeline_id),
+        pipeline_cache.get_compute_pipeline(build_non_indexed_indirect_params_pipeline_id),
+    )
+    else {
+        // This will happen while the pipeline is being compiled and is fine.
+        return false;
+    };
 
     // On iOS do not allocate a command buffer for a view with no actual
     // reset/build dispatch. Even a reset-only phase is real work and must run.
@@ -2124,6 +2136,87 @@ pub(crate) fn run_build_indirect_parameters(
                 compute_pass.dispatch_workgroups(workgroup_count, 1, 1);
             }
         }
+    }
+    true
+}
+
+// Separate fixed-slot dispatch metrics: not GPU completion or time.
+#[cfg(target_os = "ios")]
+static PLATINUM_FIXED_SLOT_BUILDS: [core::sync::atomic::AtomicU64; 7] =
+    [const { core::sync::atomic::AtomicU64::new(0) }; 7];
+
+#[cfg(target_os = "ios")]
+pub fn platinum_fixed_slot_build_totals() -> [u64; 7] {
+    core::array::from_fn(|i| PLATINUM_FIXED_SLOT_BUILDS[i].load(core::sync::atomic::Ordering::Relaxed))
+}
+
+#[cfg(target_os = "ios")]
+fn run_fixed_slot_build(
+    ctx: &mut RenderContext,
+    metadata: &bevy_render::batching::gpu_preprocessing::ViewBuildIndirectParametersMetadata,
+    groups: &BuildIndirectParametersBindGroups,
+    buffers: &IndirectParametersBuffers,
+    pipelines: &PreprocessPhasePipelines,
+    cache: &PipelineCache,
+    phase_needed: impl Fn(&core::any::TypeId) -> bool,
+    label: &'static str,
+) -> bool {
+    use bevy_render::batching::gpu_preprocessing::MeshClassBuildIndirectParametersMetadata;
+    use bevy_render::render_resource::ComputePipeline;
+    use core::sync::atomic::Ordering::Relaxed;
+
+    // The plan is all-or-nothing with respect to pipeline readiness. A
+    // missing required pipeline must never publish a partial ICB build.
+    // Most camera views fit in the inline storage.
+    let mut plan: SmallVec<[(&BindGroup, &ComputePipeline, &[MeshClassBuildIndirectParametersMetadata]); 12]> = SmallVec::new();
+    let mut visited = 0u64;
+    for (phase, indices) in metadata.iter() {
+        if !phase_needed(phase) { continue; }
+        visited += 1;
+        let Some(g) = groups.get(phase) else { continue; };
+        if buffers.get(phase).is_none() { continue; }
+        for (jobs, group, pipeline) in [
+            (&indices.indexed, g.build_indexed_indirect.as_ref(),
+                &pipelines.gpu_occlusion_culling_build_indexed_indirect_params),
+            (&indices.non_indexed, g.build_non_indexed_indirect.as_ref(),
+                &pipelines.gpu_occlusion_culling_build_non_indexed_indirect_params),
+        ] {
+            let Some(group) = group else { continue; };
+            if !jobs.iter().any(|job| job.batch_count != 0) { continue; }
+            let Some(pipeline) = pipeline.pipeline_id.and_then(|id| cache.get_compute_pipeline(id)) else {
+                PLATINUM_FIXED_SLOT_BUILDS[1].fetch_add(1, Relaxed);
+                return false;
+            };
+            plan.push((group, pipeline, jobs.as_slice()));
+        }
+    }
+    if plan.is_empty() {
+        PLATINUM_FIXED_SLOT_BUILDS[0].fetch_add(1, Relaxed);
+        return false;
+    }
+    let mut pass = ctx.command_encoder().begin_compute_pass(&ComputePassDescriptor {
+        label: Some(label), timestamp_writes: None,
+    });
+    let mut last_pipeline: Option<&ComputePipeline> = None;
+    let mut totals = [0u64, 0, 1, visited, 0, 0, 0];
+    for (group, pipeline, jobs) in plan {
+        if !last_pipeline.is_some_and(|previous| core::ptr::eq(previous, pipeline)) {
+            pass.set_pipeline(pipeline);
+            last_pipeline = Some(pipeline);
+            totals[6] += 1;
+        }
+        for job in jobs {
+            let workgroups = job.batch_count.div_ceil(WORKGROUP_SIZE as u32);
+            if workgroups == 0 { continue; }
+            pass.set_bind_group(0, group, &[job.uniform_offset]);
+            pass.dispatch_workgroups(workgroups, 1, 1);
+            totals[4] += 1;
+            totals[5] += u64::from(workgroups);
+        }
+    }
+    drop(pass);
+    for (counter, value) in PLATINUM_FIXED_SLOT_BUILDS.iter().zip(totals) {
+        if value != 0 { counter.fetch_add(value, Relaxed); }
     }
     true
 }

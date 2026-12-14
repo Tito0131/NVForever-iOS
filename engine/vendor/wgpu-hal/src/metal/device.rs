@@ -1419,6 +1419,11 @@ impl crate::Device for super::Device {
                         && self.shared.device.supportsFamily(objc2_metal::MTLGPUFamily::Apple7)
                         && desc.primitive.topology == wgt::PrimitiveTopology::TriangleList
                         && desc.multiview_mask.is_none()
+                        // The indexed scene ICB producer consumes depth/main mesh phases,
+                        // not fullscreen, UI or sprite pipelines. Do not pay for known
+                        // irrelevant ICB pipeline creation attempts and normal retries.
+                        && desc.depth_stencil.is_some()
+                        && !matches!(desc.label, Some("sprite_pipeline" | "copy_deferred_lighting_id_pipeline"))
                     {
                         descriptor.setSupportIndirectCommandBuffers(true);
                     }

@@ -159,8 +159,18 @@ impl RoomGroups {
             };
             if transform.is_changed() || aabb.is_changed() || cell_changed {
                 let (min, max) = game_bounds(&transform, &aabb);
-                *bounds = GameBounds(min, max);
-                *in_rooms = InRooms::of(rooms, min, max);
+                // A changed transform tick can still produce identical bounds.
+                // Avoid making this query's own Changed filters dirty again.
+                let bounds_changed = bounds.0 != min || bounds.1 != max;
+                if bounds_changed {
+                    *bounds = GameBounds(min, max);
+                }
+                if bounds_changed || cell_changed {
+                    let next = InRooms::of(rooms, min, max);
+                    if *in_rooms != next {
+                        *in_rooms = next;
+                    }
+                }
             }
             let valid = bounds.0.is_finite() && bounds.1.is_finite() && bounds.0.cmple(bounds.1).all();
             let hidden = valid && visible.is_some_and(|spaces| !in_rooms.seen_in(spaces));

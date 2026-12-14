@@ -31,7 +31,7 @@ use bevy_render::{
     render_resource::{
         binding_types::{sampler, texture_2d, texture_2d_multisampled, texture_storage_2d},
         BindGroup, BindGroupEntries, BindGroupLayout, BindGroupLayoutDescriptor, BindGroupLayoutId, SamplerId, TextureId, TextureViewId,
-        BindGroupLayoutEntries, CachedComputePipelineId, ComputePassDescriptor, ComputePipeline,
+        BindGroupLayoutEntries, CachedComputePipelineId, CachedPipelineState, ComputePassDescriptor, ComputePipeline,
         ComputePipelineDescriptor, Extent3d, IntoBinding, PipelineCache, Sampler,
         SamplerBindingType, SamplerDescriptor, ShaderStages, SpecializedComputePipeline,
         SpecializedComputePipelines, StorageTextureAccess, TextureAspect, TextureDescriptor,
@@ -101,6 +101,42 @@ fn note_history_outcome(counters: &[AtomicU64], index: usize) {
 pub fn platinum_depth_history_outcomes() -> ([u64; 6], [u64; 8]) {
     (core::array::from_fn(|i| EARLY_HISTORY_OUTCOMES[i].load(Relaxed)),
      core::array::from_fn(|i| LATE_HISTORY_OUTCOMES[i].load(Relaxed)))
+}
+
+// Four fixed variants: standard first/second, multisample first/second.
+// Export readiness independently of history admission. Permanent errors are
+// captured once per variant rather than formatted/logged in every render pass.
+#[cfg(target_os = "ios")]
+static DEPTH_PIPELINE_STATE: [core::sync::atomic::AtomicU8; 4] =
+    [const { core::sync::atomic::AtomicU8::new(0) }; 4];
+#[cfg(target_os = "ios")]
+static DEPTH_PIPELINE_ERROR: [std::sync::OnceLock<String>; 4] =
+    [const { std::sync::OnceLock::new() }; 4];
+
+#[cfg(target_os = "ios")]
+fn observe_depth_pipeline(cache: &PipelineCache, id: Option<CachedComputePipelineId>, slot: usize) {
+    use bevy_shader::ShaderCacheError;
+    let state = match id.map(|id| cache.get_compute_pipeline_state(id)) {
+        None => 1,
+        Some(CachedPipelineState::Queued) => 2,
+        Some(CachedPipelineState::Creating(_)) => 3,
+        Some(CachedPipelineState::Ok(_)) => 4,
+        Some(CachedPipelineState::Err(ShaderCacheError::ShaderNotLoaded(_) |
+            ShaderCacheError::ShaderImportNotYetAvailable)) => 5,
+        Some(CachedPipelineState::Err(error)) => {
+            DEPTH_PIPELINE_ERROR[slot].get_or_init(|| {
+                error.to_string().chars().take(600).map(|c| if c.is_control() { ' ' } else { c }).collect()
+            });
+            6
+        }
+    };
+    DEPTH_PIPELINE_STATE[slot].store(state, Relaxed);
+}
+
+#[cfg(target_os = "ios")]
+pub fn platinum_depth_pipeline_status() -> ([u8; 4], [Option<&'static str>; 4]) {
+    (core::array::from_fn(|i| DEPTH_PIPELINE_STATE[i].load(Relaxed)),
+     core::array::from_fn(|i| DEPTH_PIPELINE_ERROR[i].get().map(String::as_str)))
 }
 
 static DEPTH_CUTS: AtomicU64 = AtomicU64::new(0);
@@ -361,18 +397,21 @@ fn downsample_depth(
 
     // Fetch the appropriate pipeline ID, depending on whether the depth
     // buffer is multisampled or not.
+    let (first_id, second_id) = if sample_count > 1 {
+        (downsample_depth_pipelines.first_multisample.pipeline_id,
+         downsample_depth_pipelines.second_multisample.pipeline_id)
+    } else {
+        (downsample_depth_pipelines.first.pipeline_id,
+         downsample_depth_pipelines.second.pipeline_id)
+    };
+    #[cfg(target_os = "ios")]
+    {
+        let slot = if sample_count > 1 { 2 } else { 0 };
+        observe_depth_pipeline(pipeline_cache, first_id, slot);
+        observe_depth_pipeline(pipeline_cache, second_id, slot + 1);
+    }
     let (Some(first_downsample_depth_pipeline_id), Some(second_downsample_depth_pipeline_id)) =
-        (if sample_count > 1 {
-            (
-                downsample_depth_pipelines.first_multisample.pipeline_id,
-                downsample_depth_pipelines.second_multisample.pipeline_id,
-            )
-        } else {
-            (
-                downsample_depth_pipelines.first.pipeline_id,
-                downsample_depth_pipelines.second.pipeline_id,
-            )
-        })
+        (first_id, second_id)
     else {
         return false;
     };
@@ -589,10 +628,13 @@ impl SpecializedComputePipeline for DownsampleDepthPipeline {
 
     fn specialize(&self, key: Self::Key) -> ComputePipelineDescriptor {
         let mut shader_defs = vec![];
-        // Apple GPUs execute many short-lived depth reductions each frame.
-        // The packed tile trades 4 KiB of workgroup storage for seven fewer
-        // barriers. Other platforms and meshlet variants retain the original.
-        if cfg!(target_os = "ios") {
+        // Build 420 never recorded a successful depth reduction. Use the
+        // original reduction as the control; the packed variant must earn
+        // its default through device readiness and timing evidence.
+        if cfg!(target_os = "ios")
+            && std::env::var_os("NVF_PLATINUM_PACKED_DEPTH_REDUCTION").as_deref()
+                == Some(std::ffi::OsStr::new("1"))
+        {
             shader_defs.push("PLATINUM_DEPTH_REDUCTION".into());
         }
         // Independent A/B switch: compare actual GPU counters before

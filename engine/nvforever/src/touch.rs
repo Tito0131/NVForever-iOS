@@ -1489,7 +1489,9 @@ fn labels(mut commands: Commands, mut images: ResMut<Assets<Image>>) {
                         ..default()
                     },
                     TextColor(Color::WHITE),
-                    TextLayout::new(Justify::Center, LineBreak::NoWrap),
+                    // Bevy ignores the available text width for NoWrap; use a bounded
+                    // layout so the single-line caption is actually centered on iOS.
+                    TextLayout::new(Justify::Center, if cfg!(target_os = "ios") { LineBreak::WordBoundary } else { LineBreak::NoWrap }),
                     Node {
                         position_type: PositionType::Absolute,
                         top: percent(102.0),
@@ -1805,11 +1807,12 @@ fn show_labels(
                         let target=Target::Button(*i);
                         let center=layout.config.center(target,size);
                         let geometry=layout.config.appearance.geometry(layout.config.diameter(target,size));
-                        // Caption is independent of the button's hit area. Center a
-                        // full single-line label, keeping it inside the window.
-                        let width=136.0_f32.min(size.x);
-                        let left=(center.x-width*0.5).clamp(0.0,(size.x-width).max(0.0));
-                        let offset=px(left-(center.x-geometry.width*0.5));
+                        // Keep the text layout box symmetric around the button center.
+                        // Clamping just its left edge shifts every edge button's caption.
+                        // Stock controls have room for one line; custom edge placements
+                        // may wrap instead of clipping or shifting the hit rectangle.
+                        let width=136.0_f32.min(2.0*center.x.min(size.x-center.x).max(1.0));
+                        let offset=px((geometry.width-width)*0.5);
                         if node.width!=px(width){node.width=px(width);}
                         if node.left!=offset{node.left=offset;}
                     }

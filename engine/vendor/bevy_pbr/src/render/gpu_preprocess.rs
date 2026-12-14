@@ -1732,10 +1732,10 @@ pub struct PlatinumMainIcbInputs<'w, 's> {
 }
 
 #[cfg(target_os = "ios")]
-static ICB_CANDIDATE_CENSUS: [[core::sync::atomic::AtomicU64; 12]; 3] =
-    [const { [const { core::sync::atomic::AtomicU64::new(0) }; 12] }; 3];
+static ICB_CANDIDATE_CENSUS: [[core::sync::atomic::AtomicU64; 13]; 3] =
+    [const { [const { core::sync::atomic::AtomicU64::new(0) }; 13] }; 3];
 #[cfg(target_os = "ios")]
-pub fn platinum_icb_candidate_census() -> [[u64; 12]; 3] {
+pub fn platinum_icb_candidate_census() -> [[u64; 13]; 3] {
     core::array::from_fn(|i| core::array::from_fn(|j|
         ICB_CANDIDATE_CENSUS[i][j].load(core::sync::atomic::Ordering::Relaxed)))
 }
@@ -1753,7 +1753,7 @@ impl PlatinumMainIcbInputs<'_, '_> {
         }
         let (Some(buffers), Some(groups), Some(metadata)) = (buffers, groups, metadata.get(&view)) else { return; };
         let mut jobs = Vec::new();
-        let mut census=[0u64;8];
+        let mut census=[0u64;9];
         let mut resources=[0u64;4];
         let mut rejected = false;
         let mut pending = false;
@@ -1789,7 +1789,7 @@ impl PlatinumMainIcbInputs<'_, '_> {
             bevy_render::renderer::PlatinumIcbPhase::EarlyDepth=>1,
             bevy_render::renderer::PlatinumIcbPhase::LateDepth=>2,
         };
-        for (counter,value) in ICB_CANDIDATE_CENSUS[row].iter().zip(census.into_iter().chain(resources)) {
+        for (counter,value) in ICB_CANDIDATE_CENSUS[row].iter().zip(census[..8].iter().copied().chain(resources).chain(core::iter::once(census[8]))) {
             if value!=0 { counter.fetch_add(value,core::sync::atomic::Ordering::Relaxed); }
         }
         // A frame awaiting asynchronous pipeline compilation is neutral.
@@ -1807,7 +1807,7 @@ impl PlatinumMainIcbInputs<'_, '_> {
         metadata: &TypeIdHashMap<bevy_render::batching::gpu_preprocessing::PhaseBuildIndirectParametersMetadata>,
         out: &mut Vec<bevy_render::renderer::PlatinumIndexedIcbBatch<'a>>,
         scope: bevy_render::renderer::PlatinumIcbPhase,
-        census: &mut [u64;8],
+        census: &mut [u64;9],
         resources: &mut [u64;4],
         pipeline: impl FnMut(&P::BatchSetKey) -> Option<bevy_render::renderer::PlatinumIcbPipeline>,
     ) {

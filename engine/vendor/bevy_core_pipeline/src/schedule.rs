@@ -225,6 +225,8 @@ pub fn camera_driver(
         world.resource_mut::<PendingCommandBuffers>().platinum_finish_icb_camera();
         PLATINUM_ICB_CAMERA_BOUNDARIES[0].fetch_add(1, core::sync::atomic::Ordering::Relaxed);
     }
+    #[cfg(target_os = "ios")]
+    let mut deferred_non_icb = false;
     for root_view in root_views {
         let mut run_schedule = true;
         let (schedule, view_entity);
@@ -289,6 +291,18 @@ pub fn camera_driver(
         }
 
         if run_schedule {
+            #[cfg(target_os = "ios")]
+            let non_icb_camera = matches!(&root_view, RootView::Camera { .. })
+                && schedule == Core2d.intern();
+            // A deferred 2D chain must never cross a potential ICB producer.
+            // Keep the original finish/receipt ordering for all 3D and custom
+            // schedules, including any fatal suspension during a camera.
+            #[cfg(target_os = "ios")]
+            if icb_camera_barrier && deferred_non_icb && !non_icb_camera {
+                world.resource_mut::<PendingCommandBuffers>().platinum_finish_icb_camera();
+                PLATINUM_ICB_CAMERA_BOUNDARIES[0].fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+                deferred_non_icb = false;
+            }
             world.insert_resource(CurrentView(view_entity));
 
             #[cfg(feature = "trace")]
@@ -303,7 +317,11 @@ pub fn camera_driver(
                 && matches!(&root_view, RootView::Camera { .. })
                 && (schedule == Core3d.intern() || schedule == Core2d.intern())
             {
-                bevy_render::renderer::platinum_record_camera(world, schedule);
+                if non_icb_camera {
+                    bevy_render::renderer::platinum_record_camera_non_icb(world, schedule);
+                } else {
+                    bevy_render::renderer::platinum_record_camera(world, schedule);
+                }
             } else {
                 // Custom/auxiliary schedules may record directly or submit
                 // independently. Never reclaim a camera tail across them.
@@ -317,11 +335,12 @@ pub fn camera_driver(
             // but the next view may reuse the same indirect buffer and range.
             // Encode this camera's draws now, without submitting the queue.
             #[cfg(target_os = "ios")]
-            if icb_camera_barrier {
+            if icb_camera_barrier && !non_icb_camera {
                 world.resource_mut::<PendingCommandBuffers>().platinum_finish_icb_camera();
                 bevy_render::renderer::platinum_icb_end_camera(world.resource::<RenderDevice>());
                 PLATINUM_ICB_CAMERA_BOUNDARIES[1].fetch_add(1, core::sync::atomic::Ordering::Relaxed);
             } else {
+                deferred_non_icb |= icb_camera_barrier && non_icb_camera;
                 PLATINUM_ICB_CAMERA_BOUNDARIES[2].fetch_add(1, core::sync::atomic::Ordering::Relaxed);
             }
         }

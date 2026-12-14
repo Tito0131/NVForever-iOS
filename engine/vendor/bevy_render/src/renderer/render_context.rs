@@ -262,13 +262,13 @@ impl Drop for PlatinumRecordingGuard {
 /// Reclaim only an untouched, unfinished encoder from the preceding audited
 /// camera. No previously encoded work may be moved ahead of another buffer.
 #[cfg(target_os = "ios")]
-fn platinum_cross_camera_enabled() -> bool {
+fn platinum_cross_camera_enabled(known_non_icb: bool) -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     // wgpu 30 defers HAL draw encoding until CommandEncoder::finish.
     // Native ICB receipts must be consumed before the next camera's producer
     // can retire or replace them. Never share a tail across those cameras.
     platinum_shared_camera_enabled() && platinum_batch_finish_enabled()
-        && !super::platinum_icb_camera_barrier_required()
+        && (known_non_icb || !super::platinum_icb_camera_barrier_required())
         && *ENABLED.get_or_init(|| std::env::var_os("NVF_PLATINUM_CROSS_CAMERA_ENCODER").as_deref()
             != Some(std::ffi::OsStr::new("0")))
 }
@@ -291,7 +291,20 @@ fn platinum_camera_tail_cannot_cross_an_appended_buffer() {
 /// the root graph's deferred command order; only the exact tail may be reused.
 #[cfg(target_os = "ios")]
 pub fn platinum_record_camera(world: &mut World, schedule: impl bevy_ecs::schedule::ScheduleLabel) {
-    let cross_camera = platinum_cross_camera_enabled();
+    platinum_record_camera_impl(world, schedule, false);
+}
+
+/// Only for the audited Core2d schedule: it has no early/late/main indexed
+/// ICB consumer or producer. The driver closes this chain before any other
+/// schedule can publish receipts.
+#[cfg(target_os = "ios")]
+pub fn platinum_record_camera_non_icb(world: &mut World, schedule: impl bevy_ecs::schedule::ScheduleLabel) {
+    platinum_record_camera_impl(world, schedule, true);
+}
+
+#[cfg(target_os = "ios")]
+fn platinum_record_camera_impl(world: &mut World, schedule: impl bevy_ecs::schedule::ScheduleLabel, known_non_icb: bool) {
+    let cross_camera = platinum_cross_camera_enabled(known_non_icb);
     let tail = if cross_camera {
         world.resource_mut::<PendingCommandBuffers>().platinum_take_camera_tail()
     } else { None };

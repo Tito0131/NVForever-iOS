@@ -22,3 +22,15 @@ Tested source 82e15470c2d31759e99b42d2f957479595c4e5f2, run 420, Platinum 0.0.38
 - Compare same save, route, brightness, charging state and settings across 45–60 minute sessions; measure commits/sec, per-phase draws, CPU occupancy and thermal-state residence. Frame time alone is not energy.
 - Next architectural targets: main shader compatibility and resource admission; native submission boundaries and transmission copies; independent CPU and GPU workload isolation. No speculative thermal threshold changes.
 - Native ARM64 compilation and device verification remain outstanding.
+
+## Stage 2 — native submission boundaries and main ICB compatibility audit
+
+Build 420's final counters: main examined 214762 below-minimum batch sets, 477 unsupported/pending eligible pipelines, 499 missing phase resources and zero accepted jobs; early and late depth accepted 66142 + 66102 jobs. 62103 root finish barriers, 131318 camera finish barriers, zero avoided, zero cross-camera tails reclaimed. These are CPU recording boundaries, not native commit counts.
+
+Source confirms Naga/wgpu maps non-array textures and samplers directly to MSL resource slots, while binding arrays use buffers. Apple ICB resource model uses buffers and argument buffers; driver rejects many fragment shaders. This is an architectural resource-binding issue, not something to fix by forcing supportIndirectCommandBuffers. Add exact entry-point direct texture/sampler/external resource counts to rejection examples and weighted below-minimum argument counts, preserving the exact batch/receipt checks and existing threshold. A full argument-buffer migration requires paired shader translation, binding layout, sampler support, residency, lifetime and consumer parity tests. Do not claim it has been implemented.
+
+Remove unnecessary ICB finish/retirement boundaries only for audited Core2d schedules. Allow adjacent 2D shared encoder tails even with depth ICB active. Finish the deferred non-ICB prefix before any later potential producer; preserve all 3D/custom schedule boundaries, ordering, fences, fallback and receipt correctness. No GPU wait or new submission is added. This can reduce CPU finish barriers and can consolidate adjacent 2D cameras; it does not guarantee fewer 3D commits. Root finish counter now also includes deferred-prefix barriers.
+
+References: https://developer.apple.com/documentation/metal/encoding-indirect-command-buffers-on-the-gpu ; https://developer.apple.com/documentation/metal/improving-cpu-performance-by-using-argument-buffers ; https://developer-mdn.apple.com/library/archive/documentation/3DDrawing/Conceptual/MTLBestPracticesGuide/CommandBuffers.html .
+
+No IPA or validation workflow authorization; native compilation and on-device testing remain outstanding. Next: dedicated textured argument-buffer proof before changing the main renderer, then ordered ICB producer consolidation and transmission/render-graph pass work.

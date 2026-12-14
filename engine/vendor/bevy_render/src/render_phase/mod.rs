@@ -1489,7 +1489,7 @@ where
     #[cfg(target_os = "ios")]
     pub fn platinum_indexed_multidraw_batches(&self, min_count: u32, max_count: u32, limit: usize,
         mut pipeline: impl FnMut(&BPI::BatchSetKey) -> Option<crate::renderer::PlatinumIcbPipeline>,
-        census: &mut [u64; 8])
+        census: &mut [u64; 9])
         -> Vec<(MainEntity, u32, u32, crate::renderer::PlatinumIcbPipeline)>
     {
         let BinnedRenderPhaseBatchSets::MultidrawIndirect(sets) = &self.batch_sets else {
@@ -1501,7 +1501,11 @@ where
             .zip(sets.iter())
             .filter_map(|(key, set)| {
                 if !key.indexed() { census[1]+=1; return None; }
-                if set.batch_count < min_count { census[2]+=1; return None; }
+                if set.batch_count < min_count {
+                    census[2]+=1;
+                    census[8]+=u64::from(set.batch_count);
+                    return None;
+                }
                 if set.batch_count > max_count { census[3]+=1; return None; }
                 let PhaseItemExtraIndex::IndirectParametersIndex { ref range, .. } = set.first_batch.extra_index else {
                     census[4]+=1;

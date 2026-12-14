@@ -42,6 +42,10 @@ struct CompiledShader {
     function: Retained<ProtocolObject<dyn MTLFunction>>,
     wg_size: MTLSize,
     wg_memory_sizes: Vec<u32>,
+    // Exact entry-point resource use, not every binding declared in a layout.
+    // Used only for ICB rejection diagnosis; never overrides driver support.
+    #[cfg(target_os = "ios")]
+    icb_direct_resources: Option<[usize; 3]>,
 
     /// Bindings of WGSL `storage` globals that contain variable-sized arrays,
     /// paired with a binding-array element index when applicable.
@@ -317,7 +321,17 @@ impl super::Device {
                 let mut wg_memory_sizes = Vec::new();
                 let mut sized_bindings = Vec::new();
                 let mut immutable_buffer_mask = 0;
+                #[cfg(target_os = "ios")]
+                let mut icb_direct_resources = [0usize; 3];
                 for (var_handle, var) in module.global_variables.iter() {
+                    #[cfg(target_os = "ios")]
+                    if !ep_info[var_handle].is_empty() {
+                        if let Some(target) = var.binding.as_ref().and_then(|br| ep_resources.resources.get(br)) {
+                            icb_direct_resources[0] += usize::from(target.texture.is_some());
+                            icb_direct_resources[1] += usize::from(target.sampler.is_some());
+                            icb_direct_resources[2] += usize::from(target.external_texture.is_some());
+                        }
+                    }
                     match var.space {
                         naga::AddressSpace::WorkGroup => {
                             if !ep_info[var_handle].is_empty() {
@@ -375,6 +389,8 @@ impl super::Device {
                     function,
                     wg_size,
                     wg_memory_sizes,
+                    #[cfg(target_os = "ios")]
+                    icb_direct_resources: Some(icb_direct_resources),
                     sized_bindings,
                     immutable_buffer_mask,
                 })
@@ -393,6 +409,8 @@ impl super::Device {
                         depth: size.2 as usize,
                     },
                     wg_memory_sizes: vec![],
+                    #[cfg(target_os = "ios")]
+                    icb_direct_resources: None,
                     sized_bindings: vec![],
                     immutable_buffer_mask: 0,
                 })
@@ -1640,6 +1658,8 @@ impl crate::Device for super::Device {
             };
 
             // Fragment shader
+            #[cfg(target_os = "ios")]
+            let mut fragment_direct_resources = None;
             let fs_info = match desc.fragment_stage {
                 Some(ref stage) => {
                     let fs = self.load_shader(
@@ -1650,6 +1670,8 @@ impl crate::Device for super::Device {
                         naga::ShaderStage::Fragment,
                     )?;
 
+                    #[cfg(target_os = "ios")]
+                    { fragment_direct_resources = fs.icb_direct_resources; }
                     unsafe { descriptor.setFragmentFunction(Some(&fs.function)) };
                     if supports_mutability {
                         Self::set_buffers_mutability(
@@ -1806,7 +1828,7 @@ impl crate::Device for super::Device {
                                 if super::platinum_icb::log_pipeline_failure(true) {
                                     let vertex = d.vertexFunction();
                                     let fragment = d.fragmentFunction();
-                                    let detail = format!("Metal ICB pipeline request {request:?} failed: class={pipeline_class} label={:?} vertex={:?} fragment={:?} samples={} colors={:?} depth={:?} error_domain={} error_code={} error={}",
+                                    let detail = format!("Metal ICB pipeline request {request:?} failed: class={pipeline_class} label={:?} vertex={:?} fragment={:?} samples={} colors={:?} depth={:?} fragment_direct_resources_texture_sampler_external={fragment_direct_resources:?} error_domain={} error_code={} error={}",
                                         desc.label, vertex.as_ref().map(|f| f.name()), fragment.as_ref().map(|f| f.name()),
                                         desc.multisample.count, desc.color_targets, desc.depth_stencil.as_ref().map(|ds| ds.format),
                                         error.domain(), error.code(), error.localizedDescription());

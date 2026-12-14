@@ -28,7 +28,7 @@ pub struct ViewTransmissionTexture {
     pub sampler: Sampler,
     /// A transparent shader needs the opaque copy but no transmissive item reads it.
     pub late_copy_only: bool,
-    /// Every late reader in this view has an audited viewport-clamped shader.
+    /// Every scene-color reader in this view has an audited viewport-clamped shader.
     pub platinum_viewport_copy_safe: bool,
 }
 
@@ -67,11 +67,12 @@ pub fn prepare_core_3d_transmission_textures(
         &ScreenSpaceTransmission,
         &ExtractedView,
         Option<&ViewTransmissionTexture>,
+        Option<&bevy_camera::MainPassResolutionOverride>,
     )>,
 ) {
     let mut textures = <HashMap<_, _>>::default();
     let demand_enabled = crate::platinum_demand_transmission_enabled();
-    for (entity, camera, transmission, view, old) in &views_3d {
+    for (entity, camera, transmission, view, old, resolution_override) in &views_3d {
         if !opaque_3d_phases.contains_key(&view.retained_view_entity)
             || !alpha_mask_3d_phases.contains_key(&view.retained_view_entity)
             || !transparent_3d_phases.contains_key(&view.retained_view_entity)
@@ -116,6 +117,27 @@ pub fn prepare_core_3d_transmission_textures(
                 LATE_READER_REASON[blocker].fetch_add(1, core::sync::atomic::Ordering::Relaxed);
             }
         }
+        // A real reader's snapshot may also be used by the late transparent
+        // phase, including after the final stepped copy. Prove *all* consumers.
+        // Avoid the extra material walk when the active viewport is already
+        // full size or when this is the normal desktop path.
+        let viewport = view.main_pass_viewport(resolution_override);
+        let real_copy_safe = demand_enabled && real_reader && transmission.steps > 0
+            && (viewport.x != 0 || viewport.y != 0 || viewport.z < physical_target_size.x
+                || viewport.w < physical_target_size.y)
+            && transmissive_3d_phase.items.values().filter(|item| !item.before_copy).all(|item| {
+                render_material_instances.instances.get(&item.entity.1)
+                    .and_then(|instance| render_materials.get(instance.asset_id))
+                    .is_some_and(|material| material.platinum_real_transmission_viewport_safe)
+            })
+            && transparent_3d_phases.get(&view.retained_view_entity).is_some_and(|phase| {
+                phase.items.values().all(|item| {
+                    render_material_instances.instances.get(&item.entity.1)
+                        .and_then(|instance| render_materials.get(instance.asset_id))
+                        .is_some_and(|material| !material.reads_transmission_in_transparent_pass
+                            || material.platinum_late_transmission_viewport_safe)
+                })
+            });
         let (needed, late_copy_only) = copy_plan(transmission.steps, real_reader, late_reader);
         if demand_enabled {
             let slot = if !needed { 0 } else if late_copy_only { 1 } else { 2 };
@@ -168,12 +190,24 @@ pub fn prepare_core_3d_transmission_textures(
         #[cfg(not(target_os = "ios"))]
         let sampler = create_sampler();
 
+        let copy_safe = (late_copy_only && viewport_copy_safe) || real_copy_safe;
+        // TextureCache.get above still reserves this texture for the current
+        // frame. Do not dirty the component if the reserved handles and proof
+        // are identical, which would only force another ECS publication.
+        #[cfg(target_os = "ios")]
+        if old.is_some_and(|old| old.texture.id() == cached_texture.texture.id()
+            && old.view.id() == cached_texture.default_view.id()
+            && old.sampler.id() == sampler.id()
+            && old.late_copy_only == late_copy_only
+            && old.platinum_viewport_copy_safe == copy_safe) {
+            continue;
+        }
         commands.entity(entity).insert(ViewTransmissionTexture {
             texture: cached_texture.texture,
             view: cached_texture.default_view,
             sampler,
             late_copy_only,
-            platinum_viewport_copy_safe: late_copy_only && viewport_copy_safe,
+            platinum_viewport_copy_safe: copy_safe,
         });
     }
 }

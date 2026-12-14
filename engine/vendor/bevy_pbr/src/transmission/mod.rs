@@ -14,7 +14,7 @@ use bevy_render::{
     render_phase::{sort_phase_system, AddRenderCommand, DrawFunctions, ViewSortedRenderPhases},
     ExtractSchedule, Render, RenderApp, RenderSystems,
 };
-pub use node::{begin_deferred_resolve, end_deferred_resolve, main_transmissive_pass_3d, platinum_transmission_copy_region_totals};
+pub use node::{begin_deferred_resolve, end_deferred_resolve, main_transmissive_pass_3d, platinum_transmission_copy_region_totals, platinum_transmission_copy_causes};
 pub use phase::Transmissive3d;
 pub use texture::{ViewTransmissionTexture, platinum_transmission_totals, platinum_late_reader_totals};
 

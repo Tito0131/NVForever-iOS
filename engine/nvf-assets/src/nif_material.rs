@@ -996,6 +996,11 @@ impl MaterialExtension for NifSurface {
         true
     }
 
+    fn platinum_real_transmission_viewport_safe(&self) -> bool {
+        // The replacement fragment shader also clamps shifted refraction UVs.
+        true
+    }
+
     fn fragment_shader() -> ShaderRef {
         "embedded://nvf_assets/nif_material.wesl".into()
     }

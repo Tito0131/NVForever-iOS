@@ -57,6 +57,12 @@ pub trait MaterialExtension: Asset + AsBindGroup + Clone + Sized {
         false
     }
 
+    /// Opt in only if this extension owns the actual fragment shader and
+    /// all its scene-color samples are clamped to the active viewport.
+    fn platinum_real_transmission_viewport_safe(&self) -> bool {
+        false
+    }
+
     /// Blend into the picture sampled by transmissive materials.
     fn render_before_transmission(&self) -> bool {
         false
@@ -284,6 +290,11 @@ impl<B: Material, E: MaterialExtension> Material for ExtendedMaterial<B, E> {
             || self.base.platinum_late_transmission_viewport_safe())
             && (!self.extension.reads_transmission_in_transparent_pass(self.alpha_mode())
                 || self.extension.platinum_late_transmission_viewport_safe())
+    }
+
+    fn platinum_real_transmission_viewport_safe(&self) -> bool {
+        // Do not inherit proof from a base shader replaced by an extension.
+        self.extension.platinum_real_transmission_viewport_safe()
     }
 
     fn render_before_transmission(&self) -> bool {

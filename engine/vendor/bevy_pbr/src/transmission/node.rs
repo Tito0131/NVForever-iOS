@@ -8,7 +8,7 @@ use bevy_render::{
     camera::ExtractedCamera,
     diagnostic::RecordDiagnostics,
     render_phase::ViewSortedRenderPhases,
-    render_resource::{RenderPassDescriptor, StoreOp},
+    render_resource::{Origin3d, RenderPassDescriptor, StoreOp},
     renderer::{RenderContext, ViewQuery},
     view::{ExtractedView, ViewDepthStencilTexture, ViewTarget},
 };
@@ -281,16 +281,30 @@ pub fn platinum_transmission_copy_region_totals() -> [u64; 3] {
     core::array::from_fn(|i| PLATINUM_COPY_REGION[i].load(core::sync::atomic::Ordering::Relaxed))
 }
 
-fn transmission_copy_extent(full: bevy_math::UVec2, viewport: bevy_math::UVec4, proven: bool) -> bevy_math::UVec2 {
-    // Keep the full-size texture and its coordinates unchanged. Only copy
-    // the active origin-zero region, plus a one-texel filter guard. Offset
-    // viewports, invalid dimensions and unproven readers keep the old path.
-    if !proven || viewport.x != 0 || viewport.y != 0 || viewport.z == 0 || viewport.w == 0
-        || viewport.z > full.x || viewport.w > full.y {
-        return full;
+// Separate counters for full copies vs actual reduced late/real snapshots.
+// [unproven, invalid rectangle, full-size rectangle, reduced late, reduced real, MSAA resolve].
+static PLATINUM_COPY_CAUSES: [core::sync::atomic::AtomicU64; 6] =
+    [const { core::sync::atomic::AtomicU64::new(0) }; 6];
+pub fn platinum_transmission_copy_causes() -> [u64; 6] {
+    core::array::from_fn(|i| PLATINUM_COPY_CAUSES[i].load(core::sync::atomic::Ordering::Relaxed))
+}
+
+fn transmission_copy_region(full: bevy_math::UVec2, viewport: bevy_math::UVec4, proven: bool)
+    -> (bevy_math::UVec2, bevy_math::UVec2, usize)
+{
+    use bevy_math::UVec2;
+    // Preserve full-size texture coordinates. Copy the same source/destination
+    // rectangle, with a one-texel guard on each available edge.
+    if !proven { return (UVec2::ZERO, full, 0); }
+    let (Some(end_x), Some(end_y)) = (viewport.x.checked_add(viewport.z), viewport.y.checked_add(viewport.w))
+    else { return (UVec2::ZERO, full, 1); };
+    if viewport.z == 0 || viewport.w == 0 || end_x > full.x || end_y > full.y {
+        return (UVec2::ZERO, full, 1);
     }
-    bevy_math::UVec2::new(viewport.z.saturating_add(1).min(full.x),
-        viewport.w.saturating_add(1).min(full.y))
+    let origin = UVec2::new(viewport.x.saturating_sub(1), viewport.y.saturating_sub(1));
+    let end = UVec2::new(end_x.saturating_add(1).min(full.x), end_y.saturating_add(1).min(full.y));
+    let extent = end - origin;
+    (origin, extent, if extent == full { 2 } else { 3 })
 }
 
 /// Preserve the established resolve/copy semantics, without drawing an anchor.
@@ -303,6 +317,8 @@ fn copy_scene_for_transmission(
     resolution_override: Option<&MainPassResolutionOverride>,
 ) {
     if target.resolve_deferred() {
+        #[cfg(target_os = "ios")]
+        PLATINUM_COPY_CAUSES[5].fetch_add(1, core::sync::atomic::Ordering::Relaxed);
         let mut attachment = target.get_color_attachment();
         attachment.resolve_target = Some(&transmission.view);
         drop(ctx.command_encoder().begin_render_pass(&RenderPassDescriptor {
@@ -314,7 +330,7 @@ fn copy_scene_for_transmission(
             multiview_mask: None,
         }));
     } else {
-        let extent = transmission_copy_extent(physical_target_size,
+        let (origin, extent, cause) = transmission_copy_region(physical_target_size,
             view.main_pass_viewport(resolution_override),
             cfg!(target_os = "ios") && transmission.platinum_viewport_copy_safe
                 && target.sampled_main_texture().is_none());
@@ -322,14 +338,17 @@ fn copy_scene_for_transmission(
             use core::sync::atomic::Ordering::Relaxed;
             let reduced = extent != physical_target_size;
             PLATINUM_COPY_REGION[usize::from(reduced)].fetch_add(1, Relaxed);
+            PLATINUM_COPY_CAUSES[if cause == 3 && !transmission.late_copy_only { 4 } else { cause }]
+                .fetch_add(1, Relaxed);
             let area = |size: bevy_math::UVec2| u64::from(size.x) * u64::from(size.y);
             PLATINUM_COPY_REGION[2].fetch_add(area(physical_target_size).saturating_sub(area(extent)), Relaxed);
         }
-        ctx.command_encoder().copy_texture_to_texture(
-            target.main_texture().as_image_copy(),
-            transmission.texture.as_image_copy(),
-            extent.to_extents(),
-        );
+        let origin = Origin3d { x: origin.x, y: origin.y, z: 0 };
+        let mut source = target.main_texture().as_image_copy();
+        let mut destination = transmission.texture.as_image_copy();
+        source.origin = origin;
+        destination.origin = origin;
+        ctx.command_encoder().copy_texture_to_texture(source, destination, extent.to_extents());
     }
 }
 
@@ -362,17 +381,18 @@ fn split_range(range: Range<usize>, max_num_splits: usize) -> impl Iterator<Item
 
 #[cfg(test)]
 mod platinum_copy_region_tests {
-    use super::transmission_copy_extent;
+    use super::transmission_copy_region;
     use bevy_math::{UVec2, UVec4};
     #[test]
-    fn only_proven_origin_zero_viewports_reduce_copy_area() {
+    fn only_proven_valid_viewports_reduce_copy_area() {
         let full = UVec2::new(1434,660);
         let active = UVec4::new(0,0,956,440);
-        assert_eq!(transmission_copy_extent(full,active,true),UVec2::new(957,441));
-        assert_eq!(transmission_copy_extent(full,active,false),full);
-        assert_eq!(transmission_copy_extent(full,UVec4::new(1,0,956,440),true),full);
-        assert_eq!(transmission_copy_extent(full,UVec4::new(0,0,0,440),true),full);
-        assert_eq!(transmission_copy_extent(full,UVec4::new(0,0,1435,660),true),full);
-        assert_eq!(transmission_copy_extent(full,UVec4::new(0,0,1434,660),true),full);
+        assert_eq!(transmission_copy_region(full,active,true),(UVec2::ZERO,UVec2::new(957,441),3));
+        assert_eq!(transmission_copy_region(full,active,false),(UVec2::ZERO,full,0));
+        assert_eq!(transmission_copy_region(full,UVec4::new(20,30,956,440),true),(UVec2::new(19,29),UVec2::new(958,442),3));
+        assert_eq!(transmission_copy_region(full,UVec4::new(0,0,0,440),true),(UVec2::ZERO,full,1));
+        assert_eq!(transmission_copy_region(full,UVec4::new(0,0,1435,660),true),(UVec2::ZERO,full,1));
+        assert_eq!(transmission_copy_region(full,UVec4::new(u32::MAX,0,1,440),true),(UVec2::ZERO,full,1));
+        assert_eq!(transmission_copy_region(full,UVec4::new(0,0,1434,660),true),(UVec2::ZERO,full,2));
     }
 }

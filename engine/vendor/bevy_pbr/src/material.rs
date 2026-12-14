@@ -201,6 +201,13 @@ pub trait Material: Asset + AsBindGroup + Clone + Sized {
         false
     }
 
+    /// Explicit proof for real (stepped) transmission readers. Unlike the
+    /// late-reader proof, this covers every scene-color sample by the actual
+    /// transmissive fragment shader. Unknown materials require a full copy.
+    fn platinum_real_transmission_viewport_safe(&self) -> bool {
+        false
+    }
+
     /// Blend into the scene before copying it for screen-space transmission.
     /// Used for marks on opaque receivers behind a refractive surface.
     #[inline]
@@ -1973,6 +1980,7 @@ pub struct ShadowsDepthOnlyDrawFunction;
 pub struct PreparedMaterial {
     pub reads_transmission_in_transparent_pass: bool,
     pub platinum_late_transmission_viewport_safe: bool,
+    pub platinum_real_transmission_viewport_safe: bool,
     pub binding: MaterialBindingId,
     pub properties: Arc<MaterialProperties>,
 }
@@ -2201,6 +2209,7 @@ where
         Ok(PreparedMaterial {
             reads_transmission_in_transparent_pass: material.reads_transmission_in_transparent_pass(),
             platinum_late_transmission_viewport_safe: material.platinum_late_transmission_viewport_safe(),
+            platinum_real_transmission_viewport_safe: material.platinum_real_transmission_viewport_safe(),
             binding,
             properties: Arc::new(MaterialProperties {
                 alpha_mode,

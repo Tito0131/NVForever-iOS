@@ -190,6 +190,12 @@ impl Material for WaterMaterial {
         true
     }
 
+    fn platinum_real_transmission_viewport_safe(&self) -> bool {
+        // Both refracted receiver and screen-space reflection samples use
+        // transmission_uv in water.wesl, including the marched hit UV.
+        true
+    }
+
     fn enable_prepass() -> bool {
         false
     }

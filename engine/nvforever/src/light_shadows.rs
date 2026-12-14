@@ -1677,6 +1677,37 @@ pub const SHADOW_STRENGTH: f32 = 1.1;
 /// lights casting, and the rooms of the near and far cube textures.
 type Logged = (usize, usize, usize, u32, u32);
 
+// Additional allowance for ordinary held-map updates, not urgent maps.
+#[cfg(any(target_os="ios",test))]
+fn thermal_lamp_allowance(draws: usize, rank: u8) -> usize {
+    match rank {
+        0..=2 => draws,
+        3 => draws.div_ceil(2),
+        _ => draws.div_ceil(4),
+    }
+}
+#[cfg(target_os="ios")]
+static PLATINUM_LAMP_THERMAL: [std::sync::atomic::AtomicU64; 3] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+#[cfg(target_os="ios")]
+pub(crate) fn platinum_lamp_thermal_totals()->[u64;3] {
+    PLATINUM_LAMP_THERMAL.each_ref().map(|v|v.load(std::sync::atomic::Ordering::Relaxed))
+}
+#[cfg(test)]
+#[test]
+fn thermal_lamp_allowance_keeps_progress_and_never_raises_budget() {
+    for draws in 0..=16 {
+        for rank in 0..=4 {
+            let n=thermal_lamp_allowance(draws,rank);
+            assert!(n<=draws);
+            assert_eq!(n==0,draws==0);
+            if rank<=2 {assert_eq!(n,draws);}
+        }
+    }
+    assert_eq!(thermal_lamp_allowance(8,3),4);
+    assert_eq!(thermal_lamp_allowance(8,4),2);
+}
+
 /// Choose the lights that cast, mark what changed in their maps, choose which draw this
 /// frame, and set them up for Bevy and the patched renderer.
 #[allow(clippy::too_many_arguments)]
@@ -1697,6 +1728,7 @@ fn shadow_lights(
     joints: Query<Ref<GlobalTransform>>,
     (mut removed, every): (RemovedComponents<Mesh3d>, Query<EveryCaster, EveryCasterFilter>),
     mut logged: Local<Option<Logged>>,
+    #[cfg(target_os="ios")] thermal: Option<Res<crate::mobile_performance::ThermalRuntime>>,
 ) {
     let _timed = Timed::start(0);
     let tune = tuning(settings.choice).map(|t| Tuning { refresh: refresh_override().unwrap_or(t.refresh), draws: draws_override().unwrap_or(t.draws), ..t });
@@ -2368,6 +2400,16 @@ fn shadow_lights(
         )
     });
     let (mut draws, mut transient_draws) = tune.map_or((0, 0), |t| (t.draws, t.transient_draws));
+    #[cfg(target_os="ios")]
+    let thermal_rank=if !screen_up && !hold_all && draws_override().is_none()
+        && (!crate::ios_platform::benchmark_active() || crate::ios_platform::benchmark_sustained_workload())
+    {
+        thermal.as_deref().map_or(0,|t|t.workload_rank())
+    } else {0};
+    #[cfg(target_os="ios")]
+    let mut discretionary_draws=thermal_lamp_allowance(draws,thermal_rank);
+    #[cfg(target_os="ios")]
+    let mut thermal_counts=[u64::from(thermal_rank>=3),0,0];
     let mut drawing: EntityHashMap<u8> = EntityHashMap::default();
     out.held.clear();
     out.to_static.clear();
@@ -2399,13 +2441,31 @@ fn shadow_lights(
             state.pass.faces_out_of_view += u64::from((s.dirty & !in_view[i]).count_ones());
             s.dirty & in_view[i]
         };
+        #[cfg(target_os="ios")]
+        let returning_face=s.deferred & in_view[i]!=0;
         s.deferred = s.dirty & !in_view[i];
         // Only a light the camera saw last frame (a transient: sees this frame) is drawn by
         // Bevy this frame.
         let budget = if l.transient { &mut transient_draws } else { &mut draws };
         // A light that changed cube texture draws whatever the frame's draws: until it has,
         // its new cubes cast nothing.
-        let draw = if want != 0 && l.seen && takes_budget(budget, hold_all || predraw || s.reslot) { want } else { 0 };
+        #[cfg(target_os="ios")]
+        let discretionary=thermal_rank>=3 && !l.transient && !s.fresh && !s.reslot
+            && s.pending==0 && !returning_face;
+        #[cfg(target_os="ios")]
+        let thermal_admit=!discretionary || discretionary_draws>0;
+        #[cfg(not(target_os="ios"))]
+        let thermal_admit=true;
+        #[cfg(target_os="ios")]
+        if !thermal_admit && want!=0 && l.seen && *budget>0 {
+            thermal_counts[1]+=1;
+        }
+        let draw = if thermal_admit && want != 0 && l.seen && takes_budget(budget, hold_all || predraw || s.reslot) { want } else { 0 };
+        #[cfg(target_os="ios")]
+        if discretionary && draw!=0 {
+            discretionary_draws-=1;
+            thermal_counts[2]+=1;
+        }
         s.waiting = if want != 0 && draw == 0 { s.waiting.saturating_add(1) } else { 0 };
         if s.waiting > 0 && l.seen {
             state.pass.waited += 1;
@@ -2466,6 +2526,11 @@ fn shadow_lights(
             // A light is switched on only to draw, a point light's other faces held.
             out.held.insert(l.entity, all & !draw);
         }
+    }
+
+    #[cfg(target_os="ios")]
+    for (counter,value) in PLATINUM_LAMP_THERMAL.iter().zip(thermal_counts) {
+        if value!=0 {counter.fetch_add(value,std::sync::atomic::Ordering::Relaxed);}
     }
 
     // The loading screen waits while the pre-draw draws: lamps drew this frame (their

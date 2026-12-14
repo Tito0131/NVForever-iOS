@@ -302,12 +302,33 @@ pub(super) struct ThermalWorkload {
     complete_quiet_windows: u8,
     last: Option<(u64,i32)>,
     cool_since: Option<u64>,
+    recovery_trial: Option<(u8,u64)>,
+    pub recovery_rollbacks: u64,
+    pub recovery_confirmed: u64,
+    pub recovery_interrupted: u64,
+    recovery_backoff: bool,
 }
 #[cfg(any(target_os="ios",test))]
 impl ThermalWorkload {
     // Retain the safety level across backgrounding or missing feedback.
     // No unobserved time may count toward escalation or cooling.
+    fn abort_recovery(&mut self, pressure: bool) {
+        if let Some((previous_rank,_))=self.recovery_trial.take() {
+            self.rank=self.rank.max(previous_rank);
+            self.cool_since=None;
+            if pressure {
+                self.recovery_rollbacks=self.recovery_rollbacks.saturating_add(1);
+                self.recovery_backoff=true;
+            } else {
+                self.recovery_interrupted=self.recovery_interrupted.saturating_add(1);
+            }
+        }
+    }
+    pub fn recovery_state(&self)->(bool,bool) {
+        (self.recovery_trial.is_some(),self.recovery_backoff)
+    }
     pub fn interrupt(&mut self) {
+        self.abort_recovery(false);
         self.last=None;
         self.cool_since=None;
         self.fair_ms=0;
@@ -321,6 +342,7 @@ impl ThermalWorkload {
     }
     // New cap/state invalidates comparisons but is not evidence of cooling.
     pub fn restart_pressure_window(&mut self) {
+        self.abort_recovery(false);
         self.high_windows=0;
         self.low_windows=0;
         self.complete_quiet_windows=0;
@@ -342,6 +364,7 @@ impl ThermalWorkload {
         self.cpu_cores=cpu.filter(|v|v.is_finite() && *v>=0.0);
         self.graph_ms=gpu.filter(|v|v.is_finite() && *v>0.0);
         if self.cpu_cores.is_none() && self.graph_ms.is_none() {
+            self.abort_recovery(false);
             // Missing measurements are not cooling. Keep the pressure latch
             // until the required valid quiet windows arrive.
             self.high_windows=0;
@@ -373,6 +396,9 @@ impl ThermalWorkload {
         } else {0};
         if self.high_windows>=3 {self.pressure_active=true;}
         if self.complete_quiet_windows>=2 || self.low_windows>=4 {self.pressure_active=false;}
+        if self.recovery_trial.is_some() && (status!=0 || self.pressure_active) {
+            self.abort_recovery(true);
+        }
         if self.pressure_active {
             // Telemetry alone may only trim discretionary work at 60 FPS.
             // Only Serious/Critical OS states may trigger a gameplay cap.
@@ -409,6 +435,10 @@ impl ThermalWorkload {
             self.fair_ms=0;
             self.serious_ms=0;
         }
+        if status!=0 { self.abort_recovery(true); }
+        else if previous.is_some_and(|(last,_)|now<last || now-last>5000) {
+            self.abort_recovery(false);
+        }
         self.last=Some((now,status));
         if status==1 { self.fair_ms=self.fair_ms.saturating_add(gap); }
         if status>=3 { self.serious_ms=self.serious_ms.saturating_add(gap); }
@@ -438,17 +468,34 @@ impl ThermalWorkload {
         if floor>self.rank { self.rank=floor; self.cool_since=None; }
         // Recovery of discretionary work is evaluated after the newest
         // workload observation, independently of the OS safety ceiling.
-        if status!=0 || self.rank==0 || self.pressure_active { self.cool_since=None; }
+        if status!=0 || (self.rank==0 && self.recovery_trial.is_none()) || self.pressure_active { self.cool_since=None; }
     }
 
     /// Called only for a newly completed foreground measurement window.
     /// A quiet latch alone (or a stale sample) is not evidence of cooling.
     pub fn recover_discretionary(&mut self, now:u64, status:i32) {
         let quiet=self.complete_quiet_windows>=2 || self.low_windows>=4;
+        if let Some((_,started))=self.recovery_trial {
+            if status!=0 || self.pressure_active {
+                self.abort_recovery(true);
+            } else if quiet {
+                let since=*self.cool_since.get_or_insert(now);
+                if now.saturating_sub(started)>=120_000 && now.saturating_sub(since)>=120_000 {
+                    self.recovery_trial=None;
+                    self.recovery_confirmed=self.recovery_confirmed.saturating_add(1);
+                    self.recovery_backoff=false;
+                    self.cool_since=Some(now);
+                }
+            } else { self.cool_since=None; }
+            return;
+        }
         if status==0 && self.rank>0 && !self.pressure_active && quiet {
             let since=*self.cool_since.get_or_insert(now);
-            if now.saturating_sub(since)>=120_000 {
+            let required=if self.recovery_backoff {300_000} else {120_000};
+            if now.saturating_sub(since)>=required {
+                let previous=self.rank;
                 self.rank-=1;
+                self.recovery_trial=Some((previous,now));
                 self.quiet_recoveries=self.quiet_recoveries.saturating_add(1);
                 self.cool_since=Some(now);
             }
@@ -557,6 +604,51 @@ mod tests {
         assert_eq!(p.rank,0);
         p.observe_pressure(None,None,60,0);
         assert_eq!(p.high_windows,0);
+    }
+    #[test]
+    fn recovery_trial_rolls_back_on_reheat_without_capping_fair() {
+        let mut p=ThermalWorkload::default();
+        p.rank=2;
+        for t in (0..=130_000).step_by(5000) {
+            p.update(t,true,Some(0));
+            p.observe_pressure(Some(0.9),Some(8.0),60,0);
+            p.recover_discretionary(t,0);
+        }
+        assert_eq!(p.rank,1);
+        assert!(p.recovery_state().0);
+        p.update(132_000,true,Some(1));
+        assert_eq!(p.rank,2);
+        assert_eq!(p.cap(60),60);
+        assert_eq!(p.recovery_rollbacks,1);
+        assert_eq!(p.recovery_state(),(false,true));
+    }
+    #[test]
+    fn interrupted_recovery_is_not_thermal_recurrence() {
+        let mut p=ThermalWorkload::default();
+        p.rank=1;
+        for t in (0..=130_000).step_by(5000) {
+            p.update(t,true,Some(0));
+            p.observe_pressure(Some(0.9),Some(8.0),60,0);
+            p.recover_discretionary(t,0);
+        }
+        assert_eq!(p.rank,0);
+        p.restart_pressure_window();
+        assert_eq!(p.rank,1);
+        assert_eq!(p.recovery_interrupted,1);
+        assert_eq!(p.recovery_rollbacks,0);
+    }
+    #[test]
+    fn recovery_to_zero_confirms_after_another_quiet_interval() {
+        let mut p=ThermalWorkload::default();
+        p.rank=1;
+        for t in (0..=250_000).step_by(5000) {
+            p.update(t,true,Some(0));
+            p.observe_pressure(Some(0.9),Some(8.0),60,0);
+            p.recover_discretionary(t,0);
+        }
+        assert_eq!(p.rank,0);
+        assert_eq!(p.recovery_state(),(false,false));
+        assert_eq!(p.recovery_confirmed,1);
     }
     #[test]
     fn gpu_pressure_requires_valid_windows_and_fair_preserves_sixty() {

@@ -65,6 +65,21 @@ pub fn platinum_record_packed_pass(appended: bool) {
     }
 }
 
+// Prior-discard candidates only: [render safe, render conflict,
+// compute safe, compute conflict]. An admission is not a native commit count.
+#[cfg(target_os = "ios")]
+static PLATINUM_DISCARD_PACKING: [atomic::AtomicU64; 4] =
+    [const { atomic::AtomicU64::new(0) }; 4];
+#[cfg(target_os = "ios")]
+pub fn platinum_note_discard_packing(compute: bool, safe: bool) {
+    PLATINUM_DISCARD_PACKING[usize::from(compute) * 2 + usize::from(!safe)]
+        .fetch_add(1, atomic::Ordering::Relaxed);
+}
+#[cfg(target_os = "ios")]
+pub fn platinum_discard_packing_totals() -> [u64; 4] {
+    core::array::from_fn(|i| PLATINUM_DISCARD_PACKING[i].load(atomic::Ordering::Relaxed))
+}
+
 #[cfg(target_os = "ios")]
 pub fn platinum_pass_packing_totals() -> (bool, u64, u64) {
     (platinum_metal_pass_packing_enabled(),

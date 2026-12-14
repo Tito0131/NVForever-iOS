@@ -44,6 +44,17 @@ impl CommandBufferTextureMemoryActions {
         !self.discards.is_empty()
     }
 
+    /// Conservative whole-resource identity proof for Metal pass packing.
+    /// Different views of the same texture are deliberately not independent.
+    /// This does not consume discard records or alter initialization actions.
+    pub(crate) fn has_discard_for_texture(&self, texture: &Arc<Texture>) -> bool {
+        self.discards.iter().any(|discard| discard.texture.is_equal(texture))
+    }
+
+    pub(crate) fn bind_group_has_discard(&self, group: &crate::binding_model::BindGroup) -> bool {
+        group.texture_init_actions.iter().any(|action| self.has_discard_for_texture(&action.texture))
+    }
+
     pub(crate) fn drain_init_actions(&mut self) -> Drain<'_, TextureInitTrackerAction> {
         self.init_actions.drain(..)
     }

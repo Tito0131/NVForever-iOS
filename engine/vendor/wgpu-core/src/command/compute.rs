@@ -664,16 +664,26 @@ pub(super) fn encode_compute_pass(
 
     let device = parent_state.device;
 
-    let can_pack = pack_metal_passes
+    let pack_candidate = pack_metal_passes
         && device.indirect_validation.is_none()
         && timestamp_writes.is_none()
-        && !parent_state.texture_memory_actions.has_pending_discards()
         && (!device.features.intersects(wgt::Features::TIMESTAMP_QUERY_INSIDE_PASSES
             | wgt::Features::PIPELINE_STATISTICS_QUERY)
             || !base.commands.iter().any(|command| matches!(command,
                 ArcComputeCommand::WriteTimestamp { .. }
                 | ArcComputeCommand::BeginPipelineStatisticsQuery { .. }
             )));
+    let prior_discards = pack_candidate && parent_state.texture_memory_actions.has_pending_discards();
+    let discard_conflict = prior_discards && base.commands.iter().any(|command| match command {
+        ArcComputeCommand::SetBindGroup { bind_group: Some(group), .. } =>
+            parent_state.texture_memory_actions.bind_group_has_discard(group),
+        _ => false,
+    });
+    let can_pack = pack_candidate && !discard_conflict;
+    #[cfg(all(target_os = "ios", metal))]
+    if prior_discards {
+        hal::metal::platinum_note_discard_packing(true, !discard_conflict);
+    }
     let raw_encoder = if can_pack {
         parent_state.raw_encoder.open_packed_metal_pass(base.label.as_deref())
     } else {

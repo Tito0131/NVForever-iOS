@@ -736,6 +736,7 @@ pub(crate) fn sample_performance(
     let _=writeln!(line,"geometry_indirect_scope enabled={indirect_scope} cumulative_phase_builds_skipped={skipped_phases} cumulative_build_dispatches_skipped={skipped_jobs}");
     let (pass_packing,packed_passes,appended_passes)=wgpu::hal::metal::platinum_pass_packing_totals();
     let _=writeln!(line,"native_metal_pass_packing enabled={pass_packing} cumulative_packed_passes={packed_passes} cumulative_appended_passes={appended_passes}");
+    let _=writeln!(line,"native_metal_discard_packing cumulative={:?} order=[render_safe,render_conflict,compute_safe,compute_conflict] meaning=prior_discard_candidates_not_commit_savings",wgpu::hal::metal::platinum_discard_packing_totals());
     let (final_prepass, depth_bytes, background_skips)=bevy::core_pipeline::prepass::node::platinum_prepass_elision_totals();
     let _=writeln!(line,"depth_prepass cumulative_early_snapshot_copies_skipped={} final_only_enabled={final_prepass} cumulative_logical_depth_copy_bytes_skipped={depth_bytes} cumulative_early_background_draws_skipped={background_skips}",bevy::core_pipeline::prepass::node::platinum_early_depth_copies_skipped());
     let _=writeln!(line,"tile_memory cumulative_fused_main_passes={} cumulative_fused_decal_passes={}",bevy::core_pipeline::core_3d::platinum_fused_main_passes(),bevy::core_pipeline::core_3d::platinum_fused_decal_passes());

@@ -2304,13 +2304,13 @@ pub(super) fn encode_render_pass(
     let mut indirect_draw_validation_batcher = crate::indirect_validation::DrawBatcher::new();
 
     // Metal's tracked resources require no explicit transitions between
-    // these native encoders. Keep the original boundary if the pre-pass
-    // could need a real texture clear, query reset or indirect validation.
-    let can_pack = pack_metal_passes
+    // these native encoders. Preserve all existing validation, query and
+    // current-pass store restrictions. Previous discarded attachments only
+    // block packing when this pass could actually touch one of them.
+    let pack_candidate = pack_metal_passes
         && device.indirect_validation.is_none()
         && timestamp_writes.is_none()
         && occlusion_query_set.is_none()
-        && !parent_state.texture_memory_actions.has_pending_discards()
         && color_attachments.iter().flatten().all(|at| at.store_op == StoreOp::Store)
         && depth_stencil_attachment.as_ref().is_none_or(|at|
             at.depth.store_op() == StoreOp::Store && at.stencil.store_op() == StoreOp::Store)
@@ -2320,6 +2320,28 @@ pub(super) fn encode_render_pass(
                 ArcRenderCommand::WriteTimestamp { .. }
                 | ArcRenderCommand::BeginPipelineStatisticsQuery { .. }
             )));
+    let prior_discards = pack_candidate && parent_state.texture_memory_actions.has_pending_discards();
+    let discard_conflict = prior_discards && {
+        let actions = &*parent_state.texture_memory_actions;
+        color_attachments.iter().flatten().any(|at| {
+            actions.has_discard_for_texture(&at.view.parent)
+                || at.resolve_target.as_ref().is_some_and(|view| actions.has_discard_for_texture(&view.parent))
+        }) || depth_stencil_attachment.as_ref().is_some_and(|at|
+            actions.has_discard_for_texture(&at.view.parent))
+            || base.commands.iter().any(|command| match command {
+                ArcRenderCommand::SetBindGroup { bind_group: Some(group), .. } =>
+                    actions.bind_group_has_discard(group),
+                // Bundles may use additional recorded resource actions.
+                // Leave their pre-pass proof to the original encoder path.
+                ArcRenderCommand::ExecuteBundle(_) => true,
+                _ => false,
+            })
+    };
+    let can_pack = pack_candidate && !discard_conflict;
+    #[cfg(all(target_os = "ios", metal))]
+    if prior_discards {
+        hal::metal::platinum_note_discard_packing(false, !discard_conflict);
+    }
     let raw_encoder = if can_pack {
         parent_state.raw_encoder.open_packed_metal_pass(base.label.as_deref())
     } else {
@@ -2737,8 +2759,8 @@ pub(super) fn encode_render_pass(
     let tracker = &mut parent_state.tracker;
 
     if can_pack {
-        // Discards and query commands are excluded above. Fail the recording
-        // if that proof ever becomes invalid rather than submit a late clear.
+        // Conflicting discards and query commands are excluded above. Fail
+        // the recording if that proof becomes invalid rather than submit a late clear.
         if !pending_discard_init_fixups.is_empty() || !pending_query_resets.is_empty() {
             log::error!("Metal camera render pass unexpectedly required a pre-pass fixup");
             return Err(DeviceError::Lost).map_pass_err(pass_scope);

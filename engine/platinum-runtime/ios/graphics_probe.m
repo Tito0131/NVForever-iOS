@@ -1304,6 +1304,139 @@ void PlatinumGraphicsOwnershipRun(MTKView *view,BOOL (^allowed)(void),void (^com
     });
 }
 
+// Bounded isolated argument-buffer + GPU-generated indexed ICB proof.
+// Every expected pixel is checked against the independent texture pattern,
+// as well as direct-binding and argument-buffer direct-draw references.
+static NSDictionary *texturedICBRaster(id<MTLDevice> device,id<MTLCommandQueue> queue,id<MTLLibrary> library) {
+    if(![device supportsFamily:MTLGPUFamilyApple7])
+        return @{@"passed":@NO,@"skipped":@YES,@"reason":@"Apple7 required by production bridge"};
+    id<MTLFunction> vs=[library newFunctionWithName:@"pgti_vertex"];
+    id<MTLFunction> cs=[library newFunctionWithName:@"pgti_translate"];
+    if(!vs||!cs)return failure(@"textured_icb_functions",@"Missing shader");
+    NSError *error=nil;
+    id<MTLComputePipelineState> compute=[device newComputePipelineStateWithFunction:cs error:&error];
+    if(!compute)return failure(@"textured_icb_compute",error.localizedDescription);
+    id<MTLArgumentEncoder> commandEncoder=[cs newArgumentEncoderWithBufferIndex:0];
+    MTLIndirectCommandBufferDescriptor *icbd=[MTLIndirectCommandBufferDescriptor new];
+    icbd.commandTypes=MTLIndirectCommandTypeDrawIndexed;
+    icbd.inheritPipelineState=YES;icbd.inheritBuffers=YES;
+    icbd.maxVertexBufferBindCount=0;icbd.maxFragmentBufferBindCount=0;
+    id<MTLIndirectCommandBuffer> icb=[device newIndirectCommandBufferWithDescriptor:icbd maxCommandCount:2 options:MTLResourceStorageModePrivate|MTLResourceHazardTrackingModeTracked];
+    if(!icb||!commandEncoder||commandEncoder.encodedLength==0)return failure(@"textured_icb_allocation",@"ICB or command argument encoder unavailable");
+    id<MTLBuffer> commandArgs=[device newBufferWithLength:commandEncoder.encodedLength options:MTLResourceStorageModeShared];
+    const uint16_t indexData[3]={0,1,2};
+    typedef struct {uint32_t indexCount,instanceCount,firstIndex;int32_t baseVertex;uint32_t firstInstance;} PGICBIndexedArgs;
+    _Static_assert(sizeof(PGICBIndexedArgs)==20,"Indexed indirect ABI");
+    const PGICBIndexedArgs drawData[2]={{3,1,0,0,0},{3,0,0,0,0}};
+    id<MTLBuffer> indices=[device newBufferWithBytes:indexData length:sizeof(indexData) options:MTLResourceStorageModeShared];
+    id<MTLBuffer> draws=[device newBufferWithBytes:drawData length:sizeof(drawData) options:MTLResourceStorageModeShared];
+    const NSUInteger row=256, imageBytes=32*row;
+    id<MTLBuffer> readback=[device newBufferWithLength:6*imageBytes options:MTLResourceStorageModeShared];
+    if(!commandArgs||!indices||!draws||!readback)return failure(@"textured_icb_buffers",@"Bounded allocation failed");
+    [commandEncoder setArgumentBuffer:commandArgs offset:0];
+    [commandEncoder setIndirectCommandBuffer:icb atIndex:0];
+    // Two opaque and two masked texels; exact normalized nearest sampling.
+    const uint8_t pixels[16]={255,32,64,255, 16,240,96,0, 40,80,255,255, 220,180,12,0};
+    MTLTextureDescriptor *td=[MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:2 height:2 mipmapped:NO];
+    td.storageMode=MTLStorageModeShared;td.usage=MTLTextureUsageShaderRead;
+    id<MTLTexture> image=[device newTextureWithDescriptor:td];
+    MTLSamplerDescriptor *sd=[MTLSamplerDescriptor new];
+    sd.minFilter=MTLSamplerMinMagFilterNearest;sd.magFilter=MTLSamplerMinMagFilterNearest;
+    sd.sAddressMode=MTLSamplerAddressModeClampToEdge;sd.tAddressMode=MTLSamplerAddressModeClampToEdge;
+    sd.supportArgumentBuffers=YES;
+    id<MTLSamplerState> sampler=[device newSamplerStateWithDescriptor:sd];
+    td=[MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:32 height:32 mipmapped:NO];
+    td.storageMode=MTLStorageModePrivate;td.usage=MTLTextureUsageRenderTarget;
+    id<MTLTexture> target=[device newTextureWithDescriptor:td];
+    if(!image||!sampler||!target)return failure(@"textured_icb_texture",@"Texture or argument-buffer sampler unavailable");
+    [image replaceRegion:MTLRegionMake2D(0,0,2,2) mipmapLevel:0 withBytes:pixels bytesPerRow:8];
+    memset(readback.contents,0xCD,readback.length);
+    NSArray<NSString *> *directNames=@[@"pgti_direct",@"pgti_direct_mask"];
+    NSArray<NSString *> *argumentNames=@[@"pgti_argument",@"pgti_argument_mask"];
+    NSMutableArray<id<MTLRenderPipelineState>> *pipelines=[NSMutableArray array];
+    NSMutableArray<id<MTLBuffer>> *materials=[NSMutableArray array];
+    for(NSUInteger mode=0;mode<2;mode++){
+        for(NSUInteger path=0;path<3;path++){
+            NSString *name=path==0?directNames[mode]:argumentNames[mode];
+            id<MTLFunction> fs=[library newFunctionWithName:name];
+            if(!fs)return failure(@"textured_icb_fragment",name);
+            MTLRenderPipelineDescriptor *pd=[MTLRenderPipelineDescriptor new];
+            pd.vertexFunction=vs;pd.fragmentFunction=fs;
+            pd.colorAttachments[0].pixelFormat=MTLPixelFormatRGBA8Unorm;
+            pd.supportIndirectCommandBuffers=path==2;
+            error=nil;
+            id<MTLRenderPipelineState> pipe=[device newRenderPipelineStateWithDescriptor:pd error:&error];
+            if(!pipe||(path==2&&!pipe.supportIndirectCommandBuffers))
+                return failure(@"textured_icb_pipeline",[NSString stringWithFormat:@"%@ path %lu: %@",name,(unsigned long)path,error.localizedDescription?:@"ICB support not reported"]);
+            [pipelines addObject:pipe];
+            if(path==1){
+                id<MTLArgumentEncoder> ae=[fs newArgumentEncoderWithBufferIndex:0];
+                if(!ae||!ae.encodedLength)return failure(@"textured_icb_material_encoder",name);
+                id<MTLBuffer> buf=[device newBufferWithLength:ae.encodedLength options:MTLResourceStorageModeShared];
+                if(!buf)return failure(@"textured_icb_material_buffer",name);
+                [ae setArgumentBuffer:buf offset:0];[ae setTexture:image atIndex:0];[ae setSamplerState:sampler atIndex:1];
+                [materials addObject:buf];
+            }
+        }
+    }
+    id<MTLCommandBuffer> command=[queue commandBuffer];
+    if(!command)return failure(@"textured_icb_command",@"Command buffer unavailable");
+    id<MTLComputeCommandEncoder> gen=[command computeCommandEncoder];
+    if(!gen)return failure(@"textured_icb_generator",@"Compute encoder unavailable");
+    [gen setComputePipelineState:compute];
+    [gen setBuffer:commandArgs offset:0 atIndex:0];[gen setBuffer:draws offset:0 atIndex:1];[gen setBuffer:indices offset:0 atIndex:2];
+    [gen useResource:icb usage:MTLResourceUsageWrite];
+    [gen dispatchThreads:MTLSizeMake(2,1,1) threadsPerThreadgroup:MTLSizeMake(2,1,1)];
+    [gen endEncoding];
+    for(NSUInteger mode=0;mode<2;mode++)for(NSUInteger path=0;path<3;path++){
+        NSUInteger slot=mode*3+path;
+        MTLRenderPassDescriptor *pass=[MTLRenderPassDescriptor renderPassDescriptor];
+        pass.colorAttachments[0].texture=target;pass.colorAttachments[0].loadAction=MTLLoadActionClear;
+        pass.colorAttachments[0].storeAction=MTLStoreActionStore;pass.colorAttachments[0].clearColor=MTLClearColorMake(0,0,0,0);
+        id<MTLRenderCommandEncoder> enc=[command renderCommandEncoderWithDescriptor:pass];
+        if(!enc)return failure(@"textured_icb_render",@"Render encoder unavailable");
+        [enc setRenderPipelineState:pipelines[slot]];[enc setCullMode:MTLCullModeNone];
+        if(path==0){[enc setFragmentTexture:image atIndex:0];[enc setFragmentSamplerState:sampler atIndex:0];}
+        else{
+            [enc setFragmentBuffer:materials[mode] offset:0 atIndex:0];
+            [enc useResource:image usage:MTLResourceUsageRead stages:MTLRenderStageFragment];
+        }
+        if(path==2){
+            // GPU-generated commands reference the index buffer indirectly.
+            [enc useResource:indices usage:MTLResourceUsageRead stages:MTLRenderStageVertex];
+            [enc executeCommandsInBuffer:icb withRange:NSMakeRange(0,2)];
+        }else{
+            [enc drawIndexedPrimitives:MTLPrimitiveTypeTriangle indexCount:3 indexType:MTLIndexTypeUInt16 indexBuffer:indices indexBufferOffset:0];
+        }
+        [enc endEncoding];
+        id<MTLBlitCommandEncoder> blit=[command blitCommandEncoder];
+        if(!blit)return failure(@"textured_icb_readback",@"Blit encoder unavailable");
+        [blit copyFromTexture:target sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0,0,0) sourceSize:MTLSizeMake(32,32,1) toBuffer:readback destinationOffset:slot*imageBytes destinationBytesPerRow:row destinationBytesPerImage:imageBytes];
+        [blit endEncoding];
+    }
+    [command commit];[command waitUntilCompleted];
+    if(command.status!=MTLCommandBufferStatusCompleted)return failure(@"textured_icb_gpu",command.error.localizedDescription);
+    const uint8_t *bytes=readback.contents;const uint8_t clear[4]={0,0,0,0};
+    NSMutableArray *reports=[NSMutableArray array];BOOL passed=YES;
+    for(NSUInteger mode=0;mode<2;mode++)for(NSUInteger path=0;path<3;path++){
+        NSUInteger slot=mode*3+path, failures=0, referenceFailures=0, coverage=0;
+        for(NSUInteger y=0;y<32;y++)for(NSUInteger x=0;x<32;x++){
+            NSUInteger offset=y*row+x*4;
+            const uint8_t *p=bytes+slot*imageBytes+offset;
+            const uint8_t *reference=bytes+mode*3*imageBytes+offset;
+            const uint8_t *texel=pixels+4*((y/16)*2+x/16);
+            const uint8_t *expected=mode&&texel[3]<128?clear:texel;
+            BOOL bad=NO,referenceBad=NO;
+            for(NSUInteger c=0;c<4;c++){bad|=abs((int)p[c]-(int)expected[c])>1;referenceBad|=abs((int)p[c]-(int)reference[c])>1;}
+            failures+=bad;referenceFailures+=referenceBad;coverage+=(p[0]|p[1]|p[2]|p[3])!=0;
+        }
+        BOOL good=failures==0&&referenceFailures==0&&coverage==(mode?512:1024);
+        passed&=good;
+        [reports addObject:@{@"mode":mode?@"alpha_mask":@"opaque",@"path":@[@"direct_binding",@"argument_direct",@"argument_gpu_icb"][path],@"passed":@(good),@"pixels":@1024,@"expected_mismatches":@(failures),@"direct_mismatches":@(referenceFailures),@"coverage":@(coverage)}];
+    }
+    return @{@"passed":@(passed),@"modes":reports,@"gpu_generated_indexed_commands":@2,@"zero_instance_commands":@1,@"scope":@"synthetic inherited-buffer indexed ICB raster parity; not gameplay or energy proof"};
+}
+
 NSDictionary *PlatinumGraphicsFixtureRun(void){
     @autoreleasepool{
         PGFixture f=platinum_graphics_fixture();
@@ -1386,7 +1519,10 @@ NSDictionary *PlatinumGraphicsFixtureRun(void){
         NSDictionary *postImage=postRaster(device,queue,library);
         NSDictionary *unified=unifiedFrame(device,queue,library,NO);
         NSDictionary *unifiedHDR=unifiedFrame(device,queue,library,YES);
+        NSDictionary *texturedICB=texturedICBRaster(device,queue,library);
+        // Keep existing graphics parity result independent. The ICB proof
+        // has its own explicit pass/fail/skip gate and is not gameplay admission.
         BOOL passed=[particles[@"passed"] boolValue]&&[skin[@"passed"] boolValue]&&[math[@"passed"] boolValue]&&[raster[@"passed"] boolValue]&&[skinImage[@"passed"] boolValue]&&[rigidImage[@"passed"] boolValue]&&[materialImage[@"passed"] boolValue]&&[litImage[@"passed"] boolValue]&&[surface[@"passed"] boolValue]&&[detailImage[@"passed"] boolValue]&&[lightImage[@"passed"] boolValue]&&[waterImage[@"passed"] boolValue]&&[postImage[@"passed"] boolValue]&&[unified[@"passed"] boolValue]&&[unifiedHDR[@"passed"] boolValue];
-        return @{@"passed":@(passed),@"shader_library":mode,@"device":device.name?:@"unknown",@"gpu_seconds":@(isfinite(gpu)&&gpu>0?gpu:0),@"particle":particles,@"skinning":skin,@"lighting_environment_view":math,@"particle_raster":raster,@"skin_raster":skinImage,@"rigid_raster":rigidImage,@"material_raster":materialImage,@"lit_raster":litImage,@"surface_detail":surface,@"detail_raster":detailImage,@"light_raster":lightImage,@"water_raster":waterImage,@"post_raster":postImage,@"unified_frame":unified,@"unified_hdr_frame":unifiedHDR,@"scope":@"isolated compute and raster fixtures, not gameplay graphics parity"};
+        return @{@"passed":@(passed),@"shader_library":mode,@"device":device.name?:@"unknown",@"gpu_seconds":@(isfinite(gpu)&&gpu>0?gpu:0),@"particle":particles,@"skinning":skin,@"lighting_environment_view":math,@"particle_raster":raster,@"skin_raster":skinImage,@"rigid_raster":rigidImage,@"material_raster":materialImage,@"lit_raster":litImage,@"surface_detail":surface,@"detail_raster":detailImage,@"light_raster":lightImage,@"water_raster":waterImage,@"post_raster":postImage,@"unified_frame":unified,@"unified_hdr_frame":unifiedHDR,@"textured_icb":texturedICB,@"scope":@"isolated compute and raster fixtures, not gameplay graphics parity"};
     }
 }

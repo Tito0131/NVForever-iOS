@@ -32,6 +32,7 @@ pub use platinum_icb::{
     platinum_icb_enabled, platinum_main_icb_enabled, platinum_icb_phase_enabled,
     platinum_icb_phase_suspend_reasons, platinum_icb_note_producer_skip, platinum_icb_pipeline_totals,
     platinum_icb_pipeline_classes, platinum_icb_failure_examples, platinum_icb_phase_retry_totals,
+    platinum_icb_textured_probe,
     platinum_icb_suspend_for_indirect_validation, platinum_icb_suspend_for_missing_labels,
     platinum_icb_totals, PlatinumIcbBuffer, PlatinumIcbJob, PlatinumIcbPhase, PlatinumIcbPipeline,
 };

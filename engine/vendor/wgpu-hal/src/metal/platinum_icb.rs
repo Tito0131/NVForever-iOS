@@ -83,6 +83,12 @@ static PIPELINE_ERRORS: atomic::AtomicU64 = atomic::AtomicU64::new(0);
 static PIPELINE_SUPPORT_MISSING: atomic::AtomicU64 = atomic::AtomicU64::new(0);
 static PRODUCER_SKIPS: atomic::AtomicU64 = atomic::AtomicU64::new(0);
 static DEVICE_PROBE: OnceLock<u8> = OnceLock::new();
+// Compatibility only: normal pipeline creation must succeed before the
+// same descriptor requests ICB support. Never admits a gameplay pipeline.
+static TEXTURED_PROBE: OnceLock<[u8; 4]> = OnceLock::new();
+pub fn platinum_icb_textured_probe() -> [u8; 4] {
+    TEXTURED_PROBE.get().copied().unwrap_or([0; 4])
+}
 // Separate vertex-only, depth/coverage-fragment, and color-fragment
 // pipelines. The simple device probe is not proof of real shader support.
 static PIPELINE_CLASSES: [[atomic::AtomicU64; 4]; 3] =
@@ -353,6 +359,49 @@ fn new_indexed_icb(device: &ProtocolObject<dyn MTLDevice>, capacity: u32) -> Opt
     }
 }
 
+// One-time bounded pipeline creation experiment using the same shader
+// fixture as the standalone GPU parity test. No rendering, wait or readback.
+fn probe_textured_pipelines(shared: &AdapterShared) -> [u8; 4] {
+    let device = &shared.device;
+    let options = MTLCompileOptions::new();
+    options.setLanguageVersion(shared.private_caps.msl_version);
+    let source = NSString::from_str(include_str!("platinum_icb_textured_probe.metal"));
+    let library = match device.newLibraryWithSource_options_error(&source, Some(&options)) {
+        Ok(library) => library,
+        Err(error) => {
+            log::warn!(target: "platinum_icb", "Textured ICB probe library: {}", error.localizedDescription());
+            return [3; 4];
+        }
+    };
+    let Some(vertex) = library.newFunctionWithName(&NSString::from_str("pgti_vertex")) else {
+        return [3; 4];
+    };
+    let names = ["pgti_direct", "pgti_direct_mask", "pgti_argument", "pgti_argument_mask"];
+    core::array::from_fn(|i| {
+        let Some(fragment) = library.newFunctionWithName(&NSString::from_str(names[i])) else {
+            return 3;
+        };
+        let descriptor = MTLRenderPipelineDescriptor::new();
+        descriptor.setVertexFunction(Some(&vertex));
+        descriptor.setFragmentFunction(Some(&fragment));
+        let colors = descriptor.colorAttachments();
+        unsafe { colors.objectAtIndexedSubscript(0) }.setPixelFormat(MTLPixelFormat::RGBA8Unorm);
+        if let Err(error) = device.newRenderPipelineStateWithDescriptor_error(&descriptor) {
+            log::warn!(target: "platinum_icb", "Textured probe ordinary {}: {}", names[i], error.localizedDescription());
+            return 6;
+        }
+        descriptor.setSupportIndirectCommandBuffers(true);
+        match device.newRenderPipelineStateWithDescriptor_error(&descriptor) {
+            Ok(pipeline) if pipeline.supportIndirectCommandBuffers() => 1,
+            Ok(_) => 4,
+            Err(error) => {
+                log::info!(target: "platinum_icb", "Textured probe ICB {}: {}", names[i], error.localizedDescription());
+                5
+            }
+        }
+    })
+}
+
 // Isolate simple indexed-ICB/pipeline availability from the real Bevy
 // pipelines. No command-buffer submission, readback or GPU wait.
 fn probe_device(shared: &AdapterShared) -> u8 {
@@ -463,7 +512,10 @@ impl Device {
             log::warn!("platinum native ICB suspended: unsupported device or queue retention");
             return;
         }
-        DEVICE_PROBE.get_or_init(|| autoreleasepool(|_| probe_device(&self.shared)));
+        let device_probe = *DEVICE_PROBE.get_or_init(|| autoreleasepool(|_| probe_device(&self.shared)));
+        if device_probe == 1 {
+            TEXTURED_PROBE.get_or_init(|| autoreleasepool(|_| probe_textured_pipelines(&self.shared)));
+        }
         let mut p = self.shared.platinum_icb.lock();
         add(5, p.pending.len() as u64);
         p.empty_consumer_frames = next_empty_consumer_frames(

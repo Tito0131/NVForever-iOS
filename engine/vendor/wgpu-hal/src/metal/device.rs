@@ -1919,6 +1919,8 @@ impl crate::Device for super::Device {
                         depth: size.2 as usize,
                     },
                     wg_memory_sizes: vec![],
+                    #[cfg(target_os = "ios")]
+                    icb_direct_resources: None,
                     sized_bindings: vec![],
                     immutable_buffer_mask: 0,
                 }

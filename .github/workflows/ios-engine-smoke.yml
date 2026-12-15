@@ -18,10 +18,10 @@ on:
       runner:
         description: 'Optional Apple Silicon runner benchmark (Intel retains existing caches)'
         type: choice
-        options: [macos-15-intel, macos-15]
+        options: [macos-15-intel, macos-15, xcode-27]
         default: macos-15-intel
   push:
-    branches: [mojave-engine-integration, mojave-0.0.29-dev, mojave-0.0.30-dev, mojave-0.0.31-dev, platinum-native-reconstruction, platinum-sustained-efficiency]
+    branches: [mojave-engine-integration, mojave-0.0.29-dev, mojave-0.0.30-dev, mojave-0.0.31-dev, platinum-native-reconstruction, platinum-sustained-efficiency, platinum-thermal-isolation]
     paths:
       - '.github/workflows/ios-engine-smoke.yml'
       - 'docs/platinum-ipa-milestone.txt'
@@ -59,8 +59,8 @@ jobs:
     # Reconstruction commits normally use the independent cargo-check workflow.
     # Explicit marker on the pushed head commit or a manual dispatch requests
     # an optimized device IPA. Other existing development branches are unchanged.
-    if: ${{ github.event_name == 'workflow_dispatch' || (github.ref_name != 'platinum-native-reconstruction' && github.ref_name != 'platinum-sustained-efficiency') || contains(github.event.head_commit.message, '[platinum-ipa]') }}
-    runs-on: ${{ inputs.runner || 'macos-15-intel' }}
+    if: ${{ github.event_name == 'workflow_dispatch' || (github.ref_name != 'platinum-native-reconstruction' && github.ref_name != 'platinum-sustained-efficiency' && github.ref_name != 'platinum-thermal-isolation') || contains(github.event.head_commit.message, '[platinum-ipa]') }}
+    runs-on: ${{ inputs.runner || (github.ref_name == 'platinum-thermal-isolation' && 'xcode-27' || 'macos-15-intel') }}
     timeout-minutes: 350
     env:
       CARGO_INCREMENTAL: '0'
@@ -79,8 +79,19 @@ jobs:
       - name: Preflight optimized profile and shader dispatch
         run: python3 .github/scripts/platinum-ios-preflight.py
 
-      - name: Select Xcode 26.3
-        run: sudo xcode-select -s /Applications/Xcode_26.3.app
+      - name: Select Xcode and establish exact SDK cache identity
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "${{ inputs.runner || (github.ref_name == 'platinum-thermal-isolation' && 'xcode-27' || 'macos-15-intel') }}" == xcode-27 ]]; then
+            sudo xcode-select -s /Applications/Xcode_27.2.app/Contents/Developer
+            echo 'PLATINUM_XCODE_CACHE=xcode27.2' >> "$GITHUB_ENV"
+          else
+            sudo xcode-select -s /Applications/Xcode_26.3.app
+            echo 'PLATINUM_XCODE_CACHE=xcode26.3' >> "$GITHUB_ENV"
+          fi
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-path
 
       - name: Configure Rust
         run: |
@@ -154,10 +165,10 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: engine/target/platinum-host-validation
-          key: platinum-host-validation-v2-${{ runner.os }}-${{ runner.arch }}-rust1.100.1-xcode26.3-${{ hashFiles('engine/Cargo.lock', 'Cargo.lock') }}-${{ github.run_id }}-${{ github.run_attempt }}
+          key: platinum-host-validation-v2-${{ runner.os }}-${{ runner.arch }}-rust1.100.1-${{ env.PLATINUM_XCODE_CACHE }}-${{ hashFiles('engine/Cargo.lock', 'Cargo.lock') }}-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: |
-            platinum-host-validation-v2-${{ runner.os }}-${{ runner.arch }}-rust1.100.1-xcode26.3-${{ hashFiles('engine/Cargo.lock', 'Cargo.lock') }}-
-            platinum-host-validation-v1-${{ runner.os }}-${{ runner.arch }}-rust1.100.1-xcode26.3-${{ hashFiles('engine/Cargo.lock', 'Cargo.lock') }}
+            platinum-host-validation-v2-${{ runner.os }}-${{ runner.arch }}-rust1.100.1-${{ env.PLATINUM_XCODE_CACHE }}-${{ hashFiles('engine/Cargo.lock', 'Cargo.lock') }}-
+            platinum-host-validation-v1-${{ runner.os }}-${{ runner.arch }}-rust1.100.1-${{ env.PLATINUM_XCODE_CACHE }}-${{ hashFiles('engine/Cargo.lock', 'Cargo.lock') }}
 
       - name: Compile production SGSR2 shaders on host
         id: host-shaders
@@ -187,7 +198,7 @@ jobs:
         uses: actions/cache/save@v4
         with:
           path: engine/target/platinum-host-validation
-          key: platinum-host-validation-v2-${{ runner.os }}-${{ runner.arch }}-rust1.100.1-xcode26.3-${{ hashFiles('engine/Cargo.lock', 'Cargo.lock') }}-${{ github.run_id }}-${{ github.run_attempt }}
+          key: platinum-host-validation-v2-${{ runner.os }}-${{ runner.arch }}-rust1.100.1-${{ env.PLATINUM_XCODE_CACHE }}-${{ hashFiles('engine/Cargo.lock', 'Cargo.lock') }}-${{ github.run_id }}-${{ github.run_attempt }}
 
       - name: Restore optimized iOS artifacts
         id: native-cache
@@ -198,11 +209,11 @@ jobs:
             engine/target/aarch64-apple-ios/ios-performance
             engine/target/ios-performance
             engine/target/mojave-source-mtimes.json
-          key: platinum-ios-perf-a11-ios16-v1-${{ runner.os }}-${{ runner.arch }}-rust1.100.1-xcode26.3-${{ hashFiles('engine/Cargo.lock', 'Cargo.lock') }}-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+          key: platinum-ios-perf-a11-ios16-v1-${{ runner.os }}-${{ runner.arch }}-rust1.100.1-${{ env.PLATINUM_XCODE_CACHE }}-${{ hashFiles('engine/Cargo.lock', 'Cargo.lock') }}-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: |
-            platinum-ios-perf-a11-ios16-v1-${{ runner.os }}-${{ runner.arch }}-rust1.100.1-xcode26.3-${{ hashFiles('engine/Cargo.lock', 'Cargo.lock') }}-${{ github.sha }}-
-            platinum-ios-perf-a11-ios16-v1-${{ runner.os }}-${{ runner.arch }}-rust1.100.1-xcode26.3-${{ hashFiles('engine/Cargo.lock', 'Cargo.lock') }}-
-            platinum-ios-perf-a11-ios16-v1-${{ runner.os }}-${{ runner.arch }}-rust1.100.1-xcode26.3-
+            platinum-ios-perf-a11-ios16-v1-${{ runner.os }}-${{ runner.arch }}-rust1.100.1-${{ env.PLATINUM_XCODE_CACHE }}-${{ hashFiles('engine/Cargo.lock', 'Cargo.lock') }}-${{ github.sha }}-
+            platinum-ios-perf-a11-ios16-v1-${{ runner.os }}-${{ runner.arch }}-rust1.100.1-${{ env.PLATINUM_XCODE_CACHE }}-${{ hashFiles('engine/Cargo.lock', 'Cargo.lock') }}-
+            platinum-ios-perf-a11-ios16-v1-${{ runner.os }}-${{ runner.arch }}-rust1.100.1-${{ env.PLATINUM_XCODE_CACHE }}-
 
       - name: Restore unchanged source timestamps
         if: ${{ !inputs.clean_validation && steps.native-cache.outputs.cache-matched-key != '' }}
@@ -258,7 +269,7 @@ jobs:
             engine/target/aarch64-apple-ios/ios-performance
             engine/target/ios-performance
             engine/target/mojave-source-mtimes.json
-          key: platinum-ios-perf-a11-ios16-v1-${{ runner.os }}-${{ runner.arch }}-rust1.100.1-xcode26.3-${{ hashFiles('engine/Cargo.lock', 'Cargo.lock') }}-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+          key: platinum-ios-perf-a11-ios16-v1-${{ runner.os }}-${{ runner.arch }}-rust1.100.1-${{ env.PLATINUM_XCODE_CACHE }}-${{ hashFiles('engine/Cargo.lock', 'Cargo.lock') }}-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
 
       - name: Verify native executable
         shell: bash

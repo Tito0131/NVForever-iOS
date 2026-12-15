@@ -1406,7 +1406,7 @@ impl crate::Device for super::Device {
             }
 
             #[cfg(target_os = "ios")]
-            bg.prepare_resource_use_batches();
+            if super::platinum_resource_batching_enabled() { bg.prepare_resource_use_batches(); }
             self.counters.bind_groups.add(1);
 
             Ok(bg)

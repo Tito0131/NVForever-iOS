@@ -4,6 +4,8 @@ on:
     branches: [platinum-thermal-isolation]
     paths:
       - 'PowerProfiler_26-12-14_230030_to_26-12-14_230236.aar'
+      - '.github/workflows/platinum-power-profiler.yml'
+      - 'tools/profile/export-power-trace.sh'
   workflow_dispatch:
 permissions:
   contents: read

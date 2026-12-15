@@ -104,8 +104,13 @@ impl Game<'_> {
             for e in list {
                 let Some(m)=self.magic_effect_def(e.effect) else {continue};
                 if m.archetype==ARCHETYPE_VALUE_MODIFIER && e.actor_value.or(m.actor_value).is_some() {continue;}
-                let name=self.data.name(e.effect);
-                if !name.trim().is_empty() && !parts.contains(&name) {parts.push(name);}
+                let name=self.data.record_field(e.effect,"FULL","")
+                    .and_then(|v|v.as_str()).filter(|s|!s.trim().is_empty())
+                    .or_else(||self.data.record_field(e.effect,"DESC","").and_then(|v|v.as_str()).filter(|s|!s.trim().is_empty()))
+                    .or_else(||self.data.record_field(self.unclone(item),"FULL","").and_then(|v|v.as_str()).filter(|s|!s.trim().is_empty()));
+                if let Some(name)=name {
+                    if !parts.iter().any(|p|p==name){parts.push(name.to_owned());}
+                }
             }
         }
         parts.join(", ")

@@ -490,7 +490,12 @@ pub fn info_of(r: &Row, combat: Option<&crate::combat::Combat>, sim: &mut SimSta
             if let Some(w)=cf.and_then(|f|f.weapons.get(&r.item)) {
                 if let Some(crit)=w.crit_effect {
                     let mut text=forms.enchantment_text(crit.0);
-                    if text.is_empty() {text=forms.text(crit.0).name.clone();}
+                    let title=forms.text(crit.0).name.clone();
+                    // A named critical spell can distinguish two weapons
+                    // even when its underlying numeric modifiers are shared.
+                    if !title.trim().is_empty() && !text.contains(&title) {
+                        text=if text.is_empty(){title}else{format!("{title}: {text}")};
+                    }
                     if !text.is_empty() {
                         let label=if w.crit_on_death {"Critical kill"} else {"Critical"};
                         let line=format!("{label}: {text}");
@@ -1399,6 +1404,20 @@ mod tests {
         assert!((weapon_damage(&modified, 1.0) - 84.5).abs() < 0.001);
         assert!(weapon_damage(&modified, 0.5) < weapon_damage(&modified, 1.0));
         assert!(weapon_damage(&modified, 0.5) > weapon_damage(&base, 0.5));
+    }
+
+    #[test]
+    fn weapon_variants_use_their_own_base_damage_and_attack_rate() {
+        // Synthetic variants of one weapon family. At identical condition
+        // the card must reflect their distinct authored records, not the
+        // currently equipped variant or their shared enchantment.
+        let a=fnv_combat::data::WeaponStats {base_damage:55,attack_shots_per_sec:1.0,..Default::default()};
+        let b=fnv_combat::data::WeaponStats {base_damage:60,attack_shots_per_sec:1.25,..a.clone()};
+        assert_eq!(weapon_damage(&a,1.0),55.0);
+        assert_eq!(weapon_damage(&b,1.0),60.0);
+        assert_eq!(weapon_dps(&a,1.0),55.0);
+        assert_eq!(weapon_dps(&b,1.0),75.0);
+        assert!(weapon_damage(&b,0.5)<weapon_damage(&b,1.0));
     }
 
     #[test]

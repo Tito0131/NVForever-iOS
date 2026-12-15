@@ -306,3 +306,25 @@ fn pipboy_stats_karma_alignment_reads_runtime_karma_globals() {
     let after = snapshot(&mut forms, &mut sim, Some(&mut script));
     assert_eq!(after.karma.as_ref().map(|(_, w, _)| *w), Some("Good"));
 }
+
+#[test]
+fn authored_named_and_numeric_effects_survive_item_card_parsing() {
+    // Synthetic DLC-like apparel with a numeric bonus and a separate named
+    // script effect. No proprietary game records or hardcoded production IDs.
+    let regen=0x853;
+    let mut data=[u32s(&[1<<13]),0f32.to_le_bytes().to_vec(),u32s(&[0]),vec![0xFF;8],vec![0;4],vec![0;4],1f32.to_le_bytes().to_vec(),vec![0;24],vec![0;8],u32s(&[1]),(-1i32).to_le_bytes().to_vec()].concat();
+    assert_eq!(data.len(),72);
+    let named=record(b"MGEF",regen,&[sub(b"EDID",z("SyntheticRegen")),sub(b"FULL",z("Health Regeneration")),sub(b"DATA",std::mem::take(&mut data))]);
+    let mgefs=[mgef(MOD_PER,"IncPer",2,6),named].concat();
+    let enchs=ench(ENCH_HAT,"MixedEffects",vec![effect(MOD_PER,1,6,vec![]),effect(regen,0,-1,vec![])]);
+    let bytes=[tes4(),top(b"MGEF",&mgefs),top(b"ENCH",&enchs)].concat();
+    let plugins:&'static [fnv_esm::Plugin]=Box::leak(Box::new([fnv_esm::Plugin::parse(&bytes,"MixedEffects.esm".into()).unwrap()]));
+    let lo:&'static LoadOrder<'static>=Box::leak(Box::new(LoadOrder::new(plugins).unwrap()));
+    let schema:&'static Schema=Box::leak(Box::new(Schema::load_dir(concat!(env!("CARGO_MANIFEST_DIR"),"/../../schemas/fnv")).unwrap()));
+    let mut forms=Forms::new(lo,schema);
+    let parsed=forms.ench(ENCH_HAT);
+    assert_eq!(parsed.changes,vec![(6,1.0,false)]);
+    assert_eq!(parsed.named,vec![regen]);
+    let text=forms.enchantment_text(ENCH_HAT);
+    assert!(text.contains("+1") && text.contains("Health Regeneration"),"{text}");
+}

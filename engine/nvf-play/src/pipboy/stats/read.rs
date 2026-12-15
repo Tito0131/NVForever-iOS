@@ -178,7 +178,18 @@ impl Forms {
         let e=self.ench(id);
         let changes:Vec<Change>=e.changes.iter().map(|&(code,amount,detrimental)|
             Change {value:self.short_name(code),amount,detrimental}).collect();
-        with_names(model::changes_text(&changes),e.named.iter().map(|&id|self.text(id).name.clone()))
+        let mut named:Vec<String>=e.named.iter().filter_map(|&id|{
+            let t=self.text(id);
+            let name=if t.name.trim().is_empty(){&t.description}else{&t.name};
+            (!name.trim().is_empty()).then(||name.clone())
+        }).collect();
+        // Some scripted effects have no individual FULL, but their parent
+        // spell/enchantment does. Never expose raw editor IDs in the UI.
+        if !e.named.is_empty() && named.is_empty() && !e.name.trim().is_empty() {
+            named.push(e.name.clone());
+        }
+        named.dedup();
+        with_names(model::changes_text(&changes),named)
     }
 
     /// The hints' items: the DOBJ list's Stimpak, Doctor's Bag, RadAway and RadX
@@ -402,14 +413,21 @@ pub fn snapshot(forms: &mut Forms, sim: &mut SimState, script: Option<&mut Scrip
                     modifier.then(|| Change { value: short(forms, c.code), amount: c.amount.abs(), detrimental })
                 })
                 .collect();
-            if changes.is_empty() {
+            let named:Vec<String>=effects.iter().filter_map(|x|{
+                let def=g.data.magic_effects.get(&x.effect)?;
+                if def.archetype==fnv_game::data::ARCHETYPE_VALUE_MODIFIER && x.change.is_some(){return None;}
+                let t=forms.text(x.effect.0);
+                (!t.name.trim().is_empty()).then(||t.name.clone())
+            }).collect();
+            let text=with_names(model::changes_text(&changes),named);
+            if text.is_empty() {
                 continue;
             }
             let mut name = forms.text(ench.0).name.clone();
             if name.is_empty() {
                 name = forms.text(item.0).name.clone();
             }
-            s.effects.push(EffectLine { name, text: model::changes_text(&changes) });
+            s.effects.push(EffectLine { name, text });
         }
         // Aid items taking effect now (ALCH sources of active effects), after the worn
         // apparel [hypothesis: the order]. An effect whose conditions fail (a Stimpak's

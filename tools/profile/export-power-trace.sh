@@ -35,7 +35,7 @@ for i,run in enumerate(root.findall('.//run'),1):
     if not number.isdigit(): continue
     schemas=sorted({t.get('schema','') for t in run.findall('./data/table')})
     for schema in schemas:
-        if not re.search(r'power|energy|thermal|battery|cpu|time-profile|frequency',schema,re.I): continue
+        if not re.search(r'power|energy|thermal|battery|cpu|time-profile|frequency|microstackshots|qos|charging|sleep|processlifecycle',schema,re.I): continue
         if not re.fullmatch(r'[A-Za-z0-9_.-]+',schema): continue
         target=out/f'run-{number}-{schema}.xml'
         xpath=f'/trace-toc/run[@number="{number}"]/data/table[@schema="{schema}"]'

@@ -16,7 +16,7 @@ use bevy_render::{
 };
 pub use node::{begin_deferred_resolve, end_deferred_resolve, main_transmissive_pass_3d, platinum_transmission_copy_region_totals, platinum_transmission_copy_causes};
 pub use phase::Transmissive3d;
-pub use texture::{ViewTransmissionTexture, platinum_transmission_totals, platinum_late_reader_totals};
+pub use texture::{ViewTransmissionTexture, platinum_transmission_totals, platinum_late_reader_totals, platinum_compact_snapshot_totals};
 
 /// Independent rollback to the legacy always-present zero-area anchor.
 pub fn platinum_demand_transmission_enabled() -> bool {

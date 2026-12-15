@@ -307,6 +307,14 @@ fn transmission_copy_region(full: bevy_math::UVec2, viewport: bevy_math::UVec4, 
     (origin, extent, if extent == full { 2 } else { 3 })
 }
 
+/// Use the same guarded copy rectangle for allocation and recording.
+pub(crate) fn platinum_snapshot_extent(full: bevy_math::UVec2, viewport: bevy_math::UVec4, proof: bool) -> bevy_math::UVec2 {
+    if !proof || viewport.x != 0 || viewport.y != 0 { return full; }
+    let (origin, extent, _) = transmission_copy_region(full, viewport, true);
+    debug_assert_eq!(origin, bevy_math::UVec2::ZERO);
+    extent
+}
+
 /// Preserve the established resolve/copy semantics, without drawing an anchor.
 fn copy_scene_for_transmission(
     ctx: &mut RenderContext,
@@ -381,8 +389,18 @@ fn split_range(range: Range<usize>, max_num_splits: usize) -> impl Iterator<Item
 
 #[cfg(test)]
 mod platinum_copy_region_tests {
-    use super::transmission_copy_region;
+    use super::{transmission_copy_region, platinum_snapshot_extent};
     use bevy_math::{UVec2, UVec4};
+    #[test]
+    fn compact_snapshot_requires_proof_and_zero_origin() {
+        let full = UVec2::new(1434, 660);
+        let active = UVec4::new(0, 0, 956, 440);
+        assert_eq!(platinum_snapshot_extent(full, active, true), UVec2::new(957, 441));
+        assert_eq!(platinum_snapshot_extent(full, active, false), full);
+        assert_eq!(platinum_snapshot_extent(full, UVec4::new(1, 0, 956, 440), true), full);
+        assert_eq!(platinum_snapshot_extent(full, UVec4::new(0, 0, 1435, 660), true), full);
+    }
+
     #[test]
     fn only_proven_valid_viewports_reduce_copy_area() {
         let full = UVec2::new(1434,660);

@@ -1001,6 +1001,12 @@ impl MaterialExtension for NifSurface {
         true
     }
 
+    fn platinum_compact_transmission_safe(&self) -> bool {
+        // Both NIF refraction and display addition normalize absolute
+        // clamped source pixel coordinates by textureDimensions(snapshot).
+        true
+    }
+
     fn fragment_shader() -> ShaderRef {
         "embedded://nvf_assets/nif_material.wesl".into()
     }

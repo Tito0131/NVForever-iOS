@@ -771,6 +771,9 @@ pub(crate) fn sample_performance(
     let _=writeln!(line,"transmission_late_reader cumulative={:?} order=[none,explicit_material_reader,missing_instance,missing_prepared_material] meaning=one_blocker_per_late_candidate_view",bevy::pbr::platinum_late_reader_totals());
     let _=writeln!(line,"transmission_copy_region cumulative={:?} order=[full_copy_commands,reduced_copy_commands,logical_texels_avoided] meaning=encoded_copy_not_physical_bandwidth",bevy::pbr::platinum_transmission_copy_region_totals());
     let _=writeln!(line,"transmission_copy_causes cumulative={:?} order=[unproven,invalid_rectangle,full_size,reduced_late,reduced_real,msaa_resolve] meaning=encoded_operations_not_gpu_time",bevy::pbr::platinum_transmission_copy_causes());
+    let compact=bevy::pbr::platinum_compact_snapshot_totals();
+    let _=writeln!(line,"transmission_compact_snapshot cumulative_views={} cumulative_logical_backing_texels_avoided={} meaning=per_view_footprint_not_unique_allocations",compact[0],compact[1]);
+    let _=writeln!(line,"tile_memory_2d_empty_passes_elided cumulative={} meaning=no_geometry_no_clear_no_resolve_no_persistent_depth",bevy::core_pipeline::core_2d::platinum_empty_2d_passes_elided());
     let (transient_2d, fused_2d, depthless_2d)=bevy::core_pipeline::core_2d::platinum_tile_2d_totals();
     let _=writeln!(line,"tile_memory_2d transient_requested={transient_2d} cumulative_fused_passes={fused_2d} cumulative_depthless_passes={depthless_2d}");
     let _=writeln!(line,"handoff_pacing_enabled={} cumulative_admission_waits={} render_idle_park_requested={} full_render_diagnostics={full_diagnostics}",handoff_pacing_enabled(),bevy::render::pipelined_rendering::platinum_admission_waits(),std::env::var_os("NVF_PLATINUM_RENDER_IDLE_PARK").as_deref()==Some(std::ffi::OsStr::new("1")));

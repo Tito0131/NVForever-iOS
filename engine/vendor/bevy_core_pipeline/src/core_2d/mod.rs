@@ -67,6 +67,14 @@ static PLATINUM_2D_FUSED: core::sync::atomic::AtomicU64 =
 static PLATINUM_2D_DEPTHLESS: core::sync::atomic::AtomicU64 =
     core::sync::atomic::AtomicU64::new(0);
 #[cfg(target_os = "ios")]
+static PLATINUM_2D_EMPTY_ELIDED: core::sync::atomic::AtomicU64 =
+    core::sync::atomic::AtomicU64::new(0);
+#[cfg(target_os = "ios")]
+pub fn platinum_empty_2d_passes_elided() -> u64 {
+    PLATINUM_2D_EMPTY_ELIDED.load(core::sync::atomic::Ordering::Relaxed)
+}
+
+#[cfg(target_os = "ios")]
 pub fn platinum_tile_2d_totals() -> (bool, u64, u64) {
     use core::sync::atomic::Ordering::Relaxed;
     (platinum_transient_2d_enabled(), PLATINUM_2D_FUSED.load(Relaxed),

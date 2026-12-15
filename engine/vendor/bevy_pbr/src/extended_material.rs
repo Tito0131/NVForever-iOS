@@ -63,6 +63,13 @@ pub trait MaterialExtension: Asset + AsBindGroup + Clone + Sized {
         false
     }
 
+    /// All scene-color samples use absolute source pixel coordinates divided
+    /// by the actual snapshot dimensions. This stronger proof permits a
+    /// compact backing texture, not merely a reduced copy rectangle.
+    fn platinum_compact_transmission_safe(&self) -> bool {
+        false
+    }
+
     /// Blend into the picture sampled by transmissive materials.
     fn render_before_transmission(&self) -> bool {
         false
@@ -295,6 +302,11 @@ impl<B: Material, E: MaterialExtension> Material for ExtendedMaterial<B, E> {
     fn platinum_real_transmission_viewport_safe(&self) -> bool {
         // Do not inherit proof from a base shader replaced by an extension.
         self.extension.platinum_real_transmission_viewport_safe()
+    }
+
+    fn platinum_compact_transmission_safe(&self) -> bool {
+        // Only the replacement shader is explicitly audited for the compact ABI.
+        self.extension.platinum_compact_transmission_safe()
     }
 
     fn render_before_transmission(&self) -> bool {

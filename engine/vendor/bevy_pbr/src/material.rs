@@ -208,6 +208,13 @@ pub trait Material: Asset + AsBindGroup + Clone + Sized {
         false
     }
 
+    /// All scene-color samples use absolute source pixel coordinates divided
+    /// by the actual snapshot dimensions. This stronger proof permits a
+    /// compact backing texture, not merely a reduced copy rectangle.
+    fn platinum_compact_transmission_safe(&self) -> bool {
+        false
+    }
+
     /// Blend into the scene before copying it for screen-space transmission.
     /// Used for marks on opaque receivers behind a refractive surface.
     #[inline]
@@ -1981,6 +1988,7 @@ pub struct PreparedMaterial {
     pub reads_transmission_in_transparent_pass: bool,
     pub platinum_late_transmission_viewport_safe: bool,
     pub platinum_real_transmission_viewport_safe: bool,
+    pub platinum_compact_transmission_safe: bool,
     pub binding: MaterialBindingId,
     pub properties: Arc<MaterialProperties>,
 }
@@ -2210,6 +2218,7 @@ where
             reads_transmission_in_transparent_pass: material.reads_transmission_in_transparent_pass(),
             platinum_late_transmission_viewport_safe: material.platinum_late_transmission_viewport_safe(),
             platinum_real_transmission_viewport_safe: material.platinum_real_transmission_viewport_safe(),
+            platinum_compact_transmission_safe: material.platinum_compact_transmission_safe(),
             binding,
             properties: Arc::new(MaterialProperties {
                 alpha_mode,

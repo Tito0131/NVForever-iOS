@@ -16,7 +16,7 @@ use bevy_render::{
     },
     renderer::RenderDevice,
     texture::TextureCache,
-    view::ExtractedView,
+    view::{ExtractedView, Msaa},
 };
 
 use crate::{PreparedMaterial, RenderMaterialInstances, ScreenSpaceTransmission, Transmissive3d};
@@ -46,6 +46,13 @@ pub fn platinum_late_reader_totals() -> [u64; 4] {
     core::array::from_fn(|i| LATE_READER_REASON[i].load(core::sync::atomic::Ordering::Relaxed))
 }
 
+// Logical backing footprint per admitted view, not unique allocations or measured bandwidth.
+static COMPACT_SNAPSHOTS: [core::sync::atomic::AtomicU64; 2] =
+    [const { core::sync::atomic::AtomicU64::new(0) }; 2];
+pub fn platinum_compact_snapshot_totals() -> [u64; 2] {
+    core::array::from_fn(|i| COMPACT_SNAPSHOTS[i].load(core::sync::atomic::Ordering::Relaxed))
+}
+
 fn copy_plan(steps: usize, real_reader: bool, late_reader: bool) -> (bool, bool) {
     (steps > 0 && (real_reader || late_reader), steps > 0 && !real_reader && late_reader)
 }
@@ -68,11 +75,12 @@ pub fn prepare_core_3d_transmission_textures(
         &ExtractedView,
         Option<&ViewTransmissionTexture>,
         Option<&bevy_camera::MainPassResolutionOverride>,
+        &Msaa,
     )>,
 ) {
     let mut textures = <HashMap<_, _>>::default();
     let demand_enabled = crate::platinum_demand_transmission_enabled();
-    for (entity, camera, transmission, view, old, resolution_override) in &views_3d {
+    for (entity, camera, transmission, view, old, resolution_override, msaa) in &views_3d {
         if !opaque_3d_phases.contains_key(&view.retained_view_entity)
             || !alpha_mask_3d_phases.contains_key(&view.retained_view_entity)
             || !transparent_3d_phases.contains_key(&view.retained_view_entity)
@@ -95,22 +103,24 @@ pub fn prepare_core_3d_transmission_textures(
         // material is conservatively a reader. No second whole-scene visibility scan.
         let mut late_reader = false;
         let mut viewport_copy_safe = true;
+        let mut compact_safe = true;
         let mut blocker = 0usize;
         if demand_enabled && transmission.steps > 0 && !real_reader {
             if let Some(phase) = transparent_3d_phases.get(&view.retained_view_entity) {
                 for item in phase.items.values() {
-                    let (reason, safe) = match render_material_instances.instances.get(&item.entity.1) {
-                        None => (2, false),
+                    let (reason, safe, compact) = match render_material_instances.instances.get(&item.entity.1) {
+                        None => (2, false, false),
                         Some(instance) => match render_materials.get(instance.asset_id) {
-                            None => (3, false),
+                            None => (3, false, false),
                             Some(material) if material.reads_transmission_in_transparent_pass =>
-                                (1, material.platinum_late_transmission_viewport_safe),
+                                (1, material.platinum_late_transmission_viewport_safe, material.platinum_compact_transmission_safe),
                             Some(_) => continue,
                         },
                     };
                     late_reader = true;
                     if blocker == 0 || !safe { blocker = reason; }
                     viewport_copy_safe &= safe;
+                    compact_safe &= compact;
                     // Once a full copy is necessary, later items cannot make it smaller.
                     if !viewport_copy_safe { break; }
                 }
@@ -152,8 +162,34 @@ pub fn prepare_core_3d_transmission_textures(
             continue;
         }
 
+        let copy_safe = (late_copy_only && viewport_copy_safe) || real_copy_safe;
+        // Do not resize the actual scene or alter texture coordinates. Compact
+        // backing is legal only for a single-sample zero-origin viewport and
+        // a stronger, explicit pixel-coordinate proof for every reader.
+        let compact_proof = cfg!(target_os = "ios") && copy_safe && msaa.samples() == 1
+            && viewport.x == 0 && viewport.y == 0
+            && (if late_copy_only { compact_safe } else {
+                transmissive_3d_phase.items.values().filter(|item| !item.before_copy).all(|item| {
+                    render_material_instances.instances.get(&item.entity.1)
+                        .and_then(|instance| render_materials.get(instance.asset_id))
+                        .is_some_and(|material| material.platinum_compact_transmission_safe)
+                }) && transparent_3d_phases.get(&view.retained_view_entity).is_some_and(|phase| {
+                    phase.items.values().all(|item| {
+                        render_material_instances.instances.get(&item.entity.1)
+                            .and_then(|instance| render_materials.get(instance.asset_id))
+                            .is_some_and(|material| !material.reads_transmission_in_transparent_pass
+                                || material.platinum_compact_transmission_safe)
+                    })
+                })
+            });
+        let snapshot_size = super::node::platinum_snapshot_extent(physical_target_size, viewport, compact_proof);
+        if snapshot_size != physical_target_size {
+            COMPACT_SNAPSHOTS[0].fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+            let area = |v: bevy_math::UVec2| u64::from(v.x) * u64::from(v.y);
+            COMPACT_SNAPSHOTS[1].fetch_add(area(physical_target_size) - area(snapshot_size), core::sync::atomic::Ordering::Relaxed);
+        }
         let cached_texture = textures
-            .entry(camera.target.clone())
+            .entry((camera.target.clone(), snapshot_size, view.target_format))
             .or_insert_with(|| {
                 // NVForever one resolve: RENDER_ATTACHMENT, so the multisampled main
                 // texture can be resolved straight into it (node.rs).
@@ -164,7 +200,7 @@ pub fn prepare_core_3d_transmission_textures(
                 let descriptor = TextureDescriptor {
                     label: Some("view_transmission_texture"),
                     // The size of the transmission texture
-                    size: physical_target_size.to_extents(),
+                    size: snapshot_size.to_extents(),
                     mip_level_count: 1,
                     sample_count: 1, // No need for MSAA, as we'll only copy the main texture here
                     dimension: TextureDimension::D2,
@@ -190,7 +226,6 @@ pub fn prepare_core_3d_transmission_textures(
         #[cfg(not(target_os = "ios"))]
         let sampler = create_sampler();
 
-        let copy_safe = (late_copy_only && viewport_copy_safe) || real_copy_safe;
         // TextureCache.get above still reserves this texture for the current
         // frame. Do not dirty the component if the reserved handles and proof
         // are identical, which would only force another ECS publication.

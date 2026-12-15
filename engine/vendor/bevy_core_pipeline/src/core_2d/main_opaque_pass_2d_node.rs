@@ -56,6 +56,17 @@ pub fn main_opaque_pass_2d(
     let depthless = transient && opaque_phase.is_empty() && alpha_mask_phase.is_empty()
         && transparent_phase.is_some_and(|phase| phase.items.is_empty());
     #[cfg(target_os = "ios")]
+    if depthless && color_attachments.iter().flatten().all(|attachment|
+        matches!(attachment.ops.load, bevy_render::render_resource::LoadOp::Load)
+        && attachment.ops.store == StoreOp::Store && attachment.resolve_target.is_none())
+    {
+        // An empty standard 2D phase with no persistent depth, no clear
+        // and no resolve has no observable attachment work. Preserve the
+        // existing color contents for the following UI/postprocess passes.
+        super::PLATINUM_2D_EMPTY_ELIDED.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        return;
+    }
+    #[cfg(target_os = "ios")]
     let depth_stencil_attachment = if depthless {
         // UI-only cameras still clear/preserve their color target as usual,
         // but no 2D geometry reads or writes depth.

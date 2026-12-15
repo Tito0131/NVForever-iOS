@@ -196,6 +196,12 @@ impl Material for WaterMaterial {
         true
     }
 
+    fn platinum_compact_transmission_safe(&self) -> bool {
+        // Both sample paths divide absolute clamped pixels by the actual
+        // textureDimensions; neither assumes the full output extent.
+        true
+    }
+
     fn enable_prepass() -> bool {
         false
     }

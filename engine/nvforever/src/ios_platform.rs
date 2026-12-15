@@ -227,6 +227,8 @@ pub fn run() -> AppExit {
     let game=doc.join("Game");
     if fs::create_dir_all(&home).and_then(|_|fs::create_dir_all(game.join("Data"))).is_err() { return AppExit::error(); }
     let benchmark=benchmark_setup(&doc);
+    // Count separation work once per pass, not once per actor or pair.
+    fnv_ai::apart::probe::enable();
     let model=device_model().unwrap_or_else(||"unknown".into());
     let profile=if a19_profile() {"a19-compute-balanced"} else {"baseline"};
     // Shared with the vendored render thread, before any worker starts.
@@ -558,6 +560,8 @@ pub(crate) fn sample_performance(
         let _ = writeln!(line, "npc_process cumulative_regional_updates={} cumulative_distant_updates={} cumulative_incoming_updates={} cumulative_walk_steps={} cumulative_patrol_paths_reused={}",
             ai.low_updates - ai.far_updates - ai.coming_updates, ai.far_updates, ai.coming_updates, ai.low_steps, ai.reused_patrol_paths);
     }
+    let (passes, candidates, pairs)=fnv_ai::apart::probe::separations();
+    let _=writeln!(line,"npc_separation cumulative_passes={} cumulative_geometric_candidates={} cumulative_pairs_tested={} cumulative_presence_reads={} meaning=work_counts_not_cpu_time",passes,candidates,pairs,fnv_ai::apart::probe::presence_reads());
     let effective=pace.as_ref().map(|p|thermal_runtime.as_ref().map_or(benchmark_cap(p.cap),|r|r.effective_cap(p.cap)));
     if let Some(runtime)=thermal_runtime.as_deref() {let _=writeln!(line,"{}",runtime.thermal_diagnostics());}
     let pitch_bounds=s.camera_forward_y_bounds.map(|(lo,hi)|(lo.asin().to_degrees(),hi.asin().to_degrees()));

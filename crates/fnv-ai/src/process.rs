@@ -308,11 +308,16 @@ impl Ai {
 
     /// The process level of `actor` (an actor the AI does not look after is high).
     pub fn level(&self, actor: FormId) -> ProcessLevel {
-        match (self.is_high(actor), self.far.contains(&actor), self.coming.contains(&actor)) {
-            (true, _, _) => ProcessLevel::High,
-            (false, _, true) => ProcessLevel::Coming,
-            (false, false, false) => ProcessLevel::MidHigh,
-            (false, true, false) => ProcessLevel::Low,
+        // Preserve the original precedence without probing sets whose result
+        // cannot affect the returned level (especially already-high residents).
+        if self.is_high(actor) {
+            ProcessLevel::High
+        } else if self.coming.contains(&actor) {
+            ProcessLevel::Coming
+        } else if self.far.contains(&actor) {
+            ProcessLevel::Low
+        } else {
+            ProcessLevel::MidHigh
         }
     }
 
@@ -321,10 +326,15 @@ impl Ai {
     /// coordinator 2026-10-12: teleports (fast travel, MoveTo) can leave a follower
     /// beyond the cell buffer while its leader is near: Cheyenne after Sunny Smiles].
     fn with_leader(&self, actor: FormId, level: ProcessLevel) -> ProcessLevel {
+        // The follower rule can only promote Low. Other levels cannot
+        // change, so avoid the actor/leader lookups entirely for them.
+        if level != ProcessLevel::Low {
+            return level;
+        }
         let Some(leader) = self.leader_of(actor) else { return level };
-        match (level, self.level(leader)) {
-            (ProcessLevel::Low, ProcessLevel::High | ProcessLevel::MidHigh | ProcessLevel::Coming) => ProcessLevel::MidHigh,
-            _ => level,
+        match self.level(leader) {
+            ProcessLevel::High | ProcessLevel::MidHigh | ProcessLevel::Coming => ProcessLevel::MidHigh,
+            ProcessLevel::Low => level,
         }
     }
 

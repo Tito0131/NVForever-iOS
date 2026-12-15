@@ -222,7 +222,7 @@ fn downsample_mips_6_and_7(x: u32, y: u32) {
         let size8 = max(size7 / 2u, vec2u(1u));
         // Empty children have the identity of a reversed-Z min reduction.
         // Every lane initializes its shared entry before the next barrier.
-        var v = vec4f(1.0);
+        var bounded_values = vec4f(1.0);
         for (var i = 0u; i < 4u; i++) {
             let pix = vec2u(x, y) * 2u + vec2u(i % 2u, i / 2u);
             if all(pix < size7) {
@@ -230,24 +230,23 @@ fn downsample_mips_6_and_7(x: u32, y: u32) {
                 // Clamp a collapsed axis to its sole valid texel. For
                 // ordinary power-of-two axes the loads are unchanged.
                 let last = size6 - 1u;
-                v[i] = reduce_4(vec4f(
+                bounded_values[i] = reduce_4(vec4f(
                     textureLoad(mip_6, min(tex, last)).r,
                     textureLoad(mip_6, min(tex + vec2u(0u, 1u), last)).r,
                     textureLoad(mip_6, min(tex + vec2u(1u, 0u), last)).r,
                     textureLoad(mip_6, min(tex + vec2u(1u, 1u), last)).r,
                 ));
-                textureStore(mip_7, pix, vec4f(v[i]));
+                textureStore(mip_7, pix, vec4f(bounded_values[i]));
             }
         }
         if constants.max_mip_level > 7u {
-            let vr = reduce_4(v);
+            let bounded_reduced = reduce_4(bounded_values);
             if all(vec2u(x, y) < size8) {
-                textureStore(mip_8, vec2u(x, y), vec4f(vr));
+                textureStore(mip_8, vec2u(x, y), vec4f(bounded_reduced));
             }
-            intermediate_memory[x][y] = vr;
+            intermediate_memory[x][y] = bounded_reduced;
         }
-        return;
-    }
+    } @else {
     var v: vec4f;
 
     var tex = vec2(x * 4u + 0u, y * 4u + 0u);
@@ -275,6 +274,7 @@ fn downsample_mips_6_and_7(x: u32, y: u32) {
     let vr = reduce_4(v);
     textureStore(mip_8, vec2(x, y), vec4(vr));
     intermediate_memory[x][y] = vr;
+    }
 }
 
 fn downsample_mips_8_to_11(x: u32, y: u32, local_invocation_index: u32) {

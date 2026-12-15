@@ -31,7 +31,6 @@ impl Recovery {
     fn ready(self, now: Instant) -> bool {
         self.failures == 0 || self.retry_at.is_some_and(|at| now >= at)
     }
-    fn probing(self) -> bool { self.failures != 0 }
 }
 // Use the display's target timestamps, not CPU arrival intervals. Allow
 // sub-millisecond timestamp rounding while rejecting extra 120 Hz ticks.
@@ -240,10 +239,10 @@ pub(crate) fn step(eligible: bool) -> Option<(bool, Instant)> {
                 }
             }
         }
-        // During recovery the timer continues admitting frames until a fresh,
-        // non-expired display target actually wins admission. A failed probe
-        // therefore cannot introduce a new 200 ms watchdog pause.
-        if recovery.probing() && !admit && link.admitted_target.is_none() {
+        // Both initial attachment and retries are probes until the first
+        // usable callback. The timer remains the owner during this window:
+        // starting a display link must not itself introduce a 200 ms stall.
+        if !admit && link.admitted_target.is_none() {
             return None;
         }
         Some((admit, deadline))
@@ -269,7 +268,7 @@ mod tests {
         assert!(r.ready(now));
         for delay in RETRY_DELAYS_SECS {
             r.failed(now);
-            assert!(r.probing());
+            assert_ne!(r.failures, 0);
             assert!(!r.ready(now + Duration::from_secs(delay - 1)));
             assert!(r.ready(now + Duration::from_secs(delay)));
         }

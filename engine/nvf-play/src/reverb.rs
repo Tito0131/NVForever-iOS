@@ -189,6 +189,7 @@ fn ftz(x: f32) -> f32 {
     }
 }
 
+#[derive(Clone)]
 struct Comb {
     buf: Vec<f32>,
     at: usize,
@@ -219,6 +220,101 @@ impl Comb {
         let next = at + 1;
         self.at = if next < self.buf.len() { next } else { 0 };
         out
+    }
+}
+
+// A bank keeps each original delay ring and its feedback state independent.
+// Four coefficients are packed at construction; no extra allocation, locks,
+// or cross-thread work in the real-time sample path.
+struct CombBank {
+    filters: [Comb; 8],
+    #[cfg(all(target_arch = "aarch64", any(target_os = "ios", test)))]
+    coefficients: [CombCoefficients; 2],
+}
+
+#[cfg(all(target_arch = "aarch64", any(target_os = "ios", test)))]
+struct CombCoefficients {
+    feedback: [f32; 4],
+    damp: [f32; 4],
+    one_minus_damp: [f32; 4],
+    input_gain: [f32; 4],
+}
+
+impl CombBank {
+    fn new(filters: [Comb; 8]) -> Self {
+        #[cfg(all(target_arch = "aarch64", any(target_os = "ios", test)))]
+        let coefficients = std::array::from_fn(|group| {
+            let at = group * 4;
+            CombCoefficients {
+                feedback: std::array::from_fn(|i| filters[at + i].feedback),
+                damp: std::array::from_fn(|i| filters[at + i].damp),
+                one_minus_damp: std::array::from_fn(|i| filters[at + i].one_minus_damp),
+                input_gain: std::array::from_fn(|i| filters[at + i].input_gain),
+            }
+        });
+        Self {
+            filters,
+            #[cfg(all(target_arch = "aarch64", any(target_os = "ios", test)))]
+            coefficients,
+        }
+    }
+
+    #[inline(always)]
+    fn scalar(&mut self, x: f32) -> f32 {
+        let mut sum = 0.0;
+        for c in &mut self.filters { sum += c.run(x); }
+        sum
+    }
+
+    // Apple ARM64 supports Advanced SIMD. The eight combs are independent,
+    // but their output sum must retain scalar accumulation order. Explicit
+    // multiply/add (not fused) and the same FTZ threshold retain the DSP.
+    #[cfg(all(target_arch = "aarch64", any(target_os = "ios", test)))]
+    #[inline]
+    fn vector(&mut self, x: f32) -> f32 {
+        use std::arch::aarch64::*;
+        let mut sum = 0.0;
+        for (group, coeff) in self.filters.chunks_exact_mut(4).zip(&self.coefficients) {
+            let mut delayed = [0.0f32; 4];
+            let mut stores = [0.0f32; 4];
+            for (i, c) in group.iter().enumerate() {
+                delayed[i] = c.buf[c.at];
+                stores[i] = c.store;
+            }
+            let mut written = [0.0f32; 4];
+            // SAFETY: Apple arm64 has NEON; each load/store addresses exactly
+            // four initialized f32 values in a live stack/field array.
+            unsafe {
+                let threshold = vdupq_n_f32(1e-20);
+                let zero = vdupq_n_f32(0.0);
+                let out = vld1q_f32(delayed.as_ptr());
+                let old = vld1q_f32(stores.as_ptr());
+                let next = vaddq_f32(vmulq_f32(out, vld1q_f32(coeff.one_minus_damp.as_ptr())),
+                    vmulq_f32(old, vld1q_f32(coeff.damp.as_ptr())));
+                let next = vbslq_f32(vcltq_f32(vabsq_f32(next), threshold), zero, next);
+                let value = vaddq_f32(vmulq_f32(vdupq_n_f32(x), vld1q_f32(coeff.input_gain.as_ptr())),
+                    vmulq_f32(next, vld1q_f32(coeff.feedback.as_ptr())));
+                let value = vbslq_f32(vcltq_f32(vabsq_f32(value), threshold), zero, value);
+                vst1q_f32(stores.as_mut_ptr(), next);
+                vst1q_f32(written.as_mut_ptr(), value);
+            }
+            for (i, c) in group.iter_mut().enumerate() {
+                c.store = stores[i];
+                c.buf[c.at] = written[i];
+                let next = c.at + 1;
+                c.at = if next < c.buf.len() { next } else { 0 };
+                sum += delayed[i];
+            }
+        }
+        sum
+    }
+
+    #[inline]
+    fn run(&mut self, x: f32, vector: bool) -> f32 {
+        #[cfg(all(target_arch = "aarch64", any(target_os = "ios", test)))]
+        if vector { return self.vector(x); }
+        let _ = vector;
+        self.scalar(x)
     }
 }
 
@@ -254,7 +350,11 @@ pub struct Reverb {
     hf_a: f32,
     one_minus_hf_a: f32,
     hf_store: f32,
-    combs: [[Comb; 8]; 2],
+    combs: [CombBank; 2],
+    /// The late network starts at zero. Until a nonzero delayed input arrives
+    /// advancing its all-zero delay rings cannot change the output.
+    late_started: bool,
+    vector_combs: bool,
     allpasses: [[Allpass; 4]; 2],
     /// Frames of tail still to play once the input has ended.
     tail: usize,
@@ -318,7 +418,7 @@ impl Reverb {
         let late_delay = ((preset.reflections_delay + preset.reverb_delay) * r).round() as usize;
         let density = 0.5 + 0.5 * (preset.density / 100.0).clamp(0.0, 1.0);
         let combs = [0, SPREAD].map(|spread| {
-            std::array::from_fn(|i| Comb::new((((COMBS[i] + spread) as f32) * scale * density).round() as usize, preset, r, COMBS.len()))
+            CombBank::new(std::array::from_fn(|i| Comb::new((((COMBS[i] + spread) as f32) * scale * density).round() as usize, preset, r, COMBS.len())))
         });
         let ap_gain = ALLPASS_GAIN * (preset.diffusion / 100.0).clamp(0.0, 1.0);
         let allpasses = [0, SPREAD].map(|spread| {
@@ -339,6 +439,10 @@ impl Reverb {
             one_minus_hf_a: 1.0 - hf_a,
             hf_store: 0.0,
             combs,
+            late_started: false,
+            // Pick once per source, never read environment on the sample path.
+            vector_combs: cfg!(all(target_os = "ios", target_arch = "aarch64"))
+                && std::env::var_os("NVF_IOS_REVERB_SCALAR").as_deref() != Some(std::ffi::OsStr::new("1")),
             allpasses,
             tail,
             rate: r,
@@ -368,12 +472,15 @@ impl Reverb {
         let late_in = self.line[late_idx] * self.late_gain;
         let next = at + 1;
         self.at = if next < n { next } else { 0 };
+        if !self.late_started {
+            if late_in == 0.0 {
+                return (early, early);
+            }
+            self.late_started = true;
+        }
         let mut out = [0.0f32; 2];
         for (ear, o) in out.iter_mut().enumerate() {
-            let mut s = 0.0f32;
-            for c in &mut self.combs[ear] {
-                s += c.run(late_in);
-            }
+            let mut s = self.combs[ear].run(late_in, self.vector_combs);
             for a in &mut self.allpasses[ear] {
                 s = a.run(s);
             }
@@ -507,6 +614,51 @@ mod tests {
             assert!((0.1..=20.0).contains(&p.decay_time) && (0.1..=2.0).contains(&p.decay_hf_ratio), "{}", p.name);
             assert!((-10000..=1000).contains(&p.reflections) && (0.0..=0.3).contains(&p.reflections_delay), "{}", p.name);
             assert!((-10000..=2000).contains(&p.reverb) && (0.0..=0.1).contains(&p.reverb_delay), "{}", p.name);
+        }
+    }
+
+    #[test]
+    fn silent_late_network_matches_eager_processing() {
+        for p in &PRESETS {
+            let mut eager = Reverb::new(p, 8_000);
+            eager.late_started = true;
+            eager.vector_combs = false;
+            let mut lazy = Reverb::new(p, 8_000);
+            lazy.vector_combs = false;
+            for i in 0..5_000 {
+                let x = if i == 2000 { 0.7 } else if i == 2300 { -0.2 } else { 0.0 };
+                assert_eq!(lazy.process(x, x), eager.process(x, x), "{} frame {i}", p.name);
+            }
+            while let Some(a) = lazy.tail() {
+                assert_eq!(Some(a), eager.tail(), "{}", p.name);
+            }
+            assert_eq!(eager.tail(), None);
+        }
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    fn vector_combs_match_scalar_impulse_and_signal() {
+        for p in &PRESETS {
+            for rate in [8_000, 22_050, 48_000] {
+                let mut scalar = Reverb::new(p, rate);
+                scalar.vector_combs = false;
+                let mut vector = Reverb::new(p, rate);
+                vector.vector_combs = true;
+                let mut seed = 0x125678abu32;
+                for i in 0..(rate / 4) {
+                    seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                    let x = ((seed >> 8) as f32 / 16777216.0 - 0.5) * 0.6;
+                    let l = if i % 7 == 0 { 0.0 } else { x };
+                    let a = scalar.process(l, x);
+                    let b = vector.process(l, x);
+                    assert_eq!(a, b, "{} {rate} {i}", p.name);
+                }
+                while let Some(a) = scalar.tail() {
+                    assert_eq!(Some(a), vector.tail(), "{} {rate}", p.name);
+                }
+                assert_eq!(vector.tail(), None);
+            }
         }
     }
 

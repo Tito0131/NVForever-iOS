@@ -1776,10 +1776,26 @@ impl BindGroup {
     }
 }
 
+// Separate benchmark gate: the original native binding path remains
+// available without changing ICB, fragment argument buffers or scheduling.
+#[cfg(target_os = "ios")]
+pub fn platinum_resource_batching_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("NVF_PLATINUM_BATCH_METAL_BINDINGS").as_deref()
+        == Some(std::ffi::OsStr::new("1")))
+}
+
 // Work census, not GPU timing: declaration count and actual native calls.
 #[cfg(target_os = "ios")]
 static RESOURCE_USE_COUNTS: [atomic::AtomicU64; 2] =
     [const { atomic::AtomicU64::new(0) }; 2];
+
+#[cfg(target_os = "ios")]
+fn platinum_publish_resource_use_counts(counts: [u64; 2]) {
+    for (total, count) in RESOURCE_USE_COUNTS.iter().zip(counts) {
+        if count != 0 { total.fetch_add(count, atomic::Ordering::Relaxed); }
+    }
+}
 
 #[cfg(target_os = "ios")]
 pub fn platinum_resource_use_counts() -> [u64; 2] {
@@ -2003,6 +2019,8 @@ struct IndexState {
 #[derive(Default)]
 struct Temp {
     binding_sizes: Vec<u32>,
+    #[cfg(target_os = "ios")]
+    resource_use_counts: [u64; 2],
 }
 
 // Any state in this struct that may be dirty after an abandoned encoding must

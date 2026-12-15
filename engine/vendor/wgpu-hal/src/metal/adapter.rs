@@ -114,6 +114,8 @@ impl crate::Adapter for super::Adapter {
                 queue: super::Queue {
                     shared: Arc::new(QueueShared {
                         raw: queue,
+                        #[cfg(target_os = "ios")]
+                        platinum_retained_present_queue: self.shared.settings.retain_command_buffer_references,
                         command_buffer_created_not_submitted: atomic::AtomicUsize::new(0),
                         pending_waits: Mutex::new(Vec::new()),
                         pending_signals: Mutex::new(Vec::new()),

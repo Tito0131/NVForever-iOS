@@ -569,7 +569,8 @@ impl Queue {
     /// The caller also proves that no clear or pending-write recording exists.
     #[cfg(target_os = "ios")]
     pub fn platinum_can_elide_present_transition(&self) -> bool {
-        platinum_gpu::empty_graph_elision_enabled()
+        self.shared.platinum_retained_present_queue
+            && platinum_gpu::empty_graph_elision_enabled()
             && self.shared.relay.get().is_none()
             && self.shared.pending_waits.lock().is_empty()
             && self.shared.pending_signals.lock().is_empty()
@@ -582,6 +583,9 @@ impl Queue {
         Self {
             shared: Arc::new(QueueShared {
                 raw,
+                // An imported queue has no proven wgpu reference-retention policy.
+                #[cfg(target_os = "ios")]
+                platinum_retained_present_queue: false,
                 command_buffer_created_not_submitted: atomic::AtomicUsize::new(0),
                 pending_waits: Mutex::new(Vec::new()),
                 pending_signals: Mutex::new(Vec::new()),
@@ -720,6 +724,9 @@ struct Relay {
 #[derive(Debug)]
 pub struct QueueShared {
     raw: Retained<ProtocolObject<dyn MTLCommandQueue>>,
+    // Immutable admission proof for skipping a transition-only present submit.
+    #[cfg(target_os = "ios")]
+    platinum_retained_present_queue: bool,
     // Tracks command buffers created via `CommandEncoder::begin_encoding` that
     // have not yet been submitted or discarded. Used to proactively fail
     // before hitting Metal's `maxCommandBufferCount`.

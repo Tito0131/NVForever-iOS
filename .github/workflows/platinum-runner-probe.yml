@@ -1,0 +1,28 @@
+name: Platinum - Runner Allocation Probe
+
+# Diagnostic only: run on this branch when this file is introduced or changed.
+# Share the superseded standalone audit's group so that it is cancelled.
+# The native IPA workflow has a separate execution path and is unaffected.
+on:
+  push:
+    branches: [platinum-thermal-isolation]
+    paths:
+      - '.github/workflows/platinum-runner-probe.yml'
+
+concurrency:
+  group: platinum-thermal-audit-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions: {}
+
+jobs:
+  linux-runner-allocation:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - name: Verify hosted runner allocation only
+        shell: bash
+        run: |
+          set -euo pipefail
+          uname -sm
+          printf 'run=%s runner_os=%s runner_arch=%s\n' "$GITHUB_RUN_ID" "$RUNNER_OS" "$RUNNER_ARCH"

@@ -162,3 +162,92 @@ fn depth_pyramid_specializations_compile_production_wesl() {
     }
 }
 
+
+
+// Exercise the modified production Naga MSL backend, not a hand-authored
+// synthetic Metal shader. The missing leading resource is intentional: the
+// CPU table is ordered by layout, not by the globals used in a specialization.
+#[test]
+fn metal_scalar_fragment_argument_tables_preserve_binding_ordinals() {
+    use naga::back::msl::{self, BindTarget, BindSamplerTarget, EntryPointResources};
+    use naga::{ResourceBinding, ShaderStage};
+    let source = r#"
+        @group(0) @binding(0) var unused_texture: texture_2d<f32>;
+        @group(0) @binding(1) var material_texture: texture_2d<f32>;
+        @group(0) @binding(2) var material_sampler: sampler;
+        @group(0) @binding(3) var<uniform> tint: vec4<f32>;
+
+        fn shade(uv: vec2<f32>) -> vec4<f32> {
+            return textureSample(material_texture, material_sampler, uv) * tint;
+        }
+        @fragment fn opaque(@location(0) uv: vec2<f32>) -> @location(0) vec4<f32> {
+            return shade(uv);
+        }
+        @fragment fn masked(@location(0) uv: vec2<f32>) -> @location(0) vec4<f32> {
+            let c = shade(uv);
+            if c.a < 0.5 { discard; }
+            return c;
+        }
+    "#;
+    let module = naga::front::wgsl::parse_str(source)
+        .unwrap_or_else(|error| panic!("{}", error.emit_to_string(source)));
+    let info = naga::valid::Validator::new(
+        naga::valid::ValidationFlags::all(), naga::valid::Capabilities::default(),
+    ).validate(&module).unwrap_or_else(|error| panic!("{}", error.emit_to_string(source)));
+
+    for entry in ["opaque", "masked"] {
+        for grouped in [false, true] {
+            let mut resources = EntryPointResources::default();
+            for binding in 0..2 {
+                resources.resources.insert(
+                    ResourceBinding { group: 0, binding },
+                    BindTarget {
+                        texture: Some(binding as u8),
+                        buffer: grouped.then_some(2),
+                        ..Default::default()
+                    },
+                );
+            }
+            resources.resources.insert(
+                ResourceBinding { group: 0, binding: 2 },
+                BindTarget {
+                    sampler: Some(BindSamplerTarget::Resource(if grouped { 2 } else { 0 })),
+                    buffer: grouped.then_some(2),
+                    ..Default::default()
+                },
+            );
+            resources.resources.insert(
+                ResourceBinding { group: 0, binding: 3 },
+                BindTarget { buffer: Some(3), ..Default::default() },
+            );
+            let options = msl::Options {
+                lang_version: (3, 0),
+                fake_missing_bindings: false,
+                per_entry_point_map: [(entry.to_owned(), resources)].into_iter().collect(),
+                ..Default::default()
+            };
+            let pipeline = msl::PipelineOptions {
+                entry_point: Some((ShaderStage::Fragment, entry.to_owned())),
+                ..Default::default()
+            };
+            let (msl, translation) = msl::write_string(&module, &info, &options, &pipeline)
+                .unwrap_or_else(|error| panic!("{entry}, grouped={grouped}: {error}"));
+            assert!(translation.entry_point_names.iter().all(Result::is_ok), "{msl}");
+            assert!(msl.contains("[[buffer(3)]]"), "{msl}");
+            if grouped {
+                assert!(msl.contains("padding_0 [[id(0)]]"), "{msl}");
+                assert!(msl.contains("resource_1 [[id(1)]]"), "{msl}");
+                assert!(msl.contains("resource_2 [[id(2)]]"), "{msl}");
+                assert!(msl.contains("[[buffer(2)]]"), "{msl}");
+                assert!(msl.contains(".resource_1;") && msl.contains(".resource_2;"), "{msl}");
+                assert!(!msl.contains("[[texture(") && !msl.contains("[[sampler("), "{msl}");
+            } else {
+                assert!(msl.contains("[[texture(1)]]") && msl.contains("[[sampler(0)]]"), "{msl}");
+                assert!(!msl.contains("PlatinumArguments"), "{msl}");
+            }
+            if entry == "masked" {
+                assert!(msl.contains("discard_fragment"), "{msl}");
+            }
+        }
+    }
+}

@@ -11,7 +11,7 @@ publish = false
 [dev-dependencies]
 bevy_asset = { version = "=0.20.1", default-features = false }
 bevy_shader = { version = "=0.20.1", default-features = false }
-naga = { version = "=30.0.1", features = ["wgsl-in", "spv-out"] }
+naga = { version = "=30.0.1", features = ["wgsl-in", "spv-out", "msl-out"] }
 
 [[test]]
 name = "depth_invariance"

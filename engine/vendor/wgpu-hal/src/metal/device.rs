@@ -184,6 +184,7 @@ impl super::Device {
                 && super::platinum_icb_enabled()
                 && self.shared.settings.retain_command_buffer_references
                 && available!(ios = 16.0)
+                && self.shared.private_caps.msl_version >= MTLLanguageVersion::Version3_0
                 && self.shared.device.supportsFamily(objc2_metal::MTLGPUFamily::Metal3)
                 && self.shared.device.argumentBuffersSupport() == objc2_metal::MTLArgumentBuffersTier::Tier2
         }
@@ -1121,7 +1122,8 @@ impl crate::Device for super::Device {
                                 ids[member] = texture.raw.gpuResourceID();
                                 let use_info = bg.resources_to_use.entry(texture.as_raw().cast()).or_default();
                                 use_info.stages |= conv::map_render_stages(wgt::ShaderStages::FRAGMENT);
-                                use_info.uses |= conv::map_resource_usage(&layout.ty);
+                                // A sampled-class texture may also be accessed with textureLoad.
+                                use_info.uses |= objc2_metal::MTLResourceUsage::Read | conv::map_resource_usage(&layout.ty);
                             }
                             wgt::BindingType::Sampler { .. } => {
                                 ids[member] = desc.samplers[entry.resource_index as usize].raw.gpuResourceID();

@@ -1787,18 +1787,18 @@ pub fn platinum_resource_batching_enabled() -> bool {
 
 // Work census, not GPU timing: declaration count and actual native calls.
 #[cfg(target_os = "ios")]
-static RESOURCE_USE_COUNTS: [atomic::AtomicU64; 2] =
-    [const { atomic::AtomicU64::new(0) }; 2];
+static RESOURCE_USE_COUNTS: [atomic::AtomicU64; 4] =
+    [const { atomic::AtomicU64::new(0) }; 4];
 
 #[cfg(target_os = "ios")]
-fn platinum_publish_resource_use_counts(counts: [u64; 2]) {
+fn platinum_publish_resource_use_counts(counts: [u64; 4]) {
     for (total, count) in RESOURCE_USE_COUNTS.iter().zip(counts) {
         if count != 0 { total.fetch_add(count, atomic::Ordering::Relaxed); }
     }
 }
 
 #[cfg(target_os = "ios")]
-pub fn platinum_resource_use_counts() -> [u64; 2] {
+pub fn platinum_resource_use_counts() -> [u64; 4] {
     core::array::from_fn(|i| RESOURCE_USE_COUNTS[i].load(atomic::Ordering::Relaxed))
 }
 
@@ -2020,7 +2020,7 @@ struct IndexState {
 struct Temp {
     binding_sizes: Vec<u32>,
     #[cfg(target_os = "ios")]
-    resource_use_counts: [u64; 2],
+    resource_use_counts: [u64; 4],
 }
 
 // Any state in this struct that may be dirty after an abandoned encoding must

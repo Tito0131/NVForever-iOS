@@ -81,6 +81,15 @@ pub struct Triggers {
     has_blocks: HashMap<FormId, bool>,
     /// Scripts with an OnHit / OnHitWith block, by SCPT (#3662).
     has_hit_blocks: HashMap<FormId, bool>,
+    /// The immutable placed-script index filtered to this loaded-cell set.
+    /// Only the static candidate membership is cached: presence, pose,
+    /// script-defined bounds, model readiness and event dispatch remain live.
+    candidate_sources: Option<(&'static fnv_game::data::GameData, &'static fnv_sim::RefTable)>,
+    candidate_cells: Vec<FormId>,
+    trigger_candidates: Vec<FormId>,
+    hit_candidates: Vec<FormId>,
+    #[cfg(test)]
+    candidate_rebuilds: u64,
     /// Actor references (ACHR, ACRE) placed in each cell, once listed.
     actors_by_cell: HashMap<FormId, Vec<FormId>>,
     /// (trigger, actor) pairs touching after the last frame.
@@ -131,6 +140,41 @@ impl ProjectileZoneEntry {
 }
 
 impl Triggers {
+    fn refresh_candidates(&mut self, game: &fnv_game::Game<'static>) {
+        let data = game.data;
+        let placed = game.world.placed;
+        let same_source = self.candidate_sources.is_some_and(|(d, p)|
+            std::ptr::eq(d, data) && std::ptr::eq(p, placed));
+        if same_source && self.candidate_cells.iter().eq(game.loaded_cells.iter()) {
+            return;
+        }
+        if !same_source {
+            self.has_blocks.clear();
+            self.has_hit_blocks.clear();
+            self.candidate_sources = Some((data, placed));
+        }
+        self.candidate_cells.clear();
+        self.candidate_cells.extend(game.loaded_cells.iter().copied());
+        self.trigger_candidates.clear();
+        self.hit_candidates.clear();
+        // Preserve the original sorted cell order and each record list's
+        // order, including duplicate entries if the data contains them.
+        for c in &self.candidate_cells {
+            for &r in data.scripted_by_cell.get(c).map_or(&[][..], |v| v.as_slice()) {
+                let Some(record) = placed.get(r) else { continue };
+                let Some(script) = data.script_of_base(record.base) else { continue };
+                let has = *self.has_blocks.entry(script).or_insert_with(|| data.script(script).is_some_and(|u| TRIGGER_BLOCKS.iter().any(|&b| u.has_block(b))));
+                if has { self.trigger_candidates.push(r); }
+                if !is_actor(&record.sig) {
+                    let has_hit = *self.has_hit_blocks.entry(script).or_insert_with(|| data.script(script).is_some_and(|u| HIT_BLOCKS.iter().any(|&b| u.has_block(b))));
+                    if has_hit { self.hit_candidates.push(r); }
+                }
+            }
+        }
+        #[cfg(test)]
+        { self.candidate_rebuilds += 1; }
+    }
+
     /// Whether this frame's story triggers are held because this game is a co-op guest's
     /// (`fnv_game::Game::coop_guest`). The host's world runs the world's scripts: its
     /// stand-in for the guest is in the host's world there. Held are the placed volumes
@@ -376,29 +420,10 @@ pub fn crossed_projectile_zones(vols: &[(FormId, TriggerShape)], from: [f32; 3],
 /// looked up (and their scripts held while they wait) but nobody enters or leaves.
 pub fn update(rt: &mut Runtime, play: &PlayWorld, phys: &PhysState, player: Option<Capsule>, joining: bool) {
     let guest = rt.triggers.held_for_guest(rt.game.coop_guest, joining);
-    let data = rt.game.data;
-    let mut candidates: Vec<FormId> = Vec::new();
-    let mut hit_candidates: Vec<FormId> = Vec::new();
-    for c in &rt.game.loaded_cells {
-        for &r in data.scripted_by_cell.get(c).map_or(&[][..], |v| v.as_slice()) {
-            let Some(placed) = rt.game.world.placed.get(r) else { continue };
-            let Some(script) = data.script_of_base(placed.base) else { continue };
-            let has = *rt.triggers.has_blocks.entry(script).or_insert_with(|| data.script(script).is_some_and(|u| TRIGGER_BLOCKS.iter().any(|&b| u.has_block(b))));
-            if has {
-                candidates.push(r);
-            }
-            // Only non-actor references (`REFR`) can carry `XPRM` primitives; skip
-            // `ACHR`/`ACRE` up front so moving scripted actors are never probed (#3662).
-            if !is_actor(&placed.sig) {
-                let has_hit = *rt.triggers.has_hit_blocks.entry(script).or_insert_with(|| data.script(script).is_some_and(|u| HIT_BLOCKS.iter().any(|&b| u.has_block(b))));
-                if has_hit {
-                    hit_candidates.push(r);
-                }
-            }
-        }
-    }
+    rt.triggers.refresh_candidates(&rt.game);
     let mut shapes = Vec::new();
-    for r in candidates {
+    for index in 0..rt.triggers.trigger_candidates.len() {
+        let r = rt.triggers.trigger_candidates[index];
         if !rt.game.present(r) {
             continue;
         }
@@ -460,7 +485,13 @@ pub fn update(rt: &mut Runtime, play: &PlayWorld, phys: &PhysState, player: Opti
         shapes.extend(rt.triggers.shapes[&r].1.iter().map(|s| (r, *s)));
     }
     rt.triggers.prune_unloaded_projectile_zones(&rt.game);
-    for r in hit_candidates {
+    for index in 0..rt.triggers.hit_candidates.len() {
+        let r = rt.triggers.hit_candidates[index];
+        // A static non-zone has no live pose or presence to update. The
+        // existing unload prune still runs before this loop.
+        if matches!(rt.triggers.projectile_zones.get(&r), Some(ProjectileZoneEntry::NotZone)) {
+            continue;
+        }
         if !rt.game.present(r) {
             continue;
         }
@@ -739,6 +770,35 @@ mod tests {
                 rt.game.player_entered(Some(CELL_A));
             });
             (state, sim, play, phys)
+        }
+
+        #[test]
+        fn candidate_membership_reuses_stable_cells_and_refreshes_on_transition() {
+            let (mut state, mut sim, play, phys) = build_harness();
+            let rt = state.rt.as_mut().unwrap();
+            with_world(rt, &mut sim, |rt| update(rt, &play, &phys, None, false));
+            assert_eq!(rt.triggers.candidate_rebuilds, 1);
+            let expected: Vec<_> = rt.game.data.scripted_by_cell[&CELL_A].iter()
+                .copied().filter(|r| [ZONE_REF, OTHER_LAYER_REF, PLAIN_REFR].contains(r)).collect();
+            assert_eq!(rt.triggers.hit_candidates, expected);
+            for _ in 0..5 {
+                with_world(rt, &mut sim, |rt| update(rt, &play, &phys, None, false));
+            }
+            assert_eq!(rt.triggers.candidate_rebuilds, 1);
+            with_world(rt, &mut sim, |rt| {
+                rt.game.world.get(FormId::PLAYER_REF).unwrap().cell = Some(CELL_B);
+                rt.game.player_entered(Some(CELL_B));
+                update(rt, &play, &phys, None, false);
+            });
+            assert_eq!(rt.triggers.candidate_rebuilds, 2);
+            assert!(rt.triggers.hit_candidates.is_empty());
+            with_world(rt, &mut sim, |rt| {
+                rt.game.world.get(FormId::PLAYER_REF).unwrap().cell = Some(CELL_A);
+                rt.game.player_entered(Some(CELL_A));
+                update(rt, &play, &phys, None, false);
+            });
+            assert_eq!(rt.triggers.candidate_rebuilds, 3);
+            assert_eq!(rt.triggers.hit_candidates, expected);
         }
 
         /// #3662 / PR #4101: moving scripted actors (`ACHR`/`ACRE`) and moving non-layer-23

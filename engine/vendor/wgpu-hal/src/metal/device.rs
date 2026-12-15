@@ -162,7 +162,35 @@ const fn convert_vertex_format_to_naga(format: wgt::VertexFormat) -> nt::VertexF
     }
 }
 
+// Only ordinary sampled textures and samplers participate. Storage and
+// external textures, arrays, buffers and every other stage retain their ABI.
+fn platinum_scalar_fragment_handle(entry: &wgt::BindGroupLayoutEntry) -> bool {
+    entry.count.is_none()
+        && entry.visibility.contains(wgt::ShaderStages::FRAGMENT)
+        && matches!(entry.ty, wgt::BindingType::Texture { .. } | wgt::BindingType::Sampler { .. })
+}
+
 impl super::Device {
+    fn platinum_fragment_arguments_enabled(&self) -> bool {
+        #[cfg(target_os = "ios")]
+        {
+            // Experimental production path. Never change the resource ABI of
+            // an existing installation implicitly before device validation.
+            static REQUESTED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            *REQUESTED.get_or_init(|| {
+                std::env::var_os("NVF_PLATINUM_FRAGMENT_ARGUMENT_BUFFERS").as_deref()
+                    == Some(std::ffi::OsStr::new("1"))
+            })
+                && super::platinum_icb_enabled()
+                && self.shared.settings.retain_command_buffer_references
+                && available!(ios = 16.0)
+                && self.shared.device.supportsFamily(objc2_metal::MTLGPUFamily::Metal3)
+                && self.shared.device.argumentBuffersSupport() == objc2_metal::MTLArgumentBuffersTier::Tier2
+        }
+        #[cfg(not(target_os = "ios"))]
+        { false }
+    }
+
     fn load_shader(
         &self,
         stage: &crate::ProgrammableStage<super::ShaderModule>,
@@ -327,8 +355,10 @@ impl super::Device {
                     #[cfg(target_os = "ios")]
                     if !ep_info[var_handle].is_empty() {
                         if let Some(target) = var.binding.as_ref().and_then(|br| ep_resources.resources.get(br)) {
-                            icb_direct_resources[0] += usize::from(target.texture.is_some());
-                            icb_direct_resources[1] += usize::from(target.sampler.is_some());
+                            if target.platinum_fragment_argument_member().is_none() {
+                                icb_direct_resources[0] += usize::from(target.texture.is_some());
+                                icb_direct_resources[1] += usize::from(target.sampler.is_some());
+                            }
                             icb_direct_resources[2] += usize::from(target.external_texture.is_some());
                         }
                     }
@@ -764,7 +794,9 @@ impl crate::Device for super::Device {
             if let Some(label) = desc.label {
                 descriptor.setLabel(Some(&NSString::from_str(label)));
             }
-            if self.features.contains(wgt::Features::TEXTURE_BINDING_ARRAY) {
+            if self.features.contains(wgt::Features::TEXTURE_BINDING_ARRAY)
+                || self.platinum_fragment_arguments_enabled()
+            {
                 descriptor.setSupportArgumentBuffers(true);
             }
             let raw = self
@@ -813,8 +845,20 @@ impl crate::Device for super::Device {
     ) -> DeviceResult<super::BindGroupLayout> {
         self.counters.bind_group_layouts.add(1);
 
+        let scalar_count = if self.platinum_fragment_arguments_enabled() {
+            desc.entries.iter().filter(|entry| platinum_scalar_fragment_handle(entry)).count()
+        } else {
+            0
+        };
+        // The Naga Metal binding-map member ordinal is an eight-bit Slot.
+        let platinum_fragment_argument_count = if scalar_count <= 256 {
+            scalar_count as u32
+        } else {
+            0
+        };
         Ok(super::BindGroupLayout {
             entries: Arc::from(desc.entries),
+            platinum_fragment_argument_count,
         })
     }
 
@@ -868,6 +912,14 @@ impl crate::Device for super::Device {
 
             // remember where the resources for this set start at each shader stage
             let base_resource_indices = stage_data.map_ref(|info| info.counters.clone());
+            // Reserve the table before ordinary fragment buffers in this group,
+            // exactly matching the order used by create_bind_group.
+            let fragment_argument_slot = (bgl.platinum_fragment_argument_count != 0).then(|| {
+                let slot = stage_data.fs.counters.buffers;
+                stage_data.fs.counters.buffers += 1;
+                slot as naga::back::msl::Slot
+            });
+            let mut fragment_member = 0u32;
 
             for entry in bgl.entries.iter() {
                 let br = naga::ResourceBinding {
@@ -904,6 +956,22 @@ impl crate::Device for super::Device {
                     }
 
                     let mut target = naga::back::msl::BindTarget::default();
+                    if info.stage == naga::ShaderStage::Fragment && platinum_scalar_fragment_handle(entry) {
+                        if let Some(slot) = fragment_argument_slot {
+                            let member = fragment_member as naga::back::msl::Slot;
+                            fragment_member += 1;
+                            target.buffer = Some(slot);
+                            match entry.ty {
+                                wgt::BindingType::Texture { .. } => target.texture = Some(member),
+                                wgt::BindingType::Sampler { .. } => {
+                                    target.sampler = Some(naga::back::msl::BindSamplerTarget::Resource(member));
+                                }
+                                _ => unreachable!(),
+                            }
+                            info.resources.insert(br, target);
+                            continue;
+                        }
+                    }
                     // Bindless path
                     if let Some(_) = entry.count {
                         target.buffer = Some(info.counters.buffers as _);
@@ -962,6 +1030,7 @@ impl crate::Device for super::Device {
                 }
             }
 
+            debug_assert_eq!(fragment_member, bgl.platinum_fragment_argument_count);
             bind_group_infos[group_index] = Some(super::BindGroupLayoutInfo {
                 base_resource_indices,
             });
@@ -977,6 +1046,10 @@ impl crate::Device for super::Device {
             }
         }
 
+        if self.platinum_fragment_arguments_enabled() && stage_data.fs.counters.buffers > MAX_BUFFERS {
+            log::error!("Platinum fragment argument tables exceed the Metal buffer-slot limit");
+            return Err(crate::DeviceError::Unexpected);
+        }
         let immediates_infos = stage_data.map_ref(|info| {
             info.pc_buffer.map(|buffer_index| super::ImmediateDataInfo {
                 count: info.pc_limit,
@@ -1024,6 +1097,50 @@ impl crate::Device for super::Device {
             for (&stage, counter) in super::NAGA_STAGES.iter().zip(bg.counters.iter_mut()) {
                 let stage_bit = map_naga_stage(stage);
                 let mut dynamic_offsets_count = 0u32;
+                let fragment_table = stage == naga::ShaderStage::Fragment
+                    && desc.layout.platinum_fragment_argument_count != 0;
+                if fragment_table {
+                    let count = desc.layout.platinum_fragment_argument_count;
+                    let table = self.shared.device.newBufferWithLength_options(
+                        core::mem::size_of::<MTLResourceID>() * count as usize,
+                        MTLResourceOptions::HazardTrackingModeUntracked | MTLResourceOptions::StorageModeShared,
+                    ).ok_or(crate::DeviceError::OutOfMemory)?;
+                    let ids = bindless_id_table_mut(table.as_ref(), count);
+                    let mut member = 0usize;
+                    let mut first_binding = None;
+                    // Use layout order, never shader-use order: shader variants
+                    // may omit any subset of these members.
+                    for layout in desc.layout.entries.iter().filter(|entry| platinum_scalar_fragment_handle(entry)) {
+                        let entry = desc.entries.iter().find(|entry| entry.binding == layout.binding)
+                            .expect("internal error: missing fragment argument table binding");
+                        debug_assert_eq!(entry.count, 1);
+                        first_binding.get_or_insert(layout.binding);
+                        match layout.ty {
+                            wgt::BindingType::Texture { .. } => {
+                                let texture = desc.textures[entry.resource_index as usize].view;
+                                ids[member] = texture.raw.gpuResourceID();
+                                let use_info = bg.resources_to_use.entry(texture.as_raw().cast()).or_default();
+                                use_info.stages |= conv::map_render_stages(wgt::ShaderStages::FRAGMENT);
+                                use_info.uses |= conv::map_resource_usage(&layout.ty);
+                            }
+                            wgt::BindingType::Sampler { .. } => {
+                                ids[member] = desc.samplers[entry.resource_index as usize].raw.gpuResourceID();
+                            }
+                            _ => unreachable!(),
+                        }
+                        member += 1;
+                    }
+                    debug_assert_eq!(member, count as usize);
+                    bg.buffers.push(super::BufferLikeResource::Buffer {
+                        ptr: NonNull::from(&*table),
+                        offset: 0,
+                        dynamic_index: None,
+                        binding_size: None,
+                        binding_location: first_binding.expect("nonempty fragment argument table"),
+                    });
+                    counter.buffers += 1;
+                    bg.argument_buffers.push(table);
+                }
                 let layout_and_entry_iter = desc.entries.iter().map(|entry| {
                     let layout = desc
                         .layout
@@ -1034,6 +1151,9 @@ impl crate::Device for super::Device {
                     (entry, layout)
                 });
                 for (entry, layout) in layout_and_entry_iter {
+                    if fragment_table && platinum_scalar_fragment_handle(layout) {
+                        continue;
+                    }
                     // Bindless path
                     if layout.count.is_some() {
                         if !layout.visibility.contains(stage_bit) {

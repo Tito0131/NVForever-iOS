@@ -1521,6 +1521,10 @@ impl Sampler {
 pub struct BindGroupLayout {
     /// Sorted list of BGL entries.
     entries: Arc<[wgt::BindGroupLayoutEntry]>,
+    // One immutable resource-ID table for all scalar sampled fragment handles.
+    // Stored on the layout so bind-group creation and pipeline specialization
+    // cannot disagree about the chosen binding ABI.
+    platinum_fragment_argument_count: u32,
 }
 
 impl crate::DynBindGroupLayout for BindGroupLayout {}

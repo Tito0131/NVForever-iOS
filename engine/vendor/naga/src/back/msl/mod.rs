@@ -144,6 +144,25 @@ where
 }
 
 // Using `BTreeMap` instead of `HashMap` so that we can hash itself.
+// Platinum's Metal 3 scalar-fragment argument-table convention uses the
+// otherwise mutually exclusive buffer + texture/sampler slots together.
+// The buffer is the real Metal buffer slot; the handle slot is a zero-based
+// member ordinal in that buffer, not a direct Metal texture/sampler slot.
+// Existing binding arrays use a buffer slot alone and remain unchanged.
+impl BindTarget {
+    pub fn platinum_fragment_argument_member(&self) -> Option<(Slot, Slot)> {
+        let buffer = self.buffer?;
+        if self.external_texture.is_some() || self.mutable {
+            return None;
+        }
+        match (&self.texture, &self.sampler) {
+            (Some(member), None) => Some((buffer, *member)),
+            (None, Some(BindSamplerTarget::Resource(member))) => Some((buffer, *member)),
+            _ => None,
+        }
+    }
+}
+
 pub type BindingMap = alloc::collections::BTreeMap<crate::ResourceBinding, BindTarget>;
 
 #[derive(Clone, Debug, Default, Hash, Eq, PartialEq)]

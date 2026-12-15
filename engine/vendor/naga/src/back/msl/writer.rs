@@ -7467,6 +7467,68 @@ template <typename A>
                 }
             }
 
+            // Metal 3 scalar-fragment tables use the layout's member ordinals
+            // rather than the subset of globals surviving this specialization.
+            // Explicit eight-byte holes preserve the host resource-ID ABI when
+            // an entry point does not use a preceding texture or sampler.
+            let mut platinum_fields = alloc::collections::BTreeMap::<
+                super::Slot, Vec<(super::Slot, Handle<crate::GlobalVariable>)>,
+            >::new();
+            if ep.stage == crate::ShaderStage::Fragment {
+                for (handle, var) in module.global_variables.iter() {
+                    if fun_info[handle].is_empty() || var.space != crate::AddressSpace::Handle {
+                        continue;
+                    }
+                    if let Some((slot, member)) = var.binding.as_ref()
+                        .and_then(|br| options.get_resource_binding_target(ep, br))
+                        .and_then(|target| target.platinum_fragment_argument_member())
+                    {
+                        platinum_fields.entry(slot).or_default().push((member, handle));
+                    }
+                }
+            }
+            if !platinum_fields.is_empty() && options.lang_version < (3, 0) {
+                return Err(Error::GenericValidation("Platinum fragment argument tables require Metal 3".into()));
+            }
+            let mut platinum_arguments = Vec::new();
+            let mut platinum_aliases = Vec::new();
+            let mut platinum_handles = FastHashSet::default();
+            for (slot, mut fields) in platinum_fields {
+                fields.sort_unstable_by_key(|&(member, _)| member);
+                let struct_name = self.namer.call(&format!("{fun_name}PlatinumArguments{slot}"));
+                let arg_name = self.namer.call(&format!("platinum_arguments_{slot}"));
+                writeln!(self.out, "struct {struct_name} {{")?;
+                let mut next_member = 0usize;
+                for (member, handle) in fields {
+                    let member = member as usize;
+                    if member < next_member {
+                        return Err(Error::GenericValidation("duplicate Platinum fragment argument member".into()));
+                    }
+                    while next_member < member {
+                        writeln!(self.out, "    ulong padding_{next_member} [[id({next_member})]];")?;
+                        next_member += 1;
+                    }
+                    let parts = TypedGlobalVariable {
+                        module,
+                        names: &self.names,
+                        handle,
+                        usage: fun_info[handle],
+                        reference: false,
+                    }.to_parts()?;
+                    writeln!(self.out, "    {} resource_{member} [[id({member})]];", parts.ty_name)?;
+                    platinum_aliases.push((parts.var_name, arg_name.clone(), member));
+                    platinum_handles.insert(handle);
+                    next_member += 1;
+                }
+                writeln!(self.out, "}};")?;
+                platinum_arguments.push(EntryPointArgument {
+                    ty_name: format!("constant {struct_name}&"),
+                    name: arg_name,
+                    binding: format!(" [[buffer({slot})]]"),
+                    init: None,
+                });
+            }
+
             let is_wrapped = matches!(
                 ep.stage,
                 crate::ShaderStage::Task | crate::ShaderStage::Mesh
@@ -7572,13 +7634,16 @@ template <typename A>
                 });
             }
 
+            args.extend(platinum_arguments);
             // Those global variables used by this entry point and its callees
             // get passed as arguments. `Private` globals are an exception, they
             // don't outlive this invocation, so we declare them below as locals
             // within the entry point.
             for (handle, var) in module.global_variables.iter() {
                 let usage = fun_info[handle];
-                if usage.is_empty() || var.space == crate::AddressSpace::Private {
+                if usage.is_empty() || var.space == crate::AddressSpace::Private
+                    || platinum_handles.contains(&handle)
+                {
                     continue;
                 }
 
@@ -7901,6 +7966,12 @@ template <typename A>
 
             // end of the entry point argument list
             writeln!(self.out, ") {{")?;
+
+            // Keep the original global names used by Naga's helper functions
+            // and expressions while changing only their entry-point transport.
+            for (name, arg, member) in platinum_aliases {
+                writeln!(self.out, "{}auto {name} = {arg}.resource_{member};", back::Level(1))?;
+            }
 
             // Starting the function body.
             if do_vertex_pulling {

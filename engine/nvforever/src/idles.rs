@@ -1027,32 +1027,40 @@ pub fn drive(
     }
     // Who is in a conversation, and their part in it (talking gestures).
     let talk_parts = game.talk_parts();
+    let talking_actors: HashSet<u32> = talk_parts.iter().map(|p| p.actor.0).collect();
     // Scripts' StopIdle and ForceStopIdle (`fnv_game::nvse_plugins`).
     let stops = std::mem::take(&mut game.gaps.idle_stops);
     let pov_stops = std::mem::take(&mut game.gaps.idle_stop_pov);
     // The actors whose fidgets with the weapon away end now (`away_fidget_ends`): the
     // one playing, and one still waiting for its clip.
-    let away_off: HashSet<u32> = actors
-        .iter()
-        .filter(|(_, v, _, _, lo, hold)| {
-            let moving = lo.is_some_and(|l| l.velocity != [0.0; 2]);
-            let talking = talk_parts.iter().any(|p| p.actor.0 == v.0);
-            holstered_off(game, v.0, moving, talking, standing.get(&v.0).copied().flatten(), *hold)
-        })
-        .map(|(_, v, ..)| v.0)
-        .collect();
+    // Cancellation predicates are needed only for the corresponding active
+    // or queued idle. Do not run package/furniture/weapon rules for every
+    // drawn actor merely to discard the result. Requests remain live and
+    // this index is rebuilt from the actual queue on every frame.
+    let waiting_away: HashSet<u32> = st.waiting.iter()
+        .filter(|(r, _)| r.source == IdleSource::HolsteredFidget)
+        .map(|(r, _)| r.actor.0).collect();
+    let waiting_gesture: HashSet<u32> = st.waiting.iter()
+        .filter(|(r, _)| r.source == IdleSource::Gesture)
+        .map(|(r, _)| r.actor.0).collect();
+    let mut away_off = HashSet::new();
+    let mut stale_gestures = HashSet::new();
+    for (_, v, _, idle, lo, hold) in &actors {
+        let active_away = idle.is_some_and(|s| s.0.cur.as_ref()
+            .is_some_and(|c| c.source == IdleSource::HolsteredFidget && !c.play.ended()));
+        let check_away = active_away || waiting_away.contains(&v.0);
+        let check_gesture = waiting_gesture.contains(&v.0);
+        if !check_away && !check_gesture { continue; }
+        let moving = lo.is_some_and(|l| l.velocity != [0.0; 2]);
+        let talking = talking_actors.contains(&v.0);
+        if check_away && holstered_off(game, v.0, moving, talking, standing.get(&v.0).copied().flatten(), hold) {
+            away_off.insert(v.0);
+        }
+        if check_gesture && (moving || !talking || in_furniture_transition(game, v.0)) {
+            stale_gestures.insert(v.0);
+        }
+    }
     drop_holstered_waits(&mut st.waiting, &away_off);
-    // Drop queued talking gestures whose actor started moving, left the conversation,
-    // or entered a furniture transition while the clip was loading (#3407).
-    let stale_gestures: HashSet<u32> = actors
-        .iter()
-        .filter(|(_, v, _, _, lo, _)| {
-            let moving = lo.is_some_and(|l| l.velocity != [0.0; 2]);
-            let talking = talk_parts.iter().any(|p| p.actor.0 == v.0);
-            moving || !talking || in_furniture_transition(game, v.0)
-        })
-        .map(|(_, v, ..)| v.0)
-        .collect();
     drop_stale_gesture_waits(&mut st.waiting, &stale_gestures);
     for (_, v, _, idle, lo, _) in &mut actors {
         let Some(mut idle) = idle else { continue };
@@ -1065,7 +1073,7 @@ pub fn drive(
         // A collection's idle ends when its actor walks off or is drawn into a
         // conversation, so it can turn to the other and gesture (idles.md §12) [design].
         let walking = lo.is_some_and(|l| l.velocity != [0.0; 2]) || (!standing.contains_key(&v.0) && !seated_idlers.contains(&v.0));
-        let talking = talk_parts.iter().any(|p| p.actor == FormId(v.0));
+        let talking = talking_actors.contains(&v.0);
         if let Some(c) = idle.0.cur.as_mut().filter(|c| (walking || talking) && matches!(c.source, IdleSource::PackageIdles | IdleSource::MarkerIdles)) {
             c.play.stop();
         }
@@ -1192,7 +1200,7 @@ pub fn drive(
         .map(|(a, m)| (*a, *m))
         .chain(seated_idlers.iter().filter(|a| !standing.contains_key(a)).map(|a| (*a, None)))
         .chain(package_of(game, player_ref).map(|_| (player_ref, None)));
-    let mut live: Vec<u32> = Vec::new();
+    let mut live: HashSet<u32> = HashSet::new();
     let mut ask: Vec<(u32, FormId, IdleSource)> = Vec::new();
     for (actor, marker) in candidates {
         // A script's SetIdleMarkerAnimation(s) first (`fnv_game::nvse_jg4::idle_marker`),
@@ -1202,14 +1210,14 @@ pub fn drive(
             .and_then(|m| edited(m).or_else(|| game.data.idle_markers.get(&m).map(Cow::Borrowed)).filter(|c| !c.idles.is_empty()).map(|c| ((true, m.0), c)));
         let quiet = package_of(game, actor).and_then(|p| game.package_def(&p)).is_some_and(|d| d.has(flags::NO_IDLE_ANIMS));
         let Some((key, collection)) = of_marker.or_else(|| game.package_idles(FormId(actor)).map(|(p, c)| ((false, p.0), Cow::Borrowed(c)))).filter(|_| !quiet) else { continue };
-        live.push(actor);
+        live.insert(actor);
         let c = st.collections.entry(actor).or_insert_with(|| Collection { key, picker: IdlePicker::default(), next: None, retry: 0.0 });
         if c.key != key {
             *c = Collection { key, picker: IdlePicker::default(), next: None, retry: 0.0 };
         }
         c.retry = (c.retry - dt).max(0.0);
         // In a conversation the collection waits; its gestures come from the tree.
-        if busy.get(&actor).copied().unwrap_or(false) || c.retry > 0.0 || talk_parts.iter().any(|p| p.actor == FormId(actor)) {
+        if busy.get(&actor).copied().unwrap_or(false) || c.retry > 0.0 || talking_actors.contains(&actor) {
             continue;
         }
         if c.next.is_none() {
@@ -1286,7 +1294,8 @@ pub fn drive(
         .filter(|(_, _, _, _, lo, _)| lo.is_some_and(|l| l.velocity == [0.0; 2]))
         .filter_map(|(_, v, rig, ..)| Some((v.0, skeleton_folder(&rig.skeleton)?)))
         .collect();
-    st.cower_check.retain(|a, _| cowering.iter().any(|(c, _)| c == a));
+    let cowering_actors: HashSet<u32> = cowering.iter().map(|(actor, _)| *actor).collect();
+    st.cower_check.retain(|a, _| cowering_actors.contains(a));
     let mut cowers: Vec<(u32, FormId)> = Vec::new();
     for (actor, folder) in &cowering {
         let check = st.cower_check.entry(*actor).or_insert(0.0);
@@ -1312,7 +1321,7 @@ pub fn drive(
     let mut still: Vec<(u32, String, FidgetKind)> = actors
         .iter()
         // An actor in a conversation has its talking gestures instead (idles.md §12).
-        .filter(|(_, v, ..)| !live.contains(&v.0) && !game.is_dead(FormId(v.0)) && !talk_parts.iter().any(|p| p.actor.0 == v.0) && !cowering.iter().any(|(c, _)| *c == v.0))
+        .filter(|(_, v, ..)| !live.contains(&v.0) && !game.is_dead(FormId(v.0)) && !talking_actors.contains(&v.0) && !cowering_actors.contains(&v.0))
         .filter_map(|(_, v, rig, _, lo, hold)| {
             let folder = skeleton_folder(&rig.skeleton)?;
             let still = lo.is_some_and(|l| l.velocity == [0.0; 2]);
@@ -1395,7 +1404,7 @@ pub fn drive(
     let calm: Vec<(u32, String, Option<u32>)> = actors
         .iter()
         .filter(|(_, v, ..)| !live.contains(&v.0) && !game.is_dead(FormId(v.0)) && !game.draws_weapon(FormId(v.0)) && game.furniture_use(FormId(v.0)).is_none())
-        .filter(|(_, v, ..)| !talk_parts.iter().any(|p| p.actor.0 == v.0) && !cowering.iter().any(|(c, _)| *c == v.0))
+        .filter(|(_, v, ..)| !talking_actors.contains(&v.0) && !cowering_actors.contains(&v.0))
         .filter(|(_, _, _, _, lo, _)| lo.is_none_or(|l| l.velocity == [0.0; 2]))
         .filter_map(|(_, v, rig, slot, ..)| {
             let folder = skeleton_folder(&rig.skeleton).filter(|f| f.split('\\').any(|p| p == "creatures"))?;
@@ -1433,8 +1442,8 @@ pub fn drive(
 
     // Talking gestures: NPCs drawn in a conversation (idles.md §12).
     // Those waiting for their clip were asked for too (#1429).
-    let asked_now: Vec<u32> = game.idle_requests.iter().chain(st.waiting.iter().map(|(r, _)| r)).map(|r| r.actor.0).collect();
-    st.gesturing.retain(|a, _| talk_parts.iter().any(|p| p.actor.0 == *a));
+    let asked_now: HashSet<u32> = game.idle_requests.iter().chain(st.waiting.iter().map(|(r, _)| r)).map(|r| r.actor.0).collect();
+    st.gesturing.retain(|a, _| talking_actors.contains(a));
     let mut gestures: Vec<(u32, FormId, Vec<FormId>, TalkKey)> = Vec::new();
     for part in &talk_parts {
         let actor = part.actor.0;

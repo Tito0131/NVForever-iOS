@@ -7,6 +7,13 @@ pub(crate) const A19_COMPUTE:usize=3;
 pub(crate) const A19_RAYON:usize=3;
 pub(crate) const A19_BEVY_TOTAL:usize=A19_IO+A19_ASYNC+A19_COMPUTE;
 
+// A single-variable profiling control. Keep the proven default until device
+// measurements establish a better budget. Invalid values do not change it.
+pub(super) fn compute_workers(requested: Option<usize>) -> usize {
+    requested.filter(|&n| (1..=A19_COMPUTE).contains(&n)).unwrap_or(A19_COMPUTE)
+}
+
+
 pub(super) fn select_a19_profile(model:&str, cores:Option<usize>, baseline:bool)->bool {
     !baseline && cores.is_some_and(|n|n>=6) && matches!(model,"iPhone18,1"|"iPhone18,2"|"iPhone18,3"|"iPhone18,4"|"iPhone18,5")
 }
@@ -17,6 +24,12 @@ mod hardware_tests {
     #[test] fn worker_budget() {
         assert_eq!(super::A19_BEVY_TOTAL,6);
         assert_eq!(super::A19_RAYON,super::A19_COMPUTE);
+    }
+    #[test] fn compute_budget_is_bounded_and_defaults_unchanged() {
+        for n in [1,2,3] { assert_eq!(super::compute_workers(Some(n)),n); }
+        for n in [None,Some(0),Some(4),Some(usize::MAX)] {
+            assert_eq!(super::compute_workers(n),super::A19_COMPUTE);
+        }
     }
     #[test] fn known_models_and_fallback() {
         for model in ["iPhone18,1","iPhone18,2","iPhone18,3","iPhone18,4","iPhone18,5"] { assert!(select_a19_profile(model,Some(6),false)); }

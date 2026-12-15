@@ -1288,23 +1288,25 @@ fn task_pools(placed: Option<usize>) -> TaskPoolPlugin {
     }
     #[cfg(target_os="ios")]
     if crate::ios_platform::a19_profile() {
-        use crate::ios_platform::{A19_BEVY_TOTAL,A19_IO,A19_ASYNC,A19_COMPUTE,A19_RAYON};
+        use crate::ios_platform::{a19_compute_workers,A19_IO,A19_ASYNC,A19_RAYON};
+        let compute_workers = a19_compute_workers();
+        let total_workers = A19_IO + A19_ASYNC + compute_workers;
         // Separate bounded budgets, not pinning. The global Rayon budget
         // is applied before any worker pool starts (cpu_placement).
-        task_pool_options.min_total_threads = A19_BEVY_TOTAL;
-        task_pool_options.max_total_threads = A19_BEVY_TOTAL;
+        task_pool_options.min_total_threads = total_workers;
+        task_pool_options.max_total_threads = total_workers;
         task_pool_options.io.min_threads = A19_IO;
         task_pool_options.io.max_threads = A19_IO;
         task_pool_options.async_compute.min_threads = A19_ASYNC;
         task_pool_options.async_compute.max_threads = A19_ASYNC;
-        task_pool_options.compute.min_threads = A19_COMPUTE;
-        task_pool_options.compute.max_threads = A19_COMPUTE;
+        task_pool_options.compute.min_threads = compute_workers;
+        task_pool_options.compute.max_threads = compute_workers;
         // Frame-critical compute is user initiated. Mixed I/O and async work
         // may unblock the frame; do not demote an entire shared pool to utility.
         task_pool_options.compute.on_thread_spawn = Some(std::sync::Arc::new(|| crate::ios_platform::apply_worker_qos("compute", crate::ios_platform::WorkerQos::UserInitiated)));
         task_pool_options.io.on_thread_spawn = Some(std::sync::Arc::new(|| crate::ios_platform::apply_worker_qos("io", crate::ios_platform::WorkerQos::Default)));
         task_pool_options.async_compute.on_thread_spawn = Some(std::sync::Arc::new(|| crate::ios_platform::apply_worker_qos("async", crate::ios_platform::WorkerQos::Default)));
-        info!("iOS A19 compute-balanced worker profile: io={A19_IO} async={A19_ASYNC} compute={A19_COMPUTE} rayon_default={A19_RAYON}; OS-managed placement");
+        info!("iOS A19 compute-balanced worker profile: io={A19_IO} async={A19_ASYNC} compute={compute_workers} rayon_default={A19_RAYON}; OS-managed placement");
     }
     if let Some(n) = std::env::var("NVF_PLAY_TEST_ASYNC_THREADS").ok().and_then(|v| v.parse::<usize>().ok()) {
         task_pool_options.async_compute.min_threads = n;

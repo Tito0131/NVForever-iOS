@@ -117,13 +117,14 @@ impl CellBuffer {
     /// Whether the cell at `feet` in `space` is in the buffer (or an interior behind the
     /// doors of the cells drawn so far, module notes).
     pub fn holds(&self, space: Space, feet: [f32; 3]) -> bool {
-        if self.carried.lock().is_ok_and(|c| c.contains(&key(space, feet))) {
-            return true;
-        }
-        match space {
-            Space::Interior(c) => self.interior.contains_key(&c) || self.behind_doors.contains(&c),
-            Space::World(w) => self.exterior.contains_key(&(w, fnv_world::cell_of(feet[0], feet[1]))),
-        }
+        // The established buffer is immutable while borrowed. Its hits need
+        // neither a mutex acquisition nor a scan of newly carried cells.
+        let k = key(space, feet);
+        let remembered = match k {
+            Key::Interior(c) => self.interior.contains_key(&c) || self.behind_doors.contains(&c),
+            Key::Exterior(w, cell) => self.exterior.contains_key(&(w, cell)),
+        };
+        remembered || self.carried.lock().is_ok_and(|c| c.contains(&k))
     }
 
     #[cfg(test)]

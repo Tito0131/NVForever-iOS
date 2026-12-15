@@ -460,11 +460,39 @@ impl super::CommandEncoder {
             S::Compute => group.counters.cs.samplers,
             S::RayGeneration | S::AnyHit | S::ClosestHit | S::Miss => unimplemented!(),
         };
-        for index in 0..samplers {
-            let res = group.samplers[(index_base.samplers + index) as usize];
-            let index = (resource_indices.samplers + index) as usize;
-            let state = Some(unsafe { res.as_ref() });
-            encoder.set_sampler_state(state, index);
+        // The original stage binding loop addresses a contiguous range.
+        // Batch exactly that range; do not change offsets or shader layout.
+        #[cfg(target_os = "ios")]
+        let sampler_batch = if samplers > 1 && super::platinum_resource_batching_enabled() {
+            let start = index_base.samplers as usize;
+            let entries = &group.samplers[start..start + samplers as usize];
+            let range = NSRange::new(resource_indices.samplers as usize, entries.len());
+            // NonNull<T> is transparent over *mut T; Metal reads this
+            // nonempty, immutable array of resource pointers during the call.
+            let ptr = NonNull::new(entries.as_ptr().cast_mut().cast::<*const ProtocolObject<dyn MTLSamplerState>>()).unwrap();
+            unsafe {
+                match &encoder {
+                    Encoder::Vertex(enc) => { enc.setVertexSamplerStates_withRange(ptr, range); true }
+                    Encoder::Fragment(enc) => { enc.setFragmentSamplerStates_withRange(ptr, range); true }
+                    Encoder::Compute(enc) => { enc.setSamplerStates_withRange(ptr, range); true }
+                    _ => false,
+                }
+            }
+        } else { false };
+        #[cfg(not(target_os = "ios"))]
+        let sampler_batch = false;
+        #[cfg(target_os = "ios")]
+        if sampler_batch {
+            self.temp.resource_use_counts[2] += samplers as u64;
+            self.temp.resource_use_counts[3] += 1;
+        }
+        if !sampler_batch {
+            for index in 0..samplers {
+                let res = group.samplers[(index_base.samplers + index) as usize];
+                let index = (resource_indices.samplers + index) as usize;
+                let state = Some(unsafe { res.as_ref() });
+                encoder.set_sampler_state(state, index);
+            }
         }
 
         let textures = match encoder.stage() {
@@ -475,11 +503,39 @@ impl super::CommandEncoder {
             S::Compute => group.counters.cs.textures,
             S::RayGeneration | S::AnyHit | S::ClosestHit | S::Miss => unimplemented!(),
         };
-        for index in 0..textures {
-            let res = group.textures[(index_base.textures + index) as usize];
-            let index = (resource_indices.textures + index) as usize;
-            let texture = Some(unsafe { res.as_ref() });
-            encoder.set_texture(texture, index);
+        // The original stage binding loop addresses a contiguous range.
+        // Batch exactly that range; do not change offsets or shader layout.
+        #[cfg(target_os = "ios")]
+        let texture_batch = if textures > 1 && super::platinum_resource_batching_enabled() {
+            let start = index_base.textures as usize;
+            let entries = &group.textures[start..start + textures as usize];
+            let range = NSRange::new(resource_indices.textures as usize, entries.len());
+            // NonNull<T> is transparent over *mut T; Metal reads this
+            // nonempty, immutable array of resource pointers during the call.
+            let ptr = NonNull::new(entries.as_ptr().cast_mut().cast::<*const ProtocolObject<dyn MTLTexture>>()).unwrap();
+            unsafe {
+                match &encoder {
+                    Encoder::Vertex(enc) => { enc.setVertexTextures_withRange(ptr, range); true }
+                    Encoder::Fragment(enc) => { enc.setFragmentTextures_withRange(ptr, range); true }
+                    Encoder::Compute(enc) => { enc.setTextures_withRange(ptr, range); true }
+                    _ => false,
+                }
+            }
+        } else { false };
+        #[cfg(not(target_os = "ios"))]
+        let texture_batch = false;
+        #[cfg(target_os = "ios")]
+        if texture_batch {
+            self.temp.resource_use_counts[2] += textures as u64;
+            self.temp.resource_use_counts[3] += 1;
+        }
+        if !texture_batch {
+            for index in 0..textures {
+                let res = group.textures[(index_base.textures + index) as usize];
+                let index = (resource_indices.textures + index) as usize;
+                let texture = Some(unsafe { res.as_ref() });
+                encoder.set_texture(texture, index);
+            }
         }
     }
 }
@@ -610,7 +666,7 @@ impl crate::CommandEncoder for super::CommandEncoder {
         #[cfg(target_os = "ios")]
         super::platinum_gpu::attachments(core::mem::take(&mut self.platinum_attachment_actions));
         #[cfg(target_os = "ios")]
-        { self.platinum_draw_counts = [[0; 5]; 8]; self.platinum_draw_role = 0; self.temp.resource_use_counts = [0; 2]; }
+        { self.platinum_draw_counts = [[0; 5]; 8]; self.platinum_draw_role = 0; self.temp.resource_use_counts = [0; 4]; }
         let had_command_buffer = self.raw_cmd_buf.is_some();
         // Clear the Option first so the underlying `metal::CommandBuffer` is
         // dropped before we update the counter.

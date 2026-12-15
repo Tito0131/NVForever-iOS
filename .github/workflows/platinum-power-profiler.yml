@@ -1,0 +1,57 @@
+name: Platinum Power Profiler Decode
+on:
+  push:
+    branches: [platinum-thermal-isolation]
+    paths:
+      - 'PowerProfiler_26-12-14_230030_to_26-12-14_230236.aar'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  decode:
+    runs-on: xcode-27
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: false
+          sparse-checkout: |
+            /PowerProfiler_26-12-14_230030_to_26-12-14_230236.aar
+            /tools/profile/export-power-trace.sh
+          sparse-checkout-cone-mode: false
+      - name: Verify exact input and select Xcode
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -f PowerProfiler_26-12-14_230030_to_26-12-14_230236.aar
+          echo 'ab62d19d4b0d258bd01f536a910b9d6aa7de582dc4e9ecb4c4eda07169cf2f7e  PowerProfiler_26-12-14_230030_to_26-12-14_230236.aar' | shasum -a 256 -c -
+          if [[ -d /Applications/Xcode_27.2.app ]]; then
+            sudo xcode-select -s /Applications/Xcode_27.2.app/Contents/Developer
+          fi
+          xcodebuild -version
+      - name: Extract and decode original Apple trace
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p power-export
+          bash tools/profile/export-power-trace.sh PowerProfiler_26-12-14_230030_to_26-12-14_230236.aar power-export
+          test -s power-export/toc.xml
+          python3 - <<'PY'
+          import pathlib, xml.etree.ElementTree as ET
+          p=pathlib.Path('power-export')
+          root=ET.parse(p/'toc.xml').getroot()
+          schemas=sorted({t.get('schema','') for t in root.findall('.//data/table')})
+          (p/'schemas.txt').write_text('\n'.join(schemas)+'\n')
+          files=[f for f in p.glob('run-*.xml') if f.stat().st_size]
+          print('Table schemas discovered:',len(schemas),'Table exports:',len(files))
+          # Do not print raw device trace in the public Actions log.
+          if not files: raise SystemExit('No matching metric tables exported; inspect TOC and export-status artifact')
+          PY
+      - name: Save diagnostic output
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: platinum-power-profiler-export
+          path: power-export/
+          if-no-files-found: warn
+          retention-days: 3

@@ -247,6 +247,8 @@ pub(super) fn report(line:&mut String, previous_swap:&mut Option<(u64,u64,u64,u6
     let (commits,attachments)=wgpu::hal::metal::platinum_metal_operations();
     let _=writeln!(line,"native_metal_empty_graph_elided cumulative={} meaning=proven_no_native_recording_not_committed",wgpu::hal::metal::platinum_empty_graph_elided());
     let _=writeln!(line,"native_metal_commits cumulative_user={} wait={} empty_signal={} present={} idle={} meaning=actual_commit_calls_in_queue_paths",commits[0],commits[1],commits[2],commits[3],commits[4]);
+    let consolidation=wgpu::hal::metal::platinum_submission_consolidation_totals();
+    let _=writeln!(line,"native_metal_submission_consolidation cumulative_packed_transfers={} cumulative_appended_transfers={} cumulative_present_transition_submits_elided={} meaning=recording_admissions_and_proven_no_work_present_submits_not_gpu_time",consolidation[0],consolidation[1],consolidation[2]);
     let _=writeln!(line,"native_metal_attachments enabled={} cumulative_render_pass_begins={} load={} clear={} dontcare={} store={} discard={} resolve={} meaning=attachment_actions_not_measured_bandwidth",super::metal_attachment_diagnostics(),attachments[0],attachments[1],attachments[2],attachments[3],attachments[4],attachments[5],attachments[6]);
     // Native encoding totals, not GPU-executed nonempty draws. GPU culling
     // may write zero-instance indirect arguments without removing commands.

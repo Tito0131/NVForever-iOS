@@ -634,7 +634,10 @@ impl InnerCommandEncoder {
     fn can_pack_metal_camera_passes(&self, commands: &[ArcCommand]) -> bool {
         #[cfg(all(target_os = "ios", metal))]
         {
-            self.label == hal::metal::PLATINUM_PACKED_CAMERA_LABEL
+            matches!(self.label.as_str(),
+                hal::metal::PLATINUM_PACKED_CAMERA_LABEL
+                | "platinum late direct output"
+                | "mojave late present copy")
                 && hal::metal::platinum_metal_pass_packing_enabled()
                 && self.raw.as_ref().as_any().downcast_ref::<hal::metal::CommandEncoder>()
                     .is_some_and(hal::metal::CommandEncoder::platinum_can_pack_camera_passes)
@@ -1260,12 +1263,26 @@ impl CommandEncoder {
                 // object holds an `&mut dyn hal::DynCommandEncoder`. By
                 // convention, a bare HAL encoder reference in
                 // [`EncodingState`] must always be an open encoder.
-                // A standalone copy, clear or explicit resource transition
-                // is a boundary for packed render/compute runs. Keep it in
-                // the original order without depending on implicit state
-                // carried across an adjacent native pass.
-                if pack_metal_passes {
+                // Keep ordinary transfers in the same native command buffer as
+                // adjacent admitted passes. Metal's begin_pass ends any active
+                // blit encoder; transfer helpers perform all initialization
+                // fixups in command order. This changes neither pass boundaries
+                // nor wgpu resource tracking. Unknown commands remain hard
+                // boundaries, as do queries, debug scopes and acceleration work.
+                let pack_transfer = pack_metal_passes && matches!(&command,
+                    ArcCommand::CopyBufferToBuffer { .. }
+                    | ArcCommand::CopyBufferToTexture { .. }
+                    | ArcCommand::CopyTextureToBuffer { .. }
+                    | ArcCommand::CopyTextureToTexture { .. }
+                    | ArcCommand::ClearBuffer { .. }
+                    | ArcCommand::ClearTexture { .. }
+                    | ArcCommand::TransitionResources { .. });
+                if pack_metal_passes && !pack_transfer {
                     cmd_buf_data.encoder.close_if_open()?;
+                }
+                #[cfg(all(target_os = "ios", metal))]
+                if pack_transfer {
+                    hal::metal::platinum_record_packed_transfer(cmd_buf_data.encoder.is_open);
                 }
                 let raw_encoder = cmd_buf_data.encoder.open_if_closed()?;
                 let mut state = EncodingState {
@@ -1347,7 +1364,7 @@ impl CommandEncoder {
                         unreachable!()
                     }
                 }
-                if pack_metal_passes {
+                if pack_metal_passes && !pack_transfer {
                     cmd_buf_data.encoder.close_if_open()?;
                 }
             }

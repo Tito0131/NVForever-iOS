@@ -196,6 +196,22 @@ impl Queue {
             return Ok(());
         }
 
+        // Metal transitions are no-ops, and its present command buffer
+        // already follows earlier submissions on this queue. If there is
+        // no initialization or staged write, do not create a separate
+        // transition-only native submission. Device tracker updates above,
+        // real clears, pending writes, external events and all other
+        // backends retain their original ordering and lifetime contract.
+        #[cfg(all(target_os = "ios", metal))]
+        if !needs_clear && !pending_writes.is_recording
+            && self.raw().as_any().downcast_ref::<hal::metal::Queue>()
+                .is_some_and(hal::metal::Queue::platinum_can_elide_present_transition)
+        {
+            texture.raw(&submission.snatch_guard).ok_or(DeviceError::Lost)?;
+            hal::metal::platinum_record_present_transition_elision();
+            return Ok(());
+        }
+
         // Emit the transition barriers to PRESENT.
         {
             let raw_texture = texture

@@ -53,6 +53,34 @@ pub fn platinum_metal_pass_packing_enabled() -> bool {
 }
 
 #[cfg(target_os = "ios")]
+static PLATINUM_PACKED_TRANSFERS: atomic::AtomicU64 = atomic::AtomicU64::new(0);
+#[cfg(target_os = "ios")]
+static PLATINUM_APPENDED_TRANSFERS: atomic::AtomicU64 = atomic::AtomicU64::new(0);
+#[cfg(target_os = "ios")]
+static PLATINUM_PRESENT_TRANSITIONS_ELIDED: atomic::AtomicU64 = atomic::AtomicU64::new(0);
+
+#[cfg(target_os = "ios")]
+pub fn platinum_record_packed_transfer(appended: bool) {
+    PLATINUM_PACKED_TRANSFERS.fetch_add(1, atomic::Ordering::Relaxed);
+    if appended {
+        PLATINUM_APPENDED_TRANSFERS.fetch_add(1, atomic::Ordering::Relaxed);
+    }
+}
+
+#[cfg(target_os = "ios")]
+pub fn platinum_record_present_transition_elision() {
+    PLATINUM_PRESENT_TRANSITIONS_ELIDED.fetch_add(1, atomic::Ordering::Relaxed);
+}
+
+#[cfg(target_os = "ios")]
+pub fn platinum_submission_consolidation_totals() -> [u64; 3] {
+    use atomic::Ordering::Relaxed;
+    [PLATINUM_PACKED_TRANSFERS.load(Relaxed),
+        PLATINUM_APPENDED_TRANSFERS.load(Relaxed),
+        PLATINUM_PRESENT_TRANSITIONS_ELIDED.load(Relaxed)]
+}
+
+#[cfg(target_os = "ios")]
 static PLATINUM_PACKED_PASSES: atomic::AtomicU64 = atomic::AtomicU64::new(0);
 #[cfg(target_os = "ios")]
 static PLATINUM_APPENDED_PASSES: atomic::AtomicU64 = atomic::AtomicU64::new(0);
@@ -536,6 +564,17 @@ pub struct Queue {
 static_assertions::assert_impl_all!(Queue: Send, Sync);
 
 impl Queue {
+    /// Only the ordinary retained-reference Metal queue with no staged
+    /// external synchronization can omit a transition-only present submit.
+    /// The caller also proves that no clear or pending-write recording exists.
+    #[cfg(target_os = "ios")]
+    pub fn platinum_can_elide_present_transition(&self) -> bool {
+        platinum_gpu::empty_graph_elision_enabled()
+            && self.shared.relay.get().is_none()
+            && self.shared.pending_waits.lock().is_empty()
+            && self.shared.pending_signals.lock().is_empty()
+    }
+
     pub unsafe fn queue_from_raw(
         raw: Retained<ProtocolObject<dyn MTLCommandQueue>>,
         timestamp_period: f32,

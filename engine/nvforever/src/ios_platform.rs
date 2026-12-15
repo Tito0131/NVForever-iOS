@@ -563,6 +563,10 @@ pub(crate) fn sample_performance(
     }
     let (passes, candidates, pairs)=fnv_ai::apart::probe::separations();
     let _=writeln!(line,"npc_separation cumulative_passes={} cumulative_geometric_candidates={} cumulative_pairs_tested={} cumulative_presence_reads={} meaning=work_counts_not_cpu_time",passes,candidates,pairs,fnv_ai::apart::probe::presence_reads());
+    let trigger_work=nvf_play::script_trigger::candidate_work();
+    let idle_work=crate::idles::cancellation_work();
+    let _=writeln!(line,"script_candidate_index cumulative_rebuilds={} cumulative_reused_updates={} cumulative_records_scanned={} meaning=static_membership_only",trigger_work[0],trigger_work[1],trigger_work[2]);
+    let _=writeln!(line,"idle_cancellation cumulative_drawn_rows={} cumulative_holstered_evaluations={} cumulative_gesture_evaluations={} meaning=work_counts_not_cpu_time",idle_work[0],idle_work[1],idle_work[2]);
     let effective=pace.as_ref().map(|p|thermal_runtime.as_ref().map_or(benchmark_cap(p.cap),|r|r.effective_cap(p.cap)));
     if let Some(runtime)=thermal_runtime.as_deref() {let _=writeln!(line,"{}",runtime.thermal_diagnostics());}
     let pitch_bounds=s.camera_forward_y_bounds.map(|(lo,hi)|(lo.asin().to_degrees(),hi.asin().to_degrees()));

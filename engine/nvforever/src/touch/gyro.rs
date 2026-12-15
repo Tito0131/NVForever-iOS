@@ -494,8 +494,9 @@ fn captions(
     mut text: Query<(&ChildOf, &super::TouchVisual, &mut Text)>,
     mut fallback: Query<&mut TextColor, With<Fallback>>,
 ) {
-    for mut color in &mut fallback {
-        color.0 = Color::WHITE.with_alpha(layout.config.opacity);
+    let color=TextColor(Color::WHITE.with_alpha(layout.config.opacity));
+    for mut current in &mut fallback {
+        current.set_if_neq(color);
     }
     for (parent, visual, mut text) in &mut text {
         if matches!(visual, super::TouchVisual::Caption)
@@ -504,7 +505,8 @@ fn captions(
                 Ok(super::TouchVisual::Button(BUTTON))
             )
         {
-            text.0 = caption(&state, &options).into();
+            let want=caption(&state,&options);
+            if text.0 != want { text.0=want.into(); }
         }
     }
 }

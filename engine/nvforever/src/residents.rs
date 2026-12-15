@@ -1285,6 +1285,9 @@ struct Core {
     /// ghoul's roar, the gecko's hiss) this frame: they stand until it ends, as a
     /// staggering actor does (#2686: an alerted ghoul slid across the floor roaring).
     drawing: HashSet<u32>,
+    // Double-buffer stance membership to retain allocation capacity while
+    // preserving exact enter/exit comparisons and their logs.
+    drawing_next: HashSet<u32>,
     /// Of those, the ones whose idle carries the body away from the reference
     /// (`idles::IdleHolds::carried_off`): they are drawn facing as they did when it began.
     carried_off: HashSet<u32>,
@@ -1411,6 +1414,13 @@ fn newly_loaded(seen: &mut HashSet<CellKey>, seen_world: &mut u32, world: u32, n
     let new: Vec<CellKey> = now.difference(seen).copied().collect();
     *seen = now;
     new
+}
+
+#[cfg(target_os="ios")]
+static RESIDENT_CELL_REUSE: std::sync::atomic::AtomicU64=std::sync::atomic::AtomicU64::new(0);
+#[cfg(target_os="ios")]
+pub(crate) fn resident_cell_reuse_total()->u64 {
+    RESIDENT_CELL_REUSE.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 /// A trip ends this many frames after the loaded cells settled and the loading screen
@@ -1815,6 +1825,7 @@ impl Core {
             staggering: HashSet::new(),
             posed: HashSet::new(),
             drawing: HashSet::new(),
+            drawing_next: HashSet::new(),
             carried_off: HashSet::new(),
             breaking: HashSet::new(),
             travel: HashMap::new(),
@@ -1995,6 +2006,22 @@ impl Core {
 
     /// With `all`: hand over the actors of the cells that have loaded since last time.
     fn take_cells(&mut self, world: &WorldData, streamer: &Streamer, refs: &RefTable) {
+        // In the ordinary local game, the resident admission set is already
+        // the exact current loaded-cell set. Avoid reconstructing it and the
+        // empty remote set every frame. World changes, save rebuilds,
+        // membership changes and co-op always run the original path.
+        if streamer.coop_areas.is_empty() && self.far_seen.is_empty()
+            && self.cells_seen_world==world.world
+            && match streamer.interior {
+                Some(c)=>self.cells_seen.len()==1 && self.cells_seen.contains(&CellKey::Interior(c)),
+                None=>self.cells_seen.len()==streamer.loaded.len()
+                    && streamer.loaded.keys().all(|g|self.cells_seen.contains(&CellKey::Exterior(*g))),
+            }
+        {
+            #[cfg(target_os="ios")]
+            RESIDENT_CELL_REUSE.fetch_add(1,std::sync::atomic::Ordering::Relaxed);
+            return;
+        }
         let mut now: HashSet<CellKey> = match streamer.interior {
             Some(c) => [CellKey::Interior(c)].into(),
             None => streamer.loaded.keys().map(|g| CellKey::Exterior(*g)).collect(),
@@ -3838,14 +3865,18 @@ pub fn drive(
     res.core.staggering.clear();
     res.core.staggering.extend(flinches.iter().filter(|(_, f)| now < f.at + f.clip.clip.length()).map(|(v, _)| v.0));
     // So does a creature drawing its stance (#2686), from the frame before.
-    let drawing: HashSet<u32> = stances.iter().filter(|(_, s)| s.holds_in_place()).map(|(v, _)| v.0).collect();
-    for id in drawing.difference(&res.core.drawing) {
-        info!("actor {id:08X} holds still while it draws its stance");
+    {
+        let core=&mut res.core;
+        core.drawing_next.clear();
+        core.drawing_next.extend(stances.iter().filter(|(_,s)|s.holds_in_place()).map(|(v,_)|v.0));
+        for id in core.drawing_next.difference(&core.drawing) {
+            info!("actor {id:08X} holds still while it draws its stance");
+        }
+        for id in core.drawing.difference(&core.drawing_next) {
+            info!("actor {id:08X} drew its stance: free to move");
+        }
+        std::mem::swap(&mut core.drawing,&mut core.drawing_next);
     }
-    for id in res.core.drawing.difference(&drawing) {
-        info!("actor {id:08X} drew its stance: free to move");
-    }
-    res.core.drawing = drawing;
     // How far attack clips carry actors (`attack_anims.rs`), from the frame before.
     if let Some(t) = travel.as_deref_mut() {
         res.core.travel = t.take();
@@ -3859,8 +3890,8 @@ pub fn drive(
     match idle_holds {
         Some(mut h) => {
             h.breaking = std::mem::take(&mut res.core.breaking);
-            res.core.posed = h.held.clone();
-            res.core.carried_off = h.carried_off.clone();
+            res.core.posed.clone_from(&h.held);
+            res.core.carried_off.clone_from(&h.carried_off);
         }
         None => {
             res.core.posed.clear();

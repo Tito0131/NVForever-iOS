@@ -1630,6 +1630,50 @@ fn labels(mut commands: Commands, mut images: ResMut<Assets<Image>>) {
     ));
 }
 #[allow(clippy::type_complexity, clippy::too_many_arguments)]
+// Retained, exact presentation inputs, not a timer or an input throttle.
+// Never compare the full JSON-backed Config: its equality serializes it.
+#[cfg(target_os="ios")]
+#[derive(PartialEq)]
+struct OverlayPaintKey {
+    size: Vec2,
+    buttons: [(Vec2,f32,bool); BUTTONS.len()],
+    stick: (Vec2,f32,bool),
+    shape: usize,
+    theme: &'static str,
+    opacity: f32,
+    hint_alpha: f32,
+    hud_rgb: [u8;3],
+    pressed: [bool; BUTTONS.len()],
+    stick_center: Vec2,
+    stick_offset: Vec2,
+    dialogue_camera: Option<Entity>,
+    playing: bool,
+    suspended: bool,
+    hidden: bool,
+    paused: bool,
+    captured: bool,
+    controller: bool,
+    creator: bool,
+    practice: bool,
+    modal: bool,
+    aim_latched: bool,
+    sneak: bool,
+    gyro_enabled: bool,
+    gyro_active: bool,
+    item_menu: bool,
+    ammo_available: bool,
+    melee: bool,
+    hints: bool,
+}
+
+#[cfg(target_os="ios")]
+static OVERLAY_PAINT: [std::sync::atomic::AtomicU64;2] =
+    [const {std::sync::atomic::AtomicU64::new(0)};2];
+#[cfg(target_os="ios")]
+pub(crate) fn overlay_paint_totals()->[u64;2] {
+    OVERLAY_PAINT.each_ref().map(|v|v.load(std::sync::atomic::Ordering::Relaxed))
+}
+
 fn show_labels(
     (state, mut layout, mut hint_fade, time, practice, modal, gyro_options, gyro_state): (Res<TouchState>, ResMut<Layout>, ResMut<HintFade>, Res<Time<Real>>, Res<practice::Practice>, Res<modal::Capture>, Res<gyro::Options>, Res<gyro::State>),
     (control, creator, paused, safe, vigor, vats_mode): (Option<Res<nvf_play::control::PlayerControl>>, Option<Res<nvf_play::creator::CreatorMenu>>, Option<Res<nvf_play::pause::Paused>>, Option<Res<nvf_play::touch_safe_area::SafeInsets>>, Option<Res<nvf_play::chargen::vigor::VigorMenu>>, Option<Res<nvf_play::vats_mode::VatsMode>>),
@@ -1638,6 +1682,10 @@ fn show_labels(
     pads: Query<&Gamepad>,
     (dialogue_camera, mut commands): (Query<(Entity, &Camera), With<nvf_play::dialogue_split::OverlayCamera>>, Commands),
     parents: Query<&TouchVisual>,
+    #[cfg(target_os="ios")]
+    mut last_paint: Local<Option<OverlayPaintKey>>,
+    #[cfg(target_os="ios")]
+    dirty_visuals: Query<(), (With<TouchVisual>, Or<(Added<TouchVisual>, Changed<Text>, Changed<ChildOf>, Changed<UiTargetCamera>)>)>,
     mut visuals: Query<(
         Entity,
         Option<&UiTargetCamera>,
@@ -1701,6 +1749,55 @@ fn show_labels(
         if let Role::Button(i) | Role::SettingsOverlay(i) | Role::DialogueOverlay(i) = contact.role {
             if let Some(pressed) = pressed_buttons.get_mut(i) { *pressed = true; }
         }
+    }
+    #[cfg(target_os="ios")]
+    {
+        use std::sync::atomic::Ordering::Relaxed;
+        // Editing and real-time VATS pulsing are intentionally uncached.
+        // Text changes by the combat/gyro adapters invalidate this paint on
+        // the next Update, including newly created or reparented controls.
+        if editing || vats_confirm {
+            *last_paint=None;
+        } else {
+            let placement=|p:&layout::Placement| (p.center,p.scale,p.visible);
+            let key=OverlayPaintKey {
+                size,
+                buttons:std::array::from_fn(|i|placement(&layout.config.buttons[i])),
+                stick:placement(&layout.config.stick),
+                shape:profiles::SHAPES.iter().position(|s|s.0==layout.config.appearance.shape).unwrap_or(0),
+                theme:palette.id,
+                opacity:layout.config.opacity,
+                hint_alpha,
+                hud_rgb:nvf_play::interface::hud_rgb(),
+                pressed:pressed_buttons,
+                stick_center,
+                stick_offset:movement.map_or(Vec2::ZERO,|c|((c.position-c.origin)*size).clamp_length_max(stick_diameter*0.32)),
+                dialogue_camera,
+                playing,
+                suspended:state.suspended,
+                hidden:state.controls_hidden,
+                paused:paused.as_deref().is_some_and(|p|p.0),
+                captured:state.ui_capture,
+                controller,
+                creator:creator_open,
+                practice:practice.blocking(),
+                modal:modal.hides_overlay(),
+                aim_latched:state.aim_latched,
+                sneak:control.as_deref().is_some_and(|c|c.sneak),
+                gyro_enabled:gyro_options.enabled,
+                gyro_active:gyro_state.active(&gyro_options),
+                item_menu:state.mobile_item_menu,
+                ammo_available:state.mobile_ammo_available,
+                melee:state.mobile_melee,
+                hints,
+            };
+            if last_paint.as_ref()==Some(&key) && dirty_visuals.is_empty() {
+                OVERLAY_PAINT[1].fetch_add(1,Relaxed);
+                return;
+            }
+            *last_paint=Some(key);
+        }
+        OVERLAY_PAINT[0].fetch_add(1,Relaxed);
     }
     for (entity, target, visual, mut node, mut visibility, mut background, text, image, mut border, mut text_color, parent) in
         &mut visuals

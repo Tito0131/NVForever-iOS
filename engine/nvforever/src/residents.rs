@@ -2205,32 +2205,40 @@ impl Core {
             // already at Mid-High walking on into another cell takes that cell along, and so
             // does one going through a door into an interior: interiors behind the loaded
             // area's doors read Mid-Low there (same §3.1; Benny into the presidential suite).
-            let new_cell = fnv_world::cell_of(r.last_feet[0], r.last_feet[1]) != fnv_world::cell_of(feet[0], feet[1]);
-            let into_interior = r.been_loaded && matches!(space, Space::Interior(_));
-            if carries_cell(high, streamer.buffer.holds(space, feet), new_cell, into_interior, self.ai.level(r.actor)) {
-                streamer.buffer.carry(space, feet);
-            }
-            // On its way into the loaded area (a corner of the rest of its path is in
-            // it): moved every frame, so it comes through the door when it would (owner's
-            // playtest list 4 item 13: Ringo out of the gas station). Only from the cell
-            // buffer: from beyond, the original moves it in its hourly jumps up to the
-            // edge of the loaded area (Malcolm Holmes, `fnv_ai::process`), except one
-            // following a leader in the loaded area (Cheyenne after Sunny Smiles).
-            let coming = !high
-                && (streamer.buffer.holds(space, feet) || self.ai.follows_near_leader(r.actor))
-                && a.activity == fnv_ai::Activity::Travelling
-                && a.walker.follower.as_ref().is_some_and(|f| {
-                    let _span = info_span!("ai::coming_scan").entered();
-                    scans += 1;
-                    f.path.legs.iter().skip(f.leg).any(|l| {
-                        l.points.iter().any(|p| {
-                            points += 1;
-                            simulated(world, streamer, l.space, *p)
-                        })
-                    })
-                });
-            let level = level_for(high, coming, streamer.buffer.holds(space, feet));
             let was_high = self.ai.is_high(r.actor);
+            // High is independent of the cell buffer, path, and leader. Keep
+            // loaded_at above current even on an unchanged high frame.
+            let level = if high {
+                if was_high {
+                    continue;
+                }
+                fnv_ai::ProcessLevel::High
+            } else {
+                let new_cell = fnv_world::cell_of(r.last_feet[0], r.last_feet[1]) != fnv_world::cell_of(feet[0], feet[1]);
+                let into_interior = r.been_loaded && matches!(space, Space::Interior(_));
+                // Avoid buffer locking and process queries if carrying cannot
+                // apply. Re-read the buffer after a carry, as before.
+                if (new_cell || into_interior)
+                    && carries_cell(false, streamer.buffer.holds(space, feet), new_cell, into_interior, self.ai.level(r.actor))
+                {
+                    streamer.buffer.carry(space, feet);
+                }
+                // Only travelling actors can arrive along a path. Preserve the
+                // complete remaining-path test and follower promotion.
+                let coming = a.activity == fnv_ai::Activity::Travelling
+                    && (streamer.buffer.holds(space, feet) || self.ai.follows_near_leader(r.actor))
+                    && a.walker.follower.as_ref().is_some_and(|f| {
+                        let _span = info_span!("ai::coming_scan").entered();
+                        scans += 1;
+                        f.path.legs.iter().skip(f.leg).any(|l| {
+                            l.points.iter().any(|p| {
+                                points += 1;
+                                simulated(world, streamer, l.space, *p)
+                            })
+                        })
+                    });
+                level_for(false, coming, !coming && streamer.buffer.holds(space, feet))
+            };
             if self.ai.set_level(game, r.actor, level) {
                 changes += 1;
                 let line = format!(

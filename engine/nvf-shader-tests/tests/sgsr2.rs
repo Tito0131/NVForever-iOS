@@ -113,3 +113,52 @@ fn marked_upscale_uses_original_nearest_alpha_and_shared_history() {
     assert!(source.contains("let p = vec2<f32>(id.xy) + vec2(0.5);"));
     assert!(source.contains("vec2<f32>(params.output_size)), params.render_size - 1u)"));
 }
+
+// The iOS depth-tail shader is composed at runtime; Rust cargo check cannot
+// catch a duplicate local emitted by the WESL specialization. Exercise the
+// production module with both independent iOS switches and both sample modes.
+#[test]
+fn depth_pyramid_specializations_compile_production_wesl() {
+    use bevy_asset::Assets;
+    use bevy_shader::{Shader, ShaderCache, ShaderCacheSource, ShaderDefVal};
+
+    let source = include_str!("../../vendor/bevy_core_pipeline/src/mip_generation/experimental/downsample_depth.wesl");
+    let mut assets = Assets::<Shader>::default();
+    let shader = Shader::from_wesl(
+        source.to_owned(),
+        "embedded://bevy_core_pipeline/mip_generation/experimental/downsample_depth.wesl".to_owned(),
+    );
+    let id = assets.add(shader.clone()).id();
+    // This is a source/compiler regression test, not a device capability test.
+    // Allow Naga's optional immediate and storage-image features; Metal
+    // pipeline readiness must still be confirmed independently on device.
+    let mut cache = ShaderCache::new(naga::valid::Capabilities::all(), |caps, source, _| {
+        let ShaderCacheSource::Wgsl(wgsl) = source else {
+            panic!("depth WESL must compose to WGSL");
+        };
+        let module = naga::front::wgsl::parse_str(&wgsl)
+            .unwrap_or_else(|error| panic!("{}", error.emit_to_string(&wgsl)));
+        naga::valid::Validator::new(naga::valid::ValidationFlags::all(), *caps)
+            .validate(&module)
+            .unwrap_or_else(|error| panic!("{}", error.emit_to_string(&wgsl)));
+        Ok(module.entry_points.into_iter().map(|entry| entry.name).collect::<Vec<_>>())
+    });
+    cache.set_shader(id, shader);
+
+    for multisample in [false, true] {
+        for packed in [false, true] {
+            for bounded in [false, true] {
+                let mut defs: Vec<ShaderDefVal> = Vec::new();
+                if multisample { defs.push("MULTISAMPLE".into()); }
+                if packed { defs.push("PLATINUM_DEPTH_REDUCTION".into()); }
+                if bounded { defs.push("PLATINUM_BOUNDED_DEPTH_TAIL".into()); }
+                let entries = cache.get(0, id, &defs)
+                    .unwrap_or_else(|error| panic!("depth specialization {defs:?}: {error}"));
+                for expected in ["downsample_depth_first", "downsample_depth_second"] {
+                    assert!(entries.iter().any(|name| name == expected), "missing {expected}: {defs:?}");
+                }
+            }
+        }
+    }
+}
+

@@ -610,7 +610,7 @@ impl crate::CommandEncoder for super::CommandEncoder {
         #[cfg(target_os = "ios")]
         super::platinum_gpu::attachments(core::mem::take(&mut self.platinum_attachment_actions));
         #[cfg(target_os = "ios")]
-        { self.platinum_draw_counts = [[0; 5]; 8]; self.platinum_draw_role = 0; }
+        { self.platinum_draw_counts = [[0; 5]; 8]; self.platinum_draw_role = 0; self.temp.resource_use_counts = [0; 2]; }
         let had_command_buffer = self.raw_cmd_buf.is_some();
         // Clear the Option first so the underlying `metal::CommandBuffer` is
         // dropped before we update the counter.
@@ -640,6 +640,8 @@ impl crate::CommandEncoder for super::CommandEncoder {
 
         #[cfg(target_os = "ios")]
         super::platinum_publish_draw_counts(core::mem::take(&mut self.platinum_draw_counts));
+        #[cfg(target_os = "ios")]
+        super::platinum_publish_resource_use_counts(core::mem::take(&mut self.temp.resource_use_counts));
         Ok(super::CommandBuffer {
             raw: self.raw_cmd_buf.take().unwrap(),
             queue_shared: Arc::clone(&self.queue_shared),
@@ -1261,7 +1263,7 @@ impl crate::CommandEncoder for super::CommandEncoder {
             // Preserve all residency and hazard declarations, grouping only
             // identical usage/stage masks within this binding operation.
             #[cfg(target_os = "ios")]
-            let batched = platinum_submission_enabled();
+            let batched = super::platinum_resource_batching_enabled();
             #[cfg(not(target_os = "ios"))]
             let batched = false;
             #[cfg(target_os = "ios")]
@@ -1279,8 +1281,8 @@ impl crate::CommandEncoder for super::CommandEncoder {
                     }
                 }
                 if !group.resources_to_use.is_empty() {
-                    super::RESOURCE_USE_COUNTS[0].fetch_add(group.resources_to_use.len() as u64, atomic::Ordering::Relaxed);
-                    super::RESOURCE_USE_COUNTS[1].fetch_add(group.render_use_batches.len() as u64, atomic::Ordering::Relaxed);
+                    self.temp.resource_use_counts[0] += group.resources_to_use.len() as u64;
+                    self.temp.resource_use_counts[1] += group.render_use_batches.len() as u64;
                 }
             }
             if !batched {
@@ -1312,7 +1314,7 @@ impl crate::CommandEncoder for super::CommandEncoder {
                 group,
             );
             #[cfg(target_os = "ios")]
-            let batched = platinum_submission_enabled();
+            let batched = super::platinum_resource_batching_enabled();
             #[cfg(not(target_os = "ios"))]
             let batched = false;
             #[cfg(target_os = "ios")]
@@ -1332,8 +1334,8 @@ impl crate::CommandEncoder for super::CommandEncoder {
                     }
                 }
                 if declarations != 0 {
-                    super::RESOURCE_USE_COUNTS[0].fetch_add(declarations, atomic::Ordering::Relaxed);
-                    super::RESOURCE_USE_COUNTS[1].fetch_add(group.compute_use_batches.len() as u64, atomic::Ordering::Relaxed);
+                    self.temp.resource_use_counts[0] += declarations;
+                    self.temp.resource_use_counts[1] += group.compute_use_batches.len() as u64;
                 }
             }
             if !batched {

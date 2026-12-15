@@ -943,6 +943,17 @@ fn describe(game: &Game, idle: FormId, play: &IdlePlay) -> String {
 /// What [`drive`] reads and writes of a drawn actor.
 type Drawn = (Entity, &'static RefVisual, &'static ActorRig, Option<&'static mut ActorIdle>, Option<&'static Locomotion>, Option<&'static WeaponHold>);
 
+/// Cumulative idle cancellation scope (drawn rows, holstered evaluations,
+/// gesture evaluations). Publish only once per update, not per actor.
+#[cfg(target_os = "ios")]
+static CANCELLATION_WORK: [std::sync::atomic::AtomicU64; 3] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
+#[cfg(target_os = "ios")]
+pub(crate) fn cancellation_work() -> [u64; 3] {
+    std::array::from_fn(|i| CANCELLATION_WORK[i].load(std::sync::atomic::Ordering::Relaxed))
+}
+
 /// Take the idles asked for, run the collections, start and advance what plays.
 #[allow(clippy::too_many_arguments)]
 pub fn drive(
@@ -1045,11 +1056,19 @@ pub fn drive(
         .map(|(r, _)| r.actor.0).collect();
     let mut away_off = HashSet::new();
     let mut stale_gestures = HashSet::new();
+    #[cfg(target_os = "ios")]
+    let mut cancellation_work = [0u64; 3];
     for (_, v, _, idle, lo, hold) in &actors {
         let active_away = idle.is_some_and(|s| s.0.cur.as_ref()
             .is_some_and(|c| c.source == IdleSource::HolsteredFidget && !c.play.ended()));
         let check_away = active_away || waiting_away.contains(&v.0);
         let check_gesture = waiting_gesture.contains(&v.0);
+        #[cfg(target_os = "ios")]
+        {
+            cancellation_work[0] += 1;
+            cancellation_work[1] += check_away as u64;
+            cancellation_work[2] += check_gesture as u64;
+        }
         if !check_away && !check_gesture { continue; }
         let moving = lo.is_some_and(|l| l.velocity != [0.0; 2]);
         let talking = talking_actors.contains(&v.0);
@@ -1059,6 +1078,10 @@ pub fn drive(
         if check_gesture && (moving || !talking || in_furniture_transition(game, v.0)) {
             stale_gestures.insert(v.0);
         }
+    }
+    #[cfg(target_os = "ios")]
+    for (counter, count) in CANCELLATION_WORK.iter().zip(cancellation_work) {
+        counter.fetch_add(count, std::sync::atomic::Ordering::Relaxed);
     }
     drop_holstered_waits(&mut st.waiting, &away_off);
     drop_stale_gesture_waits(&mut st.waiting, &stale_gestures);

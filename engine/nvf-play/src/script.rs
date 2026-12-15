@@ -2307,6 +2307,7 @@ pub(crate) fn start_world_aids(
 type UsesAndLoads<'w> = (
     MessageWriter<'w, crate::furniture::UseFurniture>,
     MessageWriter<'w, crate::terminal::OpenTerminal>,
+    MessageWriter<'w, crate::lockpick::OpenLockpick>,
     Option<ResMut<'w, crate::doors::Doors>>,
     MessageWriter<'w, crate::save::LoadRefused>,
     Option<Res<'w, crate::save::PendingEngine>>,
@@ -2376,7 +2377,7 @@ pub(crate) fn run_scripts(
     mut travel: MessageWriter<TravelRequest>,
     mut open: MessageWriter<OpenContainer>,
     mut used: MessageReader<ItemUsed>,
-    (mut sit, mut terminals, mut doors, mut refused, pending_engine, joining, tweak_settings): UsesAndLoads,
+    (mut sit, mut terminals, mut lockpicks, mut doors, mut refused, pending_engine, joining, tweak_settings): UsesAndLoads,
     paused: Res<crate::pause::Paused>,
     (mut screen, bindings, tiles, page, mut mods_ticks, menu_to_open): ScreenAndMenus,
 ) {
@@ -3007,6 +3008,10 @@ pub(crate) fn run_scripts(
             ScriptEffect::OpenTerminal(reference) => {
                 info!("script: terminal {reference:08X} opens (a script's Activate)");
                 terminals.write(crate::terminal::OpenTerminal { reference });
+            }
+            ScriptEffect::OpenLockpick(reference) => {
+                info!("script: lock {reference:08X} uses standard lockpick admission (a script's Activate)");
+                lockpicks.write(crate::lockpick::OpenLockpick { reference });
             }
         }
     }

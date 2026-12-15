@@ -86,10 +86,28 @@ impl Game<'_> {
                 return changes_text(&changes);
             }
         }
-        let ench = (self.data.sig(self.unclone(item)) == Some(*b"ARMO"))
-            .then(|| self.object_effect(item))
-            .flatten()
-            .filter(|e| self.data.enchantment_types.get(e) == Some(&crate::abilities::ENCHANTMENT_APPAREL));
-        ench.map(|e| changes_text(&self.magic_changes(e))).unwrap_or_default()
+        let ench=match self.data.sig(self.unclone(item)).as_ref() {
+            Some(b"ARMO"|b"WEAP"|b"EXPL")=>self.object_effect(item),
+            _=>None,
+        };
+        let Some(ench)=ench else {return String::new()};
+        self.magic_item_text(ench)
+    }
+
+    /// Shared game-data description for object effects and spells; preserve
+    /// named non-numeric effects in addition to numerical value changes.
+    pub fn magic_item_text(&self, item:FormId)->String {
+        let values=changes_text(&self.magic_changes(item));
+        let mut parts=Vec::new();
+        if !values.is_empty() {parts.push(values);}
+        if let Some(list)=self.data.effect_items.get(&self.unclone(item)) {
+            for e in list {
+                let Some(m)=self.magic_effect_def(e.effect) else {continue};
+                if m.archetype==ARCHETYPE_VALUE_MODIFIER && e.actor_value.or(m.actor_value).is_some() {continue;}
+                let name=self.data.name(e.effect);
+                if !name.trim().is_empty() && !parts.contains(&name) {parts.push(name);}
+            }
+        }
+        parts.join(", ")
     }
 }

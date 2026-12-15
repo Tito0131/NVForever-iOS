@@ -51,6 +51,8 @@ pub enum ScriptEffect {
     /// OnActivate blocks end in `Activate` on every branch [observed: FalloutNV.esm SCPT
     /// 0x001746C1 on Lucky38MrHouseTerminal]; before, nothing opened (#1532).
     OpenTerminal(u32),
+    /// A scripted default activation must use the same skill/pin/key rules as a direct one.
+    OpenLockpick(u32),
 }
 
 /// A short line for the top left of the view (`crate::corner_messages`). A message
@@ -363,6 +365,14 @@ pub fn effects_with_corner_clear(events: &[Event], skip: &BTreeSet<usize>, clear
                 // A terminal's default activation, as by hand (`activate.rs`).
                 if *by == player && matches!(a.outcome, Outcome::Activated) && ctx.is_terminal(*reference) {
                     out.push(ScriptEffect::OpenTerminal(reference.0));
+                    continue;
+                }
+                // An OnActivate script that delegates to default Activate must not
+                // turn a valid lockpick attempt into a generic locked notification.
+                if matches!(a.outcome, Outcome::Locked { .. }) {
+                    if *by == player {
+                        out.push(ScriptEffect::OpenLockpick(reference.0));
+                    }
                     continue;
                 }
                 for eff in ctx.activation_effects(&a, *reference) {
@@ -1084,10 +1094,14 @@ mod tests {
         assert_eq!(e, vec![ScriptEffect::DoorTravel(Travel { world: Some(WORLD), interior: None, feet: [1004.3, 8722.3, 1024.0], heading_deg: 0.0, pitch_deg: None })]);
         // Another actor going through the same door does not move the player.
         assert!(run(vec![EventKind::Activated { reference: DOOR, by: FormId(0x99), outcome: o }]).is_empty());
-        // A locked door says so.
-        let locked = Activation { outcome: Outcome::Locked { level: 255 }, unlocked_with: None, script: None };
-        let e = run(vec![EventKind::Activated { reference: DOOR, by: FormId::PLAYER_REF, outcome: Some(serde_json::to_value(&locked).unwrap()) }]);
-        assert_eq!(e, vec![ScriptEffect::Notify("Gate is locked (Requires Key)".into())]);
+        // Scripted doors, including key-only locks, use the ordinary lock
+        // admission rules. NPC activation never opens a player menu.
+        for level in [0,25,50,75,100,255] {
+            let locked = Activation { outcome: Outcome::Locked { level }, unlocked_with: None, script: None };
+            let outcome=Some(serde_json::to_value(&locked).unwrap());
+            assert_eq!(run(vec![EventKind::Activated { reference: DOOR, by: FormId::PLAYER_REF, outcome: outcome.clone() }]),vec![ScriptEffect::OpenLockpick(DOOR.0)]);
+            assert!(run(vec![EventKind::Activated { reference: DOOR, by: FormId(0x99), outcome }]).is_empty());
+        }
     }
 
     #[test]

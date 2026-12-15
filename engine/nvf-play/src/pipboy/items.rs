@@ -474,19 +474,41 @@ pub fn info_of(r: &Row, combat: Option<&crate::combat::Combat>, sim: &mut SimSta
             }
         }
         // Aid items carry their effects; apparel and weapons their enchantment's.
-        let ench = if r.kind == Some(ItemKind::Aid) { Some(r.item.0) } else { forms.item_ench(r.item.0) };
-        if let Some(e) = ench.map(|e| forms.ench(e)).filter(|e| !e.changes.is_empty()) {
-            let changes: Vec<super::stats::model::Change> = e.changes.iter().map(|&(code, amount, detrimental)| super::stats::model::Change { value: forms.short_name(code), amount, detrimental }).collect();
-            i.effects = Some(super::stats::model::changes_text(&changes));
+        let ench = if r.kind == Some(ItemKind::Aid) { Some(r.item.0) }
+            else if let Some(rt)=script.as_ref().and_then(|s|s.rt.as_ref()) {
+                // Preserve live overrides including explicitly cleared EITM.
+                rt.game.object_effect(r.item).map(|e|e.0)
+            } else { forms.item_ench(r.item.0) };
+        if let Some(e)=ench {
+            let text=forms.enchantment_text(e);
+            i.effects=(!text.is_empty()).then_some(text);
+        }
+        // The weapon's CRDT spell is distinct from its ordinary EITM:
+        // variants can share on-hit effects yet have different critical
+        // abilities. Read the selected form, never infer from its name.
+        if r.kind==Some(ItemKind::Weapon) {
+            if let Some(w)=cf.and_then(|f|f.weapons.get(&r.item)) {
+                if let Some(crit)=w.crit_effect {
+                    let mut text=forms.enchantment_text(crit.0);
+                    if text.is_empty() {text=forms.text(crit.0).name.clone();}
+                    if !text.is_empty() {
+                        let label=if w.crit_on_death {"Critical kill"} else {"Critical"};
+                        let line=format!("{label}: {text}");
+                        i.effects=Some(match i.effects.take() {
+                            Some(own)=>format!("{own}; {line}"),
+                            None=>line,
+                        });
+                    }
+                }
+            }
         }
         // The player's Show Weapon Poison Effects tweak: a poisoned weapon's poison, its hits
         // left and its effects after the weapon's own (`fnv_game::weapon_poison`) [design:
         // docs/design/tweaks.md, our own words].
         let poison = script.as_ref().and_then(|s| s.rt.as_ref()).filter(|rt| rt.game.tweaks.show_poison_effects && r.kind == Some(ItemKind::Weapon)).and_then(|rt| rt.game.poison_on(r.item).map(|(p, hits)| (rt.game.data.name(p), p, hits)));
         if let Some((name, p, hits)) = poison {
-            let e = forms.ench(p.0);
-            let changes: Vec<super::stats::model::Change> = e.changes.iter().map(|&(code, amount, detrimental)| super::stats::model::Change { value: forms.short_name(code), amount, detrimental }).collect();
-            let line = if changes.is_empty() { format!("{name} ({hits} hits)") } else { format!("{name} ({hits} hits): {}", super::stats::model::changes_text(&changes)) };
+            let effects=forms.enchantment_text(p.0);
+            let line=if effects.is_empty() {format!("{name} ({hits} hits)")} else {format!("{name} ({hits} hits): {effects}")};
             i.effects = Some(match i.effects.take() {
                 Some(own) => format!("{own}, {line}"),
                 None => line,

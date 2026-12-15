@@ -57,6 +57,8 @@ pub struct Ench {
     pub name: String,
     pub apparel: bool,
     pub changes: Vec<(u16, f64, bool)>,
+    /// Authored names for effects without a numeric value presentation.
+    pub named: Vec<u32>,
 }
 
 /// The records read so far.
@@ -153,8 +155,14 @@ impl Forms {
                         let code = v.get("actor_value").and_then(|a| a.as_str()).and_then(gf::av_by_name);
                         let magnitude = v.get("magnitude").and_then(|m| m.as_f64()).unwrap_or(0.0);
                         let (modifier, detrimental) = self.effect(b);
+                        // An EFIT without its own value inherits the base MGEF value.
+                        let code=code.or_else(|| fields(self.lo,self.schema,b)
+                            .and_then(|(_,f)|f.get(b"DATA"))
+                            .and_then(|d|d.get("actor_value").and_then(|v|v.as_str()).and_then(gf::av_by_name)));
                         if let (true, Some(code)) = (modifier, code) {
                             out.changes.push((code, magnitude, detrimental));
+                        } else if !out.named.contains(&b) {
+                            out.named.push(b);
                         }
                     }
                     _ => {}
@@ -163,6 +171,14 @@ impl Forms {
         }
         self.enchs.insert(id, out.clone());
         out
+    }
+
+    /// Render the full authored effect list, not just numeric actor values.
+    pub fn enchantment_text(&mut self, id:u32) -> String {
+        let e=self.ench(id);
+        let changes:Vec<Change>=e.changes.iter().map(|&(code,amount,detrimental)|
+            Change {value:self.short_name(code),amount,detrimental}).collect();
+        with_names(model::changes_text(&changes),e.named.iter().map(|&id|self.text(id).name.clone()))
     }
 
     /// The hints' items: the DOBJ list's Stimpak, Doctor's Bag, RadAway and RadX

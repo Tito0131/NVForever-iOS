@@ -16,9 +16,9 @@ on:
         type: boolean
         default: true
       runner:
-        description: 'Optional Apple Silicon runner benchmark (Intel retains existing caches)'
+        description: 'Select hosted runner (macOS 26 Intel uses isolated host-compatible caches)'
         type: choice
-        options: [macos-15-intel, macos-15, xcode-27]
+        options: [macos-15-intel, macos-15, xcode-27, macos-26-intel]
         default: macos-15-intel
   push:
     branches: [mojave-engine-integration, mojave-0.0.29-dev, mojave-0.0.30-dev, mojave-0.0.31-dev, platinum-native-reconstruction, platinum-sustained-efficiency, platinum-thermal-isolation]
@@ -60,7 +60,8 @@ jobs:
     # Explicit marker on the pushed head commit or a manual dispatch requests
     # an optimized device IPA. Other existing development branches are unchanged.
     if: ${{ github.event_name == 'workflow_dispatch' || (github.ref_name != 'platinum-native-reconstruction' && github.ref_name != 'platinum-sustained-efficiency' && github.ref_name != 'platinum-thermal-isolation') || contains(github.event.head_commit.message, '[platinum-ipa]') }}
-    runs-on: ${{ inputs.runner || 'macos-15-intel' }}
+    # Explicit one-build fallback for a hosted-runner allocation failure on the thermal branch.
+    runs-on: ${{ inputs.runner || (github.ref_name == 'platinum-thermal-isolation' && contains(github.event.head_commit.message, '[platinum-macos26-intel]') && 'macos-26-intel') || 'macos-15-intel' }}
     timeout-minutes: 350
     env:
       CARGO_INCREMENTAL: '0'
@@ -83,9 +84,13 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          if [[ "${{ inputs.runner || 'macos-15-intel' }}" == xcode-27 ]]; then
+          if [[ "${{ inputs.runner || (github.ref_name == 'platinum-thermal-isolation' && contains(github.event.head_commit.message, '[platinum-macos26-intel]') && 'macos-26-intel') || 'macos-15-intel' }}" == xcode-27 ]]; then
             sudo xcode-select -s /Applications/Xcode_27.2.app/Contents/Developer
             echo 'PLATINUM_XCODE_CACHE=xcode27.2' >> "$GITHUB_ENV"
+          elif [[ "${{ inputs.runner || (github.ref_name == 'platinum-thermal-isolation' && contains(github.event.head_commit.message, '[platinum-macos26-intel]') && 'macos-26-intel') || 'macos-15-intel' }}" == macos-26-intel ]]; then
+            sudo xcode-select -s /Applications/Xcode_26.3.app
+            # Host proc macros/build scripts must not reuse artifacts from macOS 15.
+            echo 'PLATINUM_XCODE_CACHE=xcode26.3-macos26-intel' >> "$GITHUB_ENV"
           else
             sudo xcode-select -s /Applications/Xcode_26.3.app
             echo 'PLATINUM_XCODE_CACHE=xcode26.3' >> "$GITHUB_ENV"

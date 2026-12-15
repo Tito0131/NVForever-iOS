@@ -139,6 +139,17 @@ impl ProjectileZoneEntry {
     }
 }
 
+// Report aggregate work, not estimated CPU savings. iOS diagnostics read
+// these infrequently; no atomics in the per-reference loop.
+#[cfg(target_os = "ios")]
+static CANDIDATE_WORK: [std::sync::atomic::AtomicU64; 3] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
+#[cfg(target_os = "ios")]
+pub fn candidate_work() -> [u64; 3] {
+    std::array::from_fn(|i| CANDIDATE_WORK[i].load(std::sync::atomic::Ordering::Relaxed))
+}
+
 impl Triggers {
     fn refresh_candidates(&mut self, game: &fnv_game::Game<'static>) {
         let data = game.data;
@@ -146,6 +157,8 @@ impl Triggers {
         let same_source = self.candidate_sources.is_some_and(|(d, p)|
             std::ptr::eq(d, data) && std::ptr::eq(p, placed));
         if same_source && self.candidate_cells.iter().eq(game.loaded_cells.iter()) {
+            #[cfg(target_os = "ios")]
+            CANDIDATE_WORK[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             return;
         }
         if !same_source {
@@ -173,6 +186,14 @@ impl Triggers {
         }
         #[cfg(test)]
         { self.candidate_rebuilds += 1; }
+        #[cfg(target_os = "ios")]
+        {
+            use std::sync::atomic::Ordering::Relaxed;
+            CANDIDATE_WORK[0].fetch_add(1, Relaxed);
+            let scanned: usize = self.candidate_cells.iter()
+                .filter_map(|c| data.scripted_by_cell.get(c)).map(Vec::len).sum();
+            CANDIDATE_WORK[2].fetch_add(scanned as u64, Relaxed);
+        }
     }
 
     /// Whether this frame's story triggers are held because this game is a co-op guest's

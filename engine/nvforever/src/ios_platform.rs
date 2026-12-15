@@ -605,6 +605,7 @@ pub(crate) fn sample_performance(
     let _=writeln!(line,"portal_stable_groups cumulative={:?} order=[unchanged_visibility_frames,group_visits_avoided,no_dirty_mesh_frames] meaning=group_walks_not_mesh_draws",crate::rooms::room_group_stable_totals());
     let _=writeln!(line,"npc_combat_frame_scratch cumulative={:?} order=[frames,rig_entries,active_fighters,weapon_entries] meaning=frame_lookup_work_not_cpu_time",crate::npc_combat::combat_scratch_totals());
     let _=writeln!(line,"lamp_thermal_work cumulative={:?} order=[protected_tier_frames,ordinary_draws_deferred,ordinary_draws_admitted] meaning=light_updates_not_draw_calls",crate::light_shadows::platinum_lamp_thermal_totals());
+    let _=writeln!(line,"thermal_directional_cascades cumulative={:?} order=[admitted_frames,held_cascade_slots,refreshed_cascade_slots] meaning=policy_slots_not_gpu_draws",crate::shadow_rate::thermal_cascade_totals());
     let (duplicate,copy_only)=bevy::pbr::platinum_redundant_shadow_pass_totals();
     let _=writeln!(line,"redundant_shadow_passes cumulative_shared_cascade_passes_avoided={duplicate} cumulative_copy_only_passes_avoided={copy_only} meaning=recording_elision_not_gpu_timing");
     let (persistent_scene,[reuse,instances,repacks])=bevy::render::batching::gpu_preprocessing::platinum_persistent_scene_totals();

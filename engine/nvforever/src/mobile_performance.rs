@@ -588,7 +588,14 @@ pub(crate) fn quiet_menu_enabled() -> bool {
 
 impl ThermalRuntime {
     #[cfg(target_os="ios")]
-    pub(crate) fn workload_rank(&self)->u8 { self.workload.rank }
+    pub(crate) fn workload_rank(&self)->u8 {
+        // Keep A/B comparisons stable unless explicitly opted into adaptive
+        // discretionary work. OS safety ceilings remain unconditional.
+        if crate::ios_platform::benchmark_active()
+            && !crate::ios_platform::benchmark_sustained_workload()
+            && !crate::ios_platform::thermal_speculation_enabled() { 0 }
+        else { self.workload.rank }
+    }
     #[cfg(target_os = "ios")]
     pub(crate) fn quiet_menu_allowed(&self) -> bool {
         !self.suspended && !crate::ios_platform::benchmark_active()
@@ -619,9 +626,9 @@ impl ThermalRuntime {
     #[cfg(target_os="ios")]
     pub(crate) fn thermal_diagnostics(&self)->String {
         let (trial,backoff)=self.workload.recovery_state();
-        format!("thermal_recovery trial_active={trial} retry_backoff={backoff} cumulative_rollbacks={} cumulative_confirmed={} cumulative_interrupted={}\nthermal_workload independent_rank={} fair_ms={} serious_ms={} notifications={} pressure_active={} high_windows={} low_windows={} sampled_cpu_cores={:?} sampled_graph_ms={:?}\nsustained_workload rank={} measured_update_fps={:?} fair_ms={} automatic_cap={}\nthermal_policy level={:?} menu_power_saving={} critical_cap={} adaptive_rank={} resolution_policy={} observed_state_ms_nominal_fair_serious_critical={:?} observed_transitions={} quiet_menu_enabled={} quiet_menu_transitions={}\nthermal_control_independent protection_ceiling={} protection_transitions={} measured_pressure_escalations={} quiet_workload_recoveries={} meaning=zero_ceiling_no_os_protection",
+        format!("thermal_recovery trial_active={trial} retry_backoff={backoff} cumulative_rollbacks={} cumulative_confirmed={} cumulative_interrupted={}\nthermal_workload independent_rank={} fair_ms={} serious_ms={} notifications={} pressure_active={} high_windows={} low_windows={} sampled_cpu_cores={:?} sampled_graph_ms={:?}\nsustained_workload rank={} measured_update_fps={:?} fair_ms={} automatic_cap={}\nthermal_policy level={:?} menu_power_saving={} critical_cap={} adaptive_rank={} resolution_policy={} observed_state_ms_nominal_fair_serious_critical={:?} observed_transitions={} quiet_menu_enabled={} quiet_menu_transitions={}\nthermal_control_independent protection_ceiling={} protection_transitions={} measured_pressure_escalations={} thermal_floor_escalations={} quiet_workload_recoveries={} applied_discretionary_rank={} meaning=zero_ceiling_no_os_protection",
             self.workload.recovery_rollbacks,self.workload.recovery_confirmed,self.workload.recovery_interrupted,
-            self.workload.rank,self.workload.fair_ms,self.workload.serious_ms,self.thermal_notification_seen,self.workload.pressure_active,self.workload.high_windows,self.workload.low_windows,self.workload.cpu_cores,self.workload.graph_ms,self.sustained.rank,self.sustained.fps,self.sustained.fair_ms,self.automatic_cap,self.policy.level,self.ios_menu_saving,self.ios_critical,if self.resolution_auto { self.resolution_policy.fsr_rank(0).max(self.sustained.rank) } else {0},if self.resolution_auto{"automatic"}else{"manual"},self.ios_thermal_ms,self.ios_thermal_transitions,quiet_menu_enabled(),self.ios_quiet_transitions,self.workload.protection_ceiling,self.workload.protection_transitions,self.workload.pressure_escalations,self.workload.quiet_recoveries)
+            self.workload.rank,self.workload.fair_ms,self.workload.serious_ms,self.thermal_notification_seen,self.workload.pressure_active,self.workload.high_windows,self.workload.low_windows,self.workload.cpu_cores,self.workload.graph_ms,self.sustained.rank,self.sustained.fps,self.sustained.fair_ms,self.automatic_cap,self.policy.level,self.ios_menu_saving,self.ios_critical,if self.resolution_auto { self.resolution_policy.fsr_rank(0).max(self.sustained.rank) } else {0},if self.resolution_auto{"automatic"}else{"manual"},self.ios_thermal_ms,self.ios_thermal_transitions,quiet_menu_enabled(),self.ios_quiet_transitions,self.workload.protection_ceiling,self.workload.protection_transitions,self.workload.pressure_escalations,self.workload.thermal_floor_escalations,self.workload.quiet_recoveries,self.workload_rank())
     }
     pub(crate) fn render_request(
         &self,

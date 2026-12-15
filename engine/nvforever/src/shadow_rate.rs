@@ -211,6 +211,28 @@ pub const PERFORMANCE_SCHEDULE: [(u32, u32); 3] = [(2, 0), (2, 0), (4, 1)];
 /// shows least.
 pub const STAGGERED_SCHEDULE: [(u32, u32); 4] = [(1, 0), (2, 1), (4, 2), (4, 0)];
 
+// Preserve the nearest two refresh periods from tier 3. At tier 4,
+// only the coarsest cascades refresh less frequently, and each remains
+// bounded to a finite interval. No cascade or caster is removed.
+#[cfg(any(target_os="ios",test))]
+fn thermal_schedule(performance: bool, rank: u8, base: &[(u32,u32)]) -> &[(u32,u32)] {
+    if base.is_empty() || rank==0 { base }
+    else if performance && rank==1 { &[(2,0),(2,1),(8,3)] }
+    else if performance && rank<4 { &[(2,0),(4,1),(8,3)] }
+    else if performance { &[(2,0),(4,1),(16,3)] }
+    else if rank==1 { &[(1,0),(2,1),(8,2),(8,6)] }
+    else if rank<4 { &[(2,0),(4,1),(8,2),(8,6)] }
+    else { &[(2,0),(4,1),(16,2),(16,10)] }
+}
+
+#[cfg(target_os="ios")]
+static THERMAL_CASCADES: [std::sync::atomic::AtomicU64; 3] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+#[cfg(target_os="ios")]
+pub(crate) fn thermal_cascade_totals()->[u64;3] {
+    THERMAL_CASCADES.each_ref().map(|v|v.load(std::sync::atomic::Ordering::Relaxed))
+}
+
 /// The cascades (a bit each, nearest first) whose maps frame `frame` keeps from an earlier
 /// frame under `schedule`, of `cascades` cascades.
 pub fn held_mask(schedule: &[(u32, u32)], frame: u64, cascades: usize) -> u32 {
@@ -336,14 +358,9 @@ pub(crate) fn hold_cascades(
     // Only temporal refresh changes; existing held-matrix/map validation
     // still forces fresh draws when layout or camera ownership changes.
     #[cfg(target_os="ios")]
-    let schedule: &[(u32,u32)] = {
-        let rank=thermal.as_deref().map_or(0,|t|t.workload_rank());
-        if schedule.is_empty() || rank==0 {schedule}
-        else if on.0 && rank==1 {&[(2,0),(2,1),(8,3)]}
-        else if on.0 {&[(2,0),(4,1),(8,3)]}
-        else if rank==1 {&[(1,0),(2,1),(8,2),(8,6)]}
-        else {&[(2,0),(4,1),(8,2),(8,6)]}
-    };
+    let rank=thermal.as_deref().map_or(0,|t|t.workload_rank());
+    #[cfg(target_os="ios")]
+    let schedule = thermal_schedule(on.0,rank,schedule);
     // The water mirror shares the main camera's maps (module notes) when it has the same
     // shadowed lights: then the renderer gives each light the same layers in both views.
     let mut world_views = views.iter().filter(|(_, c, _, fly, mirror)| c.is_active && *fly && !*mirror);
@@ -440,6 +457,14 @@ pub(crate) fn hold_cascades(
         }
         *said = Some(on.0);
     }
+    #[cfg(target_os="ios")]
+    if rank>0 && count>0 && !schedule.is_empty() {
+        use std::sync::atomic::Ordering::Relaxed;
+        let held=u64::from(mask.count_ones());
+        THERMAL_CASCADES[0].fetch_add(1,Relaxed);
+        THERMAL_CASCADES[1].fetch_add(held,Relaxed);
+        THERMAL_CASCADES[2].fetch_add((count.min(32) as u64).saturating_sub(held),Relaxed);
+    }
     if hold.0 != mask {
         hold.0 = mask;
     }
@@ -469,6 +494,19 @@ impl Plugin for ShadowRatePlugin {
 mod tests {
     use super::*;
     use bevy::light::cascade::Cascade;
+
+    #[test]
+    fn thermal_tier_four_preserves_near_cadence_and_bounded_far_refresh() {
+        for (performance,base) in [(true,PERFORMANCE_SCHEDULE.as_slice()),(false,STAGGERED_SCHEDULE.as_slice())] {
+            let rank3=thermal_schedule(performance,3,base);
+            let rank4=thermal_schedule(performance,4,base);
+            assert_eq!(&rank3[..2],&rank4[..2]);
+            for i in 2..rank4.len() {
+                assert_eq!((0..16).filter(|&f|held_mask(rank4,f,rank4.len())&(1<<i)==0).count(),1);
+            }
+            assert_eq!(thermal_schedule(performance,4,&[]),&[]);
+        }
+    }
 
     fn cascades(view: Entity, n: usize) -> Cascades {
         let mut c = Cascades::default();

@@ -292,6 +292,7 @@ pub(super) struct ThermalWorkload {
     pub protection_transitions: u64,
     pub pressure_escalations: u64,
     pub quiet_recoveries: u64,
+    pub thermal_floor_escalations: u64,
     pub fair_ms: u64,
     pub serious_ms: u64,
     pub high_windows: u8,
@@ -402,10 +403,12 @@ impl ThermalWorkload {
         if self.pressure_active {
             // Telemetry alone may only trim discretionary work at 60 FPS.
             // Only Serious/Critical OS states may trigger a gameplay cap.
-            // Rank 3 uses the existing stronger discretionary streaming
-            // budget, without imposing the former rank-linked 45 FPS cap.
-            // Require sustained measurements before advancing beyond rank 2.
-            let floor=if (status==1 && self.high_windows>=6)
+            // The highest discretionary tier is available before the OS
+            // throttles. Sustained high samples are a reason to trim work,
+            // never to lower the requested frame cap or world resolution.
+            let floor=if (status==1 && self.high_windows>=12)
+                || (status==0 && self.high_windows>=24) {4}
+                else if (status==1 && self.high_windows>=6)
                 || (status==0 && self.high_windows>=12) {3}
                 else if status==1 || (status==0 && self.high_windows>=6) {2}
                 else if status==0 {1} else {0};
@@ -445,7 +448,7 @@ impl ThermalWorkload {
         // Only fresh OS thermal feedback owns the gameplay ceiling.
         // Missing readings and lifecycle interruptions retain protection.
         // Release the ceiling immediately on Fair/Nominal, but keep the
-        // strongest non-emergency workload tier until measured quiet recovery.
+        // strongest attained workload tier until measured quiet recovery.
         let ceiling=if status>=6 || self.serious_ms>=60_000 {30}
             else if status>=3 {
                 // A polling gap or Critical -> Serious transition is not
@@ -456,16 +459,20 @@ impl ThermalWorkload {
             self.protection_ceiling=ceiling;
             self.protection_transitions=self.protection_transitions.saturating_add(1);
         }
-        if matches!(status,0|1) && self.rank>3 {
-            self.rank=3;
-            self.cool_since=None;
-        }
-        let floor=if status>=6 || self.serious_ms>=60_000 {4}
-            else if status>=3 {3}
-            else if self.fair_ms>=30_000 {2}
+        // Fair can persist despite moderate measured graph time. Treat
+        // sustained OS feedback as independent evidence of inadequate power
+        // headroom, rather than waiting for a frame-budget miss. Keep tier 4
+        // across recovery; the cap is independent and releases immediately.
+        let floor=if status>=3 || self.fair_ms>=90_000 {4}
+            else if status==1 && self.fair_ms>=45_000 {3}
+            else if status==1 && self.fair_ms>=30_000 {2}
             else if status==1 {1}
             else {0};
-        if floor>self.rank { self.rank=floor; self.cool_since=None; }
+        if floor>self.rank {
+            self.rank=floor;
+            self.thermal_floor_escalations=self.thermal_floor_escalations.saturating_add(1);
+            self.cool_since=None;
+        }
         // Recovery of discretionary work is evaluated after the newest
         // workload observation, independently of the OS safety ceiling.
         if status!=0 || (self.rank==0 && self.recovery_trial.is_none()) || self.pressure_active { self.cool_since=None; }
@@ -552,7 +559,7 @@ mod tests {
         p.update(201_000,true,Some(3));
         assert_eq!(p.cap(60),30,"Serious after an interrupted measurement must not release the existing ceiling");
         p.update(202_000,true,Some(1));
-        assert_eq!(p.rank,3);
+        assert_eq!(p.rank,4);
         for cap in [20,30,45,60] {assert_eq!(p.cap(cap),cap);}
         p.update(204_000,true,Some(3));
         assert_eq!(p.cap(60),45,"a new serious event immediately reapplies safety");
@@ -702,10 +709,10 @@ mod tests {
         p.update(2000,true,Some(0));
         assert_eq!(p.cap(60),60);
         for t in (4000..=244_000).step_by(2000) {p.update(t,true,Some(0));}
-        assert_eq!(p.rank,3);
+        assert_eq!(p.rank,4);
         p.observe_pressure(None,None,60,0);
         p.recover_discretionary(244_000,0);
-        assert_eq!(p.rank,3);
+        assert_eq!(p.rank,4);
         assert_eq!(p.cap(60),60);
     }
     #[test]
@@ -716,14 +723,17 @@ mod tests {
             assert_eq!(p.cap(60),60);
             if t==0 {assert_eq!(p.rank,1);}
             if t==30_000 {assert_eq!(p.rank,2);}
+            if t==46_000 {assert_eq!(p.rank,3);}
+            if t==90_000 {assert_eq!(p.rank,4);}
         }
+        assert_eq!(p.thermal_floor_escalations,4);
         p.update(602_000,true,Some(3));
         assert_eq!(p.cap(60),45);
         for t in (604_000..=662_000).step_by(2000) {p.update(t,true,Some(3));}
         assert_eq!(p.cap(60),30);
         p.update(664_000,true,Some(1));
         assert_eq!(p.cap(60),60);
-        assert_eq!(p.rank,3);
+        assert_eq!(p.rank,4);
         for t in (666_000..=1_000_000).step_by(2000) {
             p.observe_pressure(Some(1.4),Some(15.0),60,1);
             p.update(t,true,Some(1));
@@ -744,7 +754,7 @@ mod tests {
         p.update(6000,true,Some(0));
         assert_eq!(p.cap(60),60);
         assert_eq!(p.cap(30),30);
-        assert_eq!(p.rank,3);
+        assert_eq!(p.rank,4);
     }
     #[test]
     fn sustained_pressure_can_use_rank_three_without_a_protective_cap() {
@@ -762,9 +772,40 @@ mod tests {
             assert_eq!(p.cap(60),45);
             p.update(3000,true,Some(1));
             assert_eq!(p.cap(60),60);
-            assert_eq!(p.rank,3);
+            assert_eq!(p.rank,4);
             assert_eq!(p.protection_transitions,2);
         }
+    }
+    #[test]
+    fn prolonged_pressure_can_reach_tier_four_without_os_protection() {
+        for (status, windows) in [(0,24),(1,12)] {
+            let mut p=ThermalWorkload::default();
+            for _ in 0..windows {
+                p.observe_pressure(Some(1.6),Some(14.0),60,status);
+                assert_eq!(p.cap(60),60);
+            }
+            assert_eq!(p.rank,4);
+            assert_eq!(p.protection_ceiling,0);
+        }
+    }
+    #[test]
+    fn fair_without_high_gpu_samples_escalates_and_recovers_only_on_quiet_nominal() {
+        let mut p=ThermalWorkload::default();
+        for t in (0..=90_000).step_by(2000) {
+            p.update(t,true,Some(1));
+            assert_eq!(p.cap(60),60);
+        }
+        assert_eq!(p.rank,4);
+        for t in (92_000..=222_000).step_by(5000) {
+            p.update(t,true,Some(0));
+            p.observe_pressure(Some(0.9),Some(8.0),60,0);
+            p.recover_discretionary(t,0);
+        }
+        assert_eq!(p.rank,3);
+        assert!(p.recovery_state().0);
+        p.update(224_000,true,Some(1));
+        assert_eq!(p.rank,4);
+        assert_eq!(p.cap(60),60);
     }
     #[test]
     fn sustainable_cap_applies_before_heat_and_preserves_lower_limits() {

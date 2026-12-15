@@ -3531,6 +3531,47 @@ pub fn clear_indirect_parameters_buffers(
     }
 }
 
+// Each group owns a distinct mesh-class buffer set. Chunk across phases
+// to bound fine-grained task submission without serializing an entire frame.
+#[cfg(target_os = "ios")]
+enum PlatinumUploadGroup<'a> {
+    Indexed(&'a mut MeshClassIndirectParametersBuffers<IndirectParametersIndexed>),
+    NonIndexed(&'a mut MeshClassIndirectParametersBuffers<IndirectParametersNonIndexed>),
+}
+
+#[cfg(target_os = "ios")]
+impl PlatinumUploadGroup<'_> {
+    fn upload(&mut self, device: &RenderDevice, queue: &RenderQueue) {
+        match self {
+            Self::Indexed(group) => group.platinum_upload_group(device, queue),
+            Self::NonIndexed(group) => group.platinum_upload_group(device, queue),
+        }
+    }
+}
+
+#[cfg(any(target_os = "ios", test))]
+fn platinum_upload_chunk_size(groups: usize) -> usize {
+    groups.div_ceil(3).max(1)
+}
+
+#[cfg(target_os = "ios")]
+fn platinum_group_geometry_uploads_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("NVF_PLATINUM_GROUP_GEOMETRY_UPLOADS").as_deref()
+        != Some(std::ffi::OsStr::new("0")))
+}
+
+#[cfg(test)]
+#[test]
+fn platinum_upload_chunks_are_bounded_without_losing_groups() {
+    for groups in 0usize..100 {
+        let chunk = platinum_upload_chunk_size(groups);
+        assert!(chunk > 0);
+        assert!(groups.div_ceil(chunk) <= 3);
+        assert_eq!((0..groups).collect::<Vec<_>>().chunks(chunk).map(|c| c.len()).sum::<usize>(), groups);
+    }
+}
+
 pub fn write_indirect_parameters_buffers(
     render_device: Res<RenderDevice>,
     render_queue: Res<RenderQueue>,
@@ -3538,6 +3579,40 @@ pub fn write_indirect_parameters_buffers(
 ) {
     let render_device = &*render_device;
     let render_queue = &*render_queue;
+    #[cfg(target_os = "ios")]
+    if platinum_idle_buffer_jobs_enabled() && platinum_group_geometry_uploads_enabled() {
+        let mut groups = Vec::new();
+        let mut legacy = 0;
+        let mut empty = 0;
+        for phase in indirect_parameters_buffers.values_mut() {
+            legacy += 6;
+            let (active, skipped) = phase.indexed.platinum_upload_plan();
+            empty += skipped;
+            if active != 0 { groups.push(PlatinumUploadGroup::Indexed(&mut phase.indexed)); }
+            let (active, skipped) = phase.non_indexed.platinum_upload_plan();
+            empty += skipped;
+            if active != 0 { groups.push(PlatinumUploadGroup::NonIndexed(&mut phase.non_indexed)); }
+        }
+        let count = groups.len();
+        let chunk = platinum_upload_chunk_size(count);
+        // No pool wakeup for zero or one class; otherwise join all independent
+        // writes at the original boundary before any indirect consumer.
+        let submitted = if count <= 1 {
+            for group in &mut groups { group.upload(render_device, render_queue); }
+            0
+        } else {
+            ComputeTaskPool::get().scope(|scope| {
+                for batch in groups.chunks_mut(chunk) {
+                    scope.spawn(async move {
+                        for group in batch { group.upload(render_device, render_queue); }
+                    });
+                }
+            });
+            count.div_ceil(chunk) as u64
+        };
+        note_upload_tasks([legacy, submitted, 0, empty]);
+        return;
+    }
     ComputeTaskPool::get().scope(|scope| {
         for phase_indirect_parameters_buffers in indirect_parameters_buffers.values_mut() {
             #[cfg(target_os = "ios")]

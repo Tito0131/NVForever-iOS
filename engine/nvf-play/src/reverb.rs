@@ -195,7 +195,6 @@ struct Comb {
     feedback: f32,
     damp: f32,
     one_minus_damp: f32,
-    store: f32,
     input_gain: f32,
 }
 
@@ -207,15 +206,15 @@ impl Comb {
         let hf_feedback = 10f32.powf(-3.0 * len as f32 / (t60 * preset.decay_hf_ratio.clamp(0.05, 1.0) * rate));
         let damp = lowpass_coefficient(hf_feedback / feedback, preset.hf_reference, rate);
         let input_gain = ((1.0 - feedback * feedback) / count as f32).sqrt();
-        Comb { buf: vec![0.0; len], at: 0, feedback, damp, one_minus_damp: 1.0 - damp, store: 0.0, input_gain }
+        Comb { buf: vec![0.0; len], at: 0, feedback, damp, one_minus_damp: 1.0 - damp, input_gain }
     }
 
     #[inline(always)]
-    fn run(&mut self, x: f32) -> f32 {
+    fn run(&mut self, x: f32, store: &mut f32) -> f32 {
         let at = self.at;
         let out = self.buf[at];
-        self.store = ftz(out * self.one_minus_damp + self.store * self.damp);
-        self.buf[at] = ftz(x * self.input_gain + self.store * self.feedback);
+        *store = ftz(out * self.one_minus_damp + *store * self.damp);
+        self.buf[at] = ftz(x * self.input_gain + *store * self.feedback);
         let next = at + 1;
         self.at = if next < self.buf.len() { next } else { 0 };
         out
@@ -227,6 +226,8 @@ impl Comb {
 // or cross-thread work in the real-time sample path.
 struct CombBank {
     filters: [Comb; 8],
+    // One state per original comb; contiguous for direct SIMD load/store.
+    stores: [f32; 8],
     #[cfg(all(target_arch = "aarch64", any(target_os = "ios", test)))]
     coefficients: [CombCoefficients; 2],
 }
@@ -253,6 +254,7 @@ impl CombBank {
         });
         Self {
             filters,
+            stores: [0.0; 8],
             #[cfg(all(target_arch = "aarch64", any(target_os = "ios", test)))]
             coefficients,
         }
@@ -261,7 +263,7 @@ impl CombBank {
     #[inline(always)]
     fn scalar(&mut self, x: f32) -> f32 {
         let mut sum = 0.0;
-        for c in &mut self.filters { sum += c.run(x); }
+        for (c, store) in self.filters.iter_mut().zip(&mut self.stores) { sum += c.run(x, store); }
         sum
     }
 
@@ -273,12 +275,11 @@ impl CombBank {
     fn vector(&mut self, x: f32) -> f32 {
         use std::arch::aarch64::*;
         let mut sum = 0.0;
-        for (group, coeff) in self.filters.chunks_exact_mut(4).zip(&self.coefficients) {
+        for ((group, stores), coeff) in self.filters.chunks_exact_mut(4)
+            .zip(self.stores.chunks_exact_mut(4)).zip(&self.coefficients) {
             let mut delayed = [0.0f32; 4];
-            let mut stores = [0.0f32; 4];
             for (i, c) in group.iter().enumerate() {
                 delayed[i] = c.buf[c.at];
-                stores[i] = c.store;
             }
             let mut written = [0.0f32; 4];
             // SAFETY: Apple arm64 has NEON; each load/store addresses exactly
@@ -298,7 +299,6 @@ impl CombBank {
                 vst1q_f32(written.as_mut_ptr(), value);
             }
             for (i, c) in group.iter_mut().enumerate() {
-                c.store = stores[i];
                 c.buf[c.at] = written[i];
                 let next = c.at + 1;
                 c.at = if next < c.buf.len() { next } else { 0 };
@@ -648,6 +648,28 @@ mod tests {
                 assert_eq!(Some(a), eager.tail(), "{}", p.name);
             }
             assert_eq!(eager.tail(), None);
+        }
+    }
+
+    #[test]
+    fn packed_feedback_preserves_original_scalar_comb_samples() {
+        let preset = &PRESETS[0];
+        let make = || std::array::from_fn(|i| Comb::new(17 + i * 11, preset, 48_000.0, 8));
+        let mut bank = CombBank::new(make());
+        let mut original: [Comb; 8] = make();
+        let mut original_store = [0.0f32; 8];
+        for i in 0..40_000 {
+            let x = if i % 101 == 0 { 0.7 } else if i % 59 == 0 { -0.2 } else { 0.0 };
+            let mut expected = 0.0;
+            // Original scalar recurrence and sum order, independently evaluated.
+            for (c, store) in original.iter_mut().zip(&mut original_store) {
+                let out = c.buf[c.at];
+                *store = ftz(out * c.one_minus_damp + *store * c.damp);
+                c.buf[c.at] = ftz(x * c.input_gain + *store * c.feedback);
+                c.at = if c.at + 1 < c.buf.len() { c.at + 1 } else { 0 };
+                expected += out;
+            }
+            assert_eq!(bank.scalar(x).to_bits(), expected.to_bits(), "sample {i}");
         }
     }
 

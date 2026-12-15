@@ -831,6 +831,7 @@ pub struct Ai {
     /// Loaded agents in FormID order for live movement and social work.
     pub(crate) high: BTreeSet<FormId>,
     pub(crate) low: crate::process::LowSchedule,
+    pub(crate) apart_scratch: crate::apart::ApartScratch,
     /// Valid only during one actor's catch-up, while its nav graph is borrowed immutably.
     pub(crate) catchup_patrol_paths: Option<crate::process::PatrolPaths>,
     /// Updates given to actors out of the high process, and changes of level.

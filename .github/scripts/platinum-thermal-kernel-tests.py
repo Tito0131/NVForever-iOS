@@ -35,3 +35,12 @@ display = Path("engine/vendor/winit/src/platform_impl/ios/platinum_display_link.
     "use std::sync::atomic::AtomicU64;\n"
     + section(display, "const RETRY_DELAYS_SECS:", "type Obj =")
     + display[display.index("#[cfg(test)]\nmod tests {"):])
+
+
+geometry = Path("engine/vendor/bevy_render/src/batching/gpu_preprocessing.rs").read_text()
+(out / "geometry.rs").write_text(
+    section(geometry, "fn upload_task_plan(", "#[cfg(target_os = \"ios\")]\nimpl<IP:")
+    + section(geometry, "#[cfg(test)]\n#[test]\nfn platinum_upload_group_plans", "\n}") + "\n}\n"
+    + section(geometry, "fn platinum_upload_chunk_size(", "#[cfg(target_os = \"ios\")]")
+    + section(geometry, "#[cfg(test)]\n#[test]\nfn platinum_upload_chunks_are_bounded", "pub fn write_indirect_parameters_buffers(")
+)

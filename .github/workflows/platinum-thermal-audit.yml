@@ -93,7 +93,7 @@ jobs:
           TEST_DIR="$(mktemp -d)"
           trap 'rm -rf "$TEST_DIR"' EXIT
           python3 .github/scripts/platinum-thermal-kernel-tests.py "$TEST_DIR"
-          for kernel in apart display reverb; do
+          for kernel in apart display reverb geometry; do
             rustc --edition=2021 -C opt-level=3 --test "$TEST_DIR/$kernel.rs" -o "$TEST_DIR/$kernel"
             "$TEST_DIR/$kernel" --nocapture | tee "thermal-$kernel-tests.txt"
           done

@@ -92,6 +92,12 @@ pub struct Triggers {
     candidate_rebuilds: u64,
     /// Actor references (ACHR, ACRE) placed in each cell, once listed.
     actors_by_cell: HashMap<FormId, Vec<FormId>>,
+    actor_source: Option<&'static fnv_sim::RefTable>,
+    actor_cells: Vec<FormId>,
+    actor_moved: Vec<FormId>,
+    actor_candidates: Vec<FormId>,
+    #[cfg(test)]
+    actor_rebuilds: u64,
     /// (trigger, actor) pairs touching after the last frame.
     pub inside: BTreeSet<(FormId, FormId)>,
     /// Of the candidates' volumes, those from Gas Trap-layer phantoms: the gas clouds
@@ -150,7 +156,52 @@ pub fn candidate_work() -> [u64; 3] {
     std::array::from_fn(|i| CANDIDATE_WORK[i].load(std::sync::atomic::Ordering::Relaxed))
 }
 
+#[cfg(target_os = "ios")]
+static ACTOR_CANDIDATE_WORK: [std::sync::atomic::AtomicU64; 2] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+#[cfg(target_os = "ios")]
+pub fn actor_candidate_work() -> [u64; 2] {
+    std::array::from_fn(|i| ACTOR_CANDIDATE_WORK[i].load(std::sync::atomic::Ordering::Relaxed))
+}
+
 impl Triggers {
+    fn refresh_actor_candidates(&mut self, game: &fnv_game::Game<'static>) {
+        let placed = game.world.placed;
+        let same_source = self.actor_source.is_some_and(|p| std::ptr::eq(p, placed));
+        if same_source && self.actor_cells.iter().eq(game.loaded_cells.iter())
+            && self.actor_moved.iter().eq(game.moved.iter()) {
+            #[cfg(target_os = "ios")]
+            ACTOR_CANDIDATE_WORK[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            return;
+        }
+        if !same_source {
+            self.actors_by_cell.clear();
+            self.actor_source = Some(placed);
+        }
+        self.actor_cells.clear();
+        self.actor_cells.extend(game.loaded_cells.iter().copied());
+        self.actor_moved.clear();
+        self.actor_moved.extend(game.moved.iter().copied());
+        self.actor_candidates.clear();
+        for c in &self.actor_cells {
+            let list = self.actors_by_cell.entry(*c).or_insert_with(|| {
+                placed.by_cell.get(c).map_or_else(Vec::new, |v| v.iter().copied()
+                    .filter(|r| placed.get(*r).is_some_and(|p| is_actor(&p.sig))).collect())
+            });
+            self.actor_candidates.extend(list.iter().copied());
+        }
+        self.actor_candidates.extend(self.actor_moved.iter().copied()
+            .filter(|r| placed.get(*r).is_some_and(|p| is_actor(&p.sig))));
+        // Preserve the original BTreeSet's ordering and deduplication.
+        self.actor_candidates.sort_unstable();
+        self.actor_candidates.dedup();
+        #[cfg(test)]
+        { self.actor_rebuilds += 1; }
+        #[cfg(target_os = "ios")]
+        ACTOR_CANDIDATE_WORK[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+
     fn refresh_candidates(&mut self, game: &fnv_game::Game<'static>) {
         let data = game.data;
         let placed = game.world.placed;
@@ -349,19 +400,11 @@ pub fn model_shapes(objects: &[fnv_collide::CollisionObject], pos: [f32; 3], rot
 /// capsule, `player`) and the present, living NPCs and creatures of the loaded cells.
 fn actors(rt: &mut Runtime, phys: &PhysState, player: Capsule) -> Vec<(FormId, Capsule)> {
     let placed = rt.game.world.placed;
-    let mut ids: BTreeSet<FormId> = BTreeSet::new();
-    for c in &rt.game.loaded_cells {
-        let list = rt.triggers.actors_by_cell.entry(*c).or_insert_with(|| {
-            placed.by_cell.get(c).map_or_else(Vec::new, |v| v.iter().copied().filter(|r| placed.get(*r).is_some_and(|p| is_actor(&p.sig))).collect())
-        });
-        ids.extend(list.iter().copied());
-    }
+    rt.triggers.refresh_actor_candidates(&rt.game);
     let g = &rt.game;
-    // Actors a script moved in from elsewhere.
-    ids.extend(g.moved.iter().copied().filter(|r| placed.get(*r).is_some_and(|p| is_actor(&p.sig))));
     let npc = CharacterParams::default();
     let mut out = vec![(FormId::PLAYER_REF, player)];
-    for r in ids {
+    for &r in &rt.triggers.actor_candidates {
         if !g.present(r) || g.extra.get(&r).is_some_and(|e| e.dead) || !g.cell_of(r).is_some_and(|c| g.loaded_cells.contains(&c)) {
             continue;
         }
@@ -820,6 +863,32 @@ mod tests {
             });
             assert_eq!(rt.triggers.candidate_rebuilds, 3);
             assert_eq!(rt.triggers.hit_candidates, expected);
+        }
+
+        #[test]
+        fn actor_membership_reuses_only_exact_loaded_and_moved_sets() {
+            let (mut state, _sim, _play, _phys) = build_harness();
+            let rt = state.rt.as_mut().unwrap();
+            rt.game.loaded_cells.clear();
+            rt.game.loaded_cells.insert(CELL_A);
+            rt.triggers.refresh_actor_candidates(&rt.game);
+            let first = rt.triggers.actor_candidates.clone();
+            assert!(first.contains(&NPC_REF) && first.contains(&CREA_REF));
+            rt.triggers.refresh_actor_candidates(&rt.game);
+            assert_eq!(rt.triggers.actor_rebuilds, 1);
+            rt.game.moved.insert(NPC_REF);
+            rt.triggers.refresh_actor_candidates(&rt.game);
+            assert_eq!(rt.triggers.actor_candidates, first);
+            assert_eq!(rt.triggers.actor_rebuilds, 2);
+            rt.game.loaded_cells.clear();
+            rt.game.loaded_cells.insert(CELL_B);
+            rt.triggers.refresh_actor_candidates(&rt.game);
+            assert!(rt.triggers.actor_candidates.contains(&NPC_REF));
+            assert!(!rt.triggers.actor_candidates.contains(&CREA_REF));
+            rt.game.moved.clear();
+            rt.triggers.refresh_actor_candidates(&rt.game);
+            assert!(!rt.triggers.actor_candidates.contains(&NPC_REF));
+            assert_eq!(rt.triggers.actor_rebuilds, 4);
         }
 
         /// #3662 / PR #4101: moving scripted actors (`ACHR`/`ACRE`) and moving non-layer-23

@@ -57,7 +57,97 @@ fn separate_counted(bodies: &[Body], dt: f32) -> (Vec<[f32; 2]>, Vec<bool>, usiz
 fn separate_admitted(
     bodies: &[Body],
     dt: f32,
-    mut admitted: impl FnMut(usize) -> bool,
+    admitted: impl FnMut(usize) -> bool,
+) -> (Vec<[f32; 2]>, Vec<bool>, usize) {
+    separate_with_plan(bodies, dt, &mut PairPlan::default(), admitted)
+}
+
+// Reuse only the ordered broad-phase membership. Distances, height,
+// mobility, admission and accumulation are always evaluated live.
+type Cell = (Space, i32, i32);
+const MAX_CACHED_PAIRS: usize = 65_536;
+
+#[derive(Default)]
+struct PairPlan {
+    keys: Vec<Cell>,
+    next_keys: Vec<Cell>,
+    pairs: Vec<(usize, usize)>,
+    valid: bool,
+    reused: bool,
+}
+
+impl PairPlan {
+    fn visit(&mut self, bodies: &[Body], mut compare: impl FnMut(usize, usize)) {
+        self.reused = false;
+        if bodies.len() < 32 || !bodies.iter().all(|b| b.feet[..2].iter().all(|p| p.abs() < 1.0e9)) {
+            self.valid = false;
+            for i in 0..bodies.len() {
+                for j in i + 1..bodies.len() { compare(i, j); }
+            }
+            return;
+        }
+        let diameter = f64::from(2.0 * RADIUS);
+        self.next_keys.clear();
+        self.next_keys.extend(bodies.iter().map(|b| (b.space,
+            (f64::from(b.feet[0]) / diameter).floor() as i32,
+            (f64::from(b.feet[1]) / diameter).floor() as i32)));
+        if self.valid && self.keys == self.next_keys {
+            self.reused = true;
+            for &(i, j) in &self.pairs { compare(i, j); }
+            return;
+        }
+        std::mem::swap(&mut self.keys, &mut self.next_keys);
+        self.pairs.clear();
+        self.valid = true;
+        let mut cells: HashMap<Cell, Vec<usize>> = HashMap::new();
+        for (i, &key) in self.keys.iter().enumerate() {
+            cells.entry(key).or_default().push(i);
+        }
+        let mut candidates = Vec::new();
+        for (i, &(space, x, y)) in self.keys.iter().enumerate() {
+            candidates.clear();
+            for dx in -1..=1 {
+                for dy in -1..=1 {
+                    if let Some(indices) = cells.get(&(space, x + dx, y + dy)) {
+                        candidates.extend(indices.iter().copied().filter(|&j| j > i));
+                    }
+                }
+            }
+            candidates.sort_unstable();
+            for &j in &candidates {
+                compare(i, j);
+                if self.valid {
+                    if self.pairs.len() == MAX_CACHED_PAIRS {
+                        // Dense scenes retain the streaming fallback; never
+                        // allocate a quadratic persistent pair list.
+                        self.valid = false;
+                        self.pairs.clear();
+                    } else { self.pairs.push((i, j)); }
+                }
+            }
+        }
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct ApartScratch {
+    plan: PairPlan,
+    presence_stamp: Option<(u64, u64)>,
+    presence: HashMap<u32, bool>,
+}
+
+impl ApartScratch {
+    fn begin(&mut self, stamp: (u64, u64)) {
+        if self.presence_stamp != Some(stamp) {
+            self.presence.clear();
+            self.presence_stamp = Some(stamp);
+        }
+        if self.presence.len() > 8192 { self.presence.clear(); }
+    }
+}
+
+fn separate_with_plan(
+    bodies: &[Body], dt: f32, plan: &mut PairPlan, mut admitted: impl FnMut(usize) -> bool,
 ) -> (Vec<[f32; 2]>, Vec<bool>, usize) {
     let mut moves = vec![[0.0f32; 2]; bodies.len()];
     let mut touched = vec![false; bodies.len()];
@@ -105,44 +195,7 @@ fn separate_admitted(
         moves[i] = [moves[i][0] + n[0] * ga, moves[i][1] + n[1] * ga];
         moves[j] = [moves[j][0] - n[0] * gb, moves[j][1] - n[1] * gb];
     };
-    // Multiple unloaded spaces remain in the simulation. Test only neighboring
-    // 36-unit buckets in the same space when the population is large. Keep pair
-    // accumulation in original index order so the actual pushes stay identical.
-    if bodies.len() >= 32 && bodies.iter().all(|b| b.feet[..2].iter().all(|p| p.abs() < 1.0e9)) {
-        let cell = |body: &Body| {
-            (
-                body.space,
-                (f64::from(body.feet[0]) / f64::from(DIAMETER)).floor() as i32,
-                (f64::from(body.feet[1]) / f64::from(DIAMETER)).floor() as i32,
-            )
-        };
-        let mut cells: HashMap<_, Vec<usize>> = HashMap::new();
-        for (index, body) in bodies.iter().enumerate() {
-            cells.entry(cell(body)).or_default().push(index);
-        }
-        let mut candidates = Vec::new();
-        for (i, body) in bodies.iter().enumerate() {
-            let (space, x, y) = cell(body);
-            candidates.clear();
-            for dx in -1..=1 {
-                for dy in -1..=1 {
-                    if let Some(indices) = cells.get(&(space, x + dx, y + dy)) {
-                        candidates.extend(indices.iter().copied().filter(|&j| j > i));
-                    }
-                }
-            }
-            candidates.sort_unstable();
-            for &j in &candidates {
-                compare(i, j);
-            }
-        }
-    } else {
-        for i in 0..bodies.len() {
-            for j in i + 1..bodies.len() {
-                compare(i, j);
-            }
-        }
-    }
+    plan.visit(bodies, &mut compare);
     // Several pushes on one body add up to no more than a step.
     for m in &mut moves {
         let len = m[0].hypot(m[1]);
@@ -164,9 +217,11 @@ pub mod probe {
     static BODIES: AtomicU64 = AtomicU64::new(0);
     static PAIRS: AtomicU64 = AtomicU64::new(0);
     static PRESENCE_READS: AtomicU64 = AtomicU64::new(0);
+    static REUSED_PLANS: AtomicU64 = AtomicU64::new(0);
+    static PRESENCE_CACHE_HITS: AtomicU64 = AtomicU64::new(0);
 
     /// A pass over `n` bodies, with the number of pairs actually compared.
-    pub(crate) fn separated(n: usize, pairs: usize, presence_reads: usize) {
+    pub(crate) fn separated(n: usize, pairs: usize, presence_reads: usize, reused: bool, presence_hits: usize) {
         if !ON.load(Relaxed) {
             return;
         }
@@ -175,6 +230,8 @@ pub mod probe {
         BODIES.fetch_add(n, Relaxed);
         PAIRS.fetch_add(pairs as u64, Relaxed);
         PRESENCE_READS.fetch_add(presence_reads as u64, Relaxed);
+        if reused { REUSED_PLANS.fetch_add(1, Relaxed); }
+        PRESENCE_CACHE_HITS.fetch_add(presence_hits as u64, Relaxed);
     }
 
     /// Count from now on (the engine's `NVF_PLAY_TEST_PROFILE_COUNTS`).
@@ -186,6 +243,11 @@ pub mod probe {
     /// include disabled actors; actual interactions still require presence.
     pub fn separations() -> (u64, u64, u64) {
         (PASSES.load(Relaxed), BODIES.load(Relaxed), PAIRS.load(Relaxed))
+    }
+
+    /// Reused exact spatial plans and avoided world presence reads.
+    pub fn reuse_counts() -> (u64, u64) {
+        (REUSED_PLANS.load(Relaxed), PRESENCE_CACHE_HITS.load(Relaxed))
     }
 
     /// Actual world-presence reads performed by the geometric admission pass.
@@ -211,17 +273,24 @@ impl Ai {
             .filter(|(id, a)| a.using.is_none() && !game.extra.get(*id).is_some_and(|e| e.dead))
             .map(|(id, a)| Body { id: id.0, space: a.walker.space, feet: a.walker.feet, movable: !a.rooted && !fixed.contains(&id.0) })
             .collect();
-        // Game is immutably borrowed and the admission cache exists for only
-        // this pass. No stale enabled/deleted state survives scripts or loads.
+        // Game::present depends only on the world's documented presence
+        // serial. The epoch also invalidates every entry on load/new world.
+        self.apart_scratch.begin((game.world.presence_epoch(), game.world.presence_serial()));
+        let ApartScratch { plan, presence, .. } = &mut self.apart_scratch;
         let mut present = vec![None; bodies.len()];
         let mut presence_reads = 0;
-        let (moves, touched, compared) = separate_admitted(&bodies, dt, |index| {
+        let mut presence_queries = 0;
+        let (moves, touched, compared) = separate_with_plan(&bodies, dt, plan, |index| {
             *present[index].get_or_insert_with(|| {
-                presence_reads += 1;
-                game.present(FormId(bodies[index].id))
+                presence_queries += 1;
+                let id = bodies[index].id;
+                *presence.entry(id).or_insert_with(|| {
+                    presence_reads += 1;
+                    game.present(FormId(id))
+                })
             })
         });
-        probe::separated(bodies.len(), compared, presence_reads);
+        probe::separated(bodies.len(), compared, presence_reads, plan.reused, presence_queries - presence_reads);
         let mut moved = 0;
         for ((b, m), t) in bodies.iter().zip(moves).zip(touched) {
             if !t && m == [0.0, 0.0] {
@@ -353,6 +422,53 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn cached_pairs_match_fresh_with_live_motion_admission_and_changes() {
+        let mut bodies: Vec<_> = (0..160).map(|i| body(i, (i % 16) as f32 * 29.0,
+            (i / 16) as f32 * 29.0, i % 3 != 0)).collect();
+        let mut plan = PairPlan::default();
+        for frame in 0..24 {
+            if frame == 4 { bodies[3].feet[0] += 0.25; }
+            if frame == 7 { bodies[3].feet[0] += 100.0; }
+            if frame == 10 { bodies.swap(10, 100); }
+            if frame == 13 { bodies.remove(10); }
+            if frame == 16 { bodies[5].space = Space::Interior(2); }
+            if frame == 19 { bodies[7].feet[2] = 200.0; }
+            let admit = |i| (i + frame) % 5 != 0;
+            assert_eq!(separate_with_plan(&bodies, DT, &mut plan, admit),
+                separate_admitted(&bodies, DT, admit));
+        }
+        assert!(plan.valid);
+        assert!(plan.reused);
+    }
+
+    #[test]
+    fn dense_pairs_are_not_retained_and_small_world_falls_back() {
+        let mut plan = PairPlan::default();
+        let bodies: Vec<_> = (0..400).map(|i| body(i, 0.0, 0.0, true)).collect();
+        let mut pairs = 0;
+        plan.visit(&bodies, |_, _| pairs += 1);
+        assert_eq!(pairs, 400 * 399 / 2);
+        assert!(!plan.valid);
+        assert!(plan.pairs.is_empty());
+        let small = &bodies[..3];
+        assert_eq!(separate_with_plan(small, DT, &mut plan, |_| true), separate_admitted(small, DT, |_| true));
+    }
+
+    #[test]
+    fn presence_cache_invalidates_on_serial_and_world_epoch() {
+        let mut scratch = ApartScratch::default();
+        scratch.begin((1, 1));
+        scratch.presence.insert(7, true);
+        scratch.begin((1, 1));
+        assert_eq!(scratch.presence.get(&7), Some(&true));
+        scratch.begin((1, 2));
+        assert!(scratch.presence.is_empty());
+        scratch.presence.insert(7, false);
+        scratch.begin((2, 2));
+        assert!(scratch.presence.is_empty());
     }
 
     #[test]

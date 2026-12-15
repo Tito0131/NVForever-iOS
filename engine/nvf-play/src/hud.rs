@@ -1570,11 +1570,15 @@ fn texts(
 /// hud_enemy2 e5, hud_enemy3 n2, h1, g2; hud.md §14.8]; until #2696 at the full colour.
 #[allow(clippy::type_complexity)]
 fn enemy_colours(
+    view: Res<HudView>,
     target: Res<HudTarget>,
     enemy: Query<Entity, With<EnemyPiece>>,
     children: Query<&Children>,
     mut ink: Query<(Option<&mut ImageNode>, Option<&mut TextColor>, Option<&mut BackgroundColor>, Has<Pip>)>,
 ) {
+    // draw() hides the entire enemy tree in either case. Recolor it on
+    // the first visible frame after draw/pips/texts, including new nodes.
+    if !view.enemy_shown || target.0.is_none() { return; }
     let full = if target.0.as_ref().is_some_and(|t| t.hostile) { crime_colour() } else { amber(255.0) };
     let meter = at_brightness(full, METER_BRIGHTNESS);
     for root in &enemy {
@@ -1686,7 +1690,8 @@ mod tests {
     fn enemy_ink_tracks_hostility_without_rebuilding_any_children() {
         use crate::hud_target::TargetHealth;
         let mut app = App::new();
-        app.insert_resource(HudTarget(Some(TargetHealth { form_id: 1, name: "Target".into(), health: 0.5, hostile: false, anatomy: Some((50.0, 2.0)), anatomy_dr: None, after: None })))
+        app.insert_resource(HudView { enemy_shown: true, ..default() })
+            .insert_resource(HudTarget(Some(TargetHealth { form_id: 1, name: "Target".into(), health: 0.5, hostile: false, anatomy: Some((50.0, 2.0)), anatomy_dr: None, after: None })))
             .add_systems(Update, enemy_colours);
         let bracket = app.world_mut().spawn(ImageNode::default()).id();
         // A stand-in tick (no picture) and a pictured one with its node's transparent
@@ -1710,6 +1715,13 @@ mod tests {
             assert_eq!(app.world().get::<TextColor>(name).unwrap().0, colour);
             assert_eq!(app.world().get::<BackgroundColor>(group).unwrap().0, Color::NONE);
         }
+        app.world_mut().resource_mut::<HudView>().enemy_shown = false;
+        app.world_mut().resource_mut::<HudTarget>().0.as_mut().unwrap().hostile = true;
+        app.update();
+        assert_eq!(app.world().get::<ImageNode>(bracket).unwrap().color, amber(255.0));
+        app.world_mut().resource_mut::<HudView>().enemy_shown = true;
+        app.update();
+        assert_eq!(app.world().get::<ImageNode>(bracket).unwrap().color, crime_colour());
         assert!((at_brightness(amber(255.0), METER_BRIGHTNESS).to_srgba().red - amber(METER_BRIGHTNESS).to_srgba().red).abs() < 1e-6);
     }
 

@@ -2218,15 +2218,17 @@ impl Core {
                 let into_interior = r.been_loaded && matches!(space, Space::Interior(_));
                 // Avoid buffer locking and process queries if carrying cannot
                 // apply. Re-read the buffer after a carry, as before.
+                let mut buffered = streamer.buffer.holds(space, feet);
                 if (new_cell || into_interior)
-                    && carries_cell(false, streamer.buffer.holds(space, feet), new_cell, into_interior, self.ai.level(r.actor))
+                    && carries_cell(false, buffered, new_cell, into_interior, self.ai.level(r.actor))
                 {
                     streamer.buffer.carry(space, feet);
+                    buffered = streamer.buffer.holds(space, feet);
                 }
                 // Only travelling actors can arrive along a path. Preserve the
                 // complete remaining-path test and follower promotion.
                 let coming = a.activity == fnv_ai::Activity::Travelling
-                    && (streamer.buffer.holds(space, feet) || self.ai.follows_near_leader(r.actor))
+                    && (buffered || self.ai.follows_near_leader(r.actor))
                     && a.walker.follower.as_ref().is_some_and(|f| {
                         let _span = info_span!("ai::coming_scan").entered();
                         scans += 1;
@@ -2237,7 +2239,7 @@ impl Core {
                             })
                         })
                     });
-                level_for(false, coming, !coming && streamer.buffer.holds(space, feet))
+                level_for(false, coming, !coming && buffered)
             };
             if self.ai.set_level(game, r.actor, level) {
                 changes += 1;

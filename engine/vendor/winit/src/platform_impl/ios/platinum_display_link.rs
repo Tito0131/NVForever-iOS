@@ -13,6 +13,26 @@ static CALLBACKS: AtomicU64 = AtomicU64::new(0);
 static ADMITTED: AtomicU64 = AtomicU64::new(0);
 static FALLBACKS: AtomicU64 = AtomicU64::new(0);
 const WATCHDOG: Duration = Duration::from_millis(200);
+const RETRY_DELAYS_SECS: [u64; 4] = [5, 15, 30, 60];
+
+// Retry transient starvation without repeatedly stalling gameplay or
+// recreating a source forever. Reset only at lifecycle/eligibility changes.
+#[derive(Clone, Copy, Default)]
+struct Recovery {
+    failures: usize,
+    retry_at: Option<Instant>,
+}
+impl Recovery {
+    fn failed(&mut self, now: Instant) {
+        self.retry_at = RETRY_DELAYS_SECS.get(self.failures)
+            .map(|&secs| now + Duration::from_secs(secs));
+        self.failures = self.failures.saturating_add(1);
+    }
+    fn ready(self, now: Instant) -> bool {
+        self.failures == 0 || self.retry_at.is_some_and(|at| now >= at)
+    }
+    fn probing(self) -> bool { self.failures != 0 }
+}
 // Use the display's target timestamps, not CPU arrival intervals. Allow
 // sub-millisecond timestamp rounding while rejecting extra 120 Hz ticks.
 const MIN_TARGET_INTERVAL: f64 = 1.0 / 60.0 - 0.0005;
@@ -84,7 +104,7 @@ thread_local! {
     static LAST_TICK: Cell<Option<Tick>> = const { Cell::new(None) };
     static LIFECYCLE_EPOCH: Cell<u64> = const { Cell::new(0) };
     static LINK: RefCell<Option<DisplayLink>> = const { RefCell::new(None) };
-    static FAILED: Cell<bool> = const { Cell::new(false) };
+    static RECOVERY: Cell<Recovery> = const { Cell::new(Recovery { failures: 0, retry_at: None }) };
 }
 unsafe extern "C" fn display_tick(_target: Obj, _selector: Obj, link: Obj) {
     // No engine calls, event-loop re-entry, allocation or backlog in this callback.
@@ -159,17 +179,18 @@ pub(crate) fn step(eligible: bool) -> Option<(bool, Instant)> {
         let mut slot = slot.borrow_mut();
         if changed || !eligible || !REQUESTED.load(Relaxed) || epoch & 7 != 1 {
             if slot.take().is_some() { LAST_TICK.with(|tick| tick.set(None)); }
-            FAILED.with(|f| f.set(false));
+            RECOVERY.with(|r| r.set(Recovery::default()));
             LAST_HEADROOM_US.store(0, Relaxed);
         }
         if !eligible || !REQUESTED.load(Relaxed) || epoch & 7 != 1 {
             return None;
         }
-        if FAILED.with(Cell::get) { return None; }
+        let recovery = RECOVERY.with(Cell::get);
         if slot.is_none() {
+            if !recovery.ready(Instant::now()) { return None; }
             *slot = DisplayLink::new(main);
             if slot.is_none() {
-                FAILED.with(|f| f.set(true));
+                RECOVERY.with(|r| { let mut state = r.get(); state.failed(Instant::now()); r.set(state); });
                 FALLBACKS.fetch_add(1, Relaxed);
                 tracing::warn!("Platinum CADisplayLink unavailable; retaining timer pacing");
                 return None;
@@ -185,7 +206,7 @@ pub(crate) fn step(eligible: bool) -> Option<(bool, Instant)> {
             // app waiting indefinitely for a lost native source.
             *slot = None;
             LAST_TICK.with(|t| t.set(None));
-            FAILED.with(|f| f.set(true));
+            RECOVERY.with(|r| { let mut state = r.get(); state.failed(Instant::now()); r.set(state); });
             FALLBACKS.fetch_add(1, Relaxed);
             tracing::warn!("Platinum CADisplayLink watchdog expired; retaining timer pacing");
             return None;
@@ -201,7 +222,7 @@ pub(crate) fn step(eligible: bool) -> Option<(bool, Instant)> {
                 if link.expired_in_a_row >= MAX_EXPIRED_TICKS {
                     *slot = None;
                     LAST_TICK.with(|t| t.set(None));
-                    FAILED.with(|f| f.set(true));
+                    RECOVERY.with(|r| { let mut state = r.get(); state.failed(Instant::now()); r.set(state); });
                     DEADLINE_FALLBACKS.fetch_add(1, Relaxed);
                     tracing::warn!("Platinum CADisplayLink repeatedly missed its target; retaining timer pacing");
                     return None;
@@ -219,6 +240,12 @@ pub(crate) fn step(eligible: bool) -> Option<(bool, Instant)> {
                 }
             }
         }
+        // During recovery the timer continues admitting frames until a fresh,
+        // non-expired display target actually wins admission. A failed probe
+        // therefore cannot introduce a new 200 ms watchdog pause.
+        if recovery.probing() && !admit && link.admitted_target.is_none() {
+            return None;
+        }
         Some((admit, deadline))
     })
 }
@@ -234,6 +261,21 @@ mod tests {
         assert!(cadence_allows(Some(t),t + 1.0/60.0));
         assert!(cadence_allows(Some(t),t + 1.0/30.0));
         assert!(!cadence_allows(Some(t),t));
+    }
+    #[test]
+    fn watchdog_recovery_is_bounded_and_respects_cooldown() {
+        let now = Instant::now();
+        let mut r = Recovery::default();
+        assert!(r.ready(now));
+        for delay in RETRY_DELAYS_SECS {
+            r.failed(now);
+            assert!(r.probing());
+            assert!(!r.ready(now + Duration::from_secs(delay - 1)));
+            assert!(r.ready(now + Duration::from_secs(delay)));
+        }
+        r.failed(now);
+        assert!(!r.ready(now + Duration::from_secs(3600)));
+        assert!(Recovery::default().ready(now));
     }
     #[test]
     fn expired_and_invalid_targets_are_not_admitted() {

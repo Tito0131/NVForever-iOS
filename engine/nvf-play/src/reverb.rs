@@ -189,7 +189,6 @@ fn ftz(x: f32) -> f32 {
     }
 }
 
-#[derive(Clone)]
 struct Comb {
     buf: Vec<f32>,
     at: usize,
@@ -337,6 +336,21 @@ impl Allpass {
     }
 }
 
+// Set before the mixer starts. Each source captures the mode at construction
+// rather than reading environment state or locking on the audio callback.
+#[cfg(target_os = "ios")]
+static VECTOR_COMBS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(target_os = "ios")]
+pub fn configure_vector_combs(enabled: bool) {
+    VECTOR_COMBS.store(enabled, std::sync::atomic::Ordering::Relaxed);
+}
+
+#[cfg(target_os = "ios")]
+pub fn vector_combs_enabled() -> bool {
+    cfg!(target_arch = "aarch64") && VECTOR_COMBS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// One sound's reverb (module notes): stereo frames in, the dry sound with its
 /// reflections and reverb out.
 pub struct Reverb {
@@ -440,9 +454,10 @@ impl Reverb {
             hf_store: 0.0,
             combs,
             late_started: false,
-            // Pick once per source, never read environment on the sample path.
-            vector_combs: cfg!(all(target_os = "ios", target_arch = "aarch64"))
-                && std::env::var_os("NVF_IOS_REVERB_SCALAR").as_deref() != Some(std::ffi::OsStr::new("1")),
+            #[cfg(target_os = "ios")]
+            vector_combs: vector_combs_enabled(),
+            #[cfg(not(target_os = "ios"))]
+            vector_combs: false,
             allpasses,
             tail,
             rate: r,

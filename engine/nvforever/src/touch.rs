@@ -1684,9 +1684,11 @@ fn show_labels(
     parents: Query<&TouchVisual>,
     #[cfg(target_os="ios")]
     mut last_paint: Local<Option<OverlayPaintKey>>,
-    #[cfg(target_os="ios")]
-    dirty_visuals: Query<(), (With<TouchVisual>, Or<(Added<TouchVisual>, Changed<Text>, Changed<ChildOf>, Changed<UiTargetCamera>)>)>,
-    mut visuals: Query<(
+    // Separate the change-tick read query from the mutable paint query.
+    // Bevy's system access validation must not see overlapping Text access.
+    mut visual_sets: ParamSet<(
+        Query<(), (With<TouchVisual>, Or<(Added<TouchVisual>, Changed<Text>, Changed<ChildOf>, Changed<UiTargetCamera>)>)>,
+        Query<(
         Entity,
         Option<&UiTargetCamera>,
         &TouchVisual,
@@ -1698,6 +1700,7 @@ fn show_labels(
         Option<&mut BorderColor>,
         Option<&mut TextColor>,
         Option<&ChildOf>,
+        )>,
     )>,
 ) {
     let Ok(window) = window.single() else { return };
@@ -1791,7 +1794,7 @@ fn show_labels(
                 melee:state.mobile_melee,
                 hints,
             };
-            if last_paint.as_ref()==Some(&key) && dirty_visuals.is_empty() {
+            if last_paint.as_ref()==Some(&key) && visual_sets.p0().is_empty() {
                 OVERLAY_PAINT[1].fetch_add(1,Relaxed);
                 return;
             }
@@ -1800,7 +1803,7 @@ fn show_labels(
         OVERLAY_PAINT[0].fetch_add(1,Relaxed);
     }
     for (entity, target, visual, mut node, mut visibility, mut background, text, image, mut border, mut text_color, parent) in
-        &mut visuals
+        &mut visual_sets.p1()
     {
         if cfg!(target_os="ios") && !editing && !state.playing {
             visibility.set_if_neq(Visibility::Hidden);

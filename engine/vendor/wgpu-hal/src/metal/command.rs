@@ -1258,13 +1258,35 @@ impl crate::CommandEncoder for super::CommandEncoder {
                 group_index,
                 group,
             );
-            // Call useResource on all textures and buffers used indirectly so they are alive
-            for (resource, use_info) in group.resources_to_use.iter() {
-                encoder.useResource_usage_stages(
-                    unsafe { resource.as_ref() },
-                    use_info.uses,
-                    use_info.stages,
-                );
+            // Preserve all residency and hazard declarations, grouping only
+            // identical usage/stage masks within this binding operation.
+            #[cfg(target_os = "ios")]
+            let batched = platinum_submission_enabled();
+            #[cfg(not(target_os = "ios"))]
+            let batched = false;
+            #[cfg(target_os = "ios")]
+            if batched {
+                for batch in &group.render_use_batches {
+                    if batch.resources.len() == 1 {
+                        encoder.useResource_usage_stages(unsafe { batch.resources[0].as_ref() }, batch.uses, batch.stages);
+                    } else {
+                        // SAFETY: nonempty immutable pointer array, with the
+                        // same resource lifetime as the original declaration.
+                        unsafe { encoder.useResources_count_usage_stages(
+                            NonNull::new(batch.resources.as_ptr().cast_mut()).unwrap(),
+                            batch.resources.len(), batch.uses, batch.stages,
+                        ); }
+                    }
+                }
+                if !group.resources_to_use.is_empty() {
+                    super::RESOURCE_USE_COUNTS[0].fetch_add(group.resources_to_use.len() as u64, atomic::Ordering::Relaxed);
+                    super::RESOURCE_USE_COUNTS[1].fetch_add(group.render_use_batches.len() as u64, atomic::Ordering::Relaxed);
+                }
+            }
+            if !batched {
+                for (resource, use_info) in group.resources_to_use.iter() {
+                    encoder.useResource_usage_stages(unsafe { resource.as_ref() }, use_info.uses, use_info.stages);
+                }
             }
         }
         if let Some(encoder) = compute_encoder {
@@ -1289,12 +1311,37 @@ impl crate::CommandEncoder for super::CommandEncoder {
                 group_index,
                 group,
             );
-            // Call useResource on all textures and buffers used indirectly so they are alive
-            for (resource, use_info) in group.resources_to_use.iter() {
-                if !use_info.visible_in_compute {
-                    continue;
+            #[cfg(target_os = "ios")]
+            let batched = platinum_submission_enabled();
+            #[cfg(not(target_os = "ios"))]
+            let batched = false;
+            #[cfg(target_os = "ios")]
+            if batched {
+                let mut declarations = 0u64;
+                for batch in &group.compute_use_batches {
+                    declarations += batch.resources.len() as u64;
+                    if batch.resources.len() == 1 {
+                        encoder.useResource_usage(unsafe { batch.resources[0].as_ref() }, batch.uses);
+                    } else {
+                        // SAFETY: the array is nonempty and the bind group
+                        // retains the original resource lifetime contract.
+                        unsafe { encoder.useResources_count_usage(
+                            NonNull::new(batch.resources.as_ptr().cast_mut()).unwrap(),
+                            batch.resources.len(), batch.uses,
+                        ); }
+                    }
                 }
-                encoder.useResource_usage(unsafe { resource.as_ref() }, use_info.uses);
+                if declarations != 0 {
+                    super::RESOURCE_USE_COUNTS[0].fetch_add(declarations, atomic::Ordering::Relaxed);
+                    super::RESOURCE_USE_COUNTS[1].fetch_add(group.compute_use_batches.len() as u64, atomic::Ordering::Relaxed);
+                }
+            }
+            if !batched {
+                for (resource, use_info) in group.resources_to_use.iter() {
+                    if use_info.visible_in_compute {
+                        encoder.useResource_usage(unsafe { resource.as_ref() }, use_info.uses);
+                    }
+                }
             }
         }
     }

@@ -16,7 +16,7 @@ permissions:
 
 jobs:
   ios-integration-check:
-    runs-on: xcode-27
+    runs-on: macos-26
     timeout-minutes: 120
     env:
       CARGO_TARGET_DIR: ${{ github.workspace }}/engine/target/platinum-check
@@ -40,11 +40,8 @@ jobs:
         run: |
           set -euo pipefail
           test "$(uname -m)" = arm64
-          if [[ -d /Applications/Xcode_26.3.app/Contents/Developer ]]; then
-            sudo xcode-select -s /Applications/Xcode_26.3.app/Contents/Developer
-          elif [[ -d /Applications/Xcode_27.2.app/Contents/Developer ]]; then
-            sudo xcode-select -s /Applications/Xcode_27.2.app/Contents/Developer
-          fi
+          test -d /Applications/Xcode_26.3.app/Contents/Developer
+          sudo xcode-select -s /Applications/Xcode_26.3.app/Contents/Developer
           xcodebuild -version
           xcrun --sdk iphoneos --show-sdk-path
       - name: Configure pinned Rust with bounded retry
@@ -102,10 +99,10 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: engine/target/platinum-check
-          key: platinum-ios-check-v1-${{ runner.os }}-${{ runner.arch }}-rust1.100.1-xcode27-runner-${{ hashFiles('engine/Cargo.lock', 'Cargo.lock') }}-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+          key: platinum-ios-check-v1-${{ runner.os }}-${{ runner.arch }}-rust1.100.1-macos26-arm64-xcode26.3-${{ hashFiles('engine/Cargo.lock', 'Cargo.lock') }}-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: |
-            platinum-ios-check-v1-${{ runner.os }}-${{ runner.arch }}-rust1.100.1-xcode27-runner-${{ hashFiles('engine/Cargo.lock', 'Cargo.lock') }}-${{ github.sha }}-
-            platinum-ios-check-v1-${{ runner.os }}-${{ runner.arch }}-rust1.100.1-xcode27-runner-${{ hashFiles('engine/Cargo.lock', 'Cargo.lock') }}-
+            platinum-ios-check-v1-${{ runner.os }}-${{ runner.arch }}-rust1.100.1-macos26-arm64-xcode26.3-${{ hashFiles('engine/Cargo.lock', 'Cargo.lock') }}-${{ github.sha }}-
+            platinum-ios-check-v1-${{ runner.os }}-${{ runner.arch }}-rust1.100.1-macos26-arm64-xcode26.3-${{ hashFiles('engine/Cargo.lock', 'Cargo.lock') }}-
       - name: Restore byte-identical source timestamps
         if: ${{ steps.check-cache.outputs.cache-matched-key != '' }}
         run: python3 .github/scripts/mojave-cache.py restore --check
@@ -140,7 +137,7 @@ jobs:
         uses: actions/cache/save@v4
         with:
           path: engine/target/platinum-check
-          key: platinum-ios-check-v1-${{ runner.os }}-${{ runner.arch }}-rust1.100.1-xcode27-runner-${{ hashFiles('engine/Cargo.lock', 'Cargo.lock') }}-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+          key: platinum-ios-check-v1-${{ runner.os }}-${{ runner.arch }}-rust1.100.1-macos26-arm64-xcode26.3-${{ hashFiles('engine/Cargo.lock', 'Cargo.lock') }}-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
       - name: Upload integration check diagnostics
         if: always()
         uses: actions/upload-artifact@v4

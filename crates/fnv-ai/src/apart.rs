@@ -48,6 +48,17 @@ pub fn separate(bodies: &[Body], dt: f32) -> (Vec<[f32; 2]>, Vec<bool>) {
 }
 
 fn separate_counted(bodies: &[Body], dt: f32) -> (Vec<[f32; 2]>, Vec<bool>, usize) {
+    separate_admitted(bodies, dt, |_| true)
+}
+
+/// Only consult presence for a geometrically overlapping pair. The caller may
+/// memoize this read-only admission for the duration of this separation pass.
+/// Keep the original pair order, including the coincident-body tie break.
+fn separate_admitted(
+    bodies: &[Body],
+    dt: f32,
+    mut admitted: impl FnMut(usize) -> bool,
+) -> (Vec<[f32; 2]>, Vec<bool>, usize) {
     let mut moves = vec![[0.0f32; 2]; bodies.len()];
     let mut touched = vec![false; bodies.len()];
     let most = SPEED * dt;
@@ -68,6 +79,9 @@ fn separate_counted(bodies: &[Body], dt: f32) -> (Vec<[f32; 2]>, Vec<bool>, usiz
         }
         let dist_sq = d[0] * d[0] + d[1] * d[1];
         if dist_sq >= DIAMETER_SQ {
+            return;
+        }
+        if !admitted(i) || !admitted(j) {
             return;
         }
         let dist = dist_sq.sqrt();
@@ -149,9 +163,10 @@ pub mod probe {
     static PASSES: AtomicU64 = AtomicU64::new(0);
     static BODIES: AtomicU64 = AtomicU64::new(0);
     static PAIRS: AtomicU64 = AtomicU64::new(0);
+    static PRESENCE_READS: AtomicU64 = AtomicU64::new(0);
 
     /// A pass over `n` bodies, with the number of pairs actually compared.
-    pub(crate) fn separated(n: usize, pairs: usize) {
+    pub(crate) fn separated(n: usize, pairs: usize, presence_reads: usize) {
         if !ON.load(Relaxed) {
             return;
         }
@@ -159,6 +174,7 @@ pub mod probe {
         PASSES.fetch_add(1, Relaxed);
         BODIES.fetch_add(n, Relaxed);
         PAIRS.fetch_add(pairs as u64, Relaxed);
+        PRESENCE_READS.fetch_add(presence_reads as u64, Relaxed);
     }
 
     /// Count from now on (the engine's `NVF_PLAY_TEST_PROFILE_COUNTS`).
@@ -166,9 +182,15 @@ pub mod probe {
         ON.store(true, Relaxed);
     }
 
-    /// (passes, bodies, pairs) so far.
+    /// (passes, geometric body candidates, pairs) so far. Candidates may
+    /// include disabled actors; actual interactions still require presence.
     pub fn separations() -> (u64, u64, u64) {
         (PASSES.load(Relaxed), BODIES.load(Relaxed), PAIRS.load(Relaxed))
+    }
+
+    /// Actual world-presence reads performed by the geometric admission pass.
+    pub fn presence_reads() -> u64 {
+        PRESENCE_READS.load(Relaxed)
     }
 }
 
@@ -184,13 +206,27 @@ impl Ai {
         let bodies: Vec<Body> = self
             .agents
             .iter()
-            .filter(|(id, a)| a.using.is_none() && game.present(**id) && !game.extra.get(*id).is_some_and(|e| e.dead))
+            // Presence may traverse enable-parent chains. Do not do that for
+            // isolated residents who cannot interact with another body.
+            .filter(|(id, a)| a.using.is_none() && !game.extra.get(*id).is_some_and(|e| e.dead))
             .map(|(id, a)| Body { id: id.0, space: a.walker.space, feet: a.walker.feet, movable: !a.rooted && !fixed.contains(&id.0) })
             .collect();
-        let (moves, touched, compared) = separate_counted(&bodies, dt);
-        probe::separated(bodies.len(), compared);
+        // Game is immutably borrowed and the admission cache exists for only
+        // this pass. No stale enabled/deleted state survives scripts or loads.
+        let mut present = vec![None; bodies.len()];
+        let mut presence_reads = 0;
+        let (moves, touched, compared) = separate_admitted(&bodies, dt, |index| {
+            *present[index].get_or_insert_with(|| {
+                presence_reads += 1;
+                game.present(FormId(bodies[index].id))
+            })
+        });
+        probe::separated(bodies.len(), compared, presence_reads);
         let mut moved = 0;
         for ((b, m), t) in bodies.iter().zip(moves).zip(touched) {
+            if !t && m == [0.0, 0.0] {
+                continue;
+            }
             let a = self.agents.get_mut(&FormId(b.id)).expect("listed");
             if t && a.activity == Activity::Travelling {
                 // Near the end of its path and touching someone: arrived, beside them.
@@ -283,6 +319,57 @@ mod tests {
         assert_eq!(&touched[..local.len()], expected_touched.as_slice());
         assert!(touched[local.len()..].iter().all(|t| !t));
         assert!(compared < world.len());
+    }
+
+    #[test]
+    fn lazy_presence_matches_eager_filter_across_bucket_threshold() {
+        // The eager implementation filtered disabled actors before building
+        // buckets. Compare both accumulation and touched state in original
+        // index order, including disabled actors on occupied points.
+        for n in [12usize, 31, 32, 96] {
+            let mut bodies = Vec::new();
+            for i in 0..n {
+                let mut b = body(i as u32 + 1, ((i % 7) as f32 - 3.0) * 17.0,
+                    ((i / 7) % 3) as f32 * 19.0, i % 4 != 0);
+                if i % 11 == 0 { b.space = Space::Interior(2); }
+                if i % 13 == 0 { b.feet[2] = 200.0; }
+                bodies.push(b);
+            }
+            let enabled = |i: usize| i % 5 != 0;
+            let eager: Vec<_> = bodies.iter().enumerate()
+                .filter_map(|(i, b)| enabled(i).then_some(*b)).collect();
+            let (expected_moves, expected_touched) = separate(&eager, DT);
+            let (actual_moves, actual_touched, _) =
+                separate_admitted(&bodies, DT, enabled);
+            let mut j = 0;
+            for i in 0..n {
+                if enabled(i) {
+                    assert_eq!(actual_moves[i], expected_moves[j]);
+                    assert_eq!(actual_touched[i], expected_touched[j]);
+                    j += 1;
+                } else {
+                    assert_eq!(actual_moves[i], [0.0, 0.0]);
+                    assert!(!actual_touched[i]);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn isolated_residents_need_no_presence_reads() {
+        let bodies: Vec<_> = (0..256).map(|i| {
+            let mut b = body(i + 1, i as f32 * 100.0, 0.0, true);
+            if i % 2 == 0 { b.space = Space::Interior(i + 2); }
+            b
+        }).collect();
+        let mut reads = 0;
+        let (moves, touched, _) = separate_admitted(&bodies, DT, |_| {
+            reads += 1;
+            true
+        });
+        assert_eq!(reads, 0);
+        assert!(moves.iter().all(|m| *m == [0.0, 0.0]));
+        assert!(touched.iter().all(|t| !t));
     }
 
     #[test]

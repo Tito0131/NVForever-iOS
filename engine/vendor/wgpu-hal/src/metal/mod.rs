@@ -1734,6 +1734,56 @@ pub struct BindGroup {
 
     argument_buffers: Vec<Retained<ProtocolObject<dyn MTLBuffer>>>,
     resources_to_use: HashMap<NonNull<ProtocolObject<dyn MTLResource>>, UseResourceInfo>,
+    #[cfg(target_os = "ios")]
+    render_use_batches: Vec<ResourceUseBatch>,
+    #[cfg(target_os = "ios")]
+    compute_use_batches: Vec<ResourceUseBatch>,
+}
+
+// Group only identical declarations, never widen usage or shader stages.
+// These pointers have the same lifetime contract as resources_to_use.
+#[cfg(target_os = "ios")]
+#[derive(Debug)]
+struct ResourceUseBatch {
+    uses: MTLResourceUsage,
+    stages: MTLRenderStages,
+    resources: Vec<NonNull<ProtocolObject<dyn MTLResource>>>,
+}
+
+#[cfg(target_os = "ios")]
+fn append_resource_use_batch(
+    batches: &mut Vec<ResourceUseBatch>,
+    resource: NonNull<ProtocolObject<dyn MTLResource>>,
+    uses: MTLResourceUsage,
+    stages: MTLRenderStages,
+) {
+    if let Some(batch) = batches.iter_mut().find(|b| b.uses == uses && b.stages == stages) {
+        batch.resources.push(resource);
+    } else {
+        batches.push(ResourceUseBatch { uses, stages, resources: vec![resource] });
+    }
+}
+
+#[cfg(target_os = "ios")]
+impl BindGroup {
+    fn prepare_resource_use_batches(&mut self) {
+        for (&resource, info) in &self.resources_to_use {
+            append_resource_use_batch(&mut self.render_use_batches, resource, info.uses, info.stages);
+            if info.visible_in_compute {
+                append_resource_use_batch(&mut self.compute_use_batches, resource, info.uses, MTLRenderStages::empty());
+            }
+        }
+    }
+}
+
+// Work census, not GPU timing: declaration count and actual native calls.
+#[cfg(target_os = "ios")]
+static RESOURCE_USE_COUNTS: [atomic::AtomicU64; 2] =
+    [const { atomic::AtomicU64::new(0) }; 2];
+
+#[cfg(target_os = "ios")]
+pub fn platinum_resource_use_counts() -> [u64; 2] {
+    core::array::from_fn(|i| RESOURCE_USE_COUNTS[i].load(atomic::Ordering::Relaxed))
 }
 
 impl crate::DynBindGroup for BindGroup {}
@@ -1918,6 +1968,9 @@ impl Fence {
         let mut max_value = *self.sync.0.lock();
         let pending_command_buffers = self.pending_command_buffers.read();
         for &(value, ref cmd_buf) in pending_command_buffers.iter() {
+            // The completion callback already proves these earlier fence
+            // values. Avoid Objective-C status queries for that prefix.
+            if value <= max_value { continue; }
             match cmd_buf.status() {
                 MTLCommandBufferStatus::Completed | MTLCommandBufferStatus::Error => {
                     max_value = value;

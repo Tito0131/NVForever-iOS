@@ -305,8 +305,11 @@ impl<B: Material, E: MaterialExtension> Material for ExtendedMaterial<B, E> {
     }
 
     fn platinum_compact_transmission_safe(&self) -> bool {
-        // Only the replacement shader is explicitly audited for the compact ABI.
+        // The extension owns the audited replacement shader, but an
+        // independently requested base-material scene read is not covered.
         self.extension.platinum_compact_transmission_safe()
+            && !self.base.reads_view_transmission_texture()
+            && !self.base.reads_transmission_in_transparent_pass()
     }
 
     fn render_before_transmission(&self) -> bool {

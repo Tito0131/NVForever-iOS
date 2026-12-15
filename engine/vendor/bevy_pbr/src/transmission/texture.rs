@@ -132,22 +132,36 @@ pub fn prepare_core_3d_transmission_textures(
         // Avoid the extra material walk when the active viewport is already
         // full size or when this is the normal desktop path.
         let viewport = view.main_pass_viewport(resolution_override);
-        let real_copy_safe = demand_enabled && real_reader && transmission.steps > 0
+        let (real_copy_safe, real_compact_safe) = if demand_enabled && real_reader
+            && transmission.steps > 0
             && (viewport.x != 0 || viewport.y != 0 || viewport.z < physical_target_size.x
                 || viewport.w < physical_target_size.y)
-            && transmissive_3d_phase.items.values().filter(|item| !item.before_copy).all(|item| {
+        {
+            // Prove the copy and compact-backing requirements in one pass
+            // over each retained phase. Never repeat a scene-material walk
+            // just because a view qualifies for the smaller allocation.
+            let mut compact = true;
+            let real = transmissive_3d_phase.items.values().filter(|item| !item.before_copy).all(|item| {
                 render_material_instances.instances.get(&item.entity.1)
                     .and_then(|instance| render_materials.get(instance.asset_id))
-                    .is_some_and(|material| material.platinum_real_transmission_viewport_safe)
-            })
-            && transparent_3d_phases.get(&view.retained_view_entity).is_some_and(|phase| {
+                    .is_some_and(|material| {
+                        compact &= material.platinum_compact_transmission_safe;
+                        material.platinum_real_transmission_viewport_safe
+                    })
+            });
+            let late = real && transparent_3d_phases.get(&view.retained_view_entity).is_some_and(|phase| {
                 phase.items.values().all(|item| {
                     render_material_instances.instances.get(&item.entity.1)
                         .and_then(|instance| render_materials.get(instance.asset_id))
-                        .is_some_and(|material| !material.reads_transmission_in_transparent_pass
-                            || material.platinum_late_transmission_viewport_safe)
+                        .is_some_and(|material| {
+                            if !material.reads_transmission_in_transparent_pass { return true; }
+                            compact &= material.platinum_compact_transmission_safe;
+                            material.platinum_late_transmission_viewport_safe
+                        })
                 })
             });
+            (real && late, real && late && compact)
+        } else { (false, false) };
         let (needed, late_copy_only) = copy_plan(transmission.steps, real_reader, late_reader);
         if demand_enabled {
             let slot = if !needed { 0 } else if late_copy_only { 1 } else { 2 };
@@ -168,20 +182,7 @@ pub fn prepare_core_3d_transmission_textures(
         // a stronger, explicit pixel-coordinate proof for every reader.
         let compact_proof = cfg!(target_os = "ios") && copy_safe && msaa.samples() == 1
             && viewport.x == 0 && viewport.y == 0
-            && (if late_copy_only { compact_safe } else {
-                transmissive_3d_phase.items.values().filter(|item| !item.before_copy).all(|item| {
-                    render_material_instances.instances.get(&item.entity.1)
-                        .and_then(|instance| render_materials.get(instance.asset_id))
-                        .is_some_and(|material| material.platinum_compact_transmission_safe)
-                }) && transparent_3d_phases.get(&view.retained_view_entity).is_some_and(|phase| {
-                    phase.items.values().all(|item| {
-                        render_material_instances.instances.get(&item.entity.1)
-                            .and_then(|instance| render_materials.get(instance.asset_id))
-                            .is_some_and(|material| !material.reads_transmission_in_transparent_pass
-                                || material.platinum_compact_transmission_safe)
-                    })
-                })
-            });
+            && if late_copy_only { compact_safe } else { real_compact_safe };
         let snapshot_size = super::node::platinum_snapshot_extent(physical_target_size, viewport, compact_proof);
         if snapshot_size != physical_target_size {
             COMPACT_SNAPSHOTS[0].fetch_add(1, core::sync::atomic::Ordering::Relaxed);

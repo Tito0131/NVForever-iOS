@@ -8,11 +8,12 @@
 //! `queue_submit`. [observed 2026-11-03, docs/design/frame-rate-audit.md §5] It was about
 //! 0.8 ms of `queue_submit`'s 1.2 ms at Goodsprings.
 //!
-//! A thread of its own polls the device (without waiting) every millisecond, so a frame's
-//! submissions are dropped soon after the GPU finishes them, while the render thread
-//! records the next frame, and `queue_submit` finds them done. The work and the callbacks
-//! (buffer mappings, work-done notices) are the same; they only run on this thread.
-//! Nothing drawn changes.
+//! A dedicated thread polls the device without waiting so finished submissions can
+//! be dropped off the render thread. The desktop path polls periodically; the iOS
+//! completion-driven path receives native fence notifications, batched per render
+//! update when enabled, and retains its busy/idle watchdog. Queue submission also
+//! maintains completed work. Fence signals, mappings and work-done notices retain
+//! their normal contracts; nothing drawn changes.
 //!
 //! [`quiet`]: a caller that needs no Vulkan call from this thread for a while (DLSS Frame
 //! Generation's live switch, `slSetFeatureLoaded`, "no other DXGI/D3D/Vulkan APIs should be
@@ -123,7 +124,8 @@ pub fn stop() {
 /// The polling thread while it runs.
 static POLLER: Mutex<Option<Poller>> = Mutex::new(None);
 
-/// A thread calling `poll` every [`PERIOD`] until stopped or until `poll` fails.
+/// A dedicated cleanup thread using either periodic polls or native completion
+/// notifications plus a bounded watchdog, until stopped or until polling fails.
 struct Poller {
     stop: Arc<AtomicBool>,
     thread: JoinHandle<()>,

@@ -336,6 +336,9 @@ impl Plugin for PipelinedRenderingPlugin {
                             bevy_log::info_span!("sub app", name = ?RenderApp).entered();
                         #[cfg(target_os="ios")]
                         let update_at=std::time::Instant::now();
+                        #[cfg(target_os = "ios")]
+                        wgpu::hal::metal::platinum_with_completion_batch(|| render_app.update());
+                        #[cfg(not(target_os = "ios"))]
                         render_app.update();
                         // Publish before the channel send. The next update cannot
                         // begin until the consumer returns this exact SubApp.

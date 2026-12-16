@@ -11,3 +11,6 @@ mod stream_scratch;
 
 #[path = "../../engine/vendor/bevy_render/src/platinum_handoff_policy.rs"]
 mod handoff;
+
+#[path = "../../engine/vendor/wgpu-hal/src/metal/platinum_completion_batch.rs"]
+mod completion_batch;

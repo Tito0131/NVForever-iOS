@@ -25,6 +25,8 @@ mod command;
 mod conv;
 mod device;
 #[cfg(target_os = "ios")]
+mod platinum_completion_batch;
+#[cfg(target_os = "ios")]
 mod platinum_icb;
 #[cfg(target_os = "ios")]
 pub use platinum_icb::{
@@ -803,6 +805,11 @@ mod platinum_gpu {
         let _reset = Reset(KIND.with(|k| k.replace(kind.min(3))));
         f()
     }
+    // Finalization may contain screenshot or readback callbacks. Keep that
+    // path on its original immediate cleanup wake rather than batching it.
+    pub(super) fn immediate_cleanup() -> bool {
+        KIND.with(|kind| kind.get() == 3)
+    }
     // Reuse the existing native fence completion handler to count nonempty
     // graph submissions in flight. This does not count displayed frames.
     // The wait is only used by the late-drawable path, which otherwise has
@@ -1236,29 +1243,128 @@ pub fn platinum_gpu_labels() -> ([u64; 4], Vec<(String, [u64; 5])>, u64) {
     platinum_gpu::labels()
 }
 
-// Wake the existing wgpu cleanup worker from the *existing* completion
-// handler. No additional Metal event, command buffer, or callback is needed.
-// A parked thread's unpark token coalesces multiple completed submissions.
+// Wake the existing wgpu cleanup worker from the existing Metal command
+// buffer completion handler. Each native fence and graph admission signal is
+// still published separately; only the extra cleanup-worker wake is batched.
 #[cfg(target_os = "ios")]
 static PLATINUM_COMPLETION_POLLER: Mutex<Option<std::thread::Thread>> = Mutex::new(None);
 #[cfg(target_os = "ios")]
+static PLATINUM_COMPLETION_POLLER_ACTIVE: atomic::AtomicBool = atomic::AtomicBool::new(false);
+#[cfg(target_os = "ios")]
 static PLATINUM_COMPLETION_WAKE_COUNT: atomic::AtomicU64 = atomic::AtomicU64::new(0);
+#[cfg(target_os = "ios")]
+static PLATINUM_COMPLETION_BATCHES: atomic::AtomicU64 = atomic::AtomicU64::new(0);
+#[cfg(target_os = "ios")]
+static PLATINUM_COMPLETION_BATCHED_SUBMITS: atomic::AtomicU64 = atomic::AtomicU64::new(0);
+#[cfg(target_os = "ios")]
+static PLATINUM_COMPLETION_BATCHED_CALLBACKS: atomic::AtomicU64 = atomic::AtomicU64::new(0);
+#[cfg(target_os = "ios")]
+static PLATINUM_COMPLETION_BATCH_NOTIFICATIONS: atomic::AtomicU64 = atomic::AtomicU64::new(0);
 
-/// Register or remove the engine-owned cleanup worker. The watchdog in the
-/// worker remains responsible for non-submit work and shutdown.
+#[cfg(target_os = "ios")]
+std::thread_local! {
+    static PLATINUM_RENDER_COMPLETION_BATCH: core::cell::RefCell<Option<Arc<platinum_completion_batch::CompletionBatch>>> =
+        const { core::cell::RefCell::new(None) };
+}
+
+/// Register or remove the engine-owned cleanup worker. The existing bounded
+/// watchdog still handles non-submit work, failed submits and shutdown.
 #[cfg(target_os = "ios")]
 pub fn platinum_set_completion_poller(worker: Option<std::thread::Thread>) {
-    *PLATINUM_COMPLETION_POLLER.lock() = worker;
+    let mut slot = PLATINUM_COMPLETION_POLLER.lock();
+    let active = worker.is_some();
+    *slot = worker;
+    PLATINUM_COMPLETION_POLLER_ACTIVE.store(active, atomic::Ordering::Release);
 }
 #[cfg(target_os = "ios")]
 pub fn platinum_completion_wake_count() -> u64 {
     PLATINUM_COMPLETION_WAKE_COUNT.load(atomic::Ordering::Relaxed)
 }
 #[cfg(target_os = "ios")]
+pub fn platinum_completion_batching_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var_os("NVF_PLATINUM_COMPLETION_BATCHING").as_deref()
+            == Some(std::ffi::OsStr::new("1"))
+    })
+}
+#[cfg(target_os = "ios")]
+pub fn platinum_completion_batch_totals() -> [u64; 4] {
+    use atomic::Ordering::Relaxed;
+    [
+        PLATINUM_COMPLETION_BATCHES.load(Relaxed),
+        PLATINUM_COMPLETION_BATCHED_SUBMITS.load(Relaxed),
+        PLATINUM_COMPLETION_BATCHED_CALLBACKS.load(Relaxed),
+        PLATINUM_COMPLETION_BATCH_NOTIFICATIONS.load(Relaxed),
+    ]
+}
+#[cfg(target_os = "ios")]
 fn platinum_wake_completion_poller() {
     if let Some(worker) = PLATINUM_COMPLETION_POLLER.lock().as_ref() {
         PLATINUM_COMPLETION_WAKE_COUNT.fetch_add(1, atomic::Ordering::Relaxed);
         worker.unpark();
+    }
+}
+#[cfg(target_os = "ios")]
+fn platinum_release_completion_batch(batch: &platinum_completion_batch::CompletionBatch) {
+    if batch.release() {
+        PLATINUM_COMPLETION_BATCH_NOTIFICATIONS.fetch_add(1, atomic::Ordering::Relaxed);
+        platinum_wake_completion_poller();
+    }
+}
+
+/// Scope one render-world update, including preparation and presentation.
+/// The last callback or scope closure requests cleanup once. The watchdog
+/// continues polling independently, so a stalled or failed frame cannot
+/// starve buffer mappings, resource destruction or work-done callbacks.
+/// Submissions outside this thread/scope retain their original wake behavior.
+#[cfg(target_os = "ios")]
+pub fn platinum_with_completion_batch<T>(f: impl FnOnce() -> T) -> T {
+    if !platinum_completion_batching_enabled()
+        || !PLATINUM_COMPLETION_POLLER_ACTIVE.load(atomic::Ordering::Acquire)
+        || PLATINUM_RENDER_COMPLETION_BATCH.with(|slot| slot.borrow().is_some())
+    {
+        return f();
+    }
+
+    struct Seal;
+    impl Drop for Seal {
+        fn drop(&mut self) {
+            let batch = PLATINUM_RENDER_COMPLETION_BATCH.with(|slot| slot.borrow_mut().take());
+            if let Some(batch) = batch {
+                platinum_release_completion_batch(&batch);
+            }
+        }
+    }
+    PLATINUM_RENDER_COMPLETION_BATCH.with(|slot| {
+        *slot.borrow_mut() = Some(Arc::new(platinum_completion_batch::CompletionBatch::new()));
+    });
+    PLATINUM_COMPLETION_BATCHES.fetch_add(1, atomic::Ordering::Relaxed);
+    let _seal = Seal;
+    f()
+}
+
+#[cfg(target_os = "ios")]
+fn platinum_register_completion_batch() -> Option<Arc<platinum_completion_batch::CompletionBatch>> {
+    // Explicit finalization (including screenshots/readbacks) stays immediate.
+    if platinum_gpu::immediate_cleanup() {
+        return None;
+    }
+    PLATINUM_RENDER_COMPLETION_BATCH.with(|slot| {
+        let batch = slot.borrow().as_ref().cloned()?;
+        batch.register();
+        PLATINUM_COMPLETION_BATCHED_SUBMITS.fetch_add(1, atomic::Ordering::Relaxed);
+        Some(batch)
+    })
+}
+
+#[cfg(target_os = "ios")]
+fn platinum_notify_completion(batch: Option<&platinum_completion_batch::CompletionBatch>) {
+    if let Some(batch) = batch {
+        PLATINUM_COMPLETION_BATCHED_CALLBACKS.fetch_add(1, atomic::Ordering::Relaxed);
+        platinum_release_completion_batch(batch);
+    } else {
+        platinum_wake_completion_poller();
     }
 }
 
@@ -1354,20 +1460,6 @@ impl crate::Queue for Queue {
 
             let extra_command_buffer = {
                 let fence_sync = Arc::clone(&signal_fence.sync);
-                // Nonempty tagged graph submissions already have a native
-                // final-command-buffer fence handler. Track completion here
-                // rather than introducing another handler or queue submission.
-                #[cfg(target_os = "ios")]
-                let tracked_graph = platinum_gpu::track_graph_submission(!command_buffers.is_empty());
-                let block = block2::RcBlock::new(move |_cmd_buf| {
-                    *fence_sync.0.lock() = signal_value;
-                    fence_sync.1.notify_all();
-                    #[cfg(target_os = "ios")]
-                    if tracked_graph { platinum_gpu::finish_graph_submission(); }
-                    #[cfg(target_os = "ios")]
-                    platinum_wake_completion_poller();
-                });
-
                 let raw = match command_buffers.last() {
                     Some(&cmd_buf) => cmd_buf.raw.clone(),
                     None => {
@@ -1379,6 +1471,21 @@ impl crate::Queue for Queue {
                             .ok_or(crate::DeviceError::Lost)?
                     }
                 };
+                // Register completion accounting only after native acquisition
+                // succeeds. Preserve the existing per-submit graph fence tracking.
+                #[cfg(target_os = "ios")]
+                let tracked_graph = platinum_gpu::track_graph_submission(!command_buffers.is_empty());
+                #[cfg(target_os = "ios")]
+                let completion_batch = platinum_register_completion_batch();
+                let block = block2::RcBlock::new(move |_cmd_buf| {
+                    *fence_sync.0.lock() = signal_value;
+                    fence_sync.1.notify_all();
+                    #[cfg(target_os = "ios")]
+                    if tracked_graph { platinum_gpu::finish_graph_submission(); }
+                    #[cfg(target_os = "ios")]
+                    platinum_notify_completion(completion_batch.as_deref());
+                });
+
                 raw.setLabel(Some(ns_string!("(wgpu internal) Signal")));
                 unsafe { raw.addCompletedHandler(block2::RcBlock::as_ptr(&block)) };
 

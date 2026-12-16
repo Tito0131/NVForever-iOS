@@ -3,12 +3,12 @@
 //! CAMetalDisplayLink is deferred until the renderer owns drawable lifetime.
 use std::cell::{Cell, RefCell};
 use std::ffi::{c_char, c_void};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 use objc2_foundation::MainThreadMarker;
 
-static REQUESTED: AtomicBool = AtomicBool::new(false);
-static OWNS_FRAME: AtomicBool = AtomicBool::new(false);
+static REQUESTED: AtomicU32 = AtomicU32::new(0);
+static OWNED_HZ: AtomicU32 = AtomicU32::new(0);
 static CALLBACKS: AtomicU64 = AtomicU64::new(0);
 static ADMITTED: AtomicU64 = AtomicU64::new(0);
 static FALLBACKS: AtomicU64 = AtomicU64::new(0);
@@ -34,7 +34,12 @@ impl Recovery {
 }
 // Use the display's target timestamps, not CPU arrival intervals. Allow
 // sub-millisecond timestamp rounding while rejecting extra 120 Hz ticks.
-const MIN_TARGET_INTERVAL: f64 = 1.0 / 60.0 - 0.0005;
+fn native_rate(cap: u32) -> u32 {
+    if matches!(cap, 30 | 60) { cap } else { 0 }
+}
+fn owns_target(requested: u32, admitted: u32) -> bool {
+    requested != 0 && requested == admitted
+}
 const MAX_EXPIRED_TICKS: u8 = 4;
 static RATE_REJECTS: AtomicU64 = AtomicU64::new(0);
 static EXPIRED_TICKS: AtomicU64 = AtomicU64::new(0);
@@ -47,8 +52,9 @@ struct Tick { arrival: Instant, target: f64 }
 fn valid_target(target: f64, media_now: f64) -> bool {
     target.is_finite() && media_now.is_finite() && target > media_now
 }
-fn cadence_allows(last: Option<f64>, target: f64) -> bool {
-    last.is_none_or(|last| target - last >= MIN_TARGET_INTERVAL)
+fn cadence_allows(last: Option<f64>, target: f64, hz: u32) -> bool {
+    native_rate(hz) != 0
+        && last.is_none_or(|last| target - last >= 1.0 / f64::from(hz) - 0.0005)
 }
 
 type Obj = *mut c_void;
@@ -94,14 +100,16 @@ unsafe fn double0(o: Obj, s: &std::ffi::CStr) -> f64 {
     let f: unsafe extern "C" fn(Obj, Obj) -> f64 = unsafe { std::mem::transmute(objc_msgSend as *const ()) };
     unsafe { f(o, sel_registerName(s.as_ptr())) }
 }
-unsafe fn set_range(o: Obj) {
+unsafe fn set_range(o: Obj, hz: u32) {
+    let rate = hz as f32;
     let f: unsafe extern "C" fn(Obj, Obj, FrameRateRange) = unsafe { std::mem::transmute(objc_msgSend as *const ()) };
-    unsafe { f(o, sel_registerName(c"setPreferredFrameRateRange:".as_ptr()), FrameRateRange { minimum: 60.0, maximum: 60.0, preferred: 60.0 }) }
+    unsafe { f(o, sel_registerName(c"setPreferredFrameRateRange:".as_ptr()), FrameRateRange { minimum: rate, maximum: rate, preferred: rate }) }
 }
 
 thread_local! {
     static LAST_TICK: Cell<Option<Tick>> = const { Cell::new(None) };
     static LIFECYCLE_EPOCH: Cell<u64> = const { Cell::new(0) };
+    static RATE: Cell<u32> = const { Cell::new(0) };
     static LINK: RefCell<Option<DisplayLink>> = const { RefCell::new(None) };
     static RECOVERY: Cell<Recovery> = const { Cell::new(Recovery { failures: 0, retry_at: None }) };
 }
@@ -116,7 +124,7 @@ struct DisplayLink {
     admitted_target: Option<f64>, expired_in_a_row: u8,
 }
 impl DisplayLink {
-    fn new(_main: MainThreadMarker) -> Option<Self> {
+    fn new(_main: MainThreadMarker, hz: u32) -> Option<Self> {
         unsafe {
             let mut cls = objc_getClass(c"PlatinumDisplayTickTarget".as_ptr());
             if cls.is_null() {
@@ -142,7 +150,7 @@ impl DisplayLink {
             if object.is_null() { return None; }
             let result = Self { object, created: Instant::now(), consumed: None, admitted_target: None, expired_in_a_row: 0 };
             // iOS 16+ deployment target; preferredFrameRateRange is available from iOS 15.
-            set_range(object);
+            set_range(object, hz);
             let runloop = obj0(objc_getClass(c"NSRunLoop".as_ptr()), c"mainRunLoop");
             let mode = NSRunLoopCommonModes;
             if runloop.is_null() || mode.is_null() { return None; }
@@ -160,8 +168,9 @@ impl Drop for DisplayLink {
     }
 }
 
-pub(crate) fn request(on: bool) { REQUESTED.store(on, Relaxed); }
-pub(crate) fn owns_frame() -> bool { REQUESTED.load(Relaxed) && OWNS_FRAME.load(Relaxed) }
+pub(crate) fn request(cap: u32) { REQUESTED.store(native_rate(cap), Relaxed); }
+pub(crate) fn target_hz() -> u32 { REQUESTED.load(Relaxed) }
+pub(crate) fn owns_frame() -> bool { owns_target(target_hz(), OWNED_HZ.load(Relaxed)) }
 pub(crate) fn totals() -> (u64, u64, u64) {
     (CALLBACKS.load(Relaxed), ADMITTED.load(Relaxed), FALLBACKS.load(Relaxed))
 }
@@ -170,31 +179,34 @@ pub(crate) fn timing_totals() -> (u64,u64,u64,u64) {
         DEADLINE_FALLBACKS.load(Relaxed), LAST_HEADROOM_US.load(Relaxed))
 }
 pub(crate) fn step(eligible: bool) -> Option<(bool, Instant)> {
-    OWNS_FRAME.store(false, Relaxed);
+    OWNED_HZ.store(0, Relaxed);
     let main = MainThreadMarker::new()?;
     let epoch = super::event_loop::platinum_lifecycle_stamp();
-    let changed = LIFECYCLE_EPOCH.with(|previous| previous.replace(epoch) != epoch);
+    let hz = target_hz();
+    let lifecycle_changed = LIFECYCLE_EPOCH.with(|previous| previous.replace(epoch) != epoch);
+    let rate_changed = RATE.with(|previous| previous.replace(hz) != hz);
+    let changed = lifecycle_changed || rate_changed;
     LINK.with(|slot| {
         let mut slot = slot.borrow_mut();
-        if changed || !eligible || !REQUESTED.load(Relaxed) || epoch & 7 != 1 {
+        if changed || !eligible || hz == 0 || epoch & 7 != 1 {
             if slot.take().is_some() { LAST_TICK.with(|tick| tick.set(None)); }
             RECOVERY.with(|r| r.set(Recovery::default()));
             LAST_HEADROOM_US.store(0, Relaxed);
         }
-        if !eligible || !REQUESTED.load(Relaxed) || epoch & 7 != 1 {
+        if !eligible || hz == 0 || epoch & 7 != 1 {
             return None;
         }
         let recovery = RECOVERY.with(Cell::get);
         if slot.is_none() {
             if !recovery.ready(Instant::now()) { return None; }
-            *slot = DisplayLink::new(main);
+            *slot = DisplayLink::new(main, hz);
             if slot.is_none() {
                 RECOVERY.with(|r| { let mut state = r.get(); state.failed(Instant::now()); r.set(state); });
                 FALLBACKS.fetch_add(1, Relaxed);
                 tracing::warn!("Platinum CADisplayLink unavailable; retaining timer pacing");
                 return None;
             }
-            tracing::info!("Platinum CADisplayLink requested at 60 Hz");
+            tracing::info!("Platinum CADisplayLink requested at {hz} Hz");
         }
         let link = slot.as_mut().unwrap();
         let tick = LAST_TICK.with(Cell::get);
@@ -228,11 +240,11 @@ pub(crate) fn step(eligible: bool) -> Option<(bool, Instant)> {
                 }
             } else {
                 link.expired_in_a_row = 0;
-                if cadence_allows(link.admitted_target, tick.target) {
+                if cadence_allows(link.admitted_target, tick.target, hz) {
                     link.admitted_target = Some(tick.target);
                     LAST_HEADROOM_US.store(((tick.target-media_now)*1_000_000.0) as u64, Relaxed);
                     ADMITTED.fetch_add(1, Relaxed);
-                    OWNS_FRAME.store(true, Relaxed);
+                    OWNED_HZ.store(hz, Relaxed);
                     admit = true;
                 } else {
                     RATE_REJECTS.fetch_add(1, Relaxed);
@@ -255,11 +267,34 @@ mod tests {
     #[test]
     fn native_targets_admit_sixty_and_reject_extra_120_hz_ticks() {
         let t = 100.0;
-        assert!(cadence_allows(None,t));
-        assert!(!cadence_allows(Some(t),t + 1.0/120.0));
-        assert!(cadence_allows(Some(t),t + 1.0/60.0));
-        assert!(cadence_allows(Some(t),t + 1.0/30.0));
-        assert!(!cadence_allows(Some(t),t));
+        assert!(cadence_allows(None,t,60));
+        assert!(!cadence_allows(Some(t),t + 1.0/120.0,60));
+        assert!(cadence_allows(Some(t),t + 1.0/60.0,60));
+        assert!(cadence_allows(Some(t),t + 1.0/30.0,60));
+        assert!(!cadence_allows(Some(t),t,60));
+    }
+    #[test]
+    fn supported_rates_and_ownership_follow_thermal_transitions() {
+        for cap in [0, 20, 24, 45, 90, 120] {
+            assert_eq!(native_rate(cap), 0);
+            assert!(!owns_target(native_rate(cap), 60));
+        }
+        for hz in [30, 60] {
+            assert_eq!(native_rate(hz), hz);
+            assert!(owns_target(hz, hz));
+            assert!(!owns_target(hz, 0));
+            assert!(!owns_target(hz, if hz == 30 {60} else {30}));
+        }
+        assert!(!owns_target(0, 0));
+    }
+    #[test]
+    fn thirty_hertz_rejects_extra_sixty_and_120_hertz_ticks() {
+        let t=100.0;
+        for divisor in [120.0, 60.0, 45.0] {
+            assert!(!cadence_allows(Some(t), t + 1.0/divisor, 30));
+        }
+        assert!(cadence_allows(Some(t), t + 1.0/30.0, 30));
+        assert!(cadence_allows(Some(t), t + 1.0/20.0, 30));
     }
     #[test]
     fn watchdog_recovery_is_bounded_and_respects_cooldown() {

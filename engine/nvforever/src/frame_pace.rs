@@ -284,10 +284,10 @@ pub(crate) fn configure_handoff_pacing(world: &mut World) {
         let requested=crate::mobile_performance::runtime_cap(world,pace.cap);
         effective_cap(requested,world.get_resource::<Refresh>().map_or(0,|r|r.vrr_cap))
     });
-    // Native timing owns only 60 FPS frames. Manual 30 FPS, thermal 45/30,
-    // startup and lost display-link callbacks use the existing safety path.
-    let native_requested = cap == 60 && crate::ios_platform::native_display_pacing_requested();
-    winit::platform::ios::platinum_display_request(native_requested);
+    // Both 60 and 30 divide the usual 60/120 Hz display cadence. Keep the
+    // timer for 45/20 and until a valid callback at the requested rate.
+    let native_cap = if crate::ios_platform::native_display_pacing_requested() { cap } else { 0 };
+    winit::platform::ios::platinum_display_request(native_cap);
     let cap = if winit::platform::ios::platinum_display_owns_frame() { 0 } else { cap };
     if cap!=0 || world.contains_resource::<PlatinumFrameAdmission>() {
         world.init_resource::<PlatinumFrameAdmission>();

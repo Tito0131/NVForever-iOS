@@ -27,6 +27,12 @@ mod device;
 #[cfg(target_os = "ios")]
 mod platinum_completion_batch;
 #[cfg(target_os = "ios")]
+mod platinum_submission_policy;
+#[cfg(target_os = "ios")]
+mod platinum_fragment_policy;
+#[cfg(target_os = "ios")]
+pub use device::platinum_fragment_table_totals;
+#[cfg(target_os = "ios")]
 mod platinum_icb;
 #[cfg(target_os = "ios")]
 pub use platinum_icb::{
@@ -491,6 +497,10 @@ struct AdapterShared {
     presentation_timer: time::PresentationTimer,
     #[cfg(target_os = "ios")]
     platinum_icb: Mutex<platinum_icb::Pool>,
+    #[cfg(target_os = "ios")]
+    platinum_probes: OnceLock<(u8, [u8; 4])>,
+    #[cfg(target_os = "ios")]
+    platinum_fragment_path: OnceLock<platinum_fragment_policy::FragmentPath>,
 }
 
 #[cfg(send_sync)]
@@ -515,6 +525,10 @@ impl AdapterShared {
             presentation_timer: time::PresentationTimer::new(),
             #[cfg(target_os = "ios")]
             platinum_icb: Mutex::new(platinum_icb::Pool::default()),
+            #[cfg(target_os = "ios")]
+            platinum_probes: OnceLock::new(),
+            #[cfg(target_os = "ios")]
+            platinum_fragment_path: OnceLock::new(),
         }
     }
 
@@ -571,11 +585,13 @@ impl Queue {
     /// The caller also proves that no clear or pending-write recording exists.
     #[cfg(target_os = "ios")]
     pub fn platinum_can_elide_present_transition(&self) -> bool {
-        self.shared.platinum_retained_present_queue
-            && platinum_gpu::empty_graph_elision_enabled()
-            && self.shared.relay.get().is_none()
-            && self.shared.pending_waits.lock().is_empty()
-            && self.shared.pending_signals.lock().is_empty()
+        platinum_gpu::empty_graph_elision_enabled()
+            && platinum_submission_policy::defer_transitions(
+                self.shared.platinum_retained_present_queue,
+                self.shared.relay.get().is_some(),
+                !self.shared.pending_waits.lock().is_empty(),
+                !self.shared.pending_signals.lock().is_empty(),
+            )
     }
 
     pub unsafe fn queue_from_raw(
@@ -946,8 +962,9 @@ mod platinum_gpu {
     static EMPTY_GRAPH_ELIDED: atomic::AtomicU64 = atomic::AtomicU64::new(0);
     pub(super) fn empty_graph_elision_enabled() -> bool {
         static ENABLED: OnceLock<bool> = OnceLock::new();
-        KIND.with(|k| k.get() == 1) && *ENABLED.get_or_init(||
-            std::env::var_os("NVF_PLATINUM_EMPTY_GRAPH_ELISION").as_deref() != Some(std::ffi::OsStr::new("0")))
+        let enabled = *ENABLED.get_or_init(||
+            std::env::var_os("NVF_PLATINUM_EMPTY_GRAPH_ELISION").as_deref() != Some(std::ffi::OsStr::new("0")));
+        platinum_submission_policy::transition_scope(KIND.with(Cell::get), enabled)
     }
     pub(super) fn record_empty_elision(count: usize) { EMPTY_GRAPH_ELIDED.fetch_add(count as u64, Relaxed); }
     pub(super) fn empty_elided() -> u64 { EMPTY_GRAPH_ELIDED.load(Relaxed) }
@@ -1227,6 +1244,17 @@ pub fn platinum_graph_coverage() -> [u64; 7] { platinum_gpu::graph_coverage() }
 pub fn platinum_empty_graph_elided() -> u64 { platinum_gpu::empty_elided() }
 
 #[cfg(target_os = "ios")]
+static SKIPPED_TRANSITIONS: [atomic::AtomicU64; 2] = [const { atomic::AtomicU64::new(0) }; 2];
+#[cfg(target_os = "ios")]
+pub fn platinum_note_skipped_transition(present: bool) {
+    SKIPPED_TRANSITIONS[present as usize].fetch_add(1, atomic::Ordering::Relaxed);
+}
+#[cfg(target_os = "ios")]
+pub fn platinum_skipped_transitions() -> [u64; 2] {
+    core::array::from_fn(|i| SKIPPED_TRANSITIONS[i].load(atomic::Ordering::Relaxed))
+}
+
+#[cfg(target_os = "ios")]
 pub fn platinum_metal_operations() -> ([u64; 5], [u64; 7]) {
     platinum_gpu::operations()
 }
@@ -1389,10 +1417,7 @@ impl crate::Queue for Queue {
             let retained;
             #[cfg(target_os = "ios")]
             let command_buffers = if command_buffers.len() > 1
-                && platinum_gpu::empty_graph_elision_enabled()
-                && self.shared.relay.get().is_none()
-                && self.shared.pending_waits.lock().is_empty()
-                && self.shared.pending_signals.lock().is_empty()
+                && self.platinum_can_elide_present_transition()
                 && command_buffers.iter().any(|cb| !cb.platinum_has_native_work)
             {
                 let mut kept: Vec<&CommandBuffer> = command_buffers.iter().copied()

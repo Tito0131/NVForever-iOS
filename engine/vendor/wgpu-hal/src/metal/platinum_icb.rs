@@ -82,12 +82,21 @@ static PIPELINE_SUPPORTED: atomic::AtomicU64 = atomic::AtomicU64::new(0);
 static PIPELINE_ERRORS: atomic::AtomicU64 = atomic::AtomicU64::new(0);
 static PIPELINE_SUPPORT_MISSING: atomic::AtomicU64 = atomic::AtomicU64::new(0);
 static PRODUCER_SKIPS: atomic::AtomicU64 = atomic::AtomicU64::new(0);
-static DEVICE_PROBE: OnceLock<u8> = OnceLock::new();
-// Compatibility only: normal pipeline creation must succeed before the
-// same descriptor requests ICB support. Never admits a gameplay pipeline.
-static TEXTURED_PROBE: OnceLock<[u8; 4]> = OnceLock::new();
+// The last probe is telemetry only. Each device chooses its own bindings.
+static DEVICE_PROBE: atomic::AtomicU8 = atomic::AtomicU8::new(0);
+static TEXTURED_PROBE: atomic::AtomicU32 = atomic::AtomicU32::new(0);
 pub fn platinum_icb_textured_probe() -> [u8; 4] {
-    TEXTURED_PROBE.get().copied().unwrap_or([0; 4])
+    TEXTURED_PROBE.load(atomic::Ordering::Relaxed).to_le_bytes()
+}
+
+pub(super) fn compatibility(shared: &AdapterShared) -> (u8, [u8; 4]) {
+    *shared.platinum_probes.get_or_init(|| autoreleasepool(|_| {
+        let device = probe_device(shared);
+        let textured = if device == 1 { probe_textured_pipelines(shared) } else { [0; 4] };
+        DEVICE_PROBE.store(device, atomic::Ordering::Relaxed);
+        TEXTURED_PROBE.store(u32::from_le_bytes(textured), atomic::Ordering::Relaxed);
+        (device, textured)
+    }))
 }
 // Separate vertex-only, depth/coverage-fragment, and color-fragment
 // pipelines. The simple device probe is not proof of real shader support.
@@ -159,7 +168,7 @@ pub fn platinum_icb_note_producer_skip() {
 
 pub fn platinum_icb_pipeline_totals() -> (u8, [u64; 5]) {
     use atomic::Ordering::Relaxed;
-    (DEVICE_PROBE.get().copied().unwrap_or(0), [PIPELINE_REQUESTS.load(Relaxed),
+    (DEVICE_PROBE.load(Relaxed), [PIPELINE_REQUESTS.load(Relaxed),
         PIPELINE_SUPPORTED.load(Relaxed), PIPELINE_ERRORS.load(Relaxed),
         PIPELINE_SUPPORT_MISSING.load(Relaxed), PRODUCER_SKIPS.load(Relaxed)])
 }
@@ -514,10 +523,7 @@ impl Device {
             log::warn!("platinum native ICB suspended: unsupported device or queue retention");
             return;
         }
-        let device_probe = *DEVICE_PROBE.get_or_init(|| autoreleasepool(|_| probe_device(&self.shared)));
-        if device_probe == 1 {
-            TEXTURED_PROBE.get_or_init(|| autoreleasepool(|_| probe_textured_pipelines(&self.shared)));
-        }
+        compatibility(&self.shared);
         let mut p = self.shared.platinum_icb.lock();
         add(5, p.pending.len() as u64);
         p.empty_consumer_frames = next_empty_consumer_frames(

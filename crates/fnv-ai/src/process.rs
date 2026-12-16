@@ -283,6 +283,14 @@ struct Low;
 
 impl Mover for Low {}
 
+impl crate::carry::Agent {
+    /// Only a Follow goal can promote a nominally Low actor. Recheck the
+    /// leader every tick even if this actor hasn't changed cells.
+    pub fn needs_leader_check(&self) -> bool {
+        matches!(self.goal.as_ref(), Some(crate::goal::Goal::Follow(_)))
+    }
+}
+
 impl Ai {
     /// The engine says what is loaded, so that a low-process walk stops where it comes
     /// into the loaded area ([`Ai::low_update`]). `None`: nothing is (headless runs).

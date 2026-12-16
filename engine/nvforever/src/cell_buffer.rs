@@ -55,6 +55,7 @@ pub struct CellBuffer {
     /// Cells actors walked into this frame ([`CellBuffer::carry`]), taken in at the next
     /// [`CellBuffer::remember`].
     carried: std::sync::Mutex<Vec<Key>>,
+    has_carried: std::sync::atomic::AtomicBool,
 }
 
 impl CellBuffer {
@@ -67,6 +68,7 @@ impl CellBuffer {
     /// worldspace `world`.
     pub fn remember(&mut self, world: u32, interior: Option<u32>, exterior: impl Iterator<Item = (i32, i32)>) {
         self.frame += 1;
+        *self.has_carried.get_mut() = false;
         let carried = self.carried.get_mut().map(std::mem::take).unwrap_or_default();
         for k in carried {
             match k {
@@ -93,6 +95,7 @@ impl CellBuffer {
     pub fn carry(&self, space: Space, feet: [f32; 3]) {
         if let Ok(mut c) = self.carried.lock() {
             c.push(key(space, feet));
+            self.has_carried.store(true, std::sync::atomic::Ordering::Release);
         }
     }
 
@@ -124,7 +127,8 @@ impl CellBuffer {
             Key::Interior(c) => self.interior.contains_key(&c) || self.behind_doors.contains(&c),
             Key::Exterior(w, cell) => self.exterior.contains_key(&(w, cell)),
         };
-        remembered || self.carried.lock().is_ok_and(|c| c.contains(&k))
+        remembered || (self.has_carried.load(std::sync::atomic::Ordering::Acquire)
+            && self.carried.lock().is_ok_and(|c| c.contains(&k)))
     }
 
     #[cfg(test)]
@@ -168,34 +172,50 @@ pub fn remember(mut streamer: ResMut<Streamer>, world: Res<WorldData>, sim: Opti
     };
     let s = &mut *streamer;
     // The loading screen's placeholder key is no cell.
-    let drawn = || s.loaded.keys().copied().filter(|&(x, _)| x != i32::MIN);
-    if let (Some(refs), None) = (refs, s.interior) {
-        s.buffer.note_doors(refs, world.world, drawn());
+    let loaded = &s.loaded;
+    let interior = s.interior;
+    let buffer = &mut s.buffer;
+    let drawn = || loaded.keys().copied().filter(|&(x, _)| x != i32::MIN);
+    if let (Some(refs), None) = (refs, interior) {
+        buffer.note_doors(refs, world.world, drawn());
     }
-    let drawn: Vec<(i32, i32)> = drawn().collect();
-    s.buffer.remember(world.world, s.interior, drawn.into_iter());
+    buffer.remember(world.world, interior, drawn());
 }
 
 /// Tell the scripts' game the cells kept, when they change (GetBufferedCells,
 /// GetCellBuffered; `fnv_game::nvse_jip12`): the exterior squares as their cells.
-pub fn tell_game(streamer: Res<Streamer>, script: Option<ResMut<nvf_play::script::ScriptState>>, mut told: Local<Vec<(u32, (i32, i32))>>, mut told_in: Local<Vec<u32>>) {
-    let Some(rt) = script.and_then(|s| s.into_inner().rt.as_mut()) else { return };
-    let (ext, int) = streamer.buffer.cells();
-    let (mut ext, mut int): (Vec<_>, Vec<_>) = (ext.collect(), int.collect());
-    ext.sort_unstable();
-    int.sort_unstable();
-    if *told == ext && *told_in == int {
+pub fn tell_game(streamer: Res<Streamer>, script: Option<ResMut<nvf_play::script::ScriptState>>,
+    mut told: Local<Vec<(u32, (i32, i32))>>, mut told_in: Local<Vec<u32>>,
+    mut last_epoch: Local<Option<u64>>,
+) {
+    let Some(mut script) = script else { *last_epoch = None; return };
+    let Some(rt) = script.rt.as_ref() else { *last_epoch = None; return };
+    let epoch = rt.game.world.presence_epoch();
+    let buffer = &streamer.buffer;
+    // Exact set equality avoids two allocations, two sorts and an ECS
+    // change tick on ScriptState for every unchanged frame. A newly loaded
+    // world still receives a snapshot even with the same cell coordinates.
+    if *last_epoch == Some(epoch)
+        && told.len() == buffer.exterior.len() && told_in.len() == buffer.interior.len()
+        && told.iter().all(|k| buffer.exterior.contains_key(k))
+        && told_in.iter().all(|k| buffer.interior.contains_key(k))
+    {
         return;
     }
-    let g = &mut rt.game;
-    let mut cells: std::collections::BTreeSet<fnv_sim::FormId> = int.iter().map(|&c| fnv_sim::FormId(c)).collect();
-    for &(w, xy) in &ext {
+    *last_epoch = Some(epoch);
+    let (ext, int) = buffer.cells();
+    told.clear();
+    told.extend(ext);
+    told_in.clear();
+    told_in.extend(int);
+    let g = &mut script.rt.as_mut().expect("checked above").game;
+    let mut cells: std::collections::BTreeSet<fnv_sim::FormId> = told_in.iter().map(|&c| fnv_sim::FormId(c)).collect();
+    for &(w, xy) in told.iter() {
         if let Some(c) = g.world.placed.world_grid.get(&fnv_sim::FormId(w)).and_then(|grid| grid.get(&xy)) {
             cells.insert(*c);
         }
     }
     g.set_buffered_cells(cells);
-    (*told, *told_in) = (ext, int);
 }
 
 #[cfg(test)]
@@ -242,6 +262,22 @@ mod tests {
             b.remember(7, None, grid(0, y));
         }
         assert!(!b.holds(Space::World(7), feet((0, -3))), "pushed out");
+    }
+
+    #[test]
+    fn pending_carry_admission_stays_live_and_resets_after_remember() {
+        let mut b = CellBuffer::default();
+        let where_at = Space::World(7);
+        let carried = feet((-10, 12));
+        assert!(!b.holds(where_at, carried));
+        assert!(!*b.has_carried.get_mut());
+        b.carry(where_at, carried);
+        assert!(b.holds(where_at, carried));
+        assert!(!b.holds(Space::World(8), carried));
+        b.remember(7, None, grid(0, 0));
+        assert!(!*b.has_carried.get_mut());
+        assert!(b.holds(where_at, carried));
+        assert!(!b.holds(where_at, feet((-11, 12))));
     }
 
     #[test]

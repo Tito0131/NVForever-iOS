@@ -354,6 +354,12 @@ impl ThermalWorkload {
     // Queue pacing is useful only with confirmed GPU pressure at the
     // gameplay target, not merely CPU activity or a slower thermal cap.
     pub fn pace_graph(&self, cap:u32, status:i32)->bool {
+        // The HAL only sleeps if two real submissions remain outstanding,
+        // and abandons the wait after 8 ms. During OS protection avoid
+        // running ahead even before fresh measurements are available.
+        if status >= 3 {
+            return self.protection_ceiling != 0 && (20..=45).contains(&cap);
+        }
         cap==60 && status<=1 && self.rank>=2 && self.pressure_active
             && self.graph_ms.is_some_and(|v|v>=1000.0/60.0*0.70)
     }
@@ -565,6 +571,20 @@ mod tests {
         assert_eq!(p.cap(60),45,"a new serious event immediately reapplies safety");
         p.update(206_000,true,Some(0));
         assert_eq!(p.cap(60),60,"nominal also releases the safety cap");
+    }
+    #[test]
+    fn serious_protection_prevents_graph_run_ahead_without_inventing_pressure() {
+        let mut p=ThermalWorkload::default();
+        p.update(0,true,Some(3));
+        assert!(p.pace_graph(45,3));
+        assert!(p.pace_graph(30,3));
+        assert!(p.pace_graph(20,3));
+        assert!(!p.pace_graph(60,3));
+        p.update(2000,true,Some(1));
+        assert_eq!(p.cap(60),60);
+        assert!(!p.pace_graph(60,1));
+        p.update(4000,true,Some(6));
+        assert!(p.pace_graph(20,6));
     }
     #[test]
     fn missing_os_status_preserves_confirmed_pressure_but_not_stale_gpu_pacing() {

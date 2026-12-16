@@ -2205,7 +2205,8 @@ impl Core {
             // already at Mid-High walking on into another cell takes that cell along, and so
             // does one going through a door into an interior: interiors behind the loaded
             // area's doors read Mid-Low there (same §3.1; Benny into the presidential suite).
-            let was_high = self.ai.is_high(r.actor);
+            let previous_level = self.ai.level(r.actor);
+            let was_high = previous_level == fnv_ai::ProcessLevel::High;
             // High is independent of the cell buffer, path, and leader. Keep
             // loaded_at above current even on an unchanged high frame.
             let level = if high {
@@ -2220,7 +2221,7 @@ impl Core {
                 // apply. Re-read the buffer after a carry, as before.
                 let mut buffered = streamer.buffer.holds(space, feet);
                 if (new_cell || into_interior)
-                    && carries_cell(false, buffered, new_cell, into_interior, self.ai.level(r.actor))
+                    && carries_cell(false, buffered, new_cell, into_interior, previous_level)
                 {
                     streamer.buffer.carry(space, feet);
                     buffered = streamer.buffer.holds(space, feet);
@@ -2228,7 +2229,7 @@ impl Core {
                 // Only travelling actors can arrive along a path. Preserve the
                 // complete remaining-path test and follower promotion.
                 let coming = a.activity == fnv_ai::Activity::Travelling
-                    && (buffered || self.ai.follows_near_leader(r.actor))
+                    && (buffered || (a.needs_leader_check() && self.ai.follows_near_leader(r.actor)))
                     && a.walker.follower.as_ref().is_some_and(|f| {
                         let _span = info_span!("ai::coming_scan").entered();
                         scans += 1;
@@ -2241,6 +2242,11 @@ impl Core {
                     });
                 level_for(false, coming, !coming && buffered)
             };
+            // set_level only adjusts a Low request for a follower. Keep
+            // that live check and all real transitions, including promotions.
+            if level == previous_level && (level != fnv_ai::ProcessLevel::Low || !a.needs_leader_check()) {
+                continue;
+            }
             if self.ai.set_level(game, r.actor, level) {
                 changes += 1;
                 let line = format!(

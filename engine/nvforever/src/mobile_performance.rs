@@ -858,7 +858,6 @@ fn thermal_update(
                 runtime.workload.observe_pressure(cpu,gpu,cap,status);
                 runtime.workload.recover_discretionary(now,status);
             }
-            wgpu::hal::metal::platinum_set_thermal_graph_pacing(runtime.workload.pace_graph(cap,status));
         } else {
             thermal_probe.reset();
             if discretionary {
@@ -870,8 +869,13 @@ fn thermal_update(
             } else {
                 runtime.workload.clear_pressure();
             }
-            wgpu::hal::metal::platinum_set_thermal_graph_pacing(false);
         }
+        // OS safety is independent of benchmark consent. Queue pacing
+        // remains bounded and cannot change simulation or selected resolution.
+        let pace_graph = !boundary && !runtime.suspended && gameplay
+            && status.is_some_and(|status| (discretionary || status >= 3)
+                && runtime.workload.pace_graph(runtime.effective_cap(pace.as_ref().map_or(60,|p|p.cap)),status));
+        wgpu::hal::metal::platinum_set_thermal_graph_pacing(pace_graph);
         if previous_workload!=runtime.workload.rank || previous_ceiling!=runtime.workload.protection_ceiling {
             info!("native thermal workload: rank {} -> {}, protection ceiling {} -> {}, resolution_auto={consent}",previous_workload,runtime.workload.rank,previous_ceiling,runtime.workload.protection_ceiling);
         }

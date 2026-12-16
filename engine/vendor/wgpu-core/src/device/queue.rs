@@ -1383,9 +1383,14 @@ impl Queue {
 
                     let mut first_error = None;
 
-                    //TODO: if multiple command buffers are submitted, we can re-use the last
-                    // native command buffer of the previous chain instead of always creating
-                    // a temporary one, since the chains are not finished.
+                    // Metal transition methods are no-ops. On the renderer's
+                    // retained, ordered queue, allocate Transit only on the
+                    // first real clear. Preserve a buffer for empty submissions.
+                    #[cfg(all(target_os = "ios", metal))]
+                    let lazy_metal = self.raw().as_any().downcast_ref::<hal::metal::Queue>()
+                        .is_some_and(hal::metal::Queue::platinum_can_elide_present_transition);
+                    #[cfg(not(all(target_os = "ios", metal)))]
+                    let lazy_metal = false;
 
                     // finish all the command buffers first
                     for command_buffer in command_buffers {
@@ -1461,64 +1466,76 @@ impl Queue {
                             break 'error Err(e.into());
                         }
 
-                        // execute resource transitions
-                        if let Err(e) = baked.encoder.open_pass(hal_label(
-                            Some("(wgpu internal) Transit"),
-                            self.device.instance_flags,
-                        )) {
-                            break 'error Err(e.into());
-                        }
-
-                        //Note: locking the trackers has to be done after the storages
-                        let mut trackers = self.device.trackers.lock();
-                        if let Err(e) =
-                            baked.initialize_buffer_memory(&mut trackers, &submission.snatch_guard)
-                        {
-                            break 'error Err(e.into());
-                        }
-                        if let Err(e) = baked.initialize_texture_memory(
-                            &mut trackers,
-                            &self.device,
-                            &submission.snatch_guard,
-                        ) {
-                            break 'error Err(e.into());
-                        }
-
-                        //Note: stateless trackers are not merged:
-                        // device already knows these resources exist.
-                        CommandEncoder::insert_barriers_from_device_tracker(
-                            baked.encoder.raw.as_mut(),
-                            &mut trackers,
-                            &baked.trackers,
-                            &submission.snatch_guard,
-                        );
-
-                        if let Err(e) = baked.encoder.close_and_push_front() {
-                            break 'error Err(e.into());
-                        }
-
-                        // Transition surface textures into `Present` state.
-                        // Note: we could technically do it after all of the command buffers,
-                        // but here we have a command encoder by hand, so it's easier to use it.
-                        if !used_surface_textures.is_empty() {
+                        let defer = lazy_metal && !baked.encoder.list.is_empty();
+                        if !defer {
                             if let Err(e) = baked.encoder.open_pass(hal_label(
-                                Some("(wgpu internal) Present"),
+                                Some("(wgpu internal) Transit"),
                                 self.device.instance_flags,
                             )) {
                                 break 'error Err(e.into());
                             }
-                            let texture_barriers = trackers
-                                .textures
-                                .set_from_usage_scope_and_drain_transitions(
-                                    &used_surface_textures,
-                                    &submission.snatch_guard,
-                                )
-                                .collect::<Vec<_>>();
-                            unsafe {
-                                baked.encoder.raw.transition_textures(&texture_barriers);
-                            };
-                            if let Err(e) = baked.encoder.close() {
+                        }
+
+                        // Lock trackers after storages. Initialization still
+                        // validates resources and updates all discard state.
+                        let mut trackers = self.device.trackers.lock();
+                        if let Err(e) = baked.initialize_buffer_memory(
+                            &mut trackers, &submission.snatch_guard,
+                        ) {
+                            break 'error Err(e);
+                        }
+                        if let Err(e) = baked.initialize_texture_memory(
+                            &mut trackers, &self.device, &submission.snatch_guard,
+                        ) {
+                            break 'error Err(e);
+                        }
+
+                        if baked.encoder.is_open {
+                            CommandEncoder::insert_barriers_from_device_tracker(
+                                baked.encoder.raw.as_mut(),
+                                &mut trackers,
+                                &baked.trackers,
+                                &submission.snatch_guard,
+                            );
+                            if let Err(e) = baked.encoder.close_and_push_front() {
                                 break 'error Err(e.into());
+                            }
+                        } else {
+                            // Drain both trackers in full without allocating
+                            // barrier vectors or calling a closed HAL encoder.
+                            debug_assert!(defer);
+                            trackers.buffers.set_from_tracker_and_drain_transitions(
+                                &baked.trackers.buffers, &submission.snatch_guard,
+                            ).for_each(drop);
+                            trackers.textures.set_from_tracker_and_drain_transitions(
+                                &baked.trackers.textures, &submission.snatch_guard,
+                            ).for_each(drop);
+                            #[cfg(all(target_os = "ios", metal))]
+                            hal::metal::platinum_note_skipped_transition(false);
+                        }
+
+                        if !used_surface_textures.is_empty() {
+                            if !defer {
+                                if let Err(e) = baked.encoder.open_pass(hal_label(
+                                    Some("(wgpu internal) Present"),
+                                    self.device.instance_flags,
+                                )) {
+                                    break 'error Err(e.into());
+                                }
+                            }
+                            let barriers = trackers.textures.set_from_usage_scope_and_drain_transitions(
+                                &used_surface_textures, &submission.snatch_guard,
+                            );
+                            if defer {
+                                barriers.for_each(drop);
+                                #[cfg(all(target_os = "ios", metal))]
+                                hal::metal::platinum_note_skipped_transition(true);
+                            } else {
+                                let barriers = barriers.collect::<Vec<_>>();
+                                unsafe { baked.encoder.raw.transition_textures(&barriers); }
+                                if let Err(e) = baked.encoder.close() {
+                                    break 'error Err(e.into());
+                                }
                             }
                             used_surface_textures = track::TextureUsageScope::default();
                         }

@@ -41,7 +41,7 @@ pub(crate) fn handoff_pacing_enabled()->bool {
         && BENCHMARK.get().and_then(|b|b.handoff_pacing).unwrap_or(true)
 }
 // Stage 10: request native admission on the eligible A19 gameplay path.
-// Timer admission remains the watchdog, non-60-cap and benchmark fallback.
+// Timer admission remains the watchdog and fallback for other caps or benchmarks.
 pub(crate) fn native_display_pacing_requested()->bool {
     handoff_pacing_enabled()
         && BENCHMARK.get().map_or(true,|b|b.native_display_pacing.unwrap_or(!b.full_render_diagnostics))
@@ -96,8 +96,10 @@ fn benchmark_setup(doc:&Path)->String {
     // validation, preparation and consumer gates and the ordinary draw fallback.
     // Explicit native_icb:false in the Documents benchmark file rolls it back.
     std::env::set_var("NVF_PLATINUM_NATIVE_ICB","1");
-    // Resource ABI changes require explicit device A/B validation before default adoption.
-    std::env::set_var("NVF_PLATINUM_FRAGMENT_ARGUMENT_BUFFERS","0");
+    // Only the known A19 profile tries automatic detection. Metal checks
+    // ordinary and ICB variants before committing to an adapter-wide layout.
+    let fragment_mode = if direct_default { "auto" } else { "0" };
+    std::env::set_var("NVF_PLATINUM_FRAGMENT_ARGUMENT_BUFFERS", fragment_mode);
     std::env::set_var("NVF_PLATINUM_PERSISTENT_HIZ","1");
     std::env::set_var("NVF_PLATINUM_REUSE_EARLY_DEPTH_PYRAMID",if direct_default {"1"} else {"0"});
     std::env::set_var("NVF_PLATINUM_RIGID_RESIDENCY","1");
@@ -125,11 +127,11 @@ fn benchmark_setup(doc:&Path)->String {
     std::env::set_var("NVF_PLATINUM_DIRECT_SPARSE","1");
     std::env::set_var("NVF_PLATINUM_BATCHED_DIRTY_TREES",if direct_default {"1"} else {"0"});
     let path=doc.join("Mojave-Benchmark.json");
-    if !path.exists(){return format!("benchmark=off drawable_latency=2 late_drawable_requested={default_late} gpu_occlusion_override=None taa_resource_reuse=true indexed_first_person_culling=true blur_resource_reuse=true stream_scratch_reuse=true metal_attachment_diagnostics=false cpu_only_render_publish_stride=4 native_icb_requested=true fragment_argument_buffers_requested=false");}
+    if !path.exists(){return format!("benchmark=off drawable_latency=2 late_drawable_requested={default_late} gpu_occlusion_override=None taa_resource_reuse=true indexed_first_person_culling=true blur_resource_reuse=true stream_scratch_reuse=true metal_attachment_diagnostics=false cpu_only_render_publish_stride=4 native_icb_requested=true fragment_argument_buffers_mode={fragment_mode}");}
     let value=fs::metadata(&path).ok().filter(|m|m.len()<=4096).and_then(|_|fs::read(&path).ok())
         .and_then(|data|serde_json::from_slice::<Benchmark>(&data).ok())
         .filter(|b|b.drawable_latency.is_none_or(|n|matches!(n,1|2)) && b.frame_cap.is_none_or(|n|matches!(n,30|60|90|120)));
-    let Some(mut b)=value else {return format!("benchmark=invalid_config_ignored drawable_latency=2 late_drawable_requested={default_late} gpu_occlusion_override=None taa_resource_reuse=true indexed_first_person_culling=true blur_resource_reuse=true stream_scratch_reuse=true metal_attachment_diagnostics=false cpu_only_render_publish_stride=4 native_icb_requested=true fragment_argument_buffers_requested=false");};
+    let Some(mut b)=value else {return format!("benchmark=invalid_config_ignored drawable_latency=2 late_drawable_requested={default_late} gpu_occlusion_override=None taa_resource_reuse=true indexed_first_person_culling=true blur_resource_reuse=true stream_scratch_reuse=true metal_attachment_diagnostics=false cpu_only_render_publish_stride=4 native_icb_requested=true fragment_argument_buffers_mode={fragment_mode}");};
     // Keep other fields in older benchmark files; obsolete high caps become 60.
     b.frame_cap=b.frame_cap.map(crate::mobile_performance::ios_frame_cap);
     if let Some(n)=b.drawable_latency { std::env::set_var("NVF_SWAPCHAIN_LATENCY",n.to_string()); }
@@ -167,8 +169,13 @@ fn benchmark_setup(doc:&Path)->String {
     std::env::set_var("NVF_STATIC_LOD_BATCHING",if b.static_lod_batching.unwrap_or(true){"1"}else{"0"});
     let native_icb_requested = gameplay && b.native_icb.unwrap_or(true);
     std::env::set_var("NVF_PLATINUM_NATIVE_ICB",if native_icb_requested{"1"}else{"0"});
-    let fragment_argument_buffers_requested = native_icb_requested && b.fragment_argument_buffers.unwrap_or(false);
-    std::env::set_var("NVF_PLATINUM_FRAGMENT_ARGUMENT_BUFFERS",if fragment_argument_buffers_requested{"1"}else{"0"});
+    let fragment_mode = match (native_icb_requested, b.fragment_argument_buffers) {
+        (false, _) | (_, Some(false)) => "0",
+        (true, Some(true)) => "1",
+        (true, None) if b.baseline_cpu_pools || b.full_render_diagnostics => "0",
+        _ => fragment_mode,
+    };
+    std::env::set_var("NVF_PLATINUM_FRAGMENT_ARGUMENT_BUFFERS", fragment_mode);
     std::env::set_var("NVF_PLATINUM_ICB_COMPACTION",if b.native_icb_compaction.unwrap_or(true){"1"}else{"0"});
     std::env::set_var("NVF_PLATINUM_DEPTH_ICB",if b.native_depth_icb.unwrap_or(true){"1"}else{"0"});
     std::env::set_var("NVF_PLATINUM_CROSS_CAMERA_ENCODER",if b.cross_camera_encoder.unwrap_or(true){"1"}else{"0"});
@@ -199,7 +206,7 @@ fn benchmark_setup(doc:&Path)->String {
     std::env::set_var("NVF_PLATINUM_DIRECT_SPARSE",if b.direct_sparse_uploads.unwrap_or(gameplay && !b.full_render_diagnostics){"1"}else{"0"});
     std::env::set_var("NVF_PLATINUM_BATCHED_DIRTY_TREES",if b.batched_dirty_trees.unwrap_or(direct_default && gameplay && !b.baseline_cpu_pools && !b.full_render_diagnostics){"1"}else{"0"});
     let _=BENCHMARK.set(b);
-    format!("{report} platinum_preview={preview} platinum_resident_draw={resident} platinum_gpu_preview={gpu_preview} platinum_phase4_live={phase4_live} platinum_gameplay_renderer={gameplay} native_icb_requested={native_icb_requested} fragment_argument_buffers_requested={fragment_argument_buffers_requested}")
+    format!("{report} platinum_preview={preview} platinum_resident_draw={resident} platinum_gpu_preview={gpu_preview} platinum_phase4_live={phase4_live} platinum_gameplay_renderer={gameplay} native_icb_requested={native_icb_requested} fragment_argument_buffers_mode={fragment_mode}")
 }
 static RESTART_NOTICE: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
 pub(crate) fn notice(message: String) { if let Ok(mut n) = RESTART_NOTICE.lock() { *n = Some(message); } }
@@ -572,6 +579,8 @@ pub(crate) fn sample_performance(
     let (passes, candidates, pairs)=fnv_ai::apart::probe::separations();
     let _=writeln!(line,"npc_separation cumulative_passes={} cumulative_geometric_candidates={} cumulative_pairs_tested={} cumulative_presence_reads={} meaning=work_counts_not_cpu_time",passes,candidates,pairs,fnv_ai::apart::probe::presence_reads());
     let (spatial_reused, presence_hits)=fnv_ai::apart::probe::reuse_counts();
+    let checks=fnv_ai::apart::probe::actor_checks();
+    let _=writeln!(line,"npc_separation_admission cumulative_actor_checks={checks} cumulative_actor_checks_avoided={} candidates_include_dead=true",candidates.saturating_sub(checks));
     let _=writeln!(line,"npc_separation_reuse cumulative_spatial_reused={} cumulative_presence_hits={} meaning=work_counts_not_cpu_time",spatial_reused,presence_hits);
     let trigger_work=nvf_play::script_trigger::candidate_work();
     let _=writeln!(line,"script_actor_candidate_work cumulative={:?} order=[rebuilds,reuses]",nvf_play::script_trigger::actor_candidate_work());
@@ -626,7 +635,7 @@ pub(crate) fn sample_performance(
     let _=writeln!(line,"npc_combat_frame_scratch cumulative={:?} order=[frames,rig_entries,active_fighters,weapon_entries] meaning=frame_lookup_work_not_cpu_time",crate::npc_combat::combat_scratch_totals());
     let _=writeln!(line,"lamp_thermal_work cumulative={:?} order=[protected_tier_frames,ordinary_draws_deferred,ordinary_draws_admitted] meaning=light_updates_not_draw_calls",crate::light_shadows::platinum_lamp_thermal_totals());
     let _=writeln!(line,"thermal_directional_cascades cumulative={:?} order=[admitted_frames,held_cascade_slots,refreshed_cascade_slots] meaning=policy_slots_not_gpu_draws",crate::shadow_rate::thermal_cascade_totals());
-    let _=writeln!(line,"cpu_retained_presentation cumulative_touch_overlay={:?} resident_cell_admissions_reused={} order=[painted,unchanged_skipped] meaning=exact_state_admissions_not_ms_saved",crate::touch::overlay_paint_totals(),crate::residents::resident_cell_reuse_total());
+    let _=writeln!(line,"cpu_retained_presentation cumulative_touch_overlay={:?} resident_cell_admissions_reused={} order=[painted,unchanged_skipped,knob_only] meaning=exact_state_admissions_not_ms_saved",crate::touch::overlay_paint_totals(),crate::residents::resident_cell_reuse_total());
     let (duplicate,copy_only)=bevy::pbr::platinum_redundant_shadow_pass_totals();
     let _=writeln!(line,"redundant_shadow_passes cumulative_shared_cascade_passes_avoided={duplicate} cumulative_copy_only_passes_avoided={copy_only} meaning=recording_elision_not_gpu_timing");
     let (persistent_scene,[reuse,instances,repacks])=bevy::render::batching::gpu_preprocessing::platinum_persistent_scene_totals();
@@ -782,6 +791,8 @@ pub(crate) fn sample_performance(
         wgpu::hal::metal::platinum_icb_pipeline_totals();
     let _=writeln!(line,"native_icb_pipeline device_probe={icb_probe} cumulative_requested={requested} cumulative_supported={supported} cumulative_metal_errors={errors} cumulative_missing_support={missing_support} cumulative_producer_skips={skipped} probe_codes=0:pending_or_disabled,1:supported,2:allocation_failed,3:shader_failed,4:missing_support,5:pipeline_failed");
     let _=writeln!(line,"native_icb_pipeline_classes cumulative={:?} rows=[vertex_only,fragment_without_color,color_fragment] columns=[requested,supported,metal_error,missing_support]",wgpu::hal::metal::platinum_icb_pipeline_classes());
+    let [path, tables, members] = wgpu::hal::metal::platinum_fragment_table_totals();
+    let _=writeln!(line,"native_icb_fragment_tables path={path} cumulative_tables={tables} cumulative_members={members} path_codes=0:pending,1:off,2:unsupported,3:failed_probe,4:direct,5:auto,6:explicit");
     let _=writeln!(line,"native_icb_textured_probe outcomes={:?} order=[direct_opaque,direct_mask,argument_opaque,argument_mask] codes=0:not_run,1:supported,3:shader_failed,4:missing_support,5:icb_pipeline_rejected,6:ordinary_pipeline_rejected meaning=synthetic_pipeline_creation_only",wgpu::hal::metal::platinum_icb_textured_probe());
     let _=writeln!(line,"native_icb_retry cumulative={:?} rows=[main,depth] columns=[new_supported_pipeline,bounded_scene_probe] retry_frames=1800",wgpu::hal::metal::platinum_icb_phase_retry_totals());
     let _=writeln!(line,"native_icb_candidates cumulative={:?} rows=[main,early_depth,late_depth] columns=[not_multidraw,nonindexed,below_min,above_max,missing_range,placeholder,unsupported_or_pending,compatible_pipeline,missing_phase_resources,missing_mesh_resources,unsupported_topology_or_index_format,accepted_jobs,below_min_arguments] meaning=examined_candidates_not_total_scene_batches",bevy::pbr::platinum_icb_candidate_census());
@@ -805,7 +816,7 @@ pub(crate) fn sample_performance(
     let _=writeln!(line,"native_gpu_cleanup completion_driven_requested={} cumulative_completion_wakes={} cumulative_polls={} watchdog_busy_ms=16 watchdog_idle_ms=32",a19_profile()&&platinum_gameplay_renderer_enabled()&&completion_driven_gpu_poll(),wgpu::hal::metal::platinum_completion_wake_count(),crate::gpu_poll::completion_poll_count());
     let _=writeln!(line,"native_gpu_cleanup_batching enabled={} cumulative={:?} order=[render_scopes,batched_submits,batched_callbacks,batch_notifications] meaning=cleanup_notification_requests_not_cpu_time",a19_profile()&&platinum_gameplay_renderer_enabled()&&completion_driven_gpu_poll()&&wgpu::hal::metal::platinum_completion_batching_enabled(),wgpu::hal::metal::platinum_completion_batch_totals());
     let (callbacks,admitted,fallbacks)=winit::platform::ios::platinum_display_totals();
-    let _=writeln!(line,"native_display_link requested={} owns_current_frame={} cumulative_callbacks={callbacks} cumulative_admitted={admitted} cumulative_watchdog_fallbacks={fallbacks} target_hz=60",native_display_pacing_requested(),winit::platform::ios::platinum_display_owns_frame());
+    let _=writeln!(line,"native_display_link requested={} owns_current_frame={} cumulative_callbacks={callbacks} cumulative_admitted={admitted} cumulative_watchdog_fallbacks={fallbacks} target_hz={}",native_display_pacing_requested(),winit::platform::ios::platinum_display_owns_frame(),winit::platform::ios::platinum_display_target_hz());
     let (rate_rejects,expired_targets,deadline_fallbacks,headroom_us)=winit::platform::ios::platinum_display_timing_totals();
     let _=writeln!(line,"native_display_timing cumulative_rate_rejects={rate_rejects} cumulative_expired_targets={expired_targets} cumulative_deadline_fallbacks={deadline_fallbacks} last_admission_headroom_us={headroom_us} meaning=display_target_not_gpu_completion");
     let _=writeln!(line,"late_flush_merge cumulative_merged={} requested={}",bevy::render::renderer::platinum_merged_finalizations(),std::env::var_os("NVF_PLATINUM_MERGE_LATE_FLUSH").as_deref()==Some(std::ffi::OsStr::new("1")));

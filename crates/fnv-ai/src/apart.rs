@@ -70,7 +70,6 @@ const MAX_CACHED_PAIRS: usize = 65_536;
 #[derive(Default)]
 struct PairPlan {
     keys: Vec<Cell>,
-    next_keys: Vec<Cell>,
     pairs: Vec<(usize, usize)>,
     valid: bool,
     reused: bool,
@@ -79,24 +78,29 @@ struct PairPlan {
 impl PairPlan {
     fn visit(&mut self, bodies: &[Body], mut compare: impl FnMut(usize, usize)) {
         self.reused = false;
-        if bodies.len() < 32 || !bodies.iter().all(|b| b.feet[..2].iter().all(|p| p.abs() < 1.0e9)) {
+        let diameter = f64::from(2.0 * RADIUS);
+        let cell = |b: &Body| (b.space,
+            (f64::from(b.feet[0]) / diameter).floor() as i32,
+            (f64::from(b.feet[1]) / diameter).floor() as i32);
+        let bounded = |b: &Body| b.feet[0].abs() < 1.0e9 && b.feet[1].abs() < 1.0e9;
+        // On a hit compare directly against the plan. No second key vector,
+        // no fresh hash buckets, and every live coordinate is still checked.
+        if self.valid && self.keys.len() == bodies.len()
+            && self.keys.iter().zip(bodies).all(|(&key, b)| bounded(b) && key == cell(b))
+        {
+            self.reused = true;
+            for &(i, j) in &self.pairs { compare(i, j); }
+            return;
+        }
+        if bodies.len() < 32 || !bodies.iter().all(bounded) {
             self.valid = false;
             for i in 0..bodies.len() {
                 for j in i + 1..bodies.len() { compare(i, j); }
             }
             return;
         }
-        let diameter = f64::from(2.0 * RADIUS);
-        self.next_keys.clear();
-        self.next_keys.extend(bodies.iter().map(|b| (b.space,
-            (f64::from(b.feet[0]) / diameter).floor() as i32,
-            (f64::from(b.feet[1]) / diameter).floor() as i32)));
-        if self.valid && self.keys == self.next_keys {
-            self.reused = true;
-            for &(i, j) in &self.pairs { compare(i, j); }
-            return;
-        }
-        std::mem::swap(&mut self.keys, &mut self.next_keys);
+        self.keys.clear();
+        self.keys.extend(bodies.iter().map(cell));
         self.pairs.clear();
         self.valid = true;
         let mut cells: HashMap<Cell, Vec<usize>> = HashMap::new();
@@ -132,6 +136,11 @@ impl PairPlan {
 #[derive(Default)]
 pub(crate) struct ApartScratch {
     plan: PairPlan,
+    bodies: Vec<Body>,
+    moves: Vec<[f32; 2]>,
+    touched: Vec<bool>,
+    // Unknown, excluded, or live with this tick's mobility.
+    mobility: Vec<Option<Option<bool>>>,
     presence_stamp: Option<(u64, u64)>,
     presence: HashMap<u32, bool>,
 }
@@ -149,8 +158,21 @@ impl ApartScratch {
 fn separate_with_plan(
     bodies: &[Body], dt: f32, plan: &mut PairPlan, mut admitted: impl FnMut(usize) -> bool,
 ) -> (Vec<[f32; 2]>, Vec<bool>, usize) {
-    let mut moves = vec![[0.0f32; 2]; bodies.len()];
-    let mut touched = vec![false; bodies.len()];
+    let (mut moves, mut touched) = (Vec::new(), Vec::new());
+    let compared = separate_into(bodies, dt, plan, &mut moves, &mut touched,
+        |i| admitted(i).then_some(bodies[i].movable));
+    (moves, touched, compared)
+}
+
+fn separate_into(
+    bodies: &[Body], dt: f32, plan: &mut PairPlan,
+    moves: &mut Vec<[f32; 2]>, touched: &mut Vec<bool>,
+    mut mobility: impl FnMut(usize) -> Option<bool>,
+) -> usize {
+    moves.clear();
+    moves.resize(bodies.len(), [0.0; 2]);
+    touched.clear();
+    touched.resize(bodies.len(), false);
     let most = SPEED * dt;
     const DIAMETER: f32 = 2.0 * RADIUS;
     const DIAMETER_SQ: f32 = DIAMETER * DIAMETER;
@@ -171,14 +193,13 @@ fn separate_with_plan(
         if dist_sq >= DIAMETER_SQ {
             return;
         }
-        if !admitted(i) || !admitted(j) {
-            return;
-        }
+        let Some(movable_a) = mobility(i) else { return };
+        let Some(movable_b) = mobility(j) else { return };
         let dist = dist_sq.sqrt();
         let overlap = DIAMETER - dist;
         touched[i] = true;
         touched[j] = true;
-        let (share_a, share_b) = match (a.movable, b.movable) {
+        let (share_a, share_b) = match (movable_a, movable_b) {
             (true, true) => (0.5, 0.5),
             (true, false) => (1.0, 0.0),
             (false, true) => (0.0, 1.0),
@@ -197,13 +218,14 @@ fn separate_with_plan(
     };
     plan.visit(bodies, &mut compare);
     // Several pushes on one body add up to no more than a step.
-    for m in &mut moves {
+    for m in moves.iter_mut() {
+        if most >= 0.0 && *m == [0.0, 0.0] { continue; }
         let len = m[0].hypot(m[1]);
         if len > most {
             *m = [m[0] / len * most, m[1] / len * most];
         }
     }
-    (moves, touched, compared)
+    compared
 }
 
 /// Separation passes ([`Ai::keep_apart`]) since [`probe::enable`], for attributing their
@@ -217,16 +239,21 @@ pub mod probe {
     static BODIES: AtomicU64 = AtomicU64::new(0);
     static PAIRS: AtomicU64 = AtomicU64::new(0);
     static PRESENCE_READS: AtomicU64 = AtomicU64::new(0);
+    static ACTOR_CHECKS: AtomicU64 = AtomicU64::new(0);
+
+    /// Current-tick actor checks after exact overlap testing.
+    pub fn actor_checks() -> u64 { ACTOR_CHECKS.load(Relaxed) }
     static REUSED_PLANS: AtomicU64 = AtomicU64::new(0);
     static PRESENCE_CACHE_HITS: AtomicU64 = AtomicU64::new(0);
 
     /// A pass over `n` bodies, with the number of pairs actually compared.
-    pub(crate) fn separated(n: usize, pairs: usize, presence_reads: usize, reused: bool, presence_hits: usize) {
+    pub(crate) fn separated(n: usize, pairs: usize, presence_reads: usize, reused: bool, presence_hits: usize, actor_checks: usize) {
         if !ON.load(Relaxed) {
             return;
         }
         let n = n as u64;
         PASSES.fetch_add(1, Relaxed);
+        ACTOR_CHECKS.fetch_add(actor_checks as u64, Relaxed);
         BODIES.fetch_add(n, Relaxed);
         PAIRS.fetch_add(pairs as u64, Relaxed);
         PRESENCE_READS.fetch_add(presence_reads as u64, Relaxed);
@@ -265,34 +292,35 @@ impl Ai {
         if !self.cfg.keep_apart || dt <= 0.0 {
             return 0;
         }
-        let bodies: Vec<Body> = self
-            .agents
-            .iter()
-            // Presence may traverse enable-parent chains. Do not do that for
-            // isolated residents who cannot interact with another body.
-            .filter(|(id, a)| a.using.is_none() && !game.extra.get(*id).is_some_and(|e| e.dead))
-            .map(|(id, a)| Body { id: id.0, space: a.walker.space, feet: a.walker.feet, movable: !a.rooted && !fixed.contains(&id.0) })
-            .collect();
-        // Game::present depends only on the world's documented presence
-        // serial. The epoch also invalidates every entry on load/new world.
         self.apart_scratch.begin((game.world.presence_epoch(), game.world.presence_serial()));
-        let ApartScratch { plan, presence, .. } = &mut self.apart_scratch;
-        let mut present = vec![None; bodies.len()];
-        let mut presence_reads = 0;
-        let mut presence_queries = 0;
-        let (moves, touched, compared) = separate_with_plan(&bodies, dt, plan, |index| {
-            *present[index].get_or_insert_with(|| {
+        let ApartScratch { plan, bodies, moves, touched, mobility, presence, .. } = &mut self.apart_scratch;
+        bodies.clear();
+        bodies.extend(self.agents.iter().filter(|(_, a)| a.using.is_none()).map(|(id, a)| Body {
+            id: id.0, space: a.walker.space, feet: a.walker.feet, movable: !a.rooted,
+        }));
+        // Never carry death, physics ownership or rooted state across ticks.
+        // Isolated actors require neither a game.extra nor a fixed-set lookup.
+        mobility.clear();
+        mobility.resize(bodies.len(), None);
+        let (mut actor_checks, mut presence_reads, mut presence_queries) = (0, 0, 0);
+        let compared = separate_into(bodies, dt, plan, moves, touched, |index| {
+            *mobility[index].get_or_insert_with(|| {
+                actor_checks += 1;
+                let body = &bodies[index];
+                let id = FormId(body.id);
+                if game.extra.get(id).is_some_and(|e| e.dead) { return None; }
                 presence_queries += 1;
-                let id = bodies[index].id;
-                *presence.entry(id).or_insert_with(|| {
+                let live = *presence.entry(body.id).or_insert_with(|| {
                     presence_reads += 1;
-                    game.present(FormId(id))
-                })
+                    game.present(id)
+                });
+                live.then(|| body.movable && !fixed.contains(&body.id))
             })
         });
-        probe::separated(bodies.len(), compared, presence_reads, plan.reused, presence_queries - presence_reads);
+        probe::separated(bodies.len(), compared, presence_reads, plan.reused,
+            presence_queries - presence_reads, actor_checks);
         let mut moved = 0;
-        for ((b, m), t) in bodies.iter().zip(moves).zip(touched) {
+        for ((b, &m), &t) in bodies.iter().zip(moves.iter()).zip(touched.iter()) {
             if !t && m == [0.0, 0.0] {
                 continue;
             }
@@ -419,6 +447,39 @@ mod tests {
                 } else {
                     assert_eq!(actual_moves[i], [0.0, 0.0]);
                     assert!(!actual_touched[i]);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn deferred_actor_checks_match_eager_dead_fixed_and_presence_filters() {
+        let mut plan = PairPlan::default();
+        let (mut moves, mut touched) = (Vec::new(), Vec::new());
+        for n in [1, 20, 31, 32, 48, 160, 1580, 0, 64] {
+            let mut bodies: Vec<_> = (0..n).map(|i| body(i,
+                if i < 60 { (i % 12) as f32 * 15.0 } else { i as f32 * 90.0 },
+                (i % 5) as f32 * 13.0, i % 3 != 0)).collect();
+            for frame in 0..9 {
+                if n > 24 { bodies[14].feet[0] += 1.0; }
+                let live = |i: u32| (i + frame) % 7 != 0 && (i + frame) % 11 != 0;
+                let movable = |b: &Body| b.movable && (b.id + frame) % 5 != 0;
+                let eager: Vec<_> = bodies.iter().filter(|b| live(b.id))
+                    .map(|b| Body { movable: movable(b), ..*b }).collect();
+                let (expected, contacts) = separate(&eager, DT);
+                let mut visited = vec![false; bodies.len()];
+                separate_into(&bodies, DT, &mut plan, &mut moves, &mut touched, |i| {
+                    visited[i] = true;
+                    live(bodies[i].id).then(|| movable(&bodies[i]))
+                });
+                assert!(visited.iter().skip(60).all(|&v| !v));
+                let mut j = 0;
+                for (i, b) in bodies.iter().enumerate() {
+                    let want = if live(b.id) {
+                        j += 1;
+                        (expected[j-1], contacts[j-1])
+                    } else { ([0.0, 0.0], false) };
+                    assert_eq!((moves[i], touched[i]), want);
                 }
             }
         }

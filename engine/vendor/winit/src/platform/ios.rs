@@ -90,8 +90,10 @@ pub fn platinum_lifecycle_stamp() -> u64 {
     crate::platform_impl::platinum_lifecycle_stamp()
 }
 
-/// Set whether the existing engine cap permits native 60 Hz admission.
-pub fn platinum_display_request(on: bool) { crate::platform_impl::platinum_display_request(on); }
+/// Request native admission for 30 or 60 Hz. Other caps retain timer pacing.
+pub fn platinum_display_request(cap: u32) { crate::platform_impl::platinum_display_request(cap); }
+/// Requested native cadence (zero when the timer owns admission).
+pub fn platinum_display_target_hz() -> u32 { crate::platform_impl::platinum_display_target_hz() }
 /// Whether this particular frame was admitted by the native display source.
 pub fn platinum_display_owns_frame() -> bool { crate::platform_impl::platinum_display_owns_frame() }
 /// Native callbacks, admitted frames and watchdog fallbacks, cumulative.

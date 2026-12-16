@@ -1645,7 +1645,6 @@ struct OverlayPaintKey {
     hud_rgb: [u8;3],
     pressed: [bool; BUTTONS.len()],
     stick_center: Vec2,
-    stick_offset: Vec2,
     dialogue_camera: Option<Entity>,
     playing: bool,
     suspended: bool,
@@ -1667,11 +1666,18 @@ struct OverlayPaintKey {
 }
 
 #[cfg(target_os="ios")]
-static OVERLAY_PAINT: [std::sync::atomic::AtomicU64;2] =
-    [const {std::sync::atomic::AtomicU64::new(0)};2];
+static OVERLAY_PAINT: [std::sync::atomic::AtomicU64;3] =
+    [const {std::sync::atomic::AtomicU64::new(0)};3];
 #[cfg(target_os="ios")]
-pub(crate) fn overlay_paint_totals()->[u64;2] {
+pub(crate) fn overlay_paint_totals()->[u64;3] {
     OVERLAY_PAINT.each_ref().map(|v|v.load(std::sync::atomic::Ordering::Relaxed))
+}
+
+fn set_overlay_bounds(node: &mut Mut<'_, Node>, rect: Rect) {
+    let (left, top, width, height) = (px(rect.min.x), px(rect.min.y), px(rect.width()), px(rect.height()));
+    if node.left != left || node.top != top || node.width != width || node.height != height {
+        node.left = left; node.top = top; node.width = width; node.height = height;
+    }
 }
 
 fn show_labels(
@@ -1683,11 +1689,13 @@ fn show_labels(
     (dialogue_camera, mut commands): (Query<(Entity, &Camera), With<nvf_play::dialogue_split::OverlayCamera>>, Commands),
     parents: Query<&TouchVisual>,
     #[cfg(target_os="ios")]
-    mut last_paint: Local<Option<OverlayPaintKey>>,
+    mut last_paint: Local<Option<(OverlayPaintKey, Vec2)>>,
+    #[cfg(target_os="ios")]
+    mut knobs: Local<Vec<Entity>>,
     // Separate the change-tick read query from the mutable paint query.
     // Bevy's system access validation must not see overlapping Text access.
     mut visual_sets: ParamSet<(
-        Query<(), (With<TouchVisual>, Or<(Added<TouchVisual>, Changed<Text>, Changed<ChildOf>, Changed<UiTargetCamera>)>)>,
+        Query<(), (With<TouchVisual>, Or<(Changed<TouchVisual>, Changed<Text>, Changed<ChildOf>, Changed<UiTargetCamera>)>)>,
         Query<(
         Entity,
         Option<&UiTargetCamera>,
@@ -1743,6 +1751,10 @@ fn show_labels(
         |c| c.origin * size,
     );
     let stick_diameter = layout.config.diameter(Target::Stick, size);
+    let stick_offset = movement.map_or(Vec2::ZERO, |c| {
+        ((c.position - c.origin) * size).clamp_length_max(stick_diameter * 0.32)
+    });
+    let knob_rect = || Rect::from_center_size(stick_center + stick_offset, Vec2::splat(stick_diameter * 0.35));
     let dialogue_camera = dialogue_camera.single().ok().filter(|(_, camera)| camera.is_active)
         .map(|(entity, _)| entity);
     // Snapshot pressed controls once, instead of walking every contact for
@@ -1774,7 +1786,6 @@ fn show_labels(
                 hud_rgb:nvf_play::interface::hud_rgb(),
                 pressed:pressed_buttons,
                 stick_center,
-                stick_offset:movement.map_or(Vec2::ZERO,|c|((c.position-c.origin)*size).clamp_length_max(stick_diameter*0.32)),
                 dialogue_camera,
                 playing,
                 suspended:state.suspended,
@@ -1794,12 +1805,28 @@ fn show_labels(
                 melee:state.mobile_melee,
                 hints,
             };
-            if last_paint.as_ref()==Some(&key) && visual_sets.p0().is_empty() {
-                OVERLAY_PAINT[1].fetch_add(1,Relaxed);
-                return;
+            if let Some((previous, offset)) = last_paint.as_mut() {
+                if *previous == key && visual_sets.p0().is_empty() {
+                    if *offset == stick_offset {
+                        OVERLAY_PAINT[1].fetch_add(1,Relaxed);
+                        return;
+                    }
+                    // A moving thumb only changes the knob bounds. Retain
+                    // the full path on every other input or entity change.
+                    if let [entity] = knobs.as_slice() {
+                        let mut visuals = visual_sets.p1();
+                        if let Ok((_, _, TouchVisual::Knob, mut node, ..)) = visuals.get_mut(*entity) {
+                            set_overlay_bounds(&mut node, knob_rect());
+                            *offset = stick_offset;
+                            OVERLAY_PAINT[2].fetch_add(1,Relaxed);
+                            return;
+                        }
+                    }
+                }
             }
-            *last_paint=Some(key);
+            *last_paint=Some((key, stick_offset));
         }
+        knobs.clear();
         OVERLAY_PAINT[0].fetch_add(1,Relaxed);
     }
     for (entity, target, visual, mut node, mut visibility, mut background, text, image, mut border, mut text_color, parent) in
@@ -1939,13 +1966,9 @@ fn show_labels(
                 !state.controls_hidden && playing && !aiming_page
             }
             TouchVisual::Knob => {
-                let offset = movement.map_or(Vec2::ZERO, |c| {
-                    ((c.position - c.origin) * size).clamp_length_max(stick_diameter * 0.32)
-                });
-                rect = Some(Rect::from_center_size(
-                    stick_center + offset,
-                    Vec2::splat(stick_diameter * 0.35),
-                ));
+                #[cfg(target_os="ios")]
+                knobs.push(entity);
+                rect = Some(knob_rect());
                 !state.controls_hidden && playing && !aiming_page
             }
             TouchVisual::Instructions if cfg!(target_os = "ios") => false,
@@ -2182,10 +2205,7 @@ fn show_labels(
             } else { Visibility::Hidden };
         visibility.set_if_neq(next_visibility);
         if let Some(rect) = rect {
-            let (left, top, width, height) = (px(rect.min.x), px(rect.min.y), px(rect.width()), px(rect.height()));
-            if node.left != left || node.top != top || node.width != width || node.height != height {
-                node.left = left; node.top = top; node.width = width; node.height = height;
-            }
+            set_overlay_bounds(&mut node, rect);
         }
     }
 }

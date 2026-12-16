@@ -14,3 +14,9 @@ mod handoff;
 
 #[path = "../../engine/vendor/wgpu-hal/src/metal/platinum_completion_batch.rs"]
 mod completion_batch;
+
+#[path = "../../engine/vendor/wgpu-hal/src/metal/platinum_submission_policy.rs"]
+mod submission_policy;
+
+#[path = "../../engine/vendor/wgpu-hal/src/metal/platinum_fragment_policy.rs"]
+mod fragment_policy;

@@ -44,3 +44,17 @@ geometry = Path("engine/vendor/bevy_render/src/batching/gpu_preprocessing.rs").r
     + section(geometry, "fn platinum_upload_chunk_size(", "#[cfg(target_os = \"ios\")]")
     + section(geometry, "#[cfg(test)]\n#[test]\nfn platinum_upload_chunks_are_bounded", "pub fn write_indirect_parameters_buffers(")
 )
+
+# Run the actual cell membership/carry methods and their tests. Exclude
+# engine-dependent door discovery and ECS publication from this kernel.
+cells = Path("engine/nvforever/src/cell_buffer.rs").read_text()
+world = Path("crates/fnv-world/src/lib.rs").read_text()
+(out / "cells.rs").write_text(
+    "use std::collections::{HashMap, HashSet};\n"
+    "#[derive(Debug, Clone, Copy)] enum Space { Interior(u32), World(u32) }\n"
+    "mod fnv_world {\n"
+    + section(world, "pub const CELL_SIZE:", "#[cfg(test)]") + "}\n"
+    + section(cells, "pub const EXTERIOR_CELLS:", "    /// Note the interiors")
+    + section(cells, "    /// Whether the cell at", "/// Note the cells drawn this frame")
+    + cells[cells.index("#[cfg(test)]\nmod tests {"):]
+)

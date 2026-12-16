@@ -7,9 +7,9 @@ use core::ops::Range;
 use hashbrown::hash_map::Entry;
 
 use crate::{
-    device::{Device, DeviceError},
+    device::{queue::QueueSubmitError, Device, DeviceError},
     init_tracker::*,
-    resource::{DestroyedResourceError, ParentDevice, RawResourceAccess, Texture, Trackable},
+    resource::{ParentDevice, RawResourceAccess, Texture, Trackable},
     snatch::SnatchGuard,
     track::{DeviceTracker, TextureTracker},
     FastHashMap,
@@ -177,7 +177,7 @@ impl BakedCommands {
         &mut self,
         device_tracker: &mut DeviceTracker,
         snatch_guard: &SnatchGuard<'_>,
-    ) -> Result<(), DestroyedResourceError> {
+    ) -> Result<(), QueueSubmitError> {
         profiling::scope!("initialize_buffer_memory");
 
         // Gather init ranges for each buffer so we can collapse them.
@@ -226,6 +226,16 @@ impl BakedCommands {
                 }
             }
 
+            // Lazy Metal transit keeps validation for destroyed resources even
+            // when an earlier submission initialized every requested byte.
+            let raw_buf = buffer.try_raw(snatch_guard)?;
+            if !self.encoder.is_open {
+                if ranges.is_empty() {
+                    continue;
+                }
+                self.encoder.open_pass(Some("(wgpu internal) Transit"))?;
+            }
+
             // Don't do use_replace since the buffer may already no longer have
             // a ref_count.
             //
@@ -234,8 +244,6 @@ impl BakedCommands {
             let transition = device_tracker
                 .buffers
                 .set_single(&buffer, wgt::BufferUses::COPY_DST);
-
-            let raw_buf = buffer.try_raw(snatch_guard)?;
 
             unsafe {
                 self.encoder.raw.transition_buffers(
@@ -278,7 +286,7 @@ impl BakedCommands {
         device_tracker: &mut DeviceTracker,
         device: &Device,
         snatch_guard: &SnatchGuard<'_>,
-    ) -> Result<(), DestroyedResourceError> {
+    ) -> Result<(), QueueSubmitError> {
         profiling::scope!("initialize_texture_memory");
 
         let mut ranges: Vec<TextureInitRange> = Vec::new();
@@ -311,6 +319,9 @@ impl BakedCommands {
             }
 
             // TODO: Could we attempt some range collapsing here?
+            if !ranges.is_empty() && !self.encoder.is_open {
+                self.encoder.open_pass(Some("(wgpu internal) Transit"))?;
+            }
             for range in ranges.drain(..) {
                 let clear_result = clear_texture(
                     &texture_use.texture,
@@ -327,7 +338,7 @@ impl BakedCommands {
                 // and now, this is out of our control so we have to handle
                 // it gracefully.
                 if let Err(ClearError::DestroyedResource(e)) = clear_result {
-                    return Err(e);
+                    return Err(e.into());
                 }
 
                 // Other errors are unexpected.

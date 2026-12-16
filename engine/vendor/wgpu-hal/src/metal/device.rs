@@ -170,23 +170,36 @@ fn platinum_scalar_fragment_handle(entry: &wgt::BindGroupLayoutEntry) -> bool {
         && matches!(entry.ty, wgt::BindingType::Texture { .. } | wgt::BindingType::Sampler { .. })
 }
 
+#[cfg(target_os = "ios")]
+static FRAGMENT_TABLES: [core::sync::atomic::AtomicU64; 3] =
+    [const { core::sync::atomic::AtomicU64::new(0) }; 3];
+
+#[cfg(target_os = "ios")]
+pub fn platinum_fragment_table_totals() -> [u64; 3] {
+    core::array::from_fn(|i| FRAGMENT_TABLES[i].load(core::sync::atomic::Ordering::Relaxed))
+}
+
 impl super::Device {
     fn platinum_fragment_arguments_enabled(&self) -> bool {
         #[cfg(target_os = "ios")]
         {
-            // Experimental production path. Never change the resource ABI of
-            // an existing installation implicitly before device validation.
-            static REQUESTED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-            *REQUESTED.get_or_init(|| {
-                std::env::var_os("NVF_PLATINUM_FRAGMENT_ARGUMENT_BUFFERS").as_deref()
-                    == Some(std::ffi::OsStr::new("1"))
-            })
-                && super::platinum_icb_enabled()
-                && self.shared.settings.retain_command_buffer_references
-                && available!(ios = 16.0)
-                && self.shared.private_caps.msl_version >= MTLLanguageVersion::Version3_0
-                && self.shared.device.supportsFamily(objc2_metal::MTLGPUFamily::Metal3)
-                && self.shared.device.argumentBuffersSupport() == objc2_metal::MTLArgumentBuffersTier::Tier2
+            // The first layout or sampler fixes the ABI for the adapter.
+            // A later fallback to direct drawing must keep identical bindings.
+            self.shared.platinum_fragment_path.get_or_init(|| {
+                let mode = std::env::var("NVF_PLATINUM_FRAGMENT_ARGUMENT_BUFFERS").unwrap_or_default();
+                let capable = super::platinum_icb_enabled()
+                    && self.shared.settings.retain_command_buffer_references
+                    && available!(ios = 16.0)
+                    && self.shared.private_caps.msl_version >= MTLLanguageVersion::Version3_0
+                    && self.shared.device.supportsFamily(objc2_metal::MTLGPUFamily::Apple7)
+                    && self.shared.device.supportsFamily(objc2_metal::MTLGPUFamily::Metal3)
+                    && self.shared.device.argumentBuffersSupport() == objc2_metal::MTLArgumentBuffersTier::Tier2;
+                let path = super::platinum_fragment_policy::choose(&mode, capable, || {
+                    super::platinum_icb::compatibility(&self.shared)
+                });
+                FRAGMENT_TABLES[0].store(path as u64, core::sync::atomic::Ordering::Relaxed);
+                path
+            }).tables()
         }
         #[cfg(not(target_os = "ios"))]
         { false }
@@ -1133,6 +1146,11 @@ impl crate::Device for super::Device {
                         member += 1;
                     }
                     debug_assert_eq!(member, count as usize);
+                    #[cfg(target_os = "ios")]
+                    {
+                        FRAGMENT_TABLES[1].fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+                        FRAGMENT_TABLES[2].fetch_add(u64::from(count), core::sync::atomic::Ordering::Relaxed);
+                    }
                     bg.buffers.push(super::BufferLikeResource::Buffer {
                         ptr: NonNull::from(&*table),
                         offset: 0,

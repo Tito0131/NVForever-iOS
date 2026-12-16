@@ -245,6 +245,7 @@ pub(super) fn report(line:&mut String, previous_swap:&mut Option<(u64,u64,u64,u6
     let (batch_finish, finish_totals)=bevy::render::renderer::platinum_batch_finish_totals();
     let _=writeln!(line,"render_encoder_finish batched={} cumulative_slots={} worker_jobs={} submit_groups={} meaning=cpu_finish_jobs_not_gpu_commits",batch_finish,finish_totals[0],finish_totals[1],finish_totals[2]);
     let (commits,attachments)=wgpu::hal::metal::platinum_metal_operations();
+    let _=writeln!(line,"native_metal_transitions_avoided cumulative_transit_present={:?} meaning=native_buffers_never_allocated",wgpu::hal::metal::platinum_skipped_transitions());
     let _=writeln!(line,"native_metal_empty_graph_elided cumulative={} meaning=proven_no_native_recording_not_committed",wgpu::hal::metal::platinum_empty_graph_elided());
     let _=writeln!(line,"native_metal_commits cumulative_user={} wait={} empty_signal={} present={} idle={} meaning=actual_commit_calls_in_queue_paths",commits[0],commits[1],commits[2],commits[3],commits[4]);
     let consolidation=wgpu::hal::metal::platinum_submission_consolidation_totals();

@@ -100,3 +100,6 @@ User explicitly authorized proceeding without the stalled independent ARM64 audi
 
 Native IPA runner allocation recovery (2026-12-15 local time)
 Runtime source unchanged: 2ca562939b0b26381a9a65ffc68edf54f4aab3e2. Build 450 (49663683561, job 152968886640) failed before compilation: hosted runner never acquired job, internal server error, correlation ID 11708a35-f825-459c-9ffd-044010e17d75. Linux probe 49664371770 succeeded. Explicit one-build [platinum-macos26-intel] opt-in on this branch selects the distinct standard macOS 26 Intel image with Xcode 26.3 available; use isolated host-dependent caches while preserving all target settings and mandatory checks. Other branches and normal dispatch default unchanged. No changes to runtime code or thermal safeguards. Native compilation and device testing pending. Do not retry blindly if allocation fails again.
+
+Native thermal optimization validation IPA (2026-12-16)
+Audited runtime source: fbaabc11b89cc4457fc55610801d1dfd3c7a92cd. Native thermal integration run 49728721144 passed, including the actual ARM64 game type-check. Final preflight passed. Use the existing Xcode 26.3 and macOS 26 Intel workflow with its isolated caches; retain all mandatory checks. This trigger changes documentation only. IPA compilation and device performance are not yet verified.

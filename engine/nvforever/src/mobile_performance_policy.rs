@@ -351,8 +351,8 @@ impl ThermalWorkload {
         self.graph_ms=None;
         self.cool_since=None;
     }
-    // Queue pacing is useful only with confirmed GPU pressure at the
-    // gameplay target, not merely CPU activity or a slower thermal cap.
+    // At the gameplay target, require confirmed GPU pressure. Active OS
+    // thermal protection can also use bounded queue pacing immediately.
     pub fn pace_graph(&self, cap:u32, status:i32)->bool {
         // The HAL only sleeps if two real submissions remain outstanding,
         // and abandons the wait after 8 ms. During OS protection avoid

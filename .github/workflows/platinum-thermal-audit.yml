@@ -5,6 +5,8 @@ on:
     branches: [platinum-thermal-isolation]
     paths:
       - '.github/workflows/platinum-thermal-audit.yml'
+      - '.github/scripts/platinum-ios-policy-tests.rs'
+      - '.github/scripts/platinum-thermal-kernel-tests.py'
   workflow_dispatch:
 
 concurrency:

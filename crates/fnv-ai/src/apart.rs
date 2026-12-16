@@ -308,7 +308,7 @@ impl Ai {
                 actor_checks += 1;
                 let body = &bodies[index];
                 let id = FormId(body.id);
-                if game.extra.get(id).is_some_and(|e| e.dead) { return None; }
+                if game.extra.get(&id).is_some_and(|e| e.dead) { return None; }
                 presence_queries += 1;
                 let live = *presence.entry(body.id).or_insert_with(|| {
                     presence_reads += 1;

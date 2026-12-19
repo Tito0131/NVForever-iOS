@@ -1542,6 +1542,16 @@ pub fn missing_content_text(missing: &[String]) -> String {
 pub fn read_for_load(path: &std::path::Path, current: &[PluginEntry]) -> Result<(SaveHeader, SaveBody, Option<OrderChange>), String> {
     let f = fnv_save::read(path).map_err(|e| e.to_string())?;
     let remap = fnv_save::PluginRemap::new(&f.header.plugins, current);
+    // Mobile mod management is deliberately restart-only. Do not let a player
+    // inadvertently load and then overwrite a save after disabling its content.
+    // The desktop's established explicit remapping behavior remains unchanged.
+    #[cfg(target_os = "ios")]
+    {
+        let missing = remap.missing();
+        if !missing.is_empty() {
+            return Err(format!("This save requires missing plugins: {}. Re-enable them in Mods and restart before loading.", missing.join(", ")));
+        }
+    }
     let body_of = |v: serde_json::Value| -> Result<SaveBody, String> {
         let body: SaveBody = serde_json::from_value(v).map_err(|e| format!("{}: {e}", path.display()))?;
         body.check().map_err(|e| format!("{}: {e}", path.display()))?;

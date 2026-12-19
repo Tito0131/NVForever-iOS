@@ -6,6 +6,8 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+fnv-esm = { path = "../fnv-esm" }
+fnv-bsa = { path = "../fnv-bsa" }
 serde_json.workspace = true
 serde.workspace = true
 thiserror.workspace = true

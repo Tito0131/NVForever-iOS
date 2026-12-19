@@ -110,6 +110,7 @@ pub mod loading_look;
 pub mod lobby;
 pub mod split_screen;
 pub mod main_menu;
+pub mod mobile_mods;
 pub mod menu_scale;
 pub mod menu_readability;
 pub mod location_markers;

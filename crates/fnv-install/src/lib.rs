@@ -20,6 +20,7 @@
 
 pub mod mo2;
 pub mod mod_order;
+pub mod mobile_mods;
 pub mod plugins;
 pub mod reports;
 pub mod steam;

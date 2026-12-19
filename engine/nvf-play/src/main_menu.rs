@@ -104,6 +104,8 @@ pub enum Entry {
     New,
     Load,
     Settings,
+    #[cfg(target_os = "ios")]
+    ManageMods,
     /// Co-op: the join screen, `crate::lobby`; shown only while the Co-op switch is on.
     JoinLobby,
     /// Split screen: the newest save, loaded with split screen on (`crate::split_screen`);
@@ -113,7 +115,7 @@ pub enum Entry {
 }
 
 impl Entry {
-    pub const ALL: [Entry; 7] = [Entry::Continue, Entry::New, Entry::Load, Entry::Settings, Entry::JoinLobby, Entry::Split, Entry::Quit];
+    pub const ALL: [Entry; 7 + cfg!(target_os = "ios") as usize] = [Entry::Continue, Entry::New, Entry::Load, Entry::Settings, #[cfg(target_os = "ios")] Entry::ManageMods, Entry::JoinLobby, Entry::Split, Entry::Quit];
 
     pub fn label(self) -> &'static str {
         match self {
@@ -123,6 +125,8 @@ impl Entry {
             Entry::JoinLobby => "Join Lobby",
             Entry::Split => crate::split_screen::MAIN_MENU_LABEL,
             Entry::Settings => "Settings",
+            #[cfg(target_os = "ios")]
+            Entry::ManageMods => "Mods",
             Entry::Quit => "Quit",
         }
     }
@@ -135,6 +139,8 @@ impl Entry {
             Entry::JoinLobby => "join",
             Entry::Split => "split",
             Entry::Settings => "settings",
+            #[cfg(target_os = "ios")]
+            Entry::ManageMods => "mods",
             Entry::Quit => "quit",
         }
     }
@@ -287,7 +293,7 @@ impl Plugin for MainMenuPlugin {
             }
             aid.sort_by(|a, b| a.0.total_cmp(&b.0));
         }
-        app.init_resource::<MainMenu>().insert_resource(MenuAid(aid)).add_systems(Update, (follow_coop, open_at_start, choose, slideshow, relabel, show_entries, continue_picture, theme).chain().in_set(PlaySet::Ui));
+        app.init_resource::<MainMenu>().insert_resource(MenuAid(aid)).add_systems(Update, (follow_coop, open_at_start, choose, crate::mobile_mods::update.run_if(crate::mobile_mods::visible), slideshow, relabel, show_entries, continue_picture, theme).chain().in_set(PlaySet::Ui));
     }
 }
 
@@ -694,6 +700,7 @@ type ChooseParts<'w, 's> = (
     Option<ResMut<'w, crate::split_screen::SplitScreen>>,
     Local<'s, Option<std::path::PathBuf>>,
     Option<Res<'w, crate::split_screen::PlayerTwo>>,
+    Option<ResMut<'w, crate::mobile_mods::MobileMods>>,
 );
 
 #[allow(clippy::too_many_arguments)]
@@ -713,7 +720,7 @@ fn choose(
     roots: Query<Entity, With<MenuRoot>>,
     mut last_page: Local<Option<Page>>,
     mut sounds: MessageWriter<crate::ui_sounds::UiSound>,
-    (tweaks, mut auto_done, mut lobby, mut split, mut split_load, bare): ChooseParts,
+    (tweaks, mut auto_done, mut lobby, mut split, mut split_load, bare, mut mods): ChooseParts,
 ) {
     let keys = keys.snapshot();
     use crate::ui_sounds::{UiEvent, UiMenu, UiSound};
@@ -725,7 +732,7 @@ fn choose(
         return;
     }
     // Player 2's black menu has no entries: the Load Game page is all of it.
-    if !menu.open || bare.is_some() {
+    if !menu.open || bare.is_some() || mods.as_ref().is_some_and(|m| m.open) {
         return;
     }
     // The lobby screen over it takes the keys (`crate::lobby`).
@@ -805,6 +812,9 @@ fn choose(
     }
     if cover_ready { take = Some(Entry::New); }
     let Some(e) = take else { return };
+    if matches!(e, Entry::Continue | Entry::New | Entry::Load | Entry::Split | Entry::JoinLobby) {
+        if let Some(m) = mods.as_mut().filter(|m| m.pending()) { m.show_pending(); return; }
+    }
     if e == Entry::New {
         if let Some(cover) = cover.as_deref_mut() {
             if !cover.ready { cover.request(); return; }
@@ -845,6 +855,8 @@ fn choose(
             (None, _) => warn!("main menu: split screen is not in this build"),
         },
         Entry::Settings => request.0 = Some(Page::Settings { selected: None }),
+        #[cfg(target_os = "ios")]
+        Entry::ManageMods => { if let Some(m) = mods.as_mut() { m.show(); } },
         Entry::Quit => {
             exit.write(AppExit::Success);
         }
@@ -915,16 +927,18 @@ fn show_entries(
     mut texts: Query<&mut TextColor, Without<crate::interface::Halo>>,
     mut logo: Query<&mut Visibility, (With<Logo>, Without<EntryNode>)>,
     mut drawn: Local<[Option<(Color, usize)>; Entry::ALL.len()]>,
+    mods: Option<Res<crate::mobile_mods::MobileMods>>,
 ) {
     if !menu.open {
         return;
     }
+    let mods_open = mods.is_some_and(|m| m.open);
     for mut v in &mut logo {
-        v.set_if_neq(if *page == Page::Main && !menu.logo_hidden { Visibility::Inherited } else { Visibility::Hidden });
+        v.set_if_neq(if *page == Page::Main && !mods_open && !menu.logo_hidden { Visibility::Inherited } else { Visibility::Hidden });
     }
     for (id, e, mut vis) in &mut entries {
         let entry = Entry::ALL[e.0];
-        let shown = if *page == Page::Main && entry.shown(menu.coop) { Visibility::Inherited } else { Visibility::Hidden };
+        let shown = if *page == Page::Main && !mods_open && entry.shown(menu.coop) { Visibility::Inherited } else { Visibility::Hidden };
         vis.set_if_neq(shown);
         let c = color(if entry.enabled(menu.saves, menu.coop) { Shade::Bright } else { Shade::Dim });
         let chosen = e.0 == menu.selected;

@@ -1267,6 +1267,8 @@ name = "fnv-install"
 version = "0.8.1"
 dependencies = [
  "directories",
+ "fnv-bsa",
+ "fnv-esm",
  "serde",
  "serde_json",
  "thiserror 2.0.21",

@@ -1585,7 +1585,8 @@ pub(crate) fn run_with_args(line: Vec<String>) -> AppExit {
     // turned-off folder's plugin is not opened and the list order picks between two copies.
     let t0 = std::time::Instant::now();
     let mods_dir = mods.first().cloned().unwrap_or_default();
-    let launcher_layers: Vec<PathBuf> = if mo2.is_some() {
+    #[allow(unused_mut)]
+    let mut launcher_layers: Vec<PathBuf> = if mo2.is_some() {
         Vec::new()
     } else if !args.mod_layers.is_empty() {
         args.mod_layers.clone()
@@ -1594,7 +1595,37 @@ pub(crate) fn run_with_args(line: Vec<String>) -> AppExit {
     } else {
         Vec::new()
     };
-    let opened = if stock_benchmark {
+    // The mobile manager owns only a separate, explicit set of enabled package
+    // layers. Legacy loose mods keep their previous precedence; disabled packages
+    // are outside that directory and cannot be discovered by the generic fallback.
+    #[cfg(target_os = "ios")]
+    let (mobile_manager, mut mobile_plan, mut mobile_error, base_count, legacy_count) = {
+        use fnv_install::mobile_mods::{Manager, Plan};
+        let base_count = args.plugins.len();
+        let legacy_count = launcher_layers.len();
+        let mut manager = fnv_install::EngineHome::user().ok_or("Engine home unavailable".to_owned())
+            .and_then(|home| Manager::open(&home.root, args.data(), args.plugins.clone()));
+        if let Ok(m) = manager.as_mut() { if let Err(e) = m.cleanup_retired() { eprintln!("mobile mods cleanup: {e}"); } }
+        let (plan, error) = if stock_benchmark {
+            (Plan::default(), None)
+        } else {
+            match manager.as_ref().map_err(Clone::clone).and_then(Manager::plan) {
+                Ok(plan) if plan.plugins.is_empty() => (plan, None),
+                Ok(plan) => {
+                    let legacy = fnv_install::plugins::layered_plugin_files(&launcher_layers, mods_dir.is_dir().then_some(mods_dir.as_path()));
+                    if let Some(name) = plan.plugins.iter().find(|n| legacy.contains_key(&n.to_ascii_lowercase())) {
+                        (Plan::default(), Some(format!("Duplicate plugin in legacy mods folder: {name}. Keep only one installed copy.")))
+                    } else { (plan, None) }
+                }
+                Err(e) => (Plan::default(), Some(e)),
+            }
+        };
+        args.plugins.extend(plan.plugins.iter().cloned());
+        launcher_layers.extend(plan.layers.iter().cloned());
+        (manager, plan, error, base_count, legacy_count)
+    };
+    #[allow(unused_mut)]
+    let mut opened = if stock_benchmark {
         world::open_plugins(&args.plugins, |n| fnv_install::plugins::plugin_path_in(args.data(), &[], n))
     } else if mo2.is_some() {
         world::open_plugins(&args.plugins, |n| fnv_install::plugins::plugin_path_in(args.data(), &mods, n))
@@ -1603,6 +1634,24 @@ pub(crate) fn run_with_args(line: Vec<String>) -> AppExit {
         let link_into = mods_dir.is_dir().then_some(mods_dir.as_path());
         world::open_plugins(&args.plugins, |n| fnv_install::plugins::plugin_path_layered(args.data(), &layered, link_into, n))
     };
+    #[cfg(target_os = "ios")]
+    {
+        // The generic loader may drop a mod on validation failure. Do not quietly
+        // start a partially mounted mobile profile, especially when loading a save.
+        if mobile_plan.plugins.iter().any(|n| !opened.plugins.iter().any(|p| p.name.eq_ignore_ascii_case(n))) {
+            mobile_error = Some(format!("Managed profile failed to load: {}", opened.dropped.join("; ")));
+            args.plugins.truncate(base_count);
+            launcher_layers.truncate(legacy_count);
+            let layered = fnv_install::plugins::layered_plugin_files(&launcher_layers, mods_dir.is_dir().then_some(mods_dir.as_path()));
+            opened = world::open_plugins(&args.plugins, |n| fnv_install::plugins::plugin_path_layered(args.data(), &layered, mods_dir.is_dir().then_some(mods_dir.as_path()), n));
+            mobile_plan = fnv_install::mobile_mods::Plan::default();
+        }
+        if let Some(error) = &mobile_error {
+            eprintln!("mobile mods: {error}");
+            args.load = None;
+            args.menu = true;
+        }
+    }
     pre_window.plugins = t0.elapsed().as_secs_f64();
     args.plugins = opened.plugins.iter().map(|p| p.name.clone()).collect();
     if let Some(exit) = benchmark.as_ref().and_then(|job| job.skip_if_missing_ttw(&args.plugins)) {
@@ -2132,6 +2181,7 @@ pub(crate) fn run_with_args(line: Vec<String>) -> AppExit {
     {
         app.insert_resource(bevy::winit::WinitSettings::mobile());
         app.add_plugins(touch::TouchControlsPlugin);
+        app.insert_resource(nvf_play::mobile_mods::MobileMods::new(mobile_manager, mobile_plan, mobile_error));
         app.init_resource::<nvf_play::phys_load::PhysLoad>();
         use nvf_play::PlaySet;
         app.init_resource::<ios_platform::PhaseMeter>();

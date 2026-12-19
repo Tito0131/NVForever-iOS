@@ -103,3 +103,8 @@ Runtime source unchanged: 2ca562939b0b26381a9a65ffc68edf54f4aab3e2. Build 450 (4
 
 Native thermal optimization validation IPA (2026-12-16)
 Audited runtime source: fbaabc11b89cc4457fc55610801d1dfd3c7a92cd. Native thermal integration run 49728721144 passed, including the actual ARM64 game type-check. Final preflight passed. Use the existing Xcode 26.3 and macOS 26 Intel workflow with its isolated caches; retain all mandatory checks. This trigger changes documentation only. IPA compilation and device performance are not yet verified.
+
+
+Native mobile mod manager and CPU optimization validation IPA (2026-12-19)
+Audited runtime source: 683597ba55b445fc8747bb71ca01d8512bc2a449
+The user authorizes the optimized native device IPA. Includes CPU-first retained work reductions and restart-safe mobile plugin management; local package validation and VFS regression suite (103 tests) and Rust ARM64 iOS type check passed. Native SDK compilation, linkage and device gameplay validation remain pending. Preserve the successful build 454 macOS 26 Intel runner, Xcode 26.3, Rust 1.100.1, locked dependency and ios-performance settings, cache isolation, mandatory preflight, native checks and packaging. This trigger changes documentation only. Do not bundle user mod archives or game data.

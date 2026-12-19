@@ -12,7 +12,7 @@ const BUILD_ID: &str = match option_env!("MOJAVE_BUILD_ID") { Some(id)=>id, None
 // Never changes saved graphics settings or overrides the thermal safety cap.
 #[derive(serde::Deserialize,Default)]
 #[serde(default,deny_unknown_fields)]
-struct Benchmark { metal_pass_packing:Option<bool>, hierarchical_occlusion:Option<bool>, static_lod_batching:Option<bool>, reuse_early_depth_pyramid:Option<bool>, sustained_workload:Option<bool>, native_icb_compaction:Option<bool>, native_depth_icb:Option<bool>, cross_camera_encoder:Option<bool>, drawable_latency:Option<u32>, fixed_resolution:bool, preserve_output_resolution:bool, frame_cap:Option<u32>, late_drawable:Option<bool>, graph_backpressure:Option<bool>, handoff_pacing:Option<bool>, native_display_pacing:Option<bool>, completion_gpu_poll:Option<bool>, completion_batching:Option<bool>, render_idle_park:Option<bool>, merge_late_flush:Option<bool>, baseline_cpu_pools:bool, compute_workers:Option<usize>, vector_reverb:Option<bool>, batch_metal_bindings:Option<bool>, reuse_metal_declarations:Option<bool>, icb_min_batch:Option<u32>, covered_particle_builds:Option<bool>, prepass_batching:Option<bool>, material_free_motion:Option<bool>, parallel_update:bool, full_render_diagnostics:bool, gpu_occlusion:Option<bool>, taa_resource_reuse:Option<bool>, indexed_first_person_culling:Option<bool>, blur_resource_reuse:Option<bool>, stream_scratch_reuse:Option<bool>, bounded_cell_admission:Option<bool>, thermal_speculation:Option<bool>, indexed_texture_publication:Option<bool>, indexed_model_completion:Option<bool>, indexed_actor_completion:Option<bool>, metal_attachment_diagnostics:Option<bool>, platinum_shadow:bool, platinum_asset_capture:bool, platinum_preview:bool, platinum_resident_draw:bool, platinum_gpu_preview:bool, platinum_phase4_live:bool, platinum_gameplay_renderer:Option<bool>, shared_camera_encoder:Option<bool>, batch_encoder_finish:Option<bool>, empty_graph_elision:Option<bool>, fused_main_pass:Option<bool>, transient_2d_depth:Option<bool>, final_prepass_only:Option<bool>, indirect_consumer_scope:Option<bool>, native_icb:Option<bool>, fragment_argument_buffers:Option<bool>, persistent_hiz:Option<bool>, rigid_residency:Option<bool>, sgsr_fused_depth:Option<bool>, sgsr_skip_depth_expansion:Option<bool>, compact_depth_expansion:Option<bool>, full_output_grade_fusion:Option<bool>, late_direct_output:Option<bool>, sgsr_marked_alpha:Option<bool>, sparse_transforms:Option<bool>, visibility_reuse:Option<bool>, shadow_candidate_reuse:Option<bool>, transform_worker_park:Option<bool>, indexed_game_sync:Option<bool>, idle_skin:Option<bool>, idle_buffer_jobs:Option<bool>, group_geometry_uploads:Option<bool>, quiet_menu:Option<bool>, idle_mesh_bindings:Option<bool>, bounded_depth_tail:Option<bool>, skin_extent:Option<bool>, dirty_skin_upload:Option<bool>, dirty_raw_uploads:Option<bool>, direct_sparse_uploads:Option<bool>, batched_dirty_trees:Option<bool>, demand_transmission:Option<bool> }
+struct Benchmark { metal_pass_packing:Option<bool>, hierarchical_occlusion:Option<bool>, static_lod_batching:Option<bool>, reuse_early_depth_pyramid:Option<bool>, sustained_workload:Option<bool>, native_icb_compaction:Option<bool>, native_depth_icb:Option<bool>, cross_camera_encoder:Option<bool>, drawable_latency:Option<u32>, fixed_resolution:bool, preserve_output_resolution:bool, frame_cap:Option<u32>, late_drawable:Option<bool>, graph_backpressure:Option<bool>, handoff_pacing:Option<bool>, native_display_pacing:Option<bool>, completion_gpu_poll:Option<bool>, completion_batching:Option<bool>, render_idle_park:Option<bool>, merge_late_flush:Option<bool>, idle_finalization:Option<bool>, fused_present:Option<bool>, baseline_cpu_pools:bool, compute_workers:Option<usize>, vector_reverb:Option<bool>, batch_metal_bindings:Option<bool>, reuse_metal_declarations:Option<bool>, icb_min_batch:Option<u32>, covered_particle_builds:Option<bool>, prepass_batching:Option<bool>, material_free_motion:Option<bool>, parallel_update:bool, full_render_diagnostics:bool, gpu_occlusion:Option<bool>, taa_resource_reuse:Option<bool>, indexed_first_person_culling:Option<bool>, blur_resource_reuse:Option<bool>, stream_scratch_reuse:Option<bool>, bounded_cell_admission:Option<bool>, thermal_speculation:Option<bool>, indexed_texture_publication:Option<bool>, indexed_model_completion:Option<bool>, indexed_actor_completion:Option<bool>, metal_attachment_diagnostics:Option<bool>, platinum_shadow:bool, platinum_asset_capture:bool, platinum_preview:bool, platinum_resident_draw:bool, platinum_gpu_preview:bool, platinum_phase4_live:bool, platinum_gameplay_renderer:Option<bool>, shared_camera_encoder:Option<bool>, batch_encoder_finish:Option<bool>, empty_graph_elision:Option<bool>, fused_main_pass:Option<bool>, transient_2d_depth:Option<bool>, final_prepass_only:Option<bool>, indirect_consumer_scope:Option<bool>, native_icb:Option<bool>, fragment_argument_buffers:Option<bool>, persistent_hiz:Option<bool>, rigid_residency:Option<bool>, sgsr_fused_depth:Option<bool>, sgsr_skip_depth_expansion:Option<bool>, compact_depth_expansion:Option<bool>, full_output_grade_fusion:Option<bool>, late_direct_output:Option<bool>, sgsr_marked_alpha:Option<bool>, sparse_transforms:Option<bool>, visibility_reuse:Option<bool>, shadow_candidate_reuse:Option<bool>, transform_worker_park:Option<bool>, indexed_game_sync:Option<bool>, idle_skin:Option<bool>, idle_buffer_jobs:Option<bool>, group_geometry_uploads:Option<bool>, quiet_menu:Option<bool>, idle_mesh_bindings:Option<bool>, bounded_depth_tail:Option<bool>, skin_extent:Option<bool>, dirty_skin_upload:Option<bool>, dirty_raw_uploads:Option<bool>, direct_sparse_uploads:Option<bool>, batched_dirty_trees:Option<bool>, demand_transmission:Option<bool> }
 static BENCHMARK: std::sync::OnceLock<Benchmark> = std::sync::OnceLock::new();
 // fixed_resolution remains accepted for older benchmark files; benchmarks hold the selected resolution.
 pub(crate) fn benchmark_parallel_update()->bool { BENCHMARK.get().is_some_and(|b|b.parallel_update) }
@@ -77,6 +77,8 @@ fn benchmark_setup(doc:&Path)->String {
     std::env::set_var("NVF_PLATINUM_INDEXED_MODEL_COMPLETION","1");
     std::env::set_var("NVF_PLATINUM_INDEXED_ACTOR_COMPLETION","1");
     std::env::set_var("NVF_PLATINUM_MERGE_LATE_FLUSH","1");
+    std::env::set_var("NVF_PLATINUM_IDLE_FINALIZATION","1");
+    std::env::set_var("NVF_PLATINUM_FUSED_PRESENT","1");
     std::env::set_var("NVF_IOS_CPU_DIAGNOSTIC_STRIDE","4");
     std::env::set_var("NVF_IOS_METAL_ATTACHMENT_DIAGNOSTICS","0");
     std::env::set_var("NVF_PLATINUM_GAMEPLAY_RENDERER","1");
@@ -145,6 +147,8 @@ fn benchmark_setup(doc:&Path)->String {
     std::env::set_var("NVF_PLATINUM_INDEXED_MODEL_COMPLETION",if b.indexed_model_completion.unwrap_or(!b.baseline_cpu_pools && !b.full_render_diagnostics) {"1"} else {"0"});
     std::env::set_var("NVF_PLATINUM_INDEXED_ACTOR_COMPLETION",if b.indexed_actor_completion.unwrap_or(!b.baseline_cpu_pools && !b.full_render_diagnostics) {"1"} else {"0"});
     std::env::set_var("NVF_PLATINUM_MERGE_LATE_FLUSH",if b.merge_late_flush.unwrap_or(true) {"1"} else {"0"});
+    std::env::set_var("NVF_PLATINUM_IDLE_FINALIZATION",if b.idle_finalization.unwrap_or(true) {"1"} else {"0"});
+    std::env::set_var("NVF_PLATINUM_FUSED_PRESENT",if b.fused_present.unwrap_or(true) {"1"} else {"0"});
     std::env::set_var("NVF_IOS_METAL_ATTACHMENT_DIAGNOSTICS",if b.metal_attachment_diagnostics.unwrap_or(b.full_render_diagnostics) {"1"} else {"0"});
     let stride=if b.full_render_diagnostics {1} else {4};
     std::env::set_var("NVF_IOS_CPU_DIAGNOSTIC_STRIDE",stride.to_string());
@@ -451,7 +455,7 @@ pub(crate) struct PerformanceSample {
     durations: Vec<f32>, cpu_at: Option<f64>, thread_at: Option<f64>, cpu_wall_at:Option<std::time::Instant>, events: String,
     swap_totals:Option<(u64,u64,u64,u64)>,
     native_draw_totals: Option<[[u64;5];8]>,
-    native_work_window: Option<([u64;5],[u64;8],[u64;4])>,
+    native_work_window: Option<([u64;5],[u64;8],[u64;4],[u64;3])>,
     icb_failure_examples_count: usize,
     state_changes:u32,
     camera_samples:u32, skyward_frames:u32, camera_forward_y_bounds:Option<(f32,f32)>,
@@ -705,16 +709,22 @@ pub(crate) fn sample_performance(
     let (commits_now,_)=wgpu::hal::metal::platinum_metal_operations();
     let (graph_now,_)=wgpu::hal::metal::platinum_graph_spans();
     let scope_now=wgpu::hal::metal::platinum_gpu_buffer_counts();
-    if let Some((old_commits,old_graph,old_scope))=s.native_work_window.replace((commits_now,graph_now,scope_now)) {
+    let frame_submissions=wgpu::hal::metal::platinum_frame_submission_totals();
+    if let Some((old_commits,old_graph,old_scope,old_frame_submissions))=s.native_work_window.replace((commits_now,graph_now,scope_now,frame_submissions)) {
         let commits:[u64;5]=core::array::from_fn(|i|commits_now[i].saturating_sub(old_commits[i]));
         let scopes:[u64;4]=core::array::from_fn(|i|scope_now[i].saturating_sub(old_scope[i]));
         let valid=graph_now[1].saturating_sub(old_graph[1]);
         let rejected=graph_now[2].saturating_sub(old_graph[2]);
         let span=graph_now[3].saturating_sub(old_graph[3]);
         let per_present=(commits[3]!=0).then(||commits[0] as f64/commits[3] as f64);
+        let frame_delta:[u64;3]=core::array::from_fn(|i|frame_submissions[i].saturating_sub(old_frame_submissions[i]));
+        let all_commits=commits.iter().copied().sum::<u64>();
+        let all_per_request=(frame_delta[0]!=0).then(||all_commits as f64/frame_delta[0] as f64);
+        let user_per_request=(frame_delta[0]!=0).then(||commits[0] as f64/frame_delta[0] as f64);
+        let _=writeln!(line,"native_submission_window actual_commits={all_commits} commit_categories={commits:?} presentation_requests={} fused_presents={} idle_finalizations_polled={} actual_commits_per_presentation_request={all_per_request:?} user_commits_per_presentation_request={user_per_request:?} meaning=logical_present_requests_not_displayed_frames",frame_delta[0],frame_delta[1],frame_delta[2]);
         let per_second=cpu_window.filter(|v|*v>0.0).map(|v|commits[0] as f64/v);
         let graph_ms=(valid!=0).then(||span as f64/valid as f64/1000.0);
-        let _=writeln!(line,"native_work_window user_commits={} present_commits={} user_commits_per_present_commit={per_present:?} user_commits_per_second={per_second:?} scope_delta={scopes:?} scope_order=[untagged,graph,copy,finalization] graph_valid_samples={valid} graph_rejected_samples={rejected} mean_graph_span_ms={graph_ms:?} meaning=asynchronous_window_not_displayed_frame_gpu_time",commits[0],commits[3]);
+        let _=writeln!(line,"native_work_window user_commits={} present_commits={} user_commits_per_present_commit={per_present:?} user_commits_per_second={per_second:?} scope_delta={scopes:?} scope_order=[untagged,graph,copy,finalization] graph_valid_samples={valid} graph_rejected_samples={rejected} mean_graph_span_ms={graph_ms:?} meaning=standalone_present_commit_ratio_not_fused_or_displayed_frame_gpu_time",commits[0],commits[3]);
     } else {
         let _=writeln!(line,"native_work_window baseline_only=true");
     }
@@ -844,6 +854,8 @@ pub(crate) fn sample_performance(
     let (rate_rejects,expired_targets,deadline_fallbacks,headroom_us)=winit::platform::ios::platinum_display_timing_totals();
     let _=writeln!(line,"native_display_timing cumulative_rate_rejects={rate_rejects} cumulative_expired_targets={expired_targets} cumulative_deadline_fallbacks={deadline_fallbacks} last_admission_headroom_us={headroom_us} meaning=display_target_not_gpu_completion");
     let _=writeln!(line,"late_flush_merge cumulative_merged={} requested={}",bevy::render::renderer::platinum_merged_finalizations(),std::env::var_os("NVF_PLATINUM_MERGE_LATE_FLUSH").as_deref()==Some(std::ffi::OsStr::new("1")));
+    let (empty_finalizations,full_finalizations)=bevy::render::renderer::platinum_finalization_totals();
+    let _=writeln!(line,"native_frame_submission idle_finalization_enabled={} fused_present_enabled={} cumulative={frame_submissions:?} order=[presentation_requests,fused_presents,idle_finalizations_polled] cumulative_empty_finalization_requests={empty_finalizations} cumulative_full_finalization_requests={full_finalizations} meaning=omitted_native_commits_not_gpu_time",wgpu::hal::metal::platinum_idle_finalization_enabled(),wgpu::hal::metal::platinum_fused_present_enabled());
     let _=writeln!(line,"native_icb_camera_boundaries cumulative={:?} order=[root_finish_barriers,camera_finish_barriers,camera_barriers_avoided] cross_camera_tails_reclaimed={} meaning=cpu_recording_boundaries_not_gpu_commits",bevy::core_pipeline::schedule::platinum_icb_camera_boundary_totals(),bevy::render::renderer::platinum_cross_camera_tails_reclaimed());
     let (direct_timeouts,deferred_reconfigures)=bevy::render::view::window::platinum_direct_recovery_totals();
     let _=writeln!(line,"presentation_recovery cumulative_direct_timeouts={direct_timeouts} cumulative_deferred_reconfigures={deferred_reconfigures} cumulative_missing_target_camera_skips={}",bevy::core_pipeline::schedule::platinum_missing_target_skips());

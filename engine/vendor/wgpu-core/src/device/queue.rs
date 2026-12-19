@@ -1369,6 +1369,49 @@ impl Queue {
         api_log!("Queue::submit");
 
         let snatch_guard = self.device.snatchable_lock.read();
+
+        // The engine's no-readback finalization discards the submission
+        // index. If there are genuinely no writes/resources to submit, poll
+        // the *existing* fence instead. Do not allocate a fictitious index,
+        // advance last_successful_submission_index, or register a phantom
+        // lifetime submission. Normal API callers never set this one-shot
+        // scope. A subsequent callback cannot inherit the consumed request.
+        #[cfg(all(target_os = "ios", metal))]
+        if hal::metal::platinum_take_idle_finalization() && command_buffers.is_empty() {
+            #[cfg(feature = "trace")]
+            let tracing = self.device.trace.lock().is_some();
+            #[cfg(not(feature = "trace"))]
+            let tracing = false;
+            let indices = self.device.command_indices.write();
+            let pending = self.pending_writes.lock();
+            let previous = self.device.last_successful_submission_index.load(Ordering::Acquire);
+            let staged_work = pending.is_recording || !pending.temp_resources.is_empty()
+                || !pending.dst_buffers.is_empty() || !pending.dst_textures.is_empty()
+                || !pending.copied_blas_s.is_empty();
+            let admitted = !tracing && self.device.check_is_valid().is_ok()
+                && self.raw().as_any().downcast_ref::<hal::metal::Queue>()
+                    .is_some_and(|queue| queue.platinum_idle_finalization_admitted(previous, staged_work));
+            drop(pending);
+            drop(indices);
+            if admitted {
+                // Keep the same maintenance, resource cleanup, mapping,
+                // device-loss and work-done callback processing as submit.
+                let (closures, result) = self.device.maintain(wgt::PollType::Poll, snatch_guard);
+                match result {
+                    Ok(status) => debug_assert!(matches!(status,
+                        wgt::PollStatus::QueueEmpty | wgt::PollStatus::Poll)),
+                    Err(WaitIdleError::Device(err)) =>
+                        return Err((previous, QueueSubmitError::Queue(err))),
+                    Err(WaitIdleError::WrongSubmissionIndex(..) | WaitIdleError::Timeout) =>
+                        unreachable!("nonblocking poll cannot wait for a submission"),
+                }
+                closures.fire();
+                self.device.lose_if_oom();
+                hal::metal::platinum_record_idle_finalization_poll();
+                return Ok(previous);
+            }
+        }
+
         let mut submission = self
             .allocate_submission(snatch_guard)
             .map_err(|(index, e)| (index, e.into()))?;

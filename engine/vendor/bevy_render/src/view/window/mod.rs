@@ -495,7 +495,11 @@ impl ExtractedWindow {
             }
             encoder.copy_texture_to_texture(target.texture.as_image_copy(),frame.texture.as_image_copy(),wgpu::Extent3d{width:target.width,height:target.height,depth_or_array_layers:1});
         }
-        wgpu::hal::metal::platinum_profile_submit(2, || queue.submit([encoder.finish()]));
+        // The fresh drawable is confined to this final copy/draw and the
+        // immediately following present under the surface guard.
+        wgpu::hal::metal::platinum_with_late_present(|| {
+            wgpu::hal::metal::platinum_profile_submit(2, || queue.submit([encoder.finish()]));
+        });
         // A nonempty wgpu submission flushes staged queue writes and callbacks.
         // Only discharge the deferred flush after the copy actually submits.
         *pending_empty_flush = false;

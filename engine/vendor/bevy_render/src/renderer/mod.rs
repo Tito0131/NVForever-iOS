@@ -96,8 +96,12 @@ pub fn platinum_merged_finalizations() -> u64 {
 #[cfg(target_os = "ios")]
 fn flush_empty_finalization(queue: &RenderQueue) {
     PLATINUM_EMPTY_FINALIZATIONS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-    wgpu::hal::metal::platinum_profile_submit(3, || {
-        queue.submit(core::iter::empty::<wgpu::CommandBuffer>());
+    // This call explicitly discards its result. Core can poll the existing
+    // fence only when it proves there are no staged writes or external events.
+    wgpu::hal::metal::platinum_with_idle_finalization(|| {
+        wgpu::hal::metal::platinum_profile_submit(3, || {
+            queue.submit(core::iter::empty::<wgpu::CommandBuffer>());
+        });
     });
 }
 #[cfg(target_os = "ios")]

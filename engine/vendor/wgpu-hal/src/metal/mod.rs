@@ -596,6 +596,16 @@ impl Queue {
             )
     }
 
+    /// The core additionally holds the submission and pending-write locks and
+    /// proves that an actual predecessor exists with no staged resources.
+    #[cfg(target_os = "ios")]
+    pub fn platinum_idle_finalization_admitted(&self, previous: u64, staged_work: bool) -> bool {
+        platinum_submission_policy::idle_finalization_admitted(previous, staged_work,
+            self.shared.platinum_retained_present_queue && self.shared.relay.get().is_none()
+            && self.shared.pending_waits.lock().is_empty()
+            && self.shared.pending_signals.lock().is_empty())
+    }
+
     pub unsafe fn queue_from_raw(
         raw: Retained<ProtocolObject<dyn MTLCommandQueue>>,
         timestamp_period: f32,
@@ -785,6 +795,9 @@ pub struct SurfaceTexture {
     // window resizing.
     drawable: Retained<ProtocolObject<dyn MTLDrawable>>,
     present_with_transaction: bool,
+    // Receipt belongs to this acquisition, not a global drawable pointer.
+    #[cfg(target_os = "ios")]
+    platinum_present_scheduled: atomic::AtomicBool,
 }
 
 impl crate::DynSurfaceTexture for SurfaceTexture {}
@@ -1194,6 +1207,65 @@ mod platinum_gpu {
     }
 }
 
+// Presentation requests are logical presents, not native command-buffer commits.
+#[cfg(target_os = "ios")]
+static PLATINUM_PRESENT_REQUESTS: atomic::AtomicU64 = atomic::AtomicU64::new(0);
+#[cfg(target_os = "ios")]
+static PLATINUM_FUSED_PRESENTS: atomic::AtomicU64 = atomic::AtomicU64::new(0);
+#[cfg(target_os = "ios")]
+static PLATINUM_IDLE_FINALIZATIONS_POLLED: atomic::AtomicU64 = atomic::AtomicU64::new(0);
+
+#[cfg(target_os = "ios")]
+pub fn platinum_idle_finalization_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("NVF_PLATINUM_IDLE_FINALIZATION")
+        .as_deref() != Some(std::ffi::OsStr::new("0")))
+}
+
+#[cfg(target_os = "ios")]
+pub fn platinum_fused_present_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("NVF_PLATINUM_FUSED_PRESENT")
+        .as_deref() != Some(std::ffi::OsStr::new("0")))
+}
+
+/// Only the renderer's ignored-result, empty finalization may poll instead of
+/// creating a new fence. Never alter normal Queue::submit([]) semantics.
+#[cfg(target_os = "ios")]
+pub fn platinum_with_idle_finalization<T>(f: impl FnOnce() -> T) -> T {
+    let request = if platinum_idle_finalization_enabled() {
+        platinum_submission_policy::Request::IdleFinalization
+    } else { platinum_submission_policy::Request::None };
+    platinum_submission_policy::with_request(request, f)
+}
+
+#[cfg(target_os = "ios")]
+pub fn platinum_take_idle_finalization() -> bool {
+    platinum_submission_policy::take_request(platinum_submission_policy::Request::IdleFinalization)
+}
+
+/// Called only around the late-output submit of a freshly acquired drawable,
+/// followed immediately by the ordinary wgpu present of that same surface.
+#[cfg(target_os = "ios")]
+pub fn platinum_with_late_present<T>(f: impl FnOnce() -> T) -> T {
+    let request = if platinum_fused_present_enabled() {
+        platinum_submission_policy::Request::LatePresent
+    } else { platinum_submission_policy::Request::None };
+    platinum_submission_policy::with_request(request, f)
+}
+
+#[cfg(target_os = "ios")]
+pub fn platinum_record_idle_finalization_poll() {
+    PLATINUM_IDLE_FINALIZATIONS_POLLED.fetch_add(1, atomic::Ordering::Relaxed);
+}
+
+#[cfg(target_os = "ios")]
+pub fn platinum_frame_submission_totals() -> [u64; 3] {
+    use atomic::Ordering::Relaxed;
+    [PLATINUM_PRESENT_REQUESTS.load(Relaxed), PLATINUM_FUSED_PRESENTS.load(Relaxed),
+        PLATINUM_IDLE_FINALIZATIONS_POLLED.load(Relaxed)]
+}
+
 /// Tag a synchronous queue submission; the native fallback also samples untagged work.
 #[cfg(target_os = "ios")]
 pub fn platinum_profile_submit<T>(kind: u8, f: impl FnOnce() -> T) -> T {
@@ -1431,6 +1503,24 @@ impl crate::Queue for Queue {
                 retained = kept;
                 retained.as_slice()
             } else { command_buffers };
+            // The final late-output command really references one acquired
+            // surface; the ordinary wgpu present still consumes it afterwards.
+            // No transaction mode, external synchronization or unretained queue.
+            #[cfg(target_os = "ios")]
+            let mut fused_present = if platinum_submission_policy::take_request(
+                platinum_submission_policy::Request::LatePresent)
+                && _surface_textures.len() == 1
+            {
+                let texture = _surface_textures[0];
+                platinum_submission_policy::late_present_admitted(
+                    _surface_textures.len(),
+                    command_buffers.last().is_some_and(|cb| cb.platinum_has_native_work),
+                    texture.present_with_transaction,
+                    texture.platinum_present_scheduled.load(atomic::Ordering::Acquire),
+                    self.platinum_can_elide_present_transition(),
+                ).then_some(texture)
+            } else { None };
+
             // Drain caller-staged waits onto a dedicated command buffer
             // committed before the user CBs.
             //
@@ -1458,6 +1548,8 @@ impl crate::Queue for Queue {
                 let relay = self.shared.relay.get();
                 let mut waits = self.shared.pending_waits.lock();
                 if relay.is_some() || !waits.is_empty() {
+                    #[cfg(target_os = "ios")]
+                    { fused_present = None; }
                     let _commit_guard = relay.map(|r| r.commit_lock.lock());
                     // We do not bother adjusting `command_buffer_created_not_submitted`
                     // because we immediately commit this buffer.
@@ -1530,6 +1622,8 @@ impl crate::Queue for Queue {
                 // additional event value publishes once the submit completes.
                 {
                     let mut signals = self.shared.pending_signals.lock();
+                    #[cfg(target_os = "ios")]
+                    if !signals.is_empty() { fused_present = None; }
                     for (event, value) in signals.drain(..) {
                         raw.encodeSignalEvent_value(event.as_ref(), value);
                     }
@@ -1541,6 +1635,18 @@ impl crate::Queue for Queue {
                     None => Some(raw),
                 }
             };
+
+            #[cfg(target_os = "ios")]
+            if let Some(texture) = fused_present {
+                // All encoding is complete. Attach the drawable to the final
+                // real command buffer (which also carries the existing fence).
+                let raw = &command_buffers.last().expect("admitted native work").raw;
+                if available!(ios = 10.3) {
+                    platinum_gpu::sample_present(&texture.drawable);
+                }
+                raw.presentDrawable(&texture.drawable);
+                texture.platinum_present_scheduled.store(true, atomic::Ordering::Release);
+            }
 
             for cmd_buffer in command_buffers {
                 cmd_buffer.raw.commit();
@@ -1570,6 +1676,16 @@ impl crate::Queue for Queue {
         texture: SurfaceTexture,
     ) -> Result<(), crate::SurfaceError> {
         autoreleasepool(|_| {
+            #[cfg(target_os = "ios")]
+            {
+                PLATINUM_PRESENT_REQUESTS.fetch_add(1, atomic::Ordering::Relaxed);
+                if texture.platinum_present_scheduled.load(atomic::Ordering::Acquire) {
+                    // This exact acquisition was scheduled on its final work
+                    // buffer. Do not schedule twice or sample a second time.
+                    PLATINUM_FUSED_PRESENTS.fetch_add(1, atomic::Ordering::Relaxed);
+                    return;
+                }
+            }
             // We do not bother adjusting `command_buffer_created_not_submitted`
             // because we immediately commit this buffer.
             let command_buffer = self.shared.raw.commandBuffer().unwrap();

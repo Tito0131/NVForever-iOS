@@ -173,6 +173,25 @@ assert upscale.index("let Some(pipeline) = pipeline else") < upscale.index("let 
 metal = read("engine/vendor/wgpu-hal/src/metal/mod.rs")
 for role in ("commit(0, command_buffers.len() as u64)", "commit(1, 1)", "commit(2, 1)", "commit(3, 1)", "commit(4, 1)"):
     assert role in metal
+# A no-work frame finalization may poll only through its explicit one-shot
+# authorization. A present receipt belongs to an acquired surface texture.
+queue_core = read("engine/vendor/wgpu-core/src/device/queue.rs")
+idle_start = queue_core.index("if hal::metal::platinum_take_idle_finalization() && command_buffers.is_empty()")
+idle_end = queue_core.index("let mut submission = self", idle_start)
+idle = queue_core[idle_start:idle_end]
+assert all(field in idle for field in ("pending.is_recording", "pending.temp_resources.is_empty()", "pending.dst_buffers.is_empty()", "pending.dst_textures.is_empty()", "pending.copied_blas_s.is_empty()", "last_successful_submission_index.load", "drop(pending)", "drop(indices)", "self.device.maintain(wgt::PollType::Poll, snatch_guard)", "closures.fire()", "return Ok(previous)"))
+assert "allocate_submission(" not in idle and "track_submission(" not in idle
+assert "platinum_with_idle_finalization(||" in read("engine/vendor/bevy_render/src/renderer/mod.rs")
+window = read("engine/vendor/bevy_render/src/view/window/mod.rs")
+assert "platinum_with_late_present(||" in window
+assert window.index("platinum_with_late_present(||") < window.index("guard.present(queue,frame)")
+assert "platinum_present_scheduled: atomic::AtomicBool" in metal
+assert "raw.presentDrawable(&texture.drawable);" in metal
+assert "platinum_present_scheduled.store(true" in metal
+assert "PLATINUM_PRESENT_REQUESTS.fetch_add" in metal
+assert "PLATINUM_FUSED_PRESENTS.fetch_add" in metal
+assert "actual_commits_per_presentation_request" in ios_source
+assert "idle_finalization:Option<bool>" in ios_source and "fused_present:Option<bool>" in ios_source
 metal_command = read("engine/vendor/wgpu-hal/src/metal/command.rs")
 assert "record_attachment(at.ops, at.resolve_target.is_some())" in metal_command
 assert "record_attachment(at.depth_ops, false)" in metal_command

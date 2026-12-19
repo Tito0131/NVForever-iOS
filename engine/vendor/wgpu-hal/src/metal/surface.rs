@@ -408,6 +408,8 @@ impl crate::Surface for super::Surface {
             },
             drawable: ProtocolObject::from_retained(drawable),
             present_with_transaction: render_layer.presentsWithTransaction(),
+            #[cfg(target_os = "ios")]
+            platinum_present_scheduled: core::sync::atomic::AtomicBool::new(false),
         };
 
         Ok(crate::AcquiredSurfaceTexture {

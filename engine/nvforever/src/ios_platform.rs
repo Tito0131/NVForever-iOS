@@ -571,6 +571,18 @@ pub(crate) fn sample_performance(
         unix_ms(),time.elapsed_secs_f64(),now_state,s.frames as f32/s.elapsed,s.frames,p50,p95,p99,s.peak*1000.0,s.slow,s.frames,w.physical_width(),w.physical_height(),available,cpu,thermal,refs.iter().count(),pace.as_deref().map(|p|p.cap));
     let _=writeln!(line,"main_thread_cpu_ms_per_frame={:?} avg_occupied_cpu_cores={:?} peak_rss_MiB={:?}",thread_ms,cpu.zip(cpu_window).filter(|(_,wall)|*wall>0.0).map(|(ms,wall)|ms*f64::from(s.frames)/1000.0/wall),peak_rss);
     let _=writeln!(line,"cpu_sample_window_s={cpu_window:?} main_clock_valid={} main_clock_source=darwin_main_thread",thread_ms.is_some());
+    for (name, samples) in [
+        ("render_coordinator", &bevy::render::pipelined_rendering::PLATINUM_RENDER_CPU),
+        ("gpu_poll", &crate::gpu_poll::POLL_CPU),
+    ] {
+        if let Some(sample) = samples.latest() {
+            let _=writeln!(line,"thread_cpu name={} cpu_ms={:.3} sample_window_s={:.3} iterations={} sample_age_s={:.3} cpu_ms_per_iteration={:.3} meaning=independent_thread_clock_not_aligned_to_main_window",
+                name, sample.cpu_seconds * 1000.0, sample.wall_seconds, sample.iterations,
+                sample.sampled_at.elapsed().as_secs_f64(), sample.cpu_seconds * 1000.0 / sample.iterations.max(1) as f64);
+        } else {
+            let _=writeln!(line,"thread_cpu name={} unavailable=true",name);
+        }
+    }
     if let Some(residents) = residents.as_deref() {
         let ai = residents.process_stats();
         let _ = writeln!(line, "npc_process cumulative_regional_updates={} cumulative_distant_updates={} cumulative_incoming_updates={} cumulative_walk_steps={} cumulative_patrol_paths_reused={}",
@@ -582,6 +594,8 @@ pub(crate) fn sample_performance(
     let checks=fnv_ai::apart::probe::actor_checks();
     let _=writeln!(line,"npc_separation_admission cumulative_actor_checks={checks} cumulative_actor_checks_avoided={} candidates_include_dead=true",candidates.saturating_sub(checks));
     let _=writeln!(line,"npc_separation_reuse cumulative_spatial_reused={} cumulative_presence_hits={} meaning=work_counts_not_cpu_time",spatial_reused,presence_hits);
+    let (dirty, solver, fallback)=fnv_ai::apart::probe::incremental_counts();
+    let _=writeln!(line,"npc_separation_incremental cumulative_actor_records_inspected={} cumulative_solver_rows={} cumulative_fallback_passes={} meaning=actual_work_counts_not_cpu_time",dirty,solver,fallback);
     let trigger_work=nvf_play::script_trigger::candidate_work();
     let _=writeln!(line,"script_actor_candidate_work cumulative={:?} order=[rebuilds,reuses]",nvf_play::script_trigger::actor_candidate_work());
     let idle_work=crate::idles::cancellation_work();
@@ -796,6 +810,7 @@ pub(crate) fn sample_performance(
     let _=writeln!(line,"native_icb_textured_probe outcomes={:?} order=[direct_opaque,direct_mask,argument_opaque,argument_mask] codes=0:not_run,1:supported,3:shader_failed,4:missing_support,5:icb_pipeline_rejected,6:ordinary_pipeline_rejected meaning=synthetic_pipeline_creation_only",wgpu::hal::metal::platinum_icb_textured_probe());
     let _=writeln!(line,"native_icb_retry cumulative={:?} rows=[main,depth] columns=[new_supported_pipeline,bounded_scene_probe] retry_frames=1800",wgpu::hal::metal::platinum_icb_phase_retry_totals());
     let _=writeln!(line,"native_icb_candidates cumulative={:?} rows=[main,early_depth,late_depth] columns=[not_multidraw,nonindexed,below_min,above_max,missing_range,placeholder,unsupported_or_pending,compatible_pipeline,missing_phase_resources,missing_mesh_resources,unsupported_topology_or_index_format,accepted_jobs,below_min_arguments] meaning=examined_candidates_not_total_scene_batches",bevy::pbr::platinum_icb_candidate_census());
+    let _=writeln!(line,"native_icb_candidate_index cumulative={:?} order=[indexed_consumer_calls,detailed_candidate_rows,preclassified_rows_skipped,fallback_consumer_calls] meaning=actual_consumer_work_not_gpu_time",bevy::render::render_phase::platinum_icb_index_work());
     let examples=wgpu::hal::metal::platinum_icb_failure_examples();
     if !examples.is_empty() && (examples.len()!=s.icb_failure_examples_count || s.samples%12==0) {
         for detail in &examples { let _=writeln!(line,"native_icb_failure_example {detail}"); }

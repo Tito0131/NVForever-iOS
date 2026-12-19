@@ -131,6 +131,10 @@ struct Poller {
     thread: JoinHandle<()>,
 }
 
+#[cfg(target_os = "ios")]
+pub(crate) static POLL_CPU: bevy::render::platinum_thread_cpu::ThreadCpuSamples =
+    bevy::render::platinum_thread_cpu::ThreadCpuSamples::new();
+
 impl Poller {
     #[cfg(test)]
     fn spawn(mut poll: impl FnMut() -> Result<(), String> + Send + 'static) -> std::io::Result<Self> {
@@ -151,6 +155,8 @@ impl Poller {
                 wgpu::hal::metal::platinum_set_completion_poller(Some(std::thread::current()));
                 Some(CompletionRegistration)
             } else { None };
+            #[cfg(target_os = "ios")]
+            let mut cpu_meter = bevy::render::platinum_thread_cpu::ThreadCpuMeter::new(&POLL_CPU);
             let mut delay=PERIOD;
             while !stopping.load(Ordering::Acquire) {
                 std::thread::park_timeout(delay);
@@ -161,9 +167,13 @@ impl Poller {
                 if completion_driven { COMPLETION_POLLS.fetch_add(1,Ordering::Relaxed); }
                 match poll() {
                     Ok(empty)=>{delay=if completion_driven { completion_poll_delay(empty) } else { next_poll_delay(adaptive,empty,delay) };}
-                    Err(e)=>{warn!("gpu poll: stopped, {e}");return;}
+                    Err(e)=>{warn!("gpu poll: stopped, {e}");break;}
                 }
+                #[cfg(target_os = "ios")]
+                cpu_meter.completed(&POLL_CPU);
             }
+            #[cfg(target_os = "ios")]
+            POLL_CPU.clear();
         })?;
         Ok(Self { stop, thread })
     }

@@ -83,12 +83,18 @@ fn world_special(g: &Game, actor: FormId, code: u16) -> Option<f64> {
 
 /// The base value: SetActorValue's number, else the record's or the formula's.
 fn base(g: &mut Game, actor: FormId, code: u16) -> Result<f64, String> {
+    base_with(g, actor, code, |g| g.base_actor_value(actor, code))
+}
+
+fn base_with(g: &mut Game, actor: FormId, code: u16,
+    fallback: impl FnOnce(&mut Game) -> Result<f64, String>) -> Result<f64, String>
+{
     if let Some(v) = world_special(g, actor, code) {
         return Ok(v - modifier(g, actor, code));
     }
     match g.extra.get(&actor).and_then(|e| e.actor_values.get(&code)).copied() {
         Some(v) => Ok(v),
-        None => g.base_actor_value(actor, code),
+        None => fallback(g),
     }
 }
 
@@ -241,6 +247,21 @@ pub fn actor_value(g: &mut Game, actor: FormId, code: u16) -> Result<f64, String
         return Ok(g.player.xp);
     }
     Ok(permanent(g, actor, code)? + temporary(g, actor, code) - damage(g, actor, code))
+}
+
+/// The HUD's current and maximum health, with the same distinction between
+/// a scripted base override and the natural maximum. Calculate natural
+/// health once, rather than repeating the level/Endurance/template formula
+/// via actor_value. No state or actor values are cached across frames.
+pub fn hud_health(g: &mut Game, actor: FormId) -> (f64, f64) {
+    let code = crate::actor_values::HEALTH;
+    let natural = g.max_health(actor);
+    let temp = temporary(g, actor, code);
+    let max = natural + temp;
+    let health = base_with(g, actor, code, |_| Ok(natural))
+        .map(|b| b + modifier(g, actor, code) + temp - damage(g, actor, code))
+        .unwrap_or(max);
+    (health, max)
 }
 
 /// The current value within the range the game calculates with (S.P.E.C.I.A.L. 1–10,

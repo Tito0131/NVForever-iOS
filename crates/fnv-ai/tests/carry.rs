@@ -622,6 +622,103 @@ fn dist(a: [f32; 3], b: [f32; 3]) -> f32 {
 // ---- tests -------------------------------------------------------------------------
 
 #[test]
+fn hud_health_matches_original_with_overrides_temporary_effects_and_damage() {
+    use fnv_game::functions::{actor_health, actor_value_temporary, hud_health};
+    let f = fixture();
+    let mut s = sim(&f, &[R_TRAVEL]);
+    let g = &mut s.game;
+    let code = fnv_game::actor_values::HEALTH;
+    for id in [FormId::PLAYER_REF, FormId(R_TRAVEL)] {
+        for (base, modifier, temp, damage) in [
+            (None, 0.0, 0.0, 0.0),
+            (None, 5.0, 20.0, 27.0),
+            (Some(77.5), -8.0, 14.0, 91.0),
+            (Some(120.0), 12.0, -9.0, 0.0),
+        ] {
+            let extra = g.extra.entry(id).or_default();
+            if let Some(base) = base { extra.actor_values.insert(code, base); }
+            else { extra.actor_values.remove(&code); }
+            extra.av_permanent.insert(code, modifier);
+            extra.av_temporary.insert(code, temp);
+            extra.av_damage.insert(code, damage);
+            let max = g.max_health(id) + actor_value_temporary(g, id, code);
+            let health = actor_health(g, id).unwrap_or(max);
+            assert_eq!(hud_health(g, id), (health, max));
+        }
+    }
+}
+
+#[test]
+fn incremental_separation_observes_external_position_and_furniture_changes() {
+    use std::collections::HashSet;
+    let f = fixture();
+    let ids: Vec<_> = f.refs.refs.iter()
+        .filter(|(_, r)| matches!(&r.sig, b"ACHR" | b"ACRE"))
+        .map(|(id, _)| id.0).collect();
+    let mut s = sim(&f, &ids);
+    assert!(s.ai.agents.len() >= 32, "exercise compact rather than small-world solver");
+    for id in ids {
+        let a = s.ai.agents.get_mut(&FormId(id)).unwrap();
+        a.walker.space = Space::Interior(id + 0x10000);
+    }
+    let (a, b) = (FormId(R_TRAVEL), FormId(R_HERE));
+    for (id, feet) in [(a, [100.0, 100.0, 0.0]), (b, [300.0, 300.0, 0.0])] {
+        let walker = &mut s.ai.agents.get_mut(&id).unwrap().walker;
+        walker.space = A;
+        walker.feet = feet;
+    }
+    let fixed = HashSet::from([a.0]);
+    assert_eq!(s.ai.keep_apart(&s.game, &s.nav, 1.0 / 60.0, &fixed), 0);
+    s.ai.agents.get_mut(&b).unwrap().walker.feet = [110.0, 100.0, 0.0];
+    assert_eq!(s.ai.keep_apart(&s.game, &s.nav, 1.0 / 60.0, &fixed), 1);
+    assert_eq!(s.ai.agents[&a].walker.feet, [100.0, 100.0, 0.0]);
+    assert!(s.ai.agents[&b].walker.feet[0] > 110.0);
+    let body = s.ai.agents.get_mut(&b).unwrap();
+    body.walker.feet = [110.0, 100.0, 0.0];
+    body.using = Some(FormId(1));
+    assert_eq!(s.ai.keep_apart(&s.game, &s.nav, 1.0 / 60.0, &fixed), 0);
+    s.ai.agents.get_mut(&b).unwrap().using = None;
+    assert_eq!(s.ai.keep_apart(&s.game, &s.nav, 1.0 / 60.0, &fixed), 1);
+    s.ai.agents.get_mut(&b).unwrap().walker.space = B;
+    assert_eq!(s.ai.keep_apart(&s.game, &s.nav, 1.0 / 60.0, &fixed), 0);
+}
+
+#[test]
+fn resident_activity_journal_tracks_external_mutations_independently_of_separation() {
+    use fnv_ai::{Chat, alert::Search};
+    use std::collections::HashSet;
+    let f = fixture();
+    let mut s = sim(&f, &[R_TRAVEL]);
+    let id = FormId(R_TRAVEL);
+    assert!(s.ai.agents.activity_index().searching.is_empty());
+    assert!(s.ai.agents.activity_index().chat_held.is_empty());
+    {
+        let a = s.ai.agents.get_mut(&id).unwrap();
+        a.search = Some(Search::Waiting { owner: id });
+        a.chat = Some(Chat::Waiting { starter: id });
+        a.walker.feet[0] += 40.0;
+    }
+    s.ai.keep_apart(&s.game, &s.nav, 1.0 / 60.0, &HashSet::new());
+    let activity = s.ai.agents.activity_index();
+    assert!(activity.searching.contains(&id.0) && activity.chat_held.contains(&id.0));
+    s.ai.agents.get_mut(&id).unwrap().search = None;
+    s.ai.agents.get_mut(&id).unwrap().chat = Some(Chat::Going { partner: id, since: 0.0 });
+    let activity = s.ai.agents.activity_index();
+    assert!(activity.searching.is_empty() && activity.chat_held.is_empty());
+    s.ai.agents.get_mut(&id).unwrap().chat = Some(Chat::Talking { with: id });
+    assert!(s.ai.agents.activity_index().chat_held.contains(&id.0));
+    let a = s.ai.agents.remove(&id).unwrap();
+    assert!(s.ai.agents.activity_index().chat_held.is_empty());
+    s.ai.keep_apart(&s.game, &s.nav, 1.0 / 60.0, &HashSet::new());
+    s.ai.agents.insert(id, a);
+    assert!(s.ai.agents.activity_index().chat_held.contains(&id.0));
+    s.ai.agents = Default::default();
+    s.ai.keep_apart(&s.game, &s.nav, 1.0 / 60.0, &HashSet::new());
+    assert!(s.ai.agents.activity_index().chat_held.is_empty());
+}
+
+
+#[test]
 fn a_travel_package_walks_through_the_door_and_meets_its_goal() {
     let f = fixture();
     assert!(f.data.issues.is_empty(), "{:?}", f.data.issues.to_json());

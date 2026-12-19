@@ -31,7 +31,7 @@ use fnv_nav::follow::heading_of;
 use fnv_nav::{NavGraph, PathError, PathParams, Place, Space, WalkEvent, Walker};
 use fnv_sim::FormId;
 use serde::Serialize;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 #[derive(Debug, Clone)]
 pub struct AiConfig {
@@ -817,10 +817,104 @@ impl Ai {
     }
 }
 
+/// Read access stays identical to the ordered actor map. Every mutable access
+/// records a potentially changed actor, including callers outside fnv-ai.
+/// Deliberately no DerefMut: new mutation APIs must maintain this journal.
+pub struct Agents {
+    map: BTreeMap<FormId, Agent>,
+    dirty: HashSet<FormId>,
+    activity: Option<AgentActivityIndex>,
+    epoch: u64,
+}
+
+impl Default for Agents {
+    fn default() -> Self {
+        // A replaced agent map (e.g. on loading a save) invalidates snapshots,
+        // even if the replacement happens to have the same FormIDs.
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        Self { map: BTreeMap::new(), dirty: HashSet::new(), activity: None,
+            epoch: NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) }
+    }
+}
+
+impl std::ops::Deref for Agents {
+    type Target = BTreeMap<FormId, Agent>;
+    fn deref(&self) -> &Self::Target { &self.map }
+}
+
+impl<'a> IntoIterator for &'a Agents {
+    type Item = (&'a FormId, &'a Agent);
+    type IntoIter = std::collections::btree_map::Iter<'a, FormId, Agent>;
+    fn into_iter(self) -> Self::IntoIter { self.map.iter() }
+}
+
+/// Independently drained, exact activity membership for the resident mover.
+#[derive(Default)]
+pub struct AgentActivityIndex {
+    dirty: HashSet<FormId>,
+    pub searching: HashSet<u32>,
+    pub chat_held: HashSet<u32>,
+}
+
+impl AgentActivityIndex {
+    fn update(&mut self, id: FormId, agent: Option<&Agent>) {
+        if agent.is_some_and(|a| a.search.is_some()) { self.searching.insert(id.0); }
+        else { self.searching.remove(&id.0); }
+        if agent.is_some_and(|a| matches!(a.chat, Some(crate::social::Chat::Waiting { .. } | crate::social::Chat::Talking { .. }))) {
+            self.chat_held.insert(id.0);
+        } else { self.chat_held.remove(&id.0); }
+    }
+}
+
+impl Agents {
+    /// Snapshot the same membership the mover previously gathered by a full
+    /// actor scan. Mutations after this call are journaled for its next read.
+    pub fn activity_index(&mut self) -> &AgentActivityIndex {
+        let map = &self.map;
+        let activity = self.activity.get_or_insert_with(|| {
+            let mut index = AgentActivityIndex::default();
+            for (&id, a) in map { index.update(id, Some(a)); }
+            index
+        });
+        // Reuse the allocation without borrowing a partially drained index.
+        let mut dirty = std::mem::take(&mut activity.dirty);
+        for id in dirty.drain() { activity.update(id, map.get(&id)); }
+        activity.dirty = dirty;
+        activity
+    }
+
+    pub fn get_mut(&mut self, id: &FormId) -> Option<&mut Agent> {
+        let agent = self.map.get_mut(id)?;
+        self.dirty.insert(*id);
+        if let Some(activity) = &mut self.activity { activity.dirty.insert(*id); }
+        Some(agent)
+    }
+
+    pub fn insert(&mut self, id: FormId, agent: Agent) -> Option<Agent> {
+        self.dirty.insert(id);
+        if let Some(activity) = &mut self.activity { activity.dirty.insert(id); }
+        self.map.insert(id, agent)
+    }
+
+    pub fn remove(&mut self, id: &FormId) -> Option<Agent> {
+        let agent = self.map.remove(id)?;
+        self.dirty.insert(*id);
+        if let Some(activity) = &mut self.activity { activity.dirty.insert(*id); }
+        Some(agent)
+    }
+
+    pub(crate) fn epoch(&self) -> u64 { self.epoch }
+
+    pub(crate) fn changes(&mut self) -> impl Iterator<Item = (FormId, Option<&Agent>)> {
+        let map = &self.map;
+        self.dirty.drain().map(move |id| (id, map.get(&id)))
+    }
+}
+
 #[derive(Default)]
 pub struct Ai {
     pub cfg: AiConfig,
-    pub agents: BTreeMap<FormId, Agent>,
+    pub agents: Agents,
     pub events: Vec<Logged>,
     /// Furniture in use: the reference and its user.
     taken: BTreeMap<FormId, FormId>,

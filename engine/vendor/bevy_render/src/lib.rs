@@ -67,6 +67,8 @@ pub mod mesh;
 pub mod occlusion_culling;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod pipelined_rendering;
+#[cfg(target_os = "ios")]
+pub mod platinum_thread_cpu;
 pub mod render_asset;
 pub mod render_phase;
 pub mod render_resource;

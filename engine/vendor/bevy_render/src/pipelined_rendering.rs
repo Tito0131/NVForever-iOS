@@ -72,6 +72,10 @@ mod platinum_owner_transition_tests {
 }
 
 #[cfg(target_os = "ios")]
+pub static PLATINUM_RENDER_CPU: crate::platinum_thread_cpu::ThreadCpuSamples =
+    crate::platinum_thread_cpu::ThreadCpuSamples::new();
+
+#[cfg(target_os = "ios")]
 static ADMISSION_SLEEP_US: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 #[cfg(target_os = "ios")]
 static ADMISSION_WAITS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
@@ -310,6 +314,8 @@ impl Plugin for PipelinedRenderingPlugin {
                 let idle_park=fast_receive && std::env::var_os("NVF_PLATINUM_RENDER_IDLE_PARK").as_deref()==Some(std::ffi::OsStr::new("1"));
                 #[cfg(not(target_os="ios"))]
                 let idle_park=false;
+                #[cfg(target_os = "ios")]
+                let mut cpu_meter = crate::platinum_thread_cpu::ThreadCpuMeter::new(&PLATINUM_RENDER_CPU);
                 loop {
                     // Take an already queued world directly. While waiting,
                     // keep the original scope so this thread can still help
@@ -349,8 +355,12 @@ impl Plugin for PipelinedRenderingPlugin {
                     if render_to_app_sender.send_blocking(render_app).is_err() {
                         break;
                     }
+                    #[cfg(target_os = "ios")]
+                    cpu_meter.completed(&PLATINUM_RENDER_CPU);
                 }
 
+                #[cfg(target_os = "ios")]
+                PLATINUM_RENDER_CPU.clear();
                 bevy_log::debug!("exiting pipelined rendering thread");
             })
             .expect("Failed to create render thread");

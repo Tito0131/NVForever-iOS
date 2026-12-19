@@ -15,11 +15,11 @@
 //! How the original keeps actors apart is not captured [hypothesis: a character
 //! controller per actor, physics.md §6.8]; nothing here depends on it.
 
-use crate::carry::{Activity, Ai};
+use crate::carry::{Activity, Agent, Ai, Agents};
 use fnv_game::game::Game;
 use fnv_nav::{NavGraph, Space};
 use fnv_sim::FormId;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 /// An actor's radius for keeping apart, game units [design: about the player's 22 less a
 /// little, so people standing in a queue or talking may come close].
@@ -67,6 +67,25 @@ fn separate_admitted(
 type Cell = (Space, i32, i32);
 const MAX_CACHED_PAIRS: usize = 65_536;
 
+fn cell(b: &Body) -> Cell {
+    let diameter = f64::from(2.0 * RADIUS);
+    (b.space, (f64::from(b.feet[0]) / diameter).floor() as i32,
+        (f64::from(b.feet[1]) / diameter).floor() as i32)
+}
+
+fn bounded(b: &Body) -> bool {
+    b.feet[0].abs() < 1.0e9 && b.feet[1].abs() < 1.0e9
+}
+
+fn body_cell(b: &Body) -> Option<Cell> { bounded(b).then(|| cell(b)) }
+
+fn actor_body(id: FormId, a: Option<&Agent>) -> Option<Body> {
+    let a = a?;
+    a.using.is_none().then(|| Body {
+        id: id.0, space: a.walker.space, feet: a.walker.feet, movable: !a.rooted,
+    })
+}
+
 #[derive(Default)]
 struct PairPlan {
     keys: Vec<Cell>,
@@ -78,11 +97,6 @@ struct PairPlan {
 impl PairPlan {
     fn visit(&mut self, bodies: &[Body], mut compare: impl FnMut(usize, usize)) {
         self.reused = false;
-        let diameter = f64::from(2.0 * RADIUS);
-        let cell = |b: &Body| (b.space,
-            (f64::from(b.feet[0]) / diameter).floor() as i32,
-            (f64::from(b.feet[1]) / diameter).floor() as i32);
-        let bounded = |b: &Body| b.feet[0].abs() < 1.0e9 && b.feet[1].abs() < 1.0e9;
         // On a hit compare directly against the plan. No second key vector,
         // no fresh hash buckets, and every live coordinate is still checked.
         if self.valid && self.keys.len() == bodies.len()
@@ -133,8 +147,152 @@ impl PairPlan {
     }
 }
 
+/// All eligible bodies remain indexed, including distant/disabled/dead ones
+/// (presence and death are still evaluated live). Only pairs in neighboring
+/// cells are candidates. A dirty journal eliminates the full-world scan;
+/// only bodies that change cell change the candidate topology.
+///
+/// On rare pathological inputs (non-finite coordinates, small worlds, or
+/// dense cells exceeding the pair budget) the original solver remains the
+/// authority. Compact indices are only used for the ordered sparse path.
+struct SpatialIndex {
+    epoch: Option<u64>,
+    bodies: BTreeMap<u32, Body>,
+    cells: HashMap<Cell, BTreeSet<u32>>,
+    pairs: BTreeSet<(u32, u32)>,
+    valid: bool,
+    topology_changed: bool,
+    compact_valid: bool,
+    unbounded: usize,
+    participants: Vec<u32>,
+    compact_pairs: Vec<(usize, usize)>,
+}
+
+impl Default for SpatialIndex {
+    fn default() -> Self {
+        Self { epoch: None, bodies: BTreeMap::new(), cells: HashMap::new(),
+            pairs: BTreeSet::new(), valid: true, topology_changed: true, compact_valid: false, unbounded: 0,
+            participants: Vec::new(), compact_pairs: Vec::new() }
+    }
+}
+
+impl SpatialIndex {
+    fn pair(a: u32, b: u32) -> (u32, u32) { (a.min(b), a.max(b)) }
+
+    fn neighbors(cells: &HashMap<Cell, BTreeSet<u32>>, (space, x, y): Cell)
+        -> impl Iterator<Item = u32> + '_
+    {
+        (-1..=1).flat_map(move |dx| (-1..=1).filter_map(move |dy|
+            cells.get(&(space, x + dx, y + dy))))
+            .flat_map(|ids| ids.iter().copied())
+    }
+
+    fn update(&mut self, id: u32, next: Option<Body>) {
+        let old = self.bodies.get(&id).copied();
+        if old == next { return; }
+        let (old_cell, new_cell) = (old.as_ref().and_then(body_cell), next.as_ref().and_then(body_cell));
+        if old.is_some() && old_cell.is_none() { self.unbounded -= 1; }
+        if next.is_some() && new_cell.is_none() { self.unbounded += 1; }
+        if old_cell != new_cell || old.is_some() != next.is_some() {
+            self.topology_changed = true;
+            if let Some(key) = old_cell {
+                if self.valid {
+                    for other in Self::neighbors(&self.cells, key).filter(|&other| other != id) {
+                        self.pairs.remove(&Self::pair(id, other));
+                    }
+                }
+                if let Some(ids) = self.cells.get_mut(&key) {
+                    ids.remove(&id);
+                    if ids.is_empty() { self.cells.remove(&key); }
+                }
+            }
+            if let Some(key) = new_cell {
+                if self.valid {
+                    for other in Self::neighbors(&self.cells, key) {
+                        self.pairs.insert(Self::pair(id, other));
+                        if self.pairs.len() > MAX_CACHED_PAIRS {
+                            self.pairs.clear();
+                            self.valid = false;
+                            break;
+                        }
+                    }
+                }
+                self.cells.entry(key).or_default().insert(id);
+            }
+        }
+        if let Some(body) = next { self.bodies.insert(id, body); }
+        else { self.bodies.remove(&id); }
+    }
+
+    /// No full actor iteration unless the map was replaced. The journal is
+    /// drained even when the solver falls back, so recovery is exact.
+    fn sync(&mut self, agents: &mut Agents) -> usize {
+        let mut scanned = 0;
+        if self.epoch != Some(agents.epoch()) {
+            *self = Self::default();
+            self.epoch = Some(agents.epoch());
+            for (&id, a) in agents.iter() {
+                self.update(id.0, actor_body(id, Some(a)));
+                scanned += 1;
+            }
+            // New/replaced map was just inspected in full.
+            agents.changes().for_each(drop);
+        } else {
+            for (id, a) in agents.changes() {
+                self.update(id.0, actor_body(id, a));
+                scanned += 1;
+            }
+        }
+        scanned
+    }
+
+    /// Rebuild compact offsets only on topology changes, not movement within
+    /// a cell. The pair set's FormID order preserves accumulation exactly.
+    fn prepare(&mut self, bodies: &mut Vec<Body>) -> (bool, bool) {
+        let changed = std::mem::take(&mut self.topology_changed);
+        if !self.valid && changed && self.unbounded == 0 {
+            // A dense cluster may disperse. Retry once per topology change,
+            // stopping immediately at the same bounded memory budget.
+            self.valid = true;
+            'cells: for (&key, ids) in &self.cells {
+                for &id in ids {
+                    for other in Self::neighbors(&self.cells, key).filter(|&other| other > id) {
+                        self.pairs.insert((id, other));
+                        if self.pairs.len() > MAX_CACHED_PAIRS {
+                            self.valid = false;
+                            self.pairs.clear();
+                            break 'cells;
+                        }
+                    }
+                }
+            }
+        }
+        bodies.clear();
+        if self.bodies.len() < 32 || self.unbounded != 0 || !self.valid {
+            bodies.extend(self.bodies.values().copied());
+            self.compact_valid = false;
+            return (false, false);
+        }
+        let reused = !changed && self.compact_valid;
+        if !reused {
+            self.compact_valid = true;
+            self.participants.clear();
+            self.participants.extend(self.pairs.iter().flat_map(|&(a, b)| [a, b]));
+            self.participants.sort_unstable();
+            self.participants.dedup();
+            self.compact_pairs.clear();
+            self.compact_pairs.extend(self.pairs.iter().map(|&(a, b)| (
+                self.participants.binary_search(&a).expect("participant"),
+                self.participants.binary_search(&b).expect("participant"))));
+        }
+        bodies.extend(self.participants.iter().map(|id| self.bodies[id]));
+        (true, reused)
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct ApartScratch {
+    index: SpatialIndex,
     plan: PairPlan,
     bodies: Vec<Body>,
     moves: Vec<[f32; 2]>,
@@ -167,7 +325,15 @@ fn separate_with_plan(
 fn separate_into(
     bodies: &[Body], dt: f32, plan: &mut PairPlan,
     moves: &mut Vec<[f32; 2]>, touched: &mut Vec<bool>,
+    mobility: impl FnMut(usize) -> Option<bool>,
+) -> usize {
+    separate_using(bodies, dt, moves, touched, mobility, |compare| plan.visit(bodies, compare))
+}
+
+fn separate_using(
+    bodies: &[Body], dt: f32, moves: &mut Vec<[f32; 2]>, touched: &mut Vec<bool>,
     mut mobility: impl FnMut(usize) -> Option<bool>,
+    visit: impl FnOnce(&mut dyn FnMut(usize, usize)),
 ) -> usize {
     moves.clear();
     moves.resize(bodies.len(), [0.0; 2]);
@@ -216,7 +382,7 @@ fn separate_into(
         moves[i] = [moves[i][0] + n[0] * ga, moves[i][1] + n[1] * ga];
         moves[j] = [moves[j][0] - n[0] * gb, moves[j][1] - n[1] * gb];
     };
-    plan.visit(bodies, &mut compare);
+    visit(&mut compare);
     // Several pushes on one body add up to no more than a step.
     for m in moves.iter_mut() {
         if most >= 0.0 && *m == [0.0, 0.0] { continue; }
@@ -240,6 +406,21 @@ pub mod probe {
     static PAIRS: AtomicU64 = AtomicU64::new(0);
     static PRESENCE_READS: AtomicU64 = AtomicU64::new(0);
     static ACTOR_CHECKS: AtomicU64 = AtomicU64::new(0);
+    static DIRTY_SCANS: AtomicU64 = AtomicU64::new(0);
+    static SOLVER_BODIES: AtomicU64 = AtomicU64::new(0);
+    static FALLBACKS: AtomicU64 = AtomicU64::new(0);
+
+    pub(crate) fn incremental(scanned: usize, solver_bodies: usize, fallback: bool) {
+        if !ON.load(Relaxed) { return; }
+        DIRTY_SCANS.fetch_add(scanned as u64, Relaxed);
+        SOLVER_BODIES.fetch_add(solver_bodies as u64, Relaxed);
+        if fallback { FALLBACKS.fetch_add(1, Relaxed); }
+    }
+
+    /// (actor records inspected for change, solver body rows, fallback passes).
+    pub fn incremental_counts() -> (u64, u64, u64) {
+        (DIRTY_SCANS.load(Relaxed), SOLVER_BODIES.load(Relaxed), FALLBACKS.load(Relaxed))
+    }
 
     /// Current-tick actor checks after exact overlap testing.
     pub fn actor_checks() -> u64 { ACTOR_CHECKS.load(Relaxed) }
@@ -293,17 +474,16 @@ impl Ai {
             return 0;
         }
         self.apart_scratch.begin((game.world.presence_epoch(), game.world.presence_serial()));
-        let ApartScratch { plan, bodies, moves, touched, mobility, presence, .. } = &mut self.apart_scratch;
-        bodies.clear();
-        bodies.extend(self.agents.iter().filter(|(_, a)| a.using.is_none()).map(|(id, a)| Body {
-            id: id.0, space: a.walker.space, feet: a.walker.feet, movable: !a.rooted,
-        }));
+        let ApartScratch { index, plan, bodies, moves, touched, mobility, presence, .. } = &mut self.apart_scratch;
+        let scanned = index.sync(&mut self.agents);
+        let (compact, reused) = index.prepare(bodies);
+        probe::incremental(scanned, bodies.len(), !compact);
         // Never carry death, physics ownership or rooted state across ticks.
         // Isolated actors require neither a game.extra nor a fixed-set lookup.
         mobility.clear();
         mobility.resize(bodies.len(), None);
         let (mut actor_checks, mut presence_reads, mut presence_queries) = (0, 0, 0);
-        let compared = separate_into(bodies, dt, plan, moves, touched, |index| {
+        let compared = separate_using(bodies, dt, moves, touched, |index| {
             *mobility[index].get_or_insert_with(|| {
                 actor_checks += 1;
                 let body = &bodies[index];
@@ -316,8 +496,14 @@ impl Ai {
                 });
                 live.then(|| body.movable && !fixed.contains(&body.id))
             })
+        }, |compare| {
+            if compact {
+                for &(i, j) in &index.compact_pairs { compare(i, j); }
+            } else {
+                plan.visit(bodies, compare);
+            }
         });
-        probe::separated(bodies.len(), compared, presence_reads, plan.reused,
+        probe::separated(index.bodies.len(), compared, presence_reads, if compact { reused } else { plan.reused },
             presence_queries - presence_reads, actor_checks);
         let mut moved = 0;
         for ((b, &m), &t) in bodies.iter().zip(moves.iter()).zip(touched.iter()) {
@@ -516,6 +702,89 @@ mod tests {
         assert!(plan.pairs.is_empty());
         let small = &bodies[..3];
         assert_eq!(separate_with_plan(small, DT, &mut plan, |_| true), separate_admitted(small, DT, |_| true));
+    }
+
+    fn compare_index(index: &mut SpatialIndex, frame: u32) -> (usize, bool) {
+        let reference: Vec<_> = index.bodies.values().copied().collect();
+        let admitted = |b: &Body| ((b.id + frame) % 7 != 0)
+            .then_some(b.movable && (b.id + frame) % 5 != 0);
+        let (mut expect_moves, mut expect_touch) = (Vec::new(), Vec::new());
+        let compared = separate_into(&reference, DT, &mut PairPlan::default(),
+            &mut expect_moves, &mut expect_touch, |i| admitted(&reference[i]));
+        let (mut compact_bodies, mut actual_moves, mut actual_touch) = (Vec::new(), Vec::new(), Vec::new());
+        let (compact, _) = index.prepare(&mut compact_bodies);
+        let actual = separate_using(&compact_bodies, DT, &mut actual_moves, &mut actual_touch,
+            |i| admitted(&compact_bodies[i]), |compare| {
+                if compact {
+                    for &(i, j) in &index.compact_pairs { compare(i, j); }
+                } else {
+                    PairPlan::default().visit(&compact_bodies, compare);
+                }
+            });
+        assert_eq!(actual, compared);
+        let mut row = 0;
+        for (i, b) in reference.iter().enumerate() {
+            let got = if compact_bodies.get(row).is_some_and(|x| x.id == b.id) {
+                row += 1;
+                (actual_moves[row - 1], actual_touch[row - 1])
+            } else { ([0.0, 0.0], false) };
+            assert_eq!(got, (expect_moves[i], expect_touch[i]), "frame {frame}, actor {}", b.id);
+        }
+        assert_eq!(row, compact_bodies.len());
+        (row, compact)
+    }
+
+    #[test]
+    fn incremental_sparse_solver_matches_full_solver_across_mutations() {
+        let mut index = SpatialIndex::default();
+        for id in 1..=2065 {
+            let (x, y) = if id <= 80 { ((id % 10) as f32 * 23.0, (id / 10) as f32 * 30.0) }
+                else { (id as f32 * 130.0, 0.0) };
+            index.update(id, Some(body(id, x, y, id % 3 != 0)));
+        }
+        let mut seed = 1234567u32;
+        for frame in 0..240 {
+            for j in 0..12 {
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                let id = if j < 6 { seed % 80 + 1 } else { seed % 2065 + 1 };
+                let mut b = index.bodies.get(&id).copied().unwrap_or(body(id, 0.0, 0.0, true));
+                match seed % 9 {
+                    0 => { index.update(id, None); continue; } // furniture / removal
+                    1 => b.space = Space::Interior(seed % 4),
+                    2 => b.feet[0] += 47.0, // new grid cell
+                    3 => b.feet[2] = if b.feet[2] == 0.0 { 110.0 } else { 0.0 },
+                    4 => b.movable = !b.movable,
+                    _ => b.feet[1] -= 0.125, // within grid cell
+                }
+                index.update(id, Some(b));
+            }
+            let (rows, compact) = compare_index(&mut index, frame);
+            assert!(compact);
+            assert!(rows < 200, "unnecessary rows: {rows}");
+            // The next tick with no geometric edits reuses offsets, but live
+            // death / physics checks can still differ via admission.
+            let mut rows = Vec::new();
+            assert_eq!(index.prepare(&mut rows), (true, true));
+        }
+    }
+
+    #[test]
+    fn incremental_fallbacks_recover_after_dense_unbounded_and_small_worlds() {
+        let mut index = SpatialIndex::default();
+        for id in 0..400 { index.update(id, Some(body(id, 0.0, 0.0, true))); }
+        assert!(!compare_index(&mut index, 0).1);
+        assert!(!index.valid && index.pairs.is_empty());
+        assert!(!compare_index(&mut index, 1).1);
+        for id in 3..400 { index.update(id, Some(body(id, id as f32 * 100.0, 0.0, true))); }
+        assert!(compare_index(&mut index, 2).1);
+        index.update(2, Some(body(2, 1.0e9, 0.0, true)));
+        assert!(!compare_index(&mut index, 3).1);
+        index.update(2, Some(body(2, 0.0, 0.0, true)));
+        assert!(compare_index(&mut index, 4).1);
+        for id in 3..400 { index.update(id, None); }
+        assert!(!compare_index(&mut index, 5).1);
+        for id in 3..64 { index.update(id, Some(body(id, id as f32 * 100.0, 0.0, true))); }
+        assert!(compare_index(&mut index, 6).1);
     }
 
     #[test]

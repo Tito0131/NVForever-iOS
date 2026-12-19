@@ -1195,6 +1195,10 @@ struct Core {
     /// Opt-in #2027 guard wander measurement; absent in ordinary runs.
     guard_wander: Option<guard_wander::Probe>,
     list: Vec<Resident>,
+    /// The resident list is append-only; join attempts are never retried once
+    /// marked joined (including failures), so settled prefixes need no scan.
+    joined_prefix: usize,
+    creature_ids: HashSet<FormId>,
     known: HashSet<u32>,
     /// Cells whose actors were handed over (`all`), and the worldspace whose grid squares
     /// the exterior ones are: a grid square names another cell in another worldspace.
@@ -1786,6 +1790,8 @@ impl Core {
             sandbox_interrupt: sandbox_interrupt::Probe::from_env(refs),
             guard_wander: guard_wander::Probe::from_env(refs),
             list: Vec::new(),
+            joined_prefix: 0,
+            creature_ids: HashSet::new(),
             known: HashSet::new(),
             cells_seen: HashSet::new(),
             far_seen: HashSet::new(),
@@ -1930,6 +1936,7 @@ impl Core {
         if !self.known.insert(id.0) {
             return;
         }
+        if creature { self.creature_ids.insert(id); }
         self.list.push(Resident {
             actor: id,
             base,
@@ -2281,7 +2288,9 @@ impl Core {
 
     /// The residents not handed to the AI yet are.
     fn join(&mut self, game: &Game) {
-        for r in self.list.iter_mut().filter(|r| !r.joined) {
+        let start = self.joined_prefix;
+        self.joined_prefix = self.list.len();
+        for r in self.list[start..].iter_mut().filter(|r| !r.joined) {
             r.joined = true;
             if let Err(e) = self.ai.add(game, r.actor) {
                 if r.named {
@@ -2712,17 +2721,22 @@ impl Core {
         // talking to each other (`fnv_ai::social`), unless the script that started their
         // conversation allowed movement (`Game::conversation_moves`); nor one saying its
         // Goodbye greeting at the player (`Game::greets_player`).
-        let mut held: HashSet<u32> = self
-            .list
-            .iter()
-            .filter(|r| {
-                matches!(r.seat, Seat::Ordered(..) | Seat::GettingUp(_))
-                    || held_by_talk(game, &self.ai, r.actor)
-                    || self.staggering.contains(&r.actor.0)
-                    || self.drawing.contains(&r.actor.0)
-            })
-            .map(|r| r.actor.0)
-            .collect();
+        let mut held: HashSet<u32> = self.list.iter()
+            .filter(|r| matches!(r.seat, Seat::Ordered(..) | Seat::GettingUp(_)))
+            .map(|r| r.actor.0).collect();
+        let chat_held = &self.ai.agents.activity_index().chat_held;
+        held.extend(chat_held.iter().copied().filter(|id| self.known.contains(id)));
+        held.extend(self.staggering.iter().chain(&self.drawing).copied().filter(|id| self.known.contains(id)));
+        // Conversation/greeting membership comes from active speech. Use the
+        // same canonical held predicate as the later live seat check; only
+        // speakers/listeners can satisfy it (random chat was handled above).
+        for speech in &game.speech {
+            for id in std::iter::once(speech.speaker).chain(speech.target) {
+                if self.known.contains(&id.0) && held_by_talk(game, &self.ai, id) {
+                    held.insert(id.0);
+                }
+            }
+        }
         // One whose legs an idle poses (idles.md §15) stands while it shows; when its AI
         // has somewhere to go (nothing else holds it and it travels: its package walks on,
         // a patrol wait ended, it follows or flees, a conversation that moves) it breaks
@@ -2827,8 +2841,16 @@ impl Core {
             );
         }
         let mut moved = [0usize; 6];
-        let searching: HashSet<u32> = self.ai.agents.iter().filter(|(_, a)| a.search.is_some()).map(|(f, _)| f.0).collect();
-        let creatures_fighting: HashSet<u32> = self.list.iter().filter(|r| r.creature && game.awareness.get(r.actor).is_some_and(|x| x.state == fnv_game::awareness::State::Combat)).map(|r| r.actor.0).collect();
+        let searching = self.ai.agents.activity_index().searching.clone();
+        // Same pre-step snapshot, using whichever indexed population is
+        // smaller. Neither approach visits ordinary non-creature residents.
+        let creatures_fighting: HashSet<u32> = if self.creature_ids.len() <= game.awareness.actors.len() {
+            self.creature_ids.iter().filter(|&&id| game.awareness.state(id) == fnv_game::awareness::State::Combat)
+                .map(|id| id.0).collect()
+        } else {
+            game.awareness.actors.iter().filter(|(id, a)| a.state == fnv_game::awareness::State::Combat
+                && self.creature_ids.contains(*id)).map(|(id, _)| id.0).collect()
+        };
         let mut mover = PhysMover { doors, phys: phys.as_deref_mut(), unstuck: &mut self.unstuck, skip_until: &mut self.skip_until, hopped: &mut self.hopped, barred: &mut self.barred, now, stats: &mut moved, held: &held, refusals: &mut self.skip_refusals, coasting: &mut self.coasting, fighting: &self.aims, searching: &searching, creatures_fighting: &creatures_fighting };
         {
             // Every high-process actor's update and the low-process ones due (package,

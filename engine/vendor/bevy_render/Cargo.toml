@@ -283,6 +283,9 @@ version = "30"
 features = ["noop"]
 default-features = false
 
+[target.'cfg(target_os = "ios")'.dependencies.libc]
+version = "0.2"
+
 [target.'cfg(target_vendor = "apple")'.dependencies.wgpu]
 version = "30"
 # wgpu exposes the Vulkan API used by raw_vulkan_init on Apple with this feature.

@@ -165,6 +165,12 @@ where
     cached_entity_bin_keys: MainEntityHashMap<CachedBinnedEntity<BPI>>,
     #[cfg(target_os="ios")]
     platinum_removed_scratch: Vec<MainEntity>,
+    #[cfg(target_os="ios")]
+    pub(crate) platinum_icb_candidates: PlatinumIcbCandidates,
+    // Only phases actually queried by the ICB consumer need a preparation
+    // index next frame (shadow-only and parked phases do not pay this cost).
+    #[cfg(target_os = "ios")]
+    pub(crate) platinum_icb_requested: core::sync::atomic::AtomicBool,
 
     /// The gpu preprocessing mode configured for the view this phase is associated
     /// with.
@@ -869,6 +875,117 @@ where
     }
 }
 
+#[cfg(target_os = "ios")]
+static PLATINUM_ICB_INDEX_WORK: [core::sync::atomic::AtomicU64; 4] =
+    [const { core::sync::atomic::AtomicU64::new(0) }; 4];
+
+/// Indexed consumer calls, detailed candidate rows, preclassified rows skipped,
+/// and fallback consumer calls. The old census retains its exact semantics.
+#[cfg(target_os = "ios")]
+pub fn platinum_icb_index_work() -> [u64; 4] {
+    core::array::from_fn(|i| PLATINUM_ICB_INDEX_WORK[i].load(core::sync::atomic::Ordering::Relaxed))
+}
+
+/// Reject known-ineligible ICB sets at the point where their batch count is
+/// already hot in cache. Keep offsets into the *current* frame's batch set
+/// array, never GPU resources or offsets across frames. Gap counts reproduce
+/// the original ordered census, including its early exit at the job limit.
+#[cfg(any(target_os = "ios", test))]
+#[derive(Default)]
+pub(crate) struct PlatinumIcbCandidates {
+    pub(crate) enabled: bool,
+    covered: usize,
+    candidates: Vec<(usize, [u64; 3])>,
+    gap: [u64; 3],
+}
+
+#[cfg(any(target_os = "ios", test))]
+impl PlatinumIcbCandidates {
+    pub(crate) fn reset(&mut self, enabled: bool) {
+        self.enabled = enabled;
+        self.covered = 0;
+        self.candidates.clear();
+        self.gap = [0; 3];
+    }
+
+    pub(crate) fn record(&mut self, index: usize, indexed: bool, count: u32, min: u32) {
+        if !self.enabled { return; }
+        if index != self.covered { self.enabled = false; return; }
+        self.covered += 1;
+        if !indexed { self.gap[0] += 1; }
+        else if count < min {
+            self.gap[1] += 1;
+            self.gap[2] += u64::from(count);
+        } else {
+            self.candidates.push((index, core::mem::take(&mut self.gap)));
+        }
+    }
+
+    fn add_gap(gap: [u64; 3], census: &mut [u64; 9]) {
+        census[1] += gap[0];
+        census[2] += gap[1];
+        census[8] += gap[2];
+    }
+
+    fn matches(&self, keys: usize, sets: usize) -> bool {
+        self.enabled && keys == sets && self.covered == sets
+    }
+
+    fn collect<T>(&self, limit: usize, census: &mut [u64; 9],
+        mut consider: impl FnMut(usize, &mut [u64; 9]) -> Option<T>) -> Vec<T>
+    {
+        let mut out = Vec::new();
+        if limit == 0 { return out; }
+        for &(index, gap) in &self.candidates {
+            Self::add_gap(gap, census);
+            if let Some(value) = consider(index, census) {
+                out.push(value);
+                if out.len() == limit { return out; }
+            }
+        }
+        Self::add_gap(self.gap, census);
+        out
+    }
+}
+
+#[cfg(test)]
+mod platinum_icb_candidate_tests {
+    use super::PlatinumIcbCandidates;
+
+    #[test]
+    fn exact_order_and_census_including_limit_and_pipeline_rejection() {
+        let rows = [(true, 1), (false, 99), (true, 31), (true, 32),
+            (true, 2049), (true, 64), (false, 4), (true, 12),
+            (true, 128), (true, 2)];
+        let mut plan = PlatinumIcbCandidates::default();
+        plan.reset(true);
+        for (i, &(indexed, count)) in rows.iter().enumerate() {
+            plan.record(i, indexed, count, 32);
+        }
+        assert!(plan.matches(rows.len(), rows.len()));
+        for limit in 0..8 {
+            let (mut expected, mut actual) = ([0u64; 9], [0u64; 9]);
+            let mut check = |i: usize, census: &mut [u64; 9]| {
+                let (indexed, count) = rows[i];
+                if !indexed { census[1] += 1; return None; }
+                if count < 32 { census[2] += 1; census[8] += u64::from(count); return None; }
+                if count > 2048 { census[3] += 1; return None; }
+                if i == 5 { census[6] += 1; return None; }
+                census[7] += 1;
+                Some(i)
+            };
+            let want: Vec<_> = (0..rows.len()).filter_map(|i| check(i, &mut expected)).take(limit).collect();
+            assert_eq!(plan.collect(limit, &mut actual, &mut check), want);
+            assert_eq!(actual, expected);
+        }
+        plan.reset(true);
+        plan.record(1, true, 32, 32);
+        assert!(!plan.matches(1, 1));
+        plan.reset(false);
+        assert!(!plan.matches(0, 0));
+    }
+}
+
 /// How we store and render the batch sets.
 ///
 /// Each one of these corresponds to a [`GpuPreprocessingMode`].
@@ -1454,6 +1571,8 @@ where
 
     pub fn prepare_for_new_frame(&mut self) {
         self.batch_sets.clear();
+        #[cfg(target_os = "ios")]
+        self.platinum_icb_candidates.reset(false);
 
         for unbatchable_bin in self.unbatchable_meshes.values_mut() {
             unbatchable_bin.buffer_indices.clear();
@@ -1496,30 +1615,56 @@ where
             census[0]+=1;
             return Vec::new();
         };
+        if limit != 0 {
+            self.platinum_icb_requested.store(true, core::sync::atomic::Ordering::Relaxed);
+        }
+        let mut consider = |key: &BPI::BatchSetKey, set: &BinnedRenderPhaseBatchSet<BPI::BinKey>,
+            census: &mut [u64; 9]| {
+            if !key.indexed() { census[1]+=1; return None; }
+            if set.batch_count < min_count {
+                census[2]+=1;
+                census[8]+=u64::from(set.batch_count);
+                return None;
+            }
+            if set.batch_count > max_count { census[3]+=1; return None; }
+            let PhaseItemExtraIndex::IndirectParametersIndex { ref range, .. } = set.first_batch.extra_index else {
+                census[4]+=1;
+                return None;
+            };
+            let representative = set.first_batch.representative_entity.1;
+            if *representative == Entity::PLACEHOLDER {
+                census[5]+=1;
+                return None;
+            }
+            let Some(pipeline)=pipeline(key) else { census[6]+=1; return None; };
+            census[7]+=1;
+            Some((representative, range.start, set.batch_count, pipeline))
+        };
+        // Custom batchable-but-not-multidrawable phases and incomplete sets
+        // keep the original render-order traversal. The standard camera
+        // phases use only multidrawable sets here.
+        if min_count == crate::renderer::PLATINUM_ICB_MIN_BATCH
+            && self.batchable_meshes.is_empty()
+            && self.platinum_icb_candidates.matches(self.multidrawable_meshes.len(), sets.len())
+        {
+            use core::sync::atomic::Ordering::Relaxed;
+            let before = census[1] + census[2];
+            let mut visited = 0;
+            let out = self.platinum_icb_candidates.collect(limit, census, |index, census| {
+                visited += 1;
+                let (key, _) = self.multidrawable_meshes.get_index(index).expect("covered key");
+                consider(key, &sets[index], census)
+            });
+            PLATINUM_ICB_INDEX_WORK[0].fetch_add(1, Relaxed);
+            PLATINUM_ICB_INDEX_WORK[1].fetch_add(visited, Relaxed);
+            PLATINUM_ICB_INDEX_WORK[2].fetch_add(census[1] + census[2] - before, Relaxed);
+            return out;
+        }
+        PLATINUM_ICB_INDEX_WORK[3].fetch_add(1, core::sync::atomic::Ordering::Relaxed);
         self.multidrawable_meshes.keys()
             .chain(self.batchable_meshes.keys().map(|(key, _)| key))
             .zip(sets.iter())
-            .filter_map(|(key, set)| {
-                if !key.indexed() { census[1]+=1; return None; }
-                if set.batch_count < min_count {
-                    census[2]+=1;
-                    census[8]+=u64::from(set.batch_count);
-                    return None;
-                }
-                if set.batch_count > max_count { census[3]+=1; return None; }
-                let PhaseItemExtraIndex::IndirectParametersIndex { ref range, .. } = set.first_batch.extra_index else {
-                    census[4]+=1;
-                    return None;
-                };
-                let representative = set.first_batch.representative_entity.1;
-                if *representative == Entity::PLACEHOLDER {
-                    census[5]+=1;
-                    return None;
-                }
-                let Some(pipeline)=pipeline(key) else { census[6]+=1; return None; };
-                census[7]+=1;
-                Some((representative, range.start, set.batch_count, pipeline))
-            })
+            .filter_map(|(key, set)| consider(key, set, census))
             .take(limit).collect()
     }
 
@@ -1683,6 +1828,10 @@ where
             cached_entity_bin_keys: MainEntityHashMap::default(),
             #[cfg(target_os="ios")]
             platinum_removed_scratch: Vec::new(),
+            #[cfg(target_os = "ios")]
+            platinum_icb_candidates: PlatinumIcbCandidates::default(),
+            #[cfg(target_os = "ios")]
+            platinum_icb_requested: core::sync::atomic::AtomicBool::new(false),
             gpu_preprocessing_mode: gpu_preprocessing,
         }
     }

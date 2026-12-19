@@ -7225,8 +7225,14 @@ impl Combat {
     /// The condition of the player's armour on the body, 0 to 1 (the lowest of the pieces a
     /// body hit wears), for the Armor Condition tweak's row; `None` with none worn there.
     pub fn hud_armor(&self, sim: &mut SimState) -> Option<f32> {
-        let worn: Vec<FormId> = worn_armor(&self.forms, sim, FormId::PLAYER_REF).into_iter().map(|w| w.0).collect();
-        self.forms.armor_struck(&worn, fnv_combat::condition::Zone::Body).into_iter().map(|id| item_condition(sim, FormId::PLAYER_REF, id)).min_by(f32::total_cmp)
+        // Keep the same lazy inventory initialization and armor slot conflict
+        // rules as worn_armor, but read the retained equipped index directly.
+        // Avoid two intermediate armor vectors, cloning armor definitions,
+        // and a second world/condition lookup per worn item.
+        let inv = sim.world.inventory_mut(FormId::PLAYER_REF).ok()?;
+        self.forms.worn_armor(inv.equipped_iter()).into_iter()
+            .filter(|id| self.forms.armor.get(id).is_some_and(|a| a.covers_body()))
+            .map(|id| inv.condition_in_use(id).unwrap_or(1.0)).min_by(f32::total_cmp)
     }
 
     /// The equipped weapon as the HUD shows it (docs/spec-notes/hud.md §5).

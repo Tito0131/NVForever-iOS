@@ -2653,8 +2653,17 @@ pub fn batch_and_prepare_binned_render_phase<BPI, GFBD>(
             );
 
         // Prepare each batch set.
+        #[cfg(target_os = "ios")]
+        let candidates = &mut phase.platinum_icb_candidates;
+        #[cfg(target_os = "ios")]
+        candidates.reset(phase.platinum_icb_requested.swap(false, core::sync::atomic::Ordering::Relaxed)
+            && phase.batchable_meshes.is_empty() && batch_sets.is_empty()
+            && crate::renderer::platinum_icb_camera_barrier_required());
         for (batch_set_key, bins) in &phase.multidrawable_meshes {
-            if batch_set_key.indexed() {
+            let indexed = batch_set_key.indexed();
+            #[cfg(target_os = "ios")]
+            let set_index = batch_sets.len();
+            if indexed {
                 indexed_preparer.prepare_multidrawable_binned_batch_set(
                     bins,
                     data_buffer,
@@ -2670,6 +2679,17 @@ pub fn batch_and_prepare_binned_render_phase<BPI, GFBD>(
                     &mut phase_indirect_parameters_buffers.buffers.non_indexed,
                     batch_sets,
                 );
+            }
+            #[cfg(target_os = "ios")]
+            if candidates.enabled {
+                if batch_sets.len() == set_index + 1 {
+                    candidates.record(set_index, indexed, batch_sets[set_index].batch_count,
+                        crate::renderer::PLATINUM_ICB_MIN_BATCH);
+                } else {
+                    // An empty or otherwise nonstandard bin breaks the
+                    // one-to-one key/set mapping. Fall back for this phase.
+                    candidates.enabled = false;
+                }
             }
         }
 

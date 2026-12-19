@@ -4,12 +4,11 @@ use super::{RenderContext, RenderDevice};
 use crate::render_resource::Buffer;
 use bevy_ecs::system::Res;
 
-pub const PLATINUM_ICB_MIN_BATCH: u32 = 32;
 pub const PLATINUM_ICB_MAX_BATCH: u32 = 2048;
 pub const PLATINUM_ICB_MAX_JOBS: usize = 64;
 
 pub use wgpu::hal::metal::{PlatinumIcbPhase, PlatinumIcbPipeline, platinum_depth_icb_enabled,
-    platinum_main_icb_enabled, platinum_icb_phase_enabled, platinum_icb_note_producer_skip};
+    platinum_main_icb_enabled, platinum_icb_phase_enabled, platinum_icb_note_producer_skip, platinum_icb_min_batch};
 pub fn platinum_icb_enabled() -> bool { wgpu::hal::metal::platinum_icb_enabled() }
 
 /// Session configuration is not evidence that a producer can publish a receipt.

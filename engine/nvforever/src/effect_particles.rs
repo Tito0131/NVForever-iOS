@@ -332,6 +332,11 @@ pub fn build(
 ) {
     // Taken: a frame whose `draw` did not get this far draws nothing, as before.
     let Some(basis) = st.basis.take() else { return };
+    #[cfg(target_os = "ios")]
+    if views.covered_without_3d() {
+        crate::particles::PLATINUM_COVERED_PARTICLE_BUILDS[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        return;
+    }
     let frame = views.frame();
     for b in st.bursts.values() {
         let alive = !b.particles.is_empty();

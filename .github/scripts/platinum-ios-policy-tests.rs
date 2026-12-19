@@ -20,3 +20,6 @@ mod submission_policy;
 
 #[path = "../../engine/vendor/wgpu-hal/src/metal/platinum_fragment_policy.rs"]
 mod fragment_policy;
+
+#[path = "../../engine/vendor/wgpu-hal/src/metal/platinum_declaration_cache.rs"]
+mod declaration_cache;

@@ -1344,6 +1344,13 @@ fn draw(
     // Taken: a frame whose `take_basis` did not run draws no world systems, as before;
     // camera-local overlay systems use the camera's local game-space basis directly.
     let world_basis = p.basis.take();
+    // Opaque UI is an explicit proof, unlike a missing/uninitialized camera.
+    // Do not change simulation, mesh visibility, or the usual fail-open path.
+    #[cfg(target_os = "ios")]
+    if views.covered_without_3d() {
+        PLATINUM_COVERED_PARTICLE_BUILDS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        return;
+    }
     let frame = views.frame();
     #[cfg(target_os="ios")]
     let parallel=crate::ios_platform::platinum_gameplay_renderer_enabled()&&crate::ios_platform::a19_profile();
@@ -1453,9 +1460,36 @@ pub fn sphere_bounds(spheres: impl IntoIterator<Item = (Vec3, f32)>) -> Option<A
 pub struct ParticleViews<'w, 's> {
     cameras: Query<'w, 's, (&'static Camera, &'static Frustum, Option<&'static RenderLayers>), With<Camera3d>>,
     placed: Query<'w, 's, (&'static GlobalTransform, Option<&'static RenderLayers>)>,
+    // Separate query: a camera missing a frustum may still become drawable.
+    #[cfg(target_os = "ios")]
+    all_3d: Query<'w, 's, &'static Camera, With<Camera3d>>,
+    #[cfg(target_os = "ios")]
+    menu_ui: Query<'w, 's, &'static Camera, With<crate::menu_view::MenuUiCamera>>,
+}
+
+#[cfg(target_os = "ios")]
+pub(crate) static PLATINUM_COVERED_PARTICLE_BUILDS: [std::sync::atomic::AtomicU64; 2] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+#[cfg(any(target_os = "ios", test))]
+fn covered_particle_policy(menu_ui_active: bool, active_3d: bool) -> bool {
+    menu_ui_active && !active_3d
+}
+
+#[cfg(target_os = "ios")]
+pub(crate) fn covered_particle_builds_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("NVF_PLATINUM_COVERED_PARTICLES").as_deref()
+        != Some(std::ffi::OsStr::new("0")))
 }
 
 impl ParticleViews<'_, '_> {
+    #[cfg(target_os = "ios")]
+    pub(crate) fn covered_without_3d(&self) -> bool {
+        if !covered_particle_builds_enabled() { return false; }
+        if !self.menu_ui.iter().any(|c| c.is_active) { return false; }
+        covered_particle_policy(true, self.all_3d.iter().any(|c| c.is_active))
+    }
     /// This frame's active cameras, their frusta as `VisibilitySystems::UpdateFrusta` left
     /// them.
     pub fn frame(&self) -> FrameViews {
@@ -2543,4 +2577,13 @@ mod tests {
         s.set(main, Transform::IDENTITY);
         s.entered("turned to with the scope up");
     }
+}
+
+#[cfg(test)]
+#[test]
+fn covered_particle_builds_require_explicit_opaque_ui_and_no_active_3d() {
+    assert!(covered_particle_policy(true, false));
+    assert!(!covered_particle_policy(false, false));
+    assert!(!covered_particle_policy(true, true));
+    assert!(!covered_particle_policy(false, true));
 }

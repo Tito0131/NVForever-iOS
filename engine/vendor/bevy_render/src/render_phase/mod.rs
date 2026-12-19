@@ -1643,7 +1643,7 @@ where
         // Custom batchable-but-not-multidrawable phases and incomplete sets
         // keep the original render-order traversal. The standard camera
         // phases use only multidrawable sets here.
-        if min_count == crate::renderer::PLATINUM_ICB_MIN_BATCH
+        if min_count == crate::renderer::platinum_icb_min_batch()
             && self.batchable_meshes.is_empty()
             && self.platinum_icb_candidates.matches(self.multidrawable_meshes.len(), sets.len())
         {

@@ -357,9 +357,64 @@ impl super::CommandEncoder {
         self.platinum_has_native_work.store(true, atomic::Ordering::Relaxed);
         self.state.reset();
         #[cfg(target_os = "ios")]
-        { self.state.platinum_icb_pipeline = None; }
+        {
+            self.state.platinum_icb_pipeline = None;
+            self.temp.declaration_cache.clear();
+        }
         self.leave_blit();
         self.leave_acceleration_structure_builder();
+    }
+
+    #[cfg(target_os = "ios")]
+    fn declare_resource_batches(
+        &mut self,
+        batches: &[super::ResourceUseBatch],
+        group_id: u64,
+        read_only_group: bool,
+        render_pass: bool,
+        mut encode: impl FnMut(&super::ResourceUseBatch, &[NonNull<ProtocolObject<dyn objc2_metal::MTLResource>>]),
+    ) {
+        // Render-pass resource usage is validated as one scope by wgpu.
+        // Compute usage is per-dispatch; preserve its existing batched
+        // declarations rather than assume a direct storage write did not
+        // intervene between two indirect reads.
+        let reuse = render_pass && super::platinum_resource_declaration_reuse_enabled();
+        if reuse && read_only_group && self.temp.declaration_cache.group_is_current(group_id) {
+            self.temp.declaration_reuse_counts[0] += 1;
+            self.temp.declaration_reuse_counts[1] += batches.iter().map(|b| b.resources.len() as u64).sum::<u64>();
+            self.temp.declaration_reuse_counts[2] += batches.len() as u64;
+            return;
+        }
+        for batch in batches {
+            let resources = if reuse {
+                use super::platinum_declaration_cache::Declaration;
+                let declaration = Declaration { usage: batch.uses.0, stages: batch.stages.0 };
+                let read_only = batch.read_only();
+                let scratch = &mut self.temp.declaration_scratch;
+                scratch.clear();
+                for &resource in &batch.resources {
+                    if self.temp.declaration_cache.needs_declaration(
+                        resource.as_ptr() as usize, declaration, read_only,
+                    ) {
+                        scratch.push(resource);
+                    }
+                }
+                self.temp.declaration_reuse_counts[1] += (batch.resources.len() - scratch.len()) as u64;
+                scratch.as_slice()
+            } else {
+                batch.resources.as_slice()
+            };
+            if resources.is_empty() {
+                self.temp.declaration_reuse_counts[2] += 1;
+                continue;
+            }
+            encode(batch, resources);
+            self.temp.resource_use_counts[0] += resources.len() as u64;
+            self.temp.resource_use_counts[1] += 1;
+        }
+        if reuse && read_only_group {
+            self.temp.declaration_cache.remember_group(group_id);
+        }
     }
 
     /// Updates the bindings for a single shader stage, called in `set_bind_group`.
@@ -666,7 +721,10 @@ impl crate::CommandEncoder for super::CommandEncoder {
         #[cfg(target_os = "ios")]
         super::platinum_gpu::attachments(core::mem::take(&mut self.platinum_attachment_actions));
         #[cfg(target_os = "ios")]
-        { self.platinum_draw_counts = [[0; 5]; 8]; self.platinum_draw_role = 0; self.temp.resource_use_counts = [0; 4]; }
+        { self.platinum_draw_counts = [[0; 5]; 8]; self.platinum_draw_role = 0; self.temp.resource_use_counts = [0; 4];
+            self.temp.declaration_cache.clear();
+            self.temp.declaration_reuse_counts = [0; 3];
+        }
         let had_command_buffer = self.raw_cmd_buf.is_some();
         // Clear the Option first so the underlying `metal::CommandBuffer` is
         // dropped before we update the counter.
@@ -698,6 +756,8 @@ impl crate::CommandEncoder for super::CommandEncoder {
         super::platinum_publish_draw_counts(core::mem::take(&mut self.platinum_draw_counts));
         #[cfg(target_os = "ios")]
         super::platinum_publish_resource_use_counts(core::mem::take(&mut self.temp.resource_use_counts));
+        #[cfg(target_os = "ios")]
+        super::platinum_publish_declaration_reuse_counts(core::mem::take(&mut self.temp.declaration_reuse_counts));
         Ok(super::CommandBuffer {
             raw: self.raw_cmd_buf.take().unwrap(),
             queue_shared: Arc::clone(&self.queue_shared),
@@ -1324,22 +1384,18 @@ impl crate::CommandEncoder for super::CommandEncoder {
             let batched = false;
             #[cfg(target_os = "ios")]
             if batched {
-                for batch in &group.render_use_batches {
-                    if batch.resources.len() == 1 {
-                        encoder.useResource_usage_stages(unsafe { batch.resources[0].as_ref() }, batch.uses, batch.stages);
+                self.declare_resource_batches(&group.render_use_batches,
+                    group.declaration_id, group.render_declarations_read_only, true, |batch, resources| {
+                    if resources.len() == 1 {
+                        encoder.useResource_usage_stages(unsafe { resources[0].as_ref() }, batch.uses, batch.stages);
                     } else {
-                        // SAFETY: nonempty immutable pointer array, with the
-                        // same resource lifetime as the original declaration.
+                        // SAFETY: nonempty pointer array with the same resource lifetime.
                         unsafe { encoder.useResources_count_usage_stages(
-                            NonNull::new(batch.resources.as_ptr().cast_mut()).unwrap(),
-                            batch.resources.len(), batch.uses, batch.stages,
+                            NonNull::new(resources.as_ptr().cast_mut()).unwrap(),
+                            resources.len(), batch.uses, batch.stages,
                         ); }
                     }
-                }
-                if !group.resources_to_use.is_empty() {
-                    self.temp.resource_use_counts[0] += group.resources_to_use.len() as u64;
-                    self.temp.resource_use_counts[1] += group.render_use_batches.len() as u64;
-                }
+                });
             }
             if !batched {
                 for (resource, use_info) in group.resources_to_use.iter() {
@@ -1375,24 +1431,18 @@ impl crate::CommandEncoder for super::CommandEncoder {
             let batched = false;
             #[cfg(target_os = "ios")]
             if batched {
-                let mut declarations = 0u64;
-                for batch in &group.compute_use_batches {
-                    declarations += batch.resources.len() as u64;
-                    if batch.resources.len() == 1 {
-                        encoder.useResource_usage(unsafe { batch.resources[0].as_ref() }, batch.uses);
+                self.declare_resource_batches(&group.compute_use_batches,
+                    group.declaration_id, false, false, |batch, resources| {
+                    if resources.len() == 1 {
+                        encoder.useResource_usage(unsafe { resources[0].as_ref() }, batch.uses);
                     } else {
-                        // SAFETY: the array is nonempty and the bind group
-                        // retains the original resource lifetime contract.
+                        // SAFETY: nonempty pointer array with the same resource lifetime.
                         unsafe { encoder.useResources_count_usage(
-                            NonNull::new(batch.resources.as_ptr().cast_mut()).unwrap(),
-                            batch.resources.len(), batch.uses,
+                            NonNull::new(resources.as_ptr().cast_mut()).unwrap(),
+                            resources.len(), batch.uses,
                         ); }
                     }
-                }
-                if declarations != 0 {
-                    self.temp.resource_use_counts[0] += declarations;
-                    self.temp.resource_use_counts[1] += group.compute_use_batches.len() as u64;
-                }
+                });
             }
             if !batched {
                 for (resource, use_info) in group.resources_to_use.iter() {

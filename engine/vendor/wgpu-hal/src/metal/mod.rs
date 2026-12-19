@@ -27,6 +27,8 @@ mod device;
 #[cfg(target_os = "ios")]
 mod platinum_completion_batch;
 #[cfg(target_os = "ios")]
+mod platinum_declaration_cache;
+#[cfg(target_os = "ios")]
 mod platinum_submission_policy;
 #[cfg(target_os = "ios")]
 mod platinum_fragment_policy;
@@ -37,7 +39,7 @@ mod platinum_icb;
 #[cfg(target_os = "ios")]
 pub use platinum_icb::{
     platinum_capture_icb_pipeline, platinum_depth_icb_enabled, platinum_icb_audit_totals,
-    platinum_icb_enabled, platinum_main_icb_enabled, platinum_icb_phase_enabled,
+    platinum_icb_enabled, platinum_main_icb_enabled, platinum_icb_phase_enabled, platinum_icb_min_batch,
     platinum_icb_phase_suspend_reasons, platinum_icb_note_producer_skip, platinum_icb_pipeline_totals,
     platinum_icb_pipeline_classes, platinum_icb_failure_examples, platinum_icb_phase_retry_totals,
     platinum_icb_textured_probe,
@@ -1870,6 +1872,10 @@ pub struct BindGroup {
     render_use_batches: Vec<ResourceUseBatch>,
     #[cfg(target_os = "ios")]
     compute_use_batches: Vec<ResourceUseBatch>,
+    #[cfg(target_os = "ios")]
+    declaration_id: u64,
+    #[cfg(target_os = "ios")]
+    render_declarations_read_only: bool,
 }
 
 // Group only identical declarations, never widen usage or shader stages.
@@ -1899,13 +1905,50 @@ fn append_resource_use_batch(
 #[cfg(target_os = "ios")]
 impl BindGroup {
     fn prepare_resource_use_batches(&mut self) {
+        static NEXT_ID: atomic::AtomicU64 = atomic::AtomicU64::new(1);
+        if platinum_resource_declaration_reuse_enabled() {
+            self.declaration_id = NEXT_ID.fetch_add(1, atomic::Ordering::Relaxed);
+        }
         for (&resource, info) in &self.resources_to_use {
             append_resource_use_batch(&mut self.render_use_batches, resource, info.uses, info.stages);
             if info.visible_in_compute {
                 append_resource_use_batch(&mut self.compute_use_batches, resource, info.uses, MTLRenderStages::empty());
             }
         }
+        self.render_declarations_read_only = !self.render_use_batches.is_empty()
+            && self.render_use_batches.iter().all(ResourceUseBatch::read_only);
     }
+}
+
+#[cfg(target_os = "ios")]
+impl ResourceUseBatch {
+    fn read_only(&self) -> bool {
+        !self.uses.is_empty() && (MTLResourceUsage::Read | MTLResourceUsage::Sample).contains(self.uses)
+    }
+}
+
+#[cfg(target_os = "ios")]
+pub fn platinum_resource_declaration_reuse_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| platinum_resource_batching_enabled()
+        && std::env::var_os("NVF_PLATINUM_REUSE_METAL_DECLARATIONS").as_deref()
+            != Some(std::ffi::OsStr::new("0")))
+}
+
+#[cfg(target_os = "ios")]
+static DECLARATION_REUSE_COUNTS: [atomic::AtomicU64; 3] =
+    [const { atomic::AtomicU64::new(0) }; 3];
+
+#[cfg(target_os = "ios")]
+fn platinum_publish_declaration_reuse_counts(counts: [u64; 3]) {
+    for (total, count) in DECLARATION_REUSE_COUNTS.iter().zip(counts) {
+        if count != 0 { total.fetch_add(count, atomic::Ordering::Relaxed); }
+    }
+}
+
+#[cfg(target_os = "ios")]
+pub fn platinum_declaration_reuse_counts() -> [u64; 3] {
+    core::array::from_fn(|i| DECLARATION_REUSE_COUNTS[i].load(atomic::Ordering::Relaxed))
 }
 
 // Separate benchmark gate: the original native binding path remains
@@ -2153,6 +2196,12 @@ struct Temp {
     binding_sizes: Vec<u32>,
     #[cfg(target_os = "ios")]
     resource_use_counts: [u64; 4],
+    #[cfg(target_os = "ios")]
+    declaration_cache: platinum_declaration_cache::DeclarationCache,
+    #[cfg(target_os = "ios")]
+    declaration_scratch: Vec<NonNull<ProtocolObject<dyn MTLResource>>>,
+    #[cfg(target_os = "ios")]
+    declaration_reuse_counts: [u64; 3],
 }
 
 // Any state in this struct that may be dirty after an abandoned encoding must

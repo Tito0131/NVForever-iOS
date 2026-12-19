@@ -2684,7 +2684,7 @@ pub fn batch_and_prepare_binned_render_phase<BPI, GFBD>(
             if candidates.enabled {
                 if batch_sets.len() == set_index + 1 {
                     candidates.record(set_index, indexed, batch_sets[set_index].batch_count,
-                        crate::renderer::PLATINUM_ICB_MIN_BATCH);
+                        crate::renderer::platinum_icb_min_batch());
                 } else {
                     // An empty or otherwise nonstandard bin breaks the
                     // one-to-one key/set mapping. Fall back for this phase.

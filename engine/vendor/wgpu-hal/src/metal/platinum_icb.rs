@@ -11,7 +11,17 @@ use objc2_metal::{
 };
 use core::{cell::Cell, ffi::c_void, num::NonZeroU64, ptr::NonNull};
 
-const MIN: u32 = 32;
+// One startup-selected threshold shared by producer, index and consumer.
+// Lower values are an A/B candidate, not an assumed energy win: every
+// native ICB has preparation and execution overhead.
+pub fn platinum_icb_min_batch() -> u32 {
+    static MIN: OnceLock<u32> = OnceLock::new();
+    *MIN.get_or_init(|| match std::env::var("NVF_PLATINUM_ICB_MIN_BATCH").ok().as_deref() {
+        Some("16") => 16,
+        Some("24") => 24,
+        _ => 32,
+    })
+}
 const MAX: u32 = 2048;
 const MAX_SLOTS: usize = 64;
 const MAX_CAPACITY: u32 = 16_384;
@@ -203,7 +213,7 @@ pub fn platinum_icb_suspend_for_missing_labels() {
 }
 
 pub(super) fn note_pipeline_rejection(count: u32) {
-    if platinum_icb_enabled() && (MIN..=MAX).contains(&count) {
+    if platinum_icb_enabled() && (platinum_icb_min_batch()..=MAX).contains(&count) {
         PIPELINE_REJECTIONS.fetch_add(1, atomic::Ordering::Relaxed);
     }
 }
@@ -281,7 +291,7 @@ impl PlatinumIcbJob {
     pub fn new(arguments: PlatinumIcbBuffer, indices: PlatinumIcbBuffer, offset: u64, count: u32, format: wgt::IndexFormat, phase: PlatinumIcbPhase, pipeline: PlatinumIcbPipeline) -> Option<Self> {
         let stride = match format { wgt::IndexFormat::Uint16 => 2, wgt::IndexFormat::Uint32 => 4 };
         let arg_stride = core::mem::size_of::<wgt::DrawIndexedIndirectArgs>() as u64;
-        if !(MIN..=MAX).contains(&count) || offset % arg_stride != 0
+        if !(platinum_icb_min_batch()..=MAX).contains(&count) || offset % arg_stride != 0
             || offset.checked_add(u64::from(count) * arg_stride)? > arguments.size
             || offset / arg_stride + u64::from(count) > u64::from(u32::MAX) {
             return None;
@@ -772,10 +782,10 @@ impl CommandEncoder {
         prepared
     }
 
-    pub(super) fn platinum_try_execute_icb(&self, buffer: &Buffer, offset: u64, count: u32, phase: PlatinumIcbPhase, pipeline: PlatinumIcbPipeline) -> bool {
+    pub(super) fn platinum_try_execute_icb(&mut self, buffer: &Buffer, offset: u64, count: u32, phase: PlatinumIcbPhase, pipeline: PlatinumIcbPipeline) -> bool {
         // Existing ICB-capable pipelines outlive session suspension. Do not
         // lock the pool or report false receipt misses on the fallback path.
-        if !(MIN..=MAX).contains(&count) || !platinum_icb_phase_enabled(phase) { return false; }
+        if !(platinum_icb_min_batch()..=MAX).contains(&count) || !platinum_icb_phase_enabled(phase) { return false; }
         let Some(index) = self.state.index.as_ref() else { return false; };
         let Some(render) = self.state.render.as_ref() else { return false; };
         if index.offset != 0 || !matches!(index.stride, 2 | 4) { return false; }
@@ -795,6 +805,12 @@ impl CommandEncoder {
             render.useResource_usage_stages(ProtocolObject::from_ref(&*icb), MTLResourceUsage::Read, MTLRenderStages::Vertex | MTLRenderStages::Fragment);
             render.useResource_usage_stages(ProtocolObject::from_ref(index.buffer_ptr.as_ref()), MTLResourceUsage::Read, MTLRenderStages::Vertex);
             render.executeCommandsInBuffer_withRange(&icb, NSRange { location: 0, length: count as usize });
+        }
+        // ICB residency calls remain explicit. Invalidate any overlapping
+        // argument-table receipts, rather than discarding unrelated textures.
+        if platinum_resource_declaration_reuse_enabled() {
+            self.temp.declaration_cache.invalidate_external_resource(&*icb as *const _ as *const () as usize);
+            self.temp.declaration_cache.invalidate_external_resource(index.buffer_ptr.as_ptr() as *const () as usize);
         }
         {
             let mut pool = self.shared.platinum_icb.lock();

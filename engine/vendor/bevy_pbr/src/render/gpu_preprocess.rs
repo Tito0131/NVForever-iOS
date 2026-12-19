@@ -1812,7 +1812,7 @@ impl PlatinumMainIcbInputs<'_, '_> {
         pipeline: impl FnMut(&P::BatchSetKey) -> Option<bevy_render::renderer::PlatinumIcbPipeline>,
     ) {
         use bevy_render::mesh::RenderMeshBufferInfo;
-        use bevy_render::renderer::{PlatinumIndexedIcbBatch, PLATINUM_ICB_MIN_BATCH, PLATINUM_ICB_MAX_BATCH, PLATINUM_ICB_MAX_JOBS};
+        use bevy_render::renderer::{PlatinumIndexedIcbBatch, platinum_icb_min_batch, PLATINUM_ICB_MAX_BATCH, PLATINUM_ICB_MAX_JOBS};
         let ty = core::any::TypeId::of::<P>();
         let (Some(phase), Some(g), Some(m), Some(buffers)) =
             (phases.get(&view), groups.get(&ty), metadata.get(&ty), buffers.get(&ty)) else { resources[0]+=1; return; };
@@ -1825,7 +1825,7 @@ impl PlatinumMainIcbInputs<'_, '_> {
             (PLATINUM_ICB_MAX_BATCH, PLATINUM_ICB_MAX_JOBS)
         } else { (512, 8) };
         for (entity, start, count, pipeline) in phase.platinum_indexed_multidraw_batches(
-            PLATINUM_ICB_MIN_BATCH, max_batch, max_jobs.saturating_sub(out.len()), pipeline, census)
+            platinum_icb_min_batch(), max_batch, max_jobs.saturating_sub(out.len()), pipeline, census)
         {
             let Some(asset) = self.instances.mesh_asset_id(entity) else { resources[1]+=1; continue; };
             let Some(mesh) = self.meshes.get(asset) else { resources[1]+=1; continue; };

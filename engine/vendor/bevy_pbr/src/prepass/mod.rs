@@ -276,6 +276,7 @@ pub struct PrepassPipeline {
     pub mesh_layouts: MeshLayouts,
     pub empty_layout: BindGroupLayoutDescriptor,
     pub default_prepass_shader: Handle<Shader>,
+    standard_pbr_prepass_shader: Handle<Shader>,
 
     /// Whether skins will use uniform buffers on account of storage buffers
     /// being unavailable on this platform.
@@ -360,6 +361,7 @@ pub fn init_prepass_pipeline(
         view_layout_no_motion_vectors,
         mesh_layouts: mesh_pipeline.mesh_layouts.clone(),
         default_prepass_shader: load_embedded_asset!(asset_server.as_ref(), "prepass.wesl"),
+        standard_pbr_prepass_shader: asset_server.load("embedded://bevy_pbr/render/pbr_prepass.wesl"),
         skins_use_uniform_buffers: skin::skins_use_uniform_buffers(&render_device.limits()),
         metadata_use_uniform_buffers: bevy_render::storage_buffers_are_unsupported(
             &render_device.limits(),
@@ -374,6 +376,81 @@ pub fn init_prepass_pipeline(
 pub struct PrepassPipelineSpecializer {
     pub pipeline: PrepassPipeline,
     pub properties: Arc<MaterialProperties>,
+}
+
+const PLATINUM_MATERIAL_FREE_MOTION_LABEL: &str = "platinum material-free motion prepass";
+static PLATINUM_MATERIAL_FREE_MOTION: core::sync::atomic::AtomicU64 =
+    core::sync::atomic::AtomicU64::new(0);
+
+pub fn platinum_prepass_batching_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| cfg!(target_os = "ios") &&
+        std::env::var_os("NVF_PLATINUM_PREPASS_BATCHING").as_deref() != Some(std::ffi::OsStr::new("0")))
+}
+pub fn platinum_material_free_motion_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| cfg!(target_os = "ios") &&
+        std::env::var_os("NVF_PLATINUM_MATERIAL_FREE_MOTION").as_deref() != Some(std::ffi::OsStr::new("0")))
+}
+pub fn platinum_material_free_motion_total() -> u64 {
+    PLATINUM_MATERIAL_FREE_MOTION.load(core::sync::atomic::Ordering::Relaxed)
+}
+
+// The two stock shaders calculate motion from identical world positions
+// and unjittered matrices. Prove the final descriptor, not a material name.
+fn platinum_material_free_motion(
+    descriptor: &mut RenderPipelineDescriptor,
+    default_shader: &Handle<Shader>,
+    standard_shader: &Handle<Shader>,
+    empty_layout: &BindGroupLayoutDescriptor,
+) -> bool {
+    let Some(fragment) = descriptor.fragment.as_ref() else { return false };
+    let vdefs = &descriptor.vertex.shader_defs;
+    let fdefs = &fragment.shader_defs;
+    fn def_name(def: &ShaderDefVal) -> &str {
+        match def {
+            ShaderDefVal::Bool(name, _) | ShaderDefVal::Int(name, _) | ShaderDefVal::UInt(name, _) => name.as_ref(),
+        }
+    }
+    let has = |defs: &[ShaderDefVal], name: &'static str| {
+        let mut matching = defs.iter().filter(|def| def_name(def) == name);
+        matching.next() == Some(&ShaderDefVal::from(name)) && matching.next().is_none()
+    };
+    let mentions = |defs: &[ShaderDefVal], name: &str| defs.iter().any(|def| def_name(def) == name);
+    const REQUIRED: &[&str] = &["PREPASS_PIPELINE", "DEPTH_PREPASS", "MOTION_VECTOR_PREPASS", "PREPASS_FRAGMENT"];
+    const FORBIDDEN: &[&str] = &["MAY_DISCARD", "VISIBILITY_RANGE_DITHER", "NORMAL_PREPASS",
+        "NORMAL_PREPASS_OR_DEFERRED_PREPASS", "DEFERRED_PREPASS", "UNCLIPPED_DEPTH_ORTHO_EMULATION",
+        "FIRST_PERSON_DEPTH", "MESHLET_MESH_MATERIAL_PASS", "COVERAGE_MASK", "PLATINUM_POSITION_ONLY"];
+    if descriptor.vertex.shader != *default_shader || fragment.shader != *standard_shader
+        || descriptor.vertex.entry_point.as_deref().is_some_and(|e| e != "vertex")
+        || fragment.entry_point.as_deref().is_some_and(|e| e != "fragment")
+        || !descriptor.vertex.constants.is_empty() || !fragment.constants.is_empty()
+        || descriptor.layout.len() != 4 || descriptor.multisample.count != 1
+        || descriptor.multisample.alpha_to_coverage_enabled
+        || fragment.targets != prepass_target_descriptors(false, true, false)
+        || !descriptor.depth_stencil.as_ref().is_some_and(|depth| depth.depth_write_enabled == Some(true))
+        || !REQUIRED.iter().all(|&d| has(vdefs, d) && has(fdefs, d))
+        || FORBIDDEN.iter().any(|&d| mentions(vdefs, d) || mentions(fdefs, d))
+    { return false; }
+    // Preserve positions, skin/morph, previous transforms, winding, bias,
+    // targets, depth state and original vertex buffer strides/offsets.
+    // Motion needs neither UVs, vertex color nor a fragment instance index.
+    const UNUSED: &[&str] = &["VERTEX_UVS", "VERTEX_UVS_A", "VERTEX_UVS_B",
+        "VERTEX_UVS_A_COMPRESSED", "VERTEX_UVS_B_COMPRESSED", "VERTEX_COLORS",
+        "VERTEX_OUTPUT_INSTANCE_INDEX"];
+    descriptor.vertex.shader_defs.retain(|def| !UNUSED.contains(&def_name(def)));
+    for buffer in &mut descriptor.vertex.buffers {
+        buffer.attributes.retain(|a| !matches!(a.shader_location, 1 | 2 | 7));
+    }
+    let fragment = descriptor.fragment.as_mut().unwrap();
+    fragment.shader_defs.retain(|def| {
+        let name = def_name(def);
+        !UNUSED.contains(&name) && !name.starts_with("STANDARD_MATERIAL_")
+    });
+    fragment.shader = default_shader.clone();
+    descriptor.layout[3] = empty_layout.clone();
+    descriptor.label = Some(PLATINUM_MATERIAL_FREE_MOTION_LABEL.into());
+    true
 }
 
 impl SpecializedMeshPipeline for PrepassPipelineSpecializer {
@@ -407,6 +484,16 @@ impl SpecializedMeshPipeline for PrepassPipelineSpecializer {
             )?;
         }
 
+        if platinum_material_free_motion_enabled()
+            && matches!(self.properties.render_phase_type, RenderPhaseType::Opaque)
+            && self.properties.get_draw_function(PrepassOpaqueDepthOnlyDrawFunction).is_some()
+            && platinum_material_free_motion(&mut descriptor,
+                &self.pipeline.default_prepass_shader, &self.pipeline.standard_pbr_prepass_shader,
+                &self.pipeline.empty_layout)
+        {
+            PLATINUM_MATERIAL_FREE_MOTION.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        }
+
         // Material specialization may introduce a fragment stage for fading,
         // alpha coverage or first-person depth. Decide only AFTER that hook.
         // The stock vertex entry point with no fragment consumer only needs
@@ -435,6 +522,14 @@ impl SpecializedMeshPipeline for PrepassPipelineSpecializer {
         }
 
         Ok(descriptor)
+    }
+
+    fn queue_specialized_pipeline(&self, cache: &PipelineCache, descriptor: RenderPipelineDescriptor) -> CachedRenderPipelineId {
+        if platinum_prepass_batching_enabled() {
+            cache.queue_platinum_prepass_pipeline(descriptor)
+        } else {
+            cache.queue_render_pipeline(descriptor)
+        }
     }
 }
 
@@ -1326,6 +1421,17 @@ pub(crate) fn specialize_prepass_material_meshes(
 
         match prepass_specialize(world, &key, &item.layout, &item.properties) {
             Ok(pipeline_id) => {
+                // The actual final (possibly queued) descriptor is the proof.
+                // The existing empty-material draw path also removes the
+                // material slab from the batch-set key.
+                let draw_function = if platinum_material_free_motion_enabled()
+                    && matches!(item.properties.render_phase_type, RenderPhaseType::Opaque) && !deferred
+                    && world.resource::<PipelineCache>().platinum_render_pipeline_label_is(
+                        pipeline_id, PLATINUM_MATERIAL_FREE_MOTION_LABEL)
+                {
+                    item.properties.get_draw_function(PrepassOpaqueDepthOnlyDrawFunction)
+                        .expect("material-free prepass admission requires its draw function")
+                } else { draw_function };
                 world
                     .resource_mut::<SpecializedPrepassMaterialPipelineCache>()
                     .entry(item.retained_view_entity)
@@ -1677,6 +1783,129 @@ mod tests {
     use bevy_app::{App, TaskPoolPlugin, Update};
     use bevy_math::Vec3;
     use bevy_transform::components::Transform;
+
+    fn motion_fixture() -> (RenderPipelineDescriptor, Handle<Shader>, Handle<Shader>, BindGroupLayoutDescriptor) {
+        let stock = bevy_asset::uuid_handle!("35a75578-7043-48a4-b88d-03f863320b51");
+        let pbr = bevy_asset::uuid_handle!("35a75578-7043-48a4-b88d-03f863320b52");
+        let empty = BindGroupLayoutDescriptor::new("empty", &[]);
+        let defs: Vec<ShaderDefVal> = [
+            "PREPASS_PIPELINE", "DEPTH_PREPASS", "PREPASS_FRAGMENT",
+            "MOTION_VECTOR_PREPASS", "MOTION_VECTOR_PREPASS_OR_DEFERRED_PREPASS",
+            "VERTEX_POSITIONS", "VERTEX_UVS", "VERTEX_UVS_A", "VERTEX_COLORS",
+            "VERTEX_OUTPUT_INSTANCE_INDEX", "SKINNED", "MORPH_TARGETS",
+            "HAS_PREVIOUS_SKIN", "HAS_PREVIOUS_MORPH",
+        ].into_iter().map(ShaderDefVal::from).collect();
+        let mut fragment_defs = defs.clone();
+        fragment_defs.push("STANDARD_MATERIAL_NORMAL_MAP".into());
+        let descriptor = RenderPipelineDescriptor {
+            vertex: VertexState {
+                shader: stock.clone(), shader_defs: defs,
+                buffers: vec![bevy_mesh::VertexBufferLayout {
+                    array_stride: 80, step_mode: VertexStepMode::Vertex,
+                    attributes: vec![
+                        VertexAttribute { format: VertexFormat::Float32x3, offset: 0, shader_location: 0 },
+                        VertexAttribute { format: VertexFormat::Float32x2, offset: 12, shader_location: 1 },
+                        VertexAttribute { format: VertexFormat::Uint16x4, offset: 20, shader_location: 5 },
+                        VertexAttribute { format: VertexFormat::Float32x4, offset: 28, shader_location: 6 },
+                        VertexAttribute { format: VertexFormat::Float32x4, offset: 44, shader_location: 7 },
+                    ],
+                }], ..default()
+            },
+            fragment: Some(FragmentState {
+                shader: pbr.clone(), shader_defs: fragment_defs,
+                targets: prepass_target_descriptors(false, true, false), ..default()
+            }),
+            layout: vec![empty.clone(), empty.clone(), empty.clone(), BindGroupLayoutDescriptor::new("material", &[])],
+            depth_stencil: Some(DepthStencilState {
+                format: CORE_3D_DEPTH_FORMAT,
+                depth_write_enabled: Some(true), depth_compare: Some(CompareFunction::GreaterEqual),
+                stencil: default(), bias: DepthBiasState { constant: 1, slope_scale: 2.0, clamp: 0.25 },
+            }),
+            primitive: PrimitiveState { cull_mode: Some(Face::Back), ..default() },
+            multisample: MultisampleState { count: 1, mask: !0, alpha_to_coverage_enabled: false },
+            ..default()
+        };
+        (descriptor, stock, pbr, empty)
+    }
+
+    #[test]
+    fn platinum_motion_preserves_geometry_depth_and_temporal_outputs() {
+        let (mut descriptor, stock, pbr, empty) = motion_fixture();
+        let original = descriptor.clone();
+        assert!(platinum_material_free_motion(&mut descriptor, &stock, &pbr, &empty));
+        assert_eq!(descriptor.depth_stencil, original.depth_stencil);
+        assert_eq!(descriptor.primitive, original.primitive);
+        assert_eq!(descriptor.multisample, original.multisample);
+        assert_eq!(&descriptor.layout[..3], &original.layout[..3]);
+        assert_eq!(descriptor.layout[3], empty);
+        let fragment = descriptor.fragment.as_ref().unwrap();
+        assert_eq!(fragment.shader, stock);
+        assert_eq!(fragment.targets, original.fragment.unwrap().targets);
+        assert_eq!(descriptor.vertex.buffers[0].array_stride, 80);
+        let attributes = &descriptor.vertex.buffers[0].attributes;
+        assert_eq!(attributes.iter().map(|a| (a.shader_location, a.offset)).collect::<Vec<_>>(),
+            vec![(0, 0), (5, 20), (6, 28)]);
+        for required in ["SKINNED", "MORPH_TARGETS", "HAS_PREVIOUS_SKIN", "HAS_PREVIOUS_MORPH", "MOTION_VECTOR_PREPASS"] {
+            assert!(descriptor.vertex.shader_defs.contains(&required.into()));
+            assert!(fragment.shader_defs.contains(&required.into()));
+        }
+        for removed in ["VERTEX_UVS", "VERTEX_UVS_A", "VERTEX_COLORS", "VERTEX_OUTPUT_INSTANCE_INDEX"] {
+            assert!(!descriptor.vertex.shader_defs.contains(&removed.into()));
+            assert!(!fragment.shader_defs.contains(&removed.into()));
+        }
+        assert!(!fragment.shader_defs.contains(&"STANDARD_MATERIAL_NORMAL_MAP".into()));
+    }
+
+    #[test]
+    fn platinum_motion_rejects_observable_material_and_custom_depth_paths() {
+        let (original, stock, pbr, empty) = motion_fixture();
+        for flag in ["MAY_DISCARD", "VISIBILITY_RANGE_DITHER", "NORMAL_PREPASS",
+            "NORMAL_PREPASS_OR_DEFERRED_PREPASS", "DEFERRED_PREPASS", "UNCLIPPED_DEPTH_ORTHO_EMULATION",
+            "FIRST_PERSON_DEPTH", "MESHLET_MESH_MATERIAL_PASS", "COVERAGE_MASK", "PLATINUM_POSITION_ONLY"]
+        {
+            for vertex in [true, false] {
+                let mut descriptor = original.clone();
+                if vertex { descriptor.vertex.shader_defs.push(flag.into()); }
+                else { descriptor.fragment.as_mut().unwrap().shader_defs.push(flag.into()); }
+                let unchanged = descriptor.clone();
+                assert!(!platinum_material_free_motion(&mut descriptor, &stock, &pbr, &empty), "{flag}");
+                assert_eq!(descriptor, unchanged);
+            }
+        }
+        let mut cases = Vec::new();
+        let mut custom = original.clone();
+        custom.fragment.as_mut().unwrap().shader = stock.clone();
+        cases.push(custom);
+        let mut custom = original.clone();
+        custom.vertex.shader = pbr.clone();
+        cases.push(custom);
+        let mut msaa = original.clone();
+        msaa.multisample.count = 4;
+        cases.push(msaa);
+        let mut coverage = original.clone();
+        coverage.multisample.alpha_to_coverage_enabled = true;
+        cases.push(coverage);
+        let mut targets = original.clone();
+        targets.fragment.as_mut().unwrap().targets = prepass_target_descriptors(true, true, false);
+        cases.push(targets);
+        let mut depth = original.clone();
+        depth.depth_stencil.as_mut().unwrap().depth_write_enabled = Some(false);
+        cases.push(depth);
+        let mut duplicate = original.clone();
+        duplicate.vertex.shader_defs.push("MOTION_VECTOR_PREPASS".into());
+        cases.push(duplicate);
+        let mut missing = original.clone();
+        missing.fragment.as_mut().unwrap().shader_defs.retain(|d| *d != "MOTION_VECTOR_PREPASS".into());
+        cases.push(missing);
+        let mut constant = original.clone();
+        constant.vertex.constants.push(("custom".into(), 1.0));
+        cases.push(constant);
+        for mut descriptor in cases {
+            let unchanged = descriptor.clone();
+            assert!(!platinum_material_free_motion(&mut descriptor, &stock, &pbr, &empty));
+            assert_eq!(descriptor, unchanged);
+        }
+    }
 
     #[test]
     fn previous_global_transform_skips_without_motion_vectors_and_backfills_on_enable() {

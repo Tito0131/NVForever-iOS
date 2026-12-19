@@ -484,6 +484,8 @@ pub struct PipelineCache {
     pipelines: Vec<CachedPipeline>,
     waiting_pipelines: HashSet<CachedPipelineId>,
     new_pipelines: Mutex<Vec<CachedPipeline>>,
+    // Bounded IDs of explicitly admitted prepass descriptors, not copies.
+    platinum_prepass_ids: Mutex<PlatinumPrepassInterner>,
     global_shader_defs: Vec<ShaderDefVal>,
     /// If `true`, disables asynchronous pipeline compilation.
     /// This has no effect on macOS, wasm, or without the `multi_threaded` feature.
@@ -496,6 +498,85 @@ pub struct PipelineCache {
     wgpu_pipeline_cache: Option<wgpu::PipelineCache>,
     /// NVForever pipeline list (`nvf_manifest.rs`): `None` (the default) keeps none.
     nvf_manifest: Option<Arc<PipelineManifest>>,
+}
+
+#[derive(Default)]
+struct PlatinumPrepassInterner {
+    by_signature: HashMap<u64, SmallVec<[CachedRenderPipelineId; 1]>>,
+    entries: usize,
+}
+
+// Hash only stable, Eq/Hash-compatible fields as an inexpensive candidate
+// index. Floating-point and remaining pipeline state are verified by the
+// exact comparator, so a hash collision cannot affect rendering.
+fn platinum_prepass_signature(descriptor: &RenderPipelineDescriptor) -> u64 {
+    use core::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    descriptor.label.hash(&mut hasher);
+    descriptor.layout.hash(&mut hasher);
+    descriptor.vertex.shader.hash(&mut hasher);
+    descriptor.vertex.shader_defs.hash(&mut hasher);
+    descriptor.vertex.buffers.hash(&mut hasher);
+    descriptor.vertex.entry_point.hash(&mut hasher);
+    if let Some(fragment) = &descriptor.fragment {
+        fragment.shader.hash(&mut hasher);
+        fragment.shader_defs.hash(&mut hasher);
+        fragment.entry_point.hash(&mut hasher);
+    }
+    hasher.finish()
+}
+
+// Cold-path census: not atomics on every draw.
+static PLATINUM_PREPASS_PIPELINES: [core::sync::atomic::AtomicU64; 3] =
+    [const { core::sync::atomic::AtomicU64::new(0) }; 3];
+pub fn platinum_prepass_pipeline_totals() -> [u64; 3] {
+    core::array::from_fn(|i| PLATINUM_PREPASS_PIPELINES[i].load(core::sync::atomic::Ordering::Relaxed))
+}
+
+fn platinum_exact_prepass_descriptor(a: &RenderPipelineDescriptor, b: &RenderPipelineDescriptor) -> bool {
+    // PartialEq includes every descriptor field. Signed floating depth bias
+    // is compared bitwise too; override constants are excluded at admission.
+    a == b && match (&a.depth_stencil, &b.depth_stencil) {
+        (Some(a), Some(b)) => a.bias.slope_scale.to_bits() == b.bias.slope_scale.to_bits()
+            && a.bias.clamp.to_bits() == b.bias.clamp.to_bits(),
+        (None, None) => true,
+        _ => false,
+    }
+}
+
+#[cfg(test)]
+mod platinum_prepass_tests {
+    use super::*;
+
+    #[test]
+    fn exact_prepass_alias_rejects_pipeline_state_changes() {
+        let original = RenderPipelineDescriptor {
+            depth_stencil: Some(DepthStencilState {
+                format: TextureFormat::Depth32Float,
+                depth_write_enabled: Some(true),
+                depth_compare: Some(CompareFunction::GreaterEqual),
+                stencil: Default::default(),
+                bias: DepthBiasState { constant: 0, slope_scale: 0.0, clamp: 0.0 },
+            }),
+            ..Default::default()
+        };
+        assert!(platinum_exact_prepass_descriptor(&original, &original.clone()));
+        assert_eq!(platinum_prepass_signature(&original), platinum_prepass_signature(&original.clone()));
+        let mut changed = original.clone();
+        changed.primitive.cull_mode = Some(Face::Back);
+        // Identical cheap signatures intentionally still require exact comparison.
+        assert_eq!(platinum_prepass_signature(&original), platinum_prepass_signature(&changed));
+        assert!(!platinum_exact_prepass_descriptor(&original, &changed));
+        let mut changed = original.clone();
+        changed.layout.push(BindGroupLayoutDescriptor::new("material", &[]));
+        assert!(!platinum_exact_prepass_descriptor(&original, &changed));
+        let mut changed = original.clone();
+        changed.depth_stencil.as_mut().unwrap().bias.constant = 1;
+        assert!(!platinum_exact_prepass_descriptor(&original, &changed));
+        let mut changed = original.clone();
+        changed.depth_stencil.as_mut().unwrap().bias.slope_scale = -0.0;
+        assert!(!platinum_exact_prepass_descriptor(&original, &changed));
+    }
 }
 
 impl PipelineCache {
@@ -546,6 +627,7 @@ impl PipelineCache {
             bindgroup_layout_cache: default(),
             waiting_pipelines: default(),
             new_pipelines: default(),
+            platinum_prepass_ids: default(),
             pipelines: default(),
             global_shader_defs,
             synchronous_pipeline_compilation,
@@ -740,6 +822,76 @@ impl PipelineCache {
             state: CachedPipelineState::Queued,
         });
         id
+    }
+
+    /// Intern fully identical final prepass descriptors, including descriptors
+    /// still queued this frame. Other queue callers retain independent IDs.
+    pub fn queue_platinum_prepass_pipeline(
+        &self, descriptor: RenderPipelineDescriptor,
+    ) -> CachedRenderPipelineId {
+        use core::sync::atomic::Ordering::Relaxed;
+        // Do not infer equivalence for arbitrary override constants.
+        if !descriptor.vertex.constants.is_empty()
+            || descriptor.fragment.as_ref().is_some_and(|f| !f.constants.is_empty())
+        { return self.queue_render_pipeline(descriptor); }
+        let signature = platinum_prepass_signature(&descriptor);
+        let mut ids = self.platinum_prepass_ids.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut pending = self.new_pipelines.lock().unwrap_or_else(PoisonError::into_inner);
+        for &id in ids.by_signature.get(&signature).into_iter().flatten() {
+            let Some(candidate) = self.pipelines.get(id.id()).or_else(|| {
+                id.id().checked_sub(self.pipelines.len()).and_then(|i| pending.get(i))
+            }) else { continue };
+            if let PipelineDescriptor::RenderPipelineDescriptor(other) = &candidate.descriptor {
+                if platinum_exact_prepass_descriptor(&descriptor, other) {
+                    PLATINUM_PREPASS_PIPELINES[0].fetch_add(1, Relaxed);
+                    return id;
+                }
+            }
+        }
+        let id = CachedRenderPipelineId::new(self.pipelines.len() + pending.len());
+        pending.push(CachedPipeline {
+            descriptor: PipelineDescriptor::RenderPipelineDescriptor(Box::new(descriptor)),
+            state: CachedPipelineState::Queued,
+        });
+        if ids.entries < 512 {
+            ids.by_signature.entry(signature).or_default().push(id);
+            ids.entries += 1;
+        } else { PLATINUM_PREPASS_PIPELINES[2].fetch_add(1, Relaxed); }
+        PLATINUM_PREPASS_PIPELINES[1].fetch_add(1, Relaxed);
+        id
+    }
+
+    // Check pending descriptors as well as processed ones. A specialization
+    // can encounter a cache alias before process_queue runs this frame.
+    fn render_pipeline_descriptor_test(
+        &self,
+        id: CachedRenderPipelineId,
+        test: impl Fn(&RenderPipelineDescriptor) -> bool,
+    ) -> bool {
+        let matches = |pipeline: &CachedPipeline| match &pipeline.descriptor {
+            PipelineDescriptor::RenderPipelineDescriptor(desc) => test(desc),
+            _ => false,
+        };
+        if let Some(pipeline) = self.pipelines.get(id.id()) {
+            return matches(pipeline);
+        }
+        let pending = self.new_pipelines.lock().unwrap_or_else(PoisonError::into_inner);
+        id.id().checked_sub(self.pipelines.len())
+            .and_then(|i| pending.get(i)).is_some_and(matches)
+    }
+
+    pub(crate) fn render_pipeline_descriptor_matches(
+        &self, id: CachedRenderPipelineId, expected: &RenderPipelineDescriptor,
+    ) -> bool {
+        self.render_pipeline_descriptor_test(id, |desc| desc == expected)
+    }
+
+    /// Query a final descriptor's proof in either cache or pending queue.
+    /// Never infer an empty layout from the original material key.
+    pub fn platinum_render_pipeline_label_is(&self, id: CachedRenderPipelineId, label: &str) -> bool {
+        self.render_pipeline_descriptor_test(id, |desc|
+            desc.label.as_deref() == Some(label)
+                && desc.layout.get(3).is_some_and(|layout| layout.entries.is_empty()))
     }
 
     /// Insert a compute pipeline into the cache, and queue its creation.

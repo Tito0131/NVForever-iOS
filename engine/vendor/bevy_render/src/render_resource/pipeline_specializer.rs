@@ -145,6 +145,14 @@ pub trait SpecializedMeshPipeline {
         key: Self::Key,
         layout: &MeshVertexBufferLayoutRef,
     ) -> Result<RenderPipelineDescriptor, SpecializedMeshPipelineError>;
+
+    /// Allow an audited specializer to intern identical final descriptors.
+    /// Other specializers retain the original independent pipeline IDs.
+    fn queue_specialized_pipeline(
+        &self, cache: &PipelineCache, descriptor: RenderPipelineDescriptor,
+    ) -> CachedRenderPipelineId {
+        cache.queue_render_pipeline(descriptor)
+    }
 }
 
 /// A cache of different variants of a render pipeline based on a key and the particular mesh's
@@ -252,8 +260,7 @@ impl<S: SpecializedMeshPipeline> SpecializedMeshPipelines<S> {
             Ok(*entry.insert(match layout_map.entry(key) {
                 Entry::Occupied(entry) => {
                     if cfg!(debug_assertions) {
-                        let stored_descriptor = cache.get_render_pipeline_descriptor(*entry.get());
-                        if stored_descriptor != &descriptor {
+                        if !cache.render_pipeline_descriptor_matches(*entry.get(), &descriptor) {
                             error!(
                                 "The cached pipeline descriptor for {} is not \
                                     equal to the generated descriptor for the given key. \
@@ -267,7 +274,7 @@ impl<S: SpecializedMeshPipeline> SpecializedMeshPipelines<S> {
                     }
                     *entry.into_mut()
                 }
-                Entry::Vacant(entry) => *entry.insert(cache.queue_render_pipeline(descriptor)),
+                Entry::Vacant(entry) => *entry.insert(specialize_pipeline.queue_specialized_pipeline(cache, descriptor)),
             }))
         }
     }

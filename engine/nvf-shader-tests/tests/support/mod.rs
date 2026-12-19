@@ -229,6 +229,12 @@ impl Compiler {
     }
 
     pub fn compile(&mut self, name: &str, extra: &[&'static str]) -> Arc<Compiled> {
+        self.compile_without(name, extra, &[])
+    }
+
+    pub fn compile_without(
+        &mut self, name: &str, extra: &[&'static str], removed: &[&'static str],
+    ) -> Arc<Compiled> {
         // Representative storage-buffer mesh view; constants are the renderer's
         // specialization inputs, not substitute shader declarations.
         let prepass =
@@ -280,6 +286,7 @@ impl Compiler {
             ShaderDefVal::UInt("MAX_DIRECTIONAL_LIGHTS".into(), 10),
             ShaderDefVal::UInt("MAX_RECT_LIGHTS".into(), 1),
         ]);
+        definitions.retain(|definition| !removed.iter().any(|&name| *definition == ShaderDefVal::from(name)));
         self.cache
             .get(0, *self.shaders.get(name).unwrap_or_else(|| panic!("{name}: no such shader registered")), &definitions)
             .unwrap_or_else(|error| panic!("{name}, {extra:?}: {error}"))

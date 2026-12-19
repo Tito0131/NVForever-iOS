@@ -202,3 +202,48 @@ fn shared_production_position_structs_validate_as_fragment_inputs() {
         .expect("shared position input compiles to SPIR-V");
     }
 }
+
+#[test]
+fn platinum_material_free_motion_shader_uses_no_material_group_and_keeps_motion() {
+    let mut compiler = Compiler::new(&[]);
+    let removed = [
+        "VERTEX_UVS", "VERTEX_UVS_A", "VERTEX_UVS_B", "VERTEX_COLORS",
+        "VERTEX_OUTPUT_INSTANCE_INDEX",
+    ];
+    for extra in [
+        &[][..],
+        &["SKINNED", "HAS_PREVIOUS_SKIN"][..],
+        &["MORPH_TARGETS", "HAS_PREVIOUS_MORPH"][..],
+        &["VERTEX_POSITIONS_COMPRESSED"][..],
+        &["BINDLESS"][..],
+        &["BINDLESS", "SKINNED", "HAS_PREVIOUS_SKIN"][..],
+    ] {
+        let mut features = vec!["PREPASS_PIPELINE", "DEPTH_PREPASS", "MOTION_VECTOR_PREPASS",
+            "MOTION_VECTOR_PREPASS_OR_DEFERRED_PREPASS", "PREPASS_FRAGMENT"];
+        features.extend_from_slice(extra);
+        let compiled = compiler.compile_without("bevy_pbr/prepass/prepass.wesl", &features, &removed);
+        invariant_position(&compiled).expect("stripped geometry retains invariant position");
+        assert_spirv_position_invariant(&compiled);
+        let entry = compiled.module.entry_points.iter()
+            .find(|entry| entry.stage == naga::ShaderStage::Fragment && entry.name == "fragment")
+            .expect("motion fragment entry");
+        for (handle, global) in compiled.module.global_variables.iter() {
+            if global.binding.as_ref().is_some_and(|binding| binding.group == 3) {
+                assert!(compiled.module.entry_points.iter().enumerate().all(|(entry_index, _)|
+                    compiled.info.get_entry_point(entry_index)[handle].is_empty()),
+                    "material group must not be accessed by either stage");
+            }
+        }
+        let output = entry.function.result.as_ref().expect("motion output");
+        let naga::TypeInner::Struct { members, .. } = &compiled.module.types[output.ty].inner
+            else { panic!("motion output struct") };
+        assert!(members.iter().any(|member| matches!(member.binding,
+            Some(naga::Binding::Location { location: 1, .. }))));
+        assert_eq!(members.len(), 1, "motion only: no normal or custom depth");
+        naga::back::spv::write_vec(&compiled.module, &compiled.info,
+            &naga::back::spv::Options::default(),
+            Some(&naga::back::spv::PipelineOptions {
+                shader_stage: naga::ShaderStage::Fragment, entry_point: "fragment".into(),
+            })).expect("motion fragment compiles to SPIR-V");
+    }
+}

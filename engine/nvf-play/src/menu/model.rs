@@ -1136,10 +1136,10 @@ pub fn owned_loose(world: &World<'_>, merchant: FormId) -> Vec<FormId> {
 }
 
 /// Supplemental stock in containers directly owned by the merchant in its current
-/// cell. These are separate physical inventories, not additions to the primary
-/// chest. Do not include faction property, another merchant's explicit chest, or
-/// disabled/deleted references. Remote DLC staging chests are intentionally not
-/// inferred from their names; their scripts must transfer their stock as authored.
+/// cell, plus GRA's relocated, explicitly assigned vendor chests. These are separate
+/// physical inventories, not additions to the primary chest. Ordinary faction property,
+/// another merchant's explicit chest, and disabled/deleted references are excluded.
+/// GRA assignment is derived from its real saved reference state, not item names.
 pub fn owned_stock(world: &World<'_>, merchant: FormId, primary: FormId) -> Vec<FormId> {
     let placed = world.placed;
     let (cell, base) = match world.peek(merchant) {
@@ -1149,15 +1149,13 @@ pub fn owned_stock(world: &World<'_>, merchant: FormId, primary: FormId) -> Vec<
             None => return Vec::new(),
         },
     };
-    let Some(cell) = cell else { return Vec::new() };
-    // GRA's initialization quest relocates authored merchant chests from a
-    // staging cell. The placement index alone cannot see those references.
-    // Merge the incremental live-cell bucket with authored candidates.
-    let mut candidates = placed.by_cell.get(&cell).cloned().unwrap_or_default();
-    world.changed_in_cell(cell, &mut candidates);
+    // Merge the incremental live-cell bucket with authored candidates, if the
+    // merchant has a known cell. Script-assigned GRA stock is resolved separately.
+    let mut candidates = cell.and_then(|c| placed.by_cell.get(&c)).cloned().unwrap_or_default();
+    if let Some(cell) = cell { world.changed_in_cell(cell, &mut candidates); }
     candidates.sort_unstable();
     candidates.dedup();
-    candidates.into_iter().filter(|&id| {
+    let mut sources: Vec<FormId> = candidates.into_iter().filter(|&id| {
         if id == primary || id == merchant || placed.is_merchant_container(id) {
             return false;
         }
@@ -1166,11 +1164,23 @@ pub fn owned_stock(world: &World<'_>, merchant: FormId, primary: FormId) -> Vec<
             Some(s) => (s.cell, s.base, s.deleted(), s.extra.owner),
             None => (p.cell, p.base, false, p.owner),
         };
-        actual_cell == Some(cell) && !gone
+        actual_cell == cell && !gone
             && owner.is_some_and(|o| o == base || o == merchant)
             && matches!(world.forms.get(item).map(|b| &b.data), Some(BaseData::Container(_)))
             && world.is_enabled(id).unwrap_or(false)
-    }).collect()
+    }).collect();
+    // The DLC setup quest may assign the Vendortron's faction and move a chest
+    // to a nearby marker. Its authored staging origin and live assignment are
+    // stronger evidence of stock ownership than sharing the actor's cell.
+    let gra = world.gra_vendor_stock(merchant);
+    if !gra.is_empty() {
+        sources.extend(gra.into_iter().filter(|&id| {
+            id != primary && id != merchant && !placed.is_merchant_container(id)
+        }));
+        sources.sort_unstable();
+        sources.dedup();
+    }
+    sources
 }
 
 /// Combine matching sale units without losing condition or weapon-mod identity.

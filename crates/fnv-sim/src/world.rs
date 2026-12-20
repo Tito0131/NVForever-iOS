@@ -1529,8 +1529,9 @@ impl<'a> World<'a> {
     }
 
     /// GRA supplemental containers originate in the DLC's vendor staging cell.
-    /// Only recognize them after relocation and assignment to an actor. Read
-    /// saved reference state directly so restocking also works after a load,
+    /// Only recognize them after relocation and assignment to an actor or the
+    /// dedicated Vendortron faction. Read saved reference state directly so
+    /// restocking also works after a load,
     /// without replaying the initialization quest or adding any stock by hand.
     fn relocated_gra_stock(&self, id: FormId, state: &RefState, staging: Option<FormId>) -> bool {
         let Some(staging) = staging else { return false };
@@ -1541,6 +1542,30 @@ impl<'a> World<'a> {
         let Some(owner) = state.extra.owner else { return false };
         matches!(self.forms.sig(owner).as_ref(), Some(b"NPC_" | b"CREA" | b"LVLN" | b"LVLC"))
             || self.placed.get(owner).is_some_and(|p| matches!(&p.sig, b"ACHR" | b"ACRE"))
+            // The DLC's setup quest assigns its own and unavailable vendors'
+            // chests to the Vendortron's dedicated faction, not the actor.
+            || self.forms.gra_vendortron_faction == Some(owner)
+    }
+
+    /// GRA stock assigned by the DLC setup quest. Search only the small authored
+    /// staging-cell bucket, not all live references. Use the saved owner and
+    /// relocation, not the merchant's current cell (which may differ from the
+    /// stock's destination). The dedicated faction belongs only to Vendortron;
+    /// no general faction-owned property becomes vendor stock.
+    pub fn gra_vendor_stock(&self, merchant: FormId) -> Vec<FormId> {
+        let Some(staging) = self.placed.cell_by_edid("NVDLC05VendorChestsCell") else { return Vec::new() };
+        let base = self.peek(merchant).map(|s| s.base).or_else(|| self.placed.get(merchant).map(|p| p.base));
+        let is_vendortron = self.placed.by_edid("VendortronREF") == Some(merchant);
+        self.placed.by_cell.get(&staging).into_iter().flatten().copied().filter(|&id| {
+            let Some(s) = self.peek(id).filter(|s| !s.deleted() && self.relocated_gra_stock(id, s, Some(staging))) else {
+                return false;
+            };
+            let owner = s.extra.owner;
+            let owns = owner.is_some() && (owner == Some(merchant) || owner == base
+                || (is_vendortron && owner == self.forms.gra_vendortron_faction));
+            owns && matches!(self.forms.get(s.base).map(|b| &b.data), Some(BaseData::Container(_)))
+                && self.is_enabled(id).unwrap_or(false)
+        }).collect()
     }
 
     /// Merchant restocks at the midnights in (`from`, `to`] (GameDaysPassed crossing a
@@ -3440,9 +3465,17 @@ mod merchant_cell_reset_tests {
         let staging = FormId(0x201);
         let supplemental = FormId(0x304);
         let unique = FormId(0x305);
+        let faction_stock = FormId(0x306);
+        let wrong_faction_stock = FormId(0x307);
+        let disabled_stock = FormId(0x308);
         let unique_base = FormId(0x101);
         let owner = FormId(0x401);
+        let gra_faction = FormId(0x402);
+        let other_faction = FormId(0x403);
         forms.sigs.insert(owner, *b"NPC_");
+        forms.sigs.insert(gra_faction, *b"FACT");
+        forms.sigs.insert(other_faction, *b"FACT");
+        forms.gra_vendortron_faction = Some(gra_faction);
         forms.bases.insert(unique_base, BaseForm {
             id: unique_base, sig: *b"CONT", edid: None, name: None, script: None,
             prompt: None, voice_filter: false,
@@ -3465,7 +3498,7 @@ mod merchant_cell_reset_tests {
         placed.by_cell.insert(cell, vec![merchant, ordinary]);
         placed.merchant_containers.insert(merchant, vec![FormId(0x303)]);
         placed.cell_edids.insert("nvdlc05vendorchestscell".into(), staging);
-        for (id, stock_base) in [(supplemental, base), (unique, unique_base)] {
+        for (id, stock_base) in [(supplemental, base), (unique, unique_base), (faction_stock, base), (wrong_faction_stock, base), (disabled_stock, base)] {
             let mut p = placed.refs[&ordinary].clone();
             p.id = id;
             p.base = stock_base;
@@ -3473,14 +3506,15 @@ mod merchant_cell_reset_tests {
             p.stored_in = Some(staging);
             placed.refs.insert(id, p);
         }
-        placed.by_cell.insert(staging, vec![supplemental, unique]);
+        placed.by_cell.insert(staging, vec![supplemental, unique, faction_stock, wrong_faction_stock, disabled_stock]);
         let mut world = World::new(&forms, &placed, SimConfig::default());
-        for id in [supplemental, unique] {
+        for (id, assigned_owner) in [(supplemental, owner), (unique, gra_faction), (faction_stock, gra_faction), (wrong_faction_stock, other_faction), (disabled_stock, gra_faction)] {
             let s = world.get(id).unwrap();
             s.cell = Some(cell);
-            s.extra.owner = Some(owner);
+            s.extra.owner = Some(assigned_owner);
             s.inventory.as_mut().unwrap().add(sold_item, 2);
         }
+        world.set_enabled(disabled_stock, false).unwrap();
         for id in [merchant, ordinary] {
             world.get(id).unwrap().inventory.as_mut().unwrap().add(sold_item, 2);
         }
@@ -3510,9 +3544,15 @@ mod merchant_cell_reset_tests {
         assert_eq!(stock.extra.owner, Some(owner));
         assert_eq!(stock.last_restock, Some(14.0));
         assert_eq!(stock.inventory.as_ref().unwrap().count(sold_item), 0);
-        let stock = restored.get(unique).unwrap();
-        assert_eq!(stock.cell, Some(cell));
-        assert_eq!(stock.last_restock, None);
-        assert_eq!(stock.inventory.as_ref().unwrap().count(sold_item), 2);
+        let stock = restored.get(faction_stock).unwrap();
+        assert_eq!(stock.extra.owner, Some(gra_faction));
+        assert_eq!(stock.last_restock, Some(14.0));
+        assert_eq!(stock.inventory.as_ref().unwrap().count(sold_item), 0);
+        for id in [unique, wrong_faction_stock, disabled_stock] {
+            let stock = restored.get(id).unwrap();
+            assert_eq!(stock.cell, Some(cell));
+            assert_eq!(stock.last_restock, None);
+            assert_eq!(stock.inventory.as_ref().unwrap().count(sold_item), 2);
+        }
     }
 }

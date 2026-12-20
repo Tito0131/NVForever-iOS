@@ -410,6 +410,9 @@ pub struct FormStore {
     pub sigs: HashMap<FormId, [u8; 4]>,
     /// Lower-case Editor ID -> FormID, for the base forms and globals.
     pub edids: HashMap<String, FormId>,
+    /// The dedicated GRA Vendortron ownership faction, resolved from the winning
+    /// FACT record at load time (its FormID depends on DLC/mod load order).
+    pub gra_vendortron_faction: Option<FormId>,
     /// GLOB values as authored.
     pub globals: HashMap<FormId, f32>,
     /// GMST values by lower-case Editor ID.
@@ -436,6 +439,19 @@ impl FormStore {
                 continue;
             }
             store.sigs.insert(FormId(g), r.header.sig);
+            // FACT records are not inventory bases. Only retain the identity of
+            // the dedicated DLC stock faction, without decoding the faction data.
+            if &r.header.sig == b"FACT" {
+                let mut vendortron = false;
+                if r.visit_subrecords(|sig, data| {
+                    if sig == b"EDID" {
+                        vendortron = data.split(|&b| b == 0).next()
+                            .is_some_and(|e| e.eq_ignore_ascii_case(b"NVDLC05VendortronFaction"));
+                    }
+                }).is_ok() && vendortron {
+                    store.gra_vendortron_faction = Some(FormId(g));
+                }
+            }
             if BASE_SIGS.contains(&&r.header.sig) || OTHER_SIGS.contains(&&r.header.sig) {
                 wanted.push((FormId(g), d.plugin as usize, r));
             }

@@ -15,35 +15,61 @@ fn top(sig: &[u8; 4], body: &[u8]) -> Vec<u8> { group(*sig, 0, body) }
 
 fn fixture() -> Vec<u8> { fixture_with_staging(false) }
 
-fn fixture_with_staging(remote_stock: bool) -> Vec<u8> {
-    let inventory = |item: u32| sub(b"CNTO", [item.to_le_bytes(), 1i32.to_le_bytes()].concat());
+fn fixture_with_staging(remote_stock: bool) -> Vec<u8> { merchant_fixture(remote_stock, false) }
+
+fn merchant_fixture(remote_stock: bool, gra: bool) -> Vec<u8> {
+    let cnto = |item: u32, count: i32| sub(b"CNTO", [item.to_le_bytes(), count.to_le_bytes()].concat());
+    let inventory = |item: u32| cnto(item, 1);
     let actor = |sig, id| record(sig, id, &[inventory(0x901)]);
     let list = |sig, id, actor: u32| record(sig, id, &[
         sub(b"LVLD", vec![0]), sub(b"LVLF", vec![0]),
         sub(b"LVLO", [1u16.to_le_bytes().to_vec(), vec![0; 2], actor.to_le_bytes().to_vec(), 1u16.to_le_bytes().to_vec(), vec![0; 2]].concat()),
     ]);
     let placed = |sig, id: u32, base: u32| record(sig, id, &[
-        sub(b"EDID", z(&format!("Ref{id:X}"))), sub(b"NAME", base.to_le_bytes().to_vec()),
+        sub(b"EDID", if gra && id == 0x301 { z("VendortronREF") } else { z(&format!("Ref{id:X}")) }), sub(b"NAME", base.to_le_bytes().to_vec()),
         sub(b"DATA", vec![0; 24]), sub(b"XMRC", 0x310u32.to_le_bytes().to_vec()),
     ]);
     let mut refs = [placed(b"ACHR", 0x301, 0x801), placed(b"ACHR", 0x302, 0x811),
         placed(b"ACRE", 0x303, 0x802), placed(b"ACRE", 0x304, 0x812),
         placed(b"REFR", 0x310, 0x820)].concat();
-    let supplemental = placed(b"REFR", 0x311, 0x821);
+    let mut supplemental = placed(b"REFR", 0x311, 0x821);
+    if gra {
+        // A regular faction-owned box and a second staged but unmoved chest.
+        refs.extend_from_slice(&placed(b"REFR", 0x312, 0x821));
+        supplemental.extend_from_slice(&placed(b"REFR", 0x313, 0x821));
+    }
     if !remote_stock { refs.extend_from_slice(&supplemental); }
     let mut cell = [record(b"CELL", 0x200, &[sub(b"DATA", vec![1])]), group(0x200u32.to_le_bytes(), 6, &group(0x200u32.to_le_bytes(), 8, &refs))].concat();
     if remote_stock {
-        cell.extend_from_slice(&record(b"CELL", 0x201, &[sub(b"DATA", vec![1])]));
+        let mut subs = vec![sub(b"DATA", vec![1])];
+        if gra { subs.insert(0, sub(b"EDID", z("NVDLC05VendorChestsCell"))); }
+        cell.extend_from_slice(&record(b"CELL", 0x201, &subs));
         cell.extend_from_slice(&group(0x201u32.to_le_bytes(), 6, &group(0x201u32.to_le_bytes(), 8, &supplemental)));
     }
+    if gra {
+        cell.extend_from_slice(&record(b"CELL", 0x202, &[sub(b"DATA", vec![1])]));
+    }
     let item = |id: u32| record(b"MISC", id, &[sub(b"EDID", z(&format!("Item{id:X}"))), sub(b"FULL", z(&format!("Item {id:X}"))), sub(b"DATA", [5i32.to_le_bytes(), 1f32.to_le_bytes()].concat())]);
-    [record(b"TES4", 0, &[sub(b"HEDR", [1.34f32.to_le_bytes(), 0i32.to_le_bytes(), 0x800u32.to_le_bytes()].concat())]),
+    let mut stock_entries = vec![inventory(0x903)];
+    if gra {
+        stock_entries.extend([cnto(0x904, 1), cnto(0x905, 12)]);
+    }
+    let mut bytes = [record(b"TES4", 0, &[sub(b"HEDR", [1.34f32.to_le_bytes(), 0i32.to_le_bytes(), 0x800u32.to_le_bytes()].concat())]),
         top(b"NPC_", &[actor(b"NPC_", FormId::PLAYER_BASE.0), actor(b"NPC_", 0x801)].concat()),
         top(b"CREA", &actor(b"CREA", 0x802)), top(b"LVLN", &list(b"LVLN", 0x811, 0x801)), top(b"LVLC", &list(b"LVLC", 0x812, 0x802)),
-        top(b"CONT", &[record(b"CONT", 0x820, &[inventory(0x902)]), record(b"CONT", 0x821, &[inventory(0x903)])].concat()),
+        top(b"CONT", &[record(b"CONT", 0x820, &[inventory(0x902)]), record(b"CONT", 0x821, &stock_entries)].concat()),
         top(b"MISC", &[item(0x901), item(0x902), item(0x903)].concat()),
         top(b"CELL", &group(0i32.to_le_bytes(), 2, &group(0i32.to_le_bytes(), 3, &cell))),
-    ].concat()
+    ].concat();
+    if gra {
+        let weap_data = [10i32.to_le_bytes().to_vec(), 100i32.to_le_bytes().to_vec(), 3f32.to_le_bytes().to_vec(), 10i16.to_le_bytes().to_vec(), vec![12]].concat();
+        let ammo_data = [1f32.to_le_bytes().to_vec(), vec![0; 4], 2i32.to_le_bytes().to_vec(), vec![10]].concat();
+        let ammo_dat2 = [1u32.to_le_bytes(), 0u32.to_le_bytes(), 0.1f32.to_le_bytes()].concat();
+        bytes.extend_from_slice(&top(b"FACT", &record(b"FACT", 0x830, &[sub(b"EDID", z("NVDLC05VendortronFaction"))])));
+        bytes.extend_from_slice(&top(b"WEAP", &record(b"WEAP", 0x904, &[sub(b"EDID", z("TestDlcWeapon")), sub(b"FULL", z("DLC weapon")), sub(b"DATA", weap_data)])));
+        bytes.extend_from_slice(&top(b"AMMO", &record(b"AMMO", 0x905, &[sub(b"EDID", z("TestDlcAmmo")), sub(b"FULL", z("DLC ammo")), sub(b"DATA", ammo_data), sub(b"DAT2", ammo_dat2)])));
+    }
+    bytes
 }
 
 fn source(app: &mut App, text: &str) {
@@ -304,6 +330,62 @@ fn supplemental_stock_merges_matching_units_and_debits_real_sources_across_resto
     let reopened = MenuModel::open_barter(&mut restored, merchant, primary, money, 50.0, 0).unwrap();
     assert!(!reopened.list(Side::Container).rows.iter().any(|r| r.item == shared || r.item == unique));
     assert_eq!(restored.item_count(player, unique).unwrap(), 1);
+}
+
+#[test]
+fn gra_vendortron_faction_stock_is_sold_from_the_relocated_dlc_chest() {
+    let bytes = merchant_fixture(true, true);
+    let plugins = [Plugin::parse(&bytes, "VendortronStock.esm".into()).unwrap()];
+    let mut script = crate::script::ScriptState::over_plugins(&plugins);
+    let rt = script.rt.as_mut().unwrap();
+    let (vendor, primary, stock) = (FormId(0x301), FormId(0x310), FormId(0x311));
+    let (ordinary, unmoved) = (FormId(0x312), FormId(0x313));
+    let faction = FormId(0x830);
+    assert_eq!(rt.game.world.forms.gra_vendortron_faction, Some(faction));
+    assert_eq!(rt.game.world.placed.by_edid("VendortronREF"), Some(vendor));
+    assert_eq!(rt.game.world.placed.cell_by_edid("NVDLC05VendorChestsCell"), Some(FormId(0x201)));
+    assert!(model::owned_stock(&rt.game.world, vendor, primary).is_empty());
+    // Authored DLC setup uses faction ownership rather than assigning the actor.
+    rt.game.run_query("Begin Function {}\nRef311.MoveTo VendortronREF\nRef311.SetOwnership NVDLC05VendortronFaction\nRef312.SetOwnership NVDLC05VendortronFaction\nRef313.SetOwnership NVDLC05VendortronFaction\nEnd\n", Default::default()).unwrap();
+    let world = &mut rt.game.world;
+    assert_eq!(world.peek(stock).unwrap().extra.owner, Some(faction));
+    assert_eq!(model::owned_stock(world, vendor, primary), vec![stock]);
+    assert!(model::owned_stock(world, FormId(0x302), primary).is_empty(), "the faction cannot expose stock to another merchant");
+    // The destination can be a separate stock/marker cell. Ownership and the
+    // actual relocation must continue to identify the stock across save/load.
+    world.get(stock).unwrap().cell = Some(FormId(0x202));
+    assert_eq!(model::owned_stock(world, vendor, primary), vec![stock]);
+    world.set_enabled(stock, false).unwrap();
+    assert!(model::owned_stock(world, vendor, primary).is_empty(), "disabled stock is never offered");
+    world.set_enabled(stock, true).unwrap();
+
+    let (money, weapon, ammo) = (FormId(0x901), FormId(0x904), FormId(0x905));
+    let player = FormId::PLAYER_REF;
+    world.add_item(player, money, 1000).unwrap();
+    let snapshot = world.snapshot();
+    let mut world = fnv_sim::World::restore(world.forms, world.placed, &snapshot).unwrap();
+    let mut menu = MenuModel::open_barter(&mut world, vendor, primary, money, 50.0, 0).unwrap();
+    assert_eq!(menu.list(Side::Container).rows.iter().find(|r| r.item == weapon).unwrap().count, 1);
+    assert_eq!(menu.list(Side::Container).rows.iter().find(|r| r.item == ammo).unwrap().count, 12);
+    let index = menu.list(Side::Container).rows.iter().position(|r| r.item == weapon).unwrap();
+    menu.apply(&mut world, Command::Hover(Side::Container, index));
+    menu.apply(&mut world, Command::Stack);
+    let index = menu.list(Side::Container).rows.iter().position(|r| r.item == ammo).unwrap();
+    menu.apply(&mut world, Command::Hover(Side::Container, index));
+    menu.apply(&mut world, Command::Stack);
+    assert!(menu.apply(&mut world, Command::Accept).changed);
+    assert_eq!(world.item_count(stock, weapon).unwrap(), 0);
+    assert_eq!(world.item_count(stock, ammo).unwrap(), 0);
+    assert_eq!(world.item_count(player, weapon).unwrap(), 1);
+    assert_eq!(world.item_count(player, ammo).unwrap(), 12);
+    assert_eq!(world.item_count(ordinary, weapon).unwrap(), 1);
+    assert_eq!(world.item_count(unmoved, weapon).unwrap(), 1);
+
+    let snapshot = world.snapshot();
+    let mut restored = fnv_sim::World::restore(world.forms, world.placed, &snapshot).unwrap();
+    let reopened = MenuModel::open_barter(&mut restored, vendor, primary, money, 50.0, 0).unwrap();
+    assert!(!reopened.list(Side::Container).rows.iter().any(|r| r.item == weapon || r.item == ammo),
+        "sold DLC items must not be recreated by opening barter or loading a save");
 }
 
 #[test]

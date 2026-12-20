@@ -481,6 +481,13 @@ pub(crate) fn open_menus(
             let skill = barter_skill(script.as_deref_mut(), &mut sim);
             info!("menu: barter with {merchant}: stock in {stock}, Barter skill {skill}");
             let sells = vendor_sells(script.as_deref_mut(), &mut sim, merchant);
+            if sim.refs.by_edid("VendortronREF") == Some(merchant)
+                && sim.refs.cell_by_edid("NVDLC05VendorChestsCell").is_some() {
+                // Distinguish missing setup/relocation in a saved game from later
+                // item or service filters. Only on opening Vendortron's barter.
+                let dlc_stock = sim.world.gra_vendor_stock(merchant);
+                info!("barter: {merchant} GRA relocated stock sources: {dlc_stock:?}");
+            }
             let barter_hidden = script.as_deref().and_then(|s| s.rt.as_ref()).map(|rt| rt.game.barter_hidden_for(merchant)).unwrap_or_default();
             MenuModel::open_barter(&mut sim.world, merchant, stock, model::CAPS, skill, b.discount).and_then(|mut m| {
                 if !barter_hidden.is_empty() {

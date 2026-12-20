@@ -620,6 +620,100 @@ impl ChangedCellIndex {
     }
 }
 
+/// A receipt for the dynamic actor membership of one World. Position, health,
+/// and other state changes do not invalidate it unless they change membership.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CreatedActorStamp {
+    world: u64,
+    membership: u64,
+}
+
+#[derive(Default)]
+struct CreatedActorIndex {
+    forms_identity: Option<usize>,
+    actors: BTreeSet<FormId>,
+    dirty: Vec<FormId>,
+    membership: u64,
+}
+
+impl CreatedActorIndex {
+    #[inline]
+    fn mark_dirty(&mut self, id: FormId) {
+        if self.forms_identity.is_some() && id.is_dynamic() {
+            // A long interval without a reader must not retain unbounded
+            // mutation history. The next query may rebuild once instead.
+            if self.dirty.len() >= 4096 {
+                self.forms_identity = None;
+                self.dirty.clear();
+            } else {
+                self.dirty.push(id);
+            }
+        }
+    }
+
+    /// Reconcile only references whose mutable state was reached since the last
+    /// read. Form IDs retain the same deterministic order as World::created.
+    fn sync(&mut self, world: &World<'_>) -> [u64; 3] {
+        let identity = world.forms as *const FormStore as usize;
+        let live_actor = |s: &RefState| !s.deleted() && world.is_actor_sig(s.base);
+        let mut work = [0, 0, 0]; // full rebuilds, full rows, dirty rows
+        let changed = if self.forms_identity != Some(identity) {
+            self.forms_identity = Some(identity);
+            self.dirty.clear();
+            work[0] = 1;
+            let mut actors = BTreeSet::new();
+            for (id, s) in world.created() {
+                work[1] += 1;
+                if live_actor(s) {
+                    actors.insert(id);
+                }
+            }
+            let changed = self.actors != actors;
+            self.actors = actors;
+            changed
+        } else {
+            self.dirty.sort_unstable();
+            self.dirty.dedup();
+            work[2] = self.dirty.len() as u64;
+            let mut changed = false;
+            for id in self.dirty.drain(..) {
+                if world.peek(id).is_some_and(live_actor) {
+                    changed |= self.actors.insert(id);
+                } else {
+                    changed |= self.actors.remove(&id);
+                }
+            }
+            changed
+        };
+        if changed {
+            self.membership = self.membership.wrapping_add(1);
+        }
+        work
+    }
+}
+
+/// Startup-only rollback for the native iOS A/B candidate. The headless
+/// simulation uses the exact index by default and exercises it in its tests.
+pub fn created_actor_index_enabled() -> bool {
+    #[cfg(target_os = "ios")]
+    {
+        static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ENABLED.get_or_init(|| std::env::var_os("NVF_PLATINUM_INDEXED_CREATED_ACTORS")
+            .as_deref() != Some(std::ffi::OsStr::new("0")))
+    }
+    #[cfg(not(target_os = "ios"))]
+    { true }
+}
+
+#[cfg(target_os = "ios")]
+static CREATED_ACTOR_INDEX_WORK: [std::sync::atomic::AtomicU64; 5] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 5];
+
+#[cfg(target_os = "ios")]
+pub fn created_actor_index_totals() -> [u64; 5] {
+    core::array::from_fn(|i| CREATED_ACTOR_INDEX_WORK[i].load(std::sync::atomic::Ordering::Relaxed))
+}
+
 pub struct World<'a> {
     pub forms: &'a FormStore,
     pub placed: &'a RefTable,
@@ -634,6 +728,7 @@ pub struct World<'a> {
     sorted_refs: std::collections::BTreeSet<FormId>,
     /// Lazy incremental cell -> materialised-refs index synced on demand [design].
     cell_index: std::sync::Mutex<ChangedCellIndex>,
+    created_actor_index: Option<std::sync::Mutex<CreatedActorIndex>>,
     temporary_scene_bases: BTreeMap<FormId, TemporarySceneBase>,
     /// Globals set at run time (scripts, the clock); others keep their authored value.
     globals: BTreeMap<FormId, f32>,
@@ -787,6 +882,7 @@ impl<'a> World<'a> {
             refs: FormMap::default(),
             sorted_refs: std::collections::BTreeSet::new(),
             cell_index: std::sync::Mutex::new(ChangedCellIndex::default()),
+            created_actor_index: created_actor_index_enabled().then(|| std::sync::Mutex::new(CreatedActorIndex::default())),
             temporary_scene_bases: BTreeMap::new(),
             globals: BTreeMap::new(),
             fine_clock: clock::FineClock::default(),
@@ -936,6 +1032,7 @@ impl<'a> World<'a> {
     #[inline]
     fn note_dynamic_touch(&mut self, id: FormId, base: Option<FormId>) {
         if id >= FormId::FIRST_DYNAMIC {
+            self.mark_created_actor_dirty(id);
             let is_actor = base.is_some_and(|b| self.is_actor_sig(b));
             if !is_actor {
                 self.non_actor_created_gen = self.non_actor_created_gen.wrapping_add(1);
@@ -945,6 +1042,13 @@ impl<'a> World<'a> {
                     self.non_actor_created.remove(&id);
                 }
             }
+        }
+    }
+
+    #[inline]
+    fn mark_created_actor_dirty(&mut self, id: FormId) {
+        if let Some(index) = self.created_actor_index.as_mut() {
+            index.get_mut().unwrap_or_else(|e| e.into_inner()).mark_dirty(id);
         }
     }
 
@@ -1077,6 +1181,7 @@ impl<'a> World<'a> {
             let as_placed = self.placed.get(id).is_some_and(|p| s.enabled() == !p.initially_disabled() && !s.deleted());
             self.refs.insert(id, s);
             self.sorted_refs.insert(id);
+            if id.is_dynamic() { self.mark_created_actor_dirty(id); }
             if !as_placed {
                 self.note_presence(Some(id));
             }
@@ -2972,6 +3077,37 @@ impl<'a> World<'a> {
     /// (`RefState::deleted`).
     pub fn created(&self) -> impl Iterator<Item = (FormId, &RefState)> {
         self.sorted_refs.range(FormId::FIRST_DYNAMIC..).map(|&k| (k, &self.refs[&k]))
+    }
+
+    /// Current live, script-created actors, in deterministic FormID order.
+    /// A disabled actor is still an actor (as in the original query); deleted
+    /// references are excluded. Returned IDs never outlive this query's state.
+    pub fn created_actor_ids(&self) -> Vec<FormId> {
+        self.created_actor_ids_since(&mut None).unwrap_or_default()
+    }
+
+    /// Returns None only when the *exact membership* is already known by the
+    /// caller. A fresh World after save/load or reset never reuses a receipt.
+    /// The baseline path always returns the complete original ordered list.
+    pub fn created_actor_ids_since(&self, previous: &mut Option<CreatedActorStamp>) -> Option<Vec<FormId>> {
+        let Some(index) = &self.created_actor_index else {
+            *previous = None;
+            return Some(self.created().filter(|(_, s)| !s.deleted() && self.is_actor_sig(s.base))
+                .map(|(id, _)| id).collect());
+        };
+        let mut index = index.lock().unwrap_or_else(|e| e.into_inner());
+        let _work = index.sync(self);
+        let stamp = CreatedActorStamp { world: self.instance_id, membership: index.membership };
+        let unchanged = *previous == Some(stamp);
+        #[cfg(target_os = "ios")]
+        for (total, count) in CREATED_ACTOR_INDEX_WORK.iter().zip([1, _work[0], _work[1], _work[2], u64::from(unchanged)]) {
+            if count != 0 { total.fetch_add(count, std::sync::atomic::Ordering::Relaxed); }
+        }
+        if unchanged {
+            return None;
+        }
+        *previous = Some(stamp);
+        Some(index.actors.iter().copied().collect())
     }
 
     /// Highest dynamic reference FormID currently in `self.refs`, in O(log N) via

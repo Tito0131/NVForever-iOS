@@ -1198,6 +1198,8 @@ struct Core {
     /// The resident list is append-only; join attempts are never retried once
     /// marked joined (including failures), so settled prefixes need no scan.
     joined_prefix: usize,
+    rooted_prefix: usize,
+    created_actor_stamp: Option<fnv_sim::world::CreatedActorStamp>,
     creature_ids: HashSet<FormId>,
     known: HashSet<u32>,
     /// Cells whose actors were handed over (`all`), and the worldspace whose grid squares
@@ -1791,6 +1793,8 @@ impl Core {
             guard_wander: guard_wander::Probe::from_env(refs),
             list: Vec::new(),
             joined_prefix: 0,
+            rooted_prefix: 0,
+            created_actor_stamp: None,
             creature_ids: HashSet::new(),
             known: HashSet::new(),
             cells_seen: HashSet::new(),
@@ -1858,7 +1862,9 @@ impl Core {
     /// Immobile), before they are handed to the AI.
     fn check_rooted(&mut self, world: &WorldData, data: &nvf_assets::GameData, actors: Option<&ActorWorld>) {
         let mut by_base: HashMap<u32, (bool, bool, bool)> = HashMap::new();
-        for r in self.list.iter_mut().filter(|r| r.rooted.is_none()) {
+        let start = self.rooted_prefix;
+        self.rooted_prefix = self.list.len();
+        for r in self.list[start..].iter_mut().filter(|r| r.rooted.is_none()) {
             let reference = r.actor.0;
             let (rooted, perched, immobile) = *by_base.entry(r.base).or_insert_with(|| {
                 // An Immobile creature (the turrets, Mr. House's screens) is held too:
@@ -1885,11 +1891,14 @@ impl Core {
     /// leveled actor list, `fnv_game::Game::created_actors`): residents from where they
     /// were put, so they are drawn, walk, sense and fight as placed actors do [until
     /// 2026-10-16 they were drawn as a static model and never fought: owner's playtest].
-    fn take_created(&mut self, game: &Game) {
-        for id in game.created_actors() {
-            if self.known.contains(&id.0) {
-                continue;
-            }
+    fn new_created(&mut self, game: &Game) -> Vec<FormId> {
+        game.world.created_actor_ids_since(&mut self.created_actor_stamp)
+            .unwrap_or_default().into_iter().filter(|id| !self.known.contains(&id.0)).collect()
+    }
+
+    fn take_created(&mut self, game: &Game, new: Vec<FormId>) {
+        for id in new {
+            if self.known.contains(&id.0) { continue; }
             let Some(s) = game.world.peek(id) else { continue };
             let (base, pos) = (s.base, s.pos);
             let creature = matches!(game.world.forms.sig(base), Some(sig) if &sig == b"CREA" || &sig == b"LVLC");
@@ -1906,10 +1915,9 @@ impl Core {
     /// Actors scripts created since the last frame first stand on a free spot near where
     /// they were put, not inside the object that made them or each other
     /// (`nvf_play::created_spots`; playtest list 7 item 4).
-    fn spread_created(&mut self, game: &mut Game, phys: &mut nvf_play::phys::PhysState) {
-        let new: Vec<FormId> = game.created_actors().into_iter().filter(|id| !self.known.contains(&id.0)).collect();
+    fn spread_created(&mut self, game: &mut Game, phys: &mut nvf_play::phys::PhysState, new: &[FormId]) {
         let refs = game.world.placed;
-        for (id, how) in nvf_play::created_spots::place(&mut game.world, refs, phys, &new) {
+        for (id, how) in nvf_play::created_spots::place(&mut game.world, refs, phys, new) {
             match how {
                 nvf_play::created_spots::Placement::Kept => {}
                 nvf_play::created_spots::Placement::Moved { from, to } => info!(
@@ -3947,7 +3955,8 @@ pub fn drive(
             res.core.take_moved(game, all, None);
             if all {
                 res.core.take_placed_elsewhere(game);
-                res.core.take_created(game);
+                let new = res.core.new_created(game);
+                res.core.take_created(game, new);
             }
             res.core.process_levels(game, &world, &streamer);
             res.core.after_hour_jump(game, &nav, &world, &streamer, None);
@@ -3983,13 +3992,16 @@ pub fn drive(
                 drop(span);
                 if all {
                     core.take_placed_elsewhere(&rt.game);
+                    let new = core.new_created(&rt.game);
                     // Restored dynamic actors already have authoritative saved positions.
                     if core.prepared || !rt.restored_from_save {
                         if let Some(p) = phys.as_deref_mut() {
-                            core.spread_created(&mut rt.game, p);
+                            core.spread_created(&mut rt.game, p, &new);
                         }
                     }
-                    core.take_created(&rt.game);
+                    // Placement changes feet only, not actor membership. Consume
+                    // the same ordered admission list; do not enumerate it twice.
+                    core.take_created(&rt.game, new);
                 }
                 let span = info_span!("ai::process_levels").entered();
                 core.process_levels(&rt.game, world_ref, streamer_ref);

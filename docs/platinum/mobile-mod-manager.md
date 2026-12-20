@@ -1,4 +1,4 @@
-# Mobile mod manager — first data-only release
+# Mobile mod manager - data-only packages
 
 The iOS title screen has a Mods entry **separate from the in-game Mods/MCM page**.
 It manages private local copies, not a mod marketplace, installer executable, or
@@ -10,13 +10,17 @@ a second game-data loader.
    is created automatically. In iOS Files, unzip a mod archive. For RAR/7z, use a
    trusted extractor or convert it to ZIP first. Copy the extracted folder into
    Imports. A single wrapper or Data folder is accepted.
-2. In the title screen choose Mods → Add mods → Refresh → Import.
-3. Imported plugins default to disabled. Enable the wanted plugins separately.
-   Package Earlier/Later controls priority among otherwise-ready plugins; actual
-   load order always respects master dependencies and ESM-before-ESP where possible.
-4. Close and reopen the app. The title manager blocks beginning/loading a game
+2. In the title screen choose Mods > Import > Refresh, then Import beside a folder.
+3. Imported folders default to disabled. The Folders tab shows each imported folder
+   and its enabled/total plugin count. Use Enable all or Disable all to change a
+   whole folder atomically, or Open to enable and disable individual plugins.
+4. The Load order tab shows the resolved order of enabled managed plugins (after
+   base game and DLC). Earlier/Later moves individual plugins across folders.
+   The selection persists in profile.json. Moves that violate master dependencies
+   or master-file precedence are rejected without changing the profile.
+5. Close and reopen the app. The title manager blocks beginning/loading a game
    while the selected profile differs from the running profile.
-5. Disable dependent plugins before their masters. Removal is available only for
+6. Disable dependent plugins before their masters. Removal is available only for
    disabled packages; bytes are cleaned at the next fresh launch. The original
    extracted source in Imports is not deleted.
 
@@ -55,10 +59,11 @@ No user mod data is bundled in source control or the IPA.
 ## Validation
 
 Synthetic integration tests cover duplicate and stock-file protection, malformed
-input, missing master rejection, dependency sorting, disable rejection, profile
+input, missing master rejection, dependency sorting, atomic folder toggles, cross-folder ordering, rejected invalid moves, profile
 persistence and retirement. Optional local tests use NVF_TEST_MOBILE_MODS with
 three folders (AWOP, Dead Money, Sink); no copyrighted content is checked in.
 They parse the supplied plugins, validate associated BSA tables, resolve the
 optional vendor patch only after AWOP's master, mount both archives through the
 runtime VFS, read one real asset from each, and verify disabling AWOP removes its
 archive from the mount plan. This is not a device gameplay compatibility claim.
+

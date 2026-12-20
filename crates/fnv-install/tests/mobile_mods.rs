@@ -178,3 +178,118 @@ fn uploaded_mods_if_provided() {
     assert_eq!(plan.layers.len(), 3);
     println!("Test load order: {:?}", plan.plugins);
 }
+
+fn add_folder(m: &mut Manager, folder: &str, plugins: &[(&str, &[&str])]) {
+    let p = m.inbox().join(folder);
+    fs::create_dir(&p).unwrap();
+    for (name, masters) in plugins {
+        fs::write(p.join(name), plugin(name, masters)).unwrap();
+    }
+    m.import(folder).unwrap();
+}
+
+#[test]
+fn folder_toggle_is_atomic_and_dependency_safe() {
+    let f = Fixture::new();
+    let base = vec!["FalloutNV.esm".to_owned()];
+    let mut m = f.manager(base.clone());
+    // Alphabetical file order puts the patch ahead of its own master.
+    add_folder(
+        &mut m,
+        "Bundle",
+        &[
+            ("A-Patch.esp", &["Z-Master.esm"]),
+            ("Z-Master.esm", &["FalloutNV.esm"]),
+        ],
+    );
+    add(&mut m, "Other", "Other.esp", &["Z-Master.esm"]);
+    m.set_package_enabled(1, true).unwrap();
+    assert_eq!(m.plan().unwrap().plugins, ["Z-Master.esm", "A-Patch.esp"]);
+    m.set_enabled(2, "Other.esp", true).unwrap();
+    let before = m.profile.clone();
+    assert!(m.set_package_enabled(1, false).is_err());
+    assert_eq!(m.profile, before);
+    assert_eq!(f.manager(base.clone()).profile, before);
+    m.set_enabled(2, "Other.esp", false).unwrap();
+    m.set_package_enabled(1, false).unwrap();
+    assert!(m.plan().unwrap().plugins.is_empty());
+    assert!(m.plan().unwrap().layers.is_empty());
+    add_folder(
+        &mut m,
+        "Missing",
+        &[
+            ("Valid.esp", &["FalloutNV.esm"]),
+            ("Broken.esp", &["NotInstalled.esm"]),
+        ],
+    );
+    let before = m.profile.clone();
+    assert!(m.set_package_enabled(3, true).is_err());
+    assert_eq!(m.profile, before);
+    assert_eq!(f.manager(base).profile, before);
+}
+
+#[test]
+fn plugin_order_crosses_folders_and_persists_without_breaking_dependencies() {
+    let f = Fixture::new();
+    let base = vec!["FalloutNV.esm".to_owned()];
+    let mut m = f.manager(base.clone());
+    add_folder(
+        &mut m,
+        "Pack one",
+        &[
+            ("A.esp", &["FalloutNV.esm"]),
+            ("C.esp", &["A.esp"]),
+            ("Master.esm", &["FalloutNV.esm"]),
+        ],
+    );
+    add(&mut m, "Pack two", "B.esp", &["FalloutNV.esm"]);
+    m.set_package_enabled(1, true).unwrap();
+    m.set_package_enabled(2, true).unwrap();
+    assert_eq!(
+        m.plan().unwrap().plugins,
+        ["Master.esm", "A.esp", "C.esp", "B.esp"]
+    );
+    m.move_plugin("B.esp", -1).unwrap();
+    m.move_plugin("B.esp", -1).unwrap();
+    let desired = ["Master.esm", "B.esp", "A.esp", "C.esp"];
+    assert_eq!(m.plan().unwrap().plugins, desired);
+    // Startup opens files in Plan order and drops masters that are absent or later.
+    let plan = m.plan().unwrap();
+    let base_path = f.0.join("Data/FalloutNV.esm");
+    fs::write(&base_path, plugin("FalloutNV.esm", &[])).unwrap();
+    let mut opened = vec![fnv_esm::Plugin::open(&base_path).unwrap()];
+    opened.extend(plan.plugins.iter().map(|name| {
+        let path = plan
+            .layers
+            .iter()
+            .map(|p| p.join(name))
+            .find(|p| p.is_file())
+            .unwrap();
+        fnv_esm::Plugin::open(path).unwrap()
+    }));
+    let (opened, dropped) = fnv_esm::loadorder::drop_unloadable(opened);
+    assert!(dropped.is_empty());
+    assert_eq!(
+        opened
+            .iter()
+            .skip(1)
+            .map(|p| p.name.as_str())
+            .collect::<Vec<_>>(),
+        desired
+    );
+    let before = m.profile.clone();
+    assert!(m.move_plugin("B.esp", -1).is_err());
+    assert!(m.move_plugin("C.esp", -1).is_err());
+    assert_eq!(m.profile, before);
+    let mut m = f.manager(base.clone());
+    assert_eq!(m.plan().unwrap().plugins, desired);
+    m.set_enabled(2, "B.esp", false).unwrap();
+    m.set_enabled(2, "B.esp", true).unwrap();
+    assert_eq!(m.plan().unwrap().plugins, desired);
+    m.set_enabled(2, "B.esp", false).unwrap();
+    m.remove_disabled(2).unwrap();
+    assert_eq!(
+        f.manager(base).plan().unwrap().plugins,
+        ["Master.esm", "A.esp", "C.esp"]
+    );
+}

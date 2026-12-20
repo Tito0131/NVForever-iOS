@@ -31,6 +31,9 @@ pub struct Profile {
     pub packages: Vec<Package>,
     #[serde(default)]
     retired: Vec<u64>,
+    // Empty for legacy profiles: fall back to package and plugin insertion order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    plugin_order: Vec<String>,
 }
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Plan {
@@ -146,6 +149,7 @@ impl Manager {
         }
         let mut ids = HashSet::new();
         let mut names = HashSet::new();
+        let mut plugin_names = HashSet::new();
         for pack in &profile.packages {
             if pack.id == 0
                 || !ids.insert(pack.id)
@@ -163,6 +167,7 @@ impl Manager {
                 {
                     return Err(format!("Invalid or duplicate plugin: {}", p.name));
                 }
+                plugin_names.insert(p.name.as_str());
             }
             for a in &pack.archives {
                 if !archive_name(a)
@@ -173,6 +178,12 @@ impl Manager {
                 }
             }
         }
+        let mut ordered = HashSet::new();
+        for name in &profile.plugin_order {
+            if !ordered.insert(key(name)) || !plugin_names.contains(name.as_str()) {
+                return Err(format!("Invalid plugin priority: {name}"));
+            }
+        }
         for &id in &profile.retired {
             if id == 0 || !ids.insert(id) {
                 return Err("Invalid retired package ID".into());
@@ -181,7 +192,8 @@ impl Manager {
         Ok(())
     }
     /// Stable topological load order: all base masters first, masters before ESPs where
-    /// possible, dependency order always takes priority. Package order breaks ready ties.
+    /// possible, dependency order always takes priority. Explicit plugin priority breaks
+    /// ready ties, falling back to package order for existing profiles and new imports.
     pub fn plan(&self) -> Result<Plan, String> {
         self.plan_for(&self.profile)
     }
@@ -240,6 +252,16 @@ impl Manager {
         if self.base.len() + pending.len() > 255 {
             return Err("Plugin limit exceeded (255)".into());
         }
+        // Stable sort preserves the original package order for unlisted plugins.
+        if !profile.plugin_order.is_empty() {
+            let priority: std::collections::HashMap<_, _> = profile
+                .plugin_order
+                .iter()
+                .enumerate()
+                .map(|(i, name)| (name.as_str(), i))
+                .collect();
+            pending.sort_by_key(|p| priority.get(p.name.as_str()).copied().unwrap_or(usize::MAX));
+        }
         let available: HashSet<_> = loaded
             .iter()
             .cloned()
@@ -290,6 +312,70 @@ impl Manager {
         self.plan_for(&next)?;
         self.commit(next)
     }
+    /// Change every plugin in a folder in one transaction. Internal dependencies and
+    /// dependents are evaluated against the final selection, never intermediate states.
+    pub fn set_package_enabled(&mut self, id: u64, enabled: bool) -> Result<(), String> {
+        let mut next = self.profile.clone();
+        let pack = next
+            .packages
+            .iter_mut()
+            .find(|p| p.id == id)
+            .ok_or("Folder not found")?;
+        for plugin in &mut pack.plugins {
+            plugin.enabled = enabled;
+        }
+        self.plan_for(&next)?;
+        self.commit(next)
+    }
+    /// Move one enabled plugin in the actual, dependency-resolved managed load order.
+    /// Refuse moves that would violate master ordering instead of silently ignoring them.
+    pub fn move_plugin(&mut self, name: &str, direction: i32) -> Result<(), String> {
+        let before = self.plan()?.plugins;
+        let i = before
+            .iter()
+            .position(|p| p == name)
+            .ok_or("Enabled plugin not found")?;
+        let Some(j) = i.checked_add_signed(direction.signum() as isize) else {
+            return Ok(());
+        };
+        if j >= before.len() || j == i {
+            return Ok(());
+        }
+        let mut expected = before;
+        expected.swap(i, j);
+        let mut next = self.profile.clone();
+        let mut order = self.profile.plugin_order.clone();
+        // Preserve disabled plugins' preference slots. Fill the enabled slots in
+        // effective order, including plugins added since a custom order was saved.
+        let mut seen: HashSet<String> = order.iter().cloned().collect();
+        for name in self
+            .profile
+            .packages
+            .iter()
+            .flat_map(|p| p.plugins.iter().map(|p| &p.name))
+        {
+            if seen.insert(name.clone()) {
+                order.push(name.clone());
+            }
+        }
+        let enabled_names: HashSet<_> = expected.iter().map(String::as_str).collect();
+        let mut enabled = expected.iter();
+        for name in &mut order {
+            if enabled_names.contains(name.as_str()) {
+                *name = enabled
+                    .next()
+                    .ok_or("Invalid enabled plugin order")?
+                    .clone();
+            }
+        }
+        next.plugin_order = order;
+        if self.plan_for(&next)?.plugins != expected {
+            return Err(
+                "Cannot move this plugin past a required master or master-file priority.".into(),
+            );
+        }
+        self.commit(next)
+    }
     pub fn move_package(&mut self, id: u64, direction: i32) -> Result<(), String> {
         let mut next = self.profile.clone();
         let i = next
@@ -317,7 +403,9 @@ impl Manager {
         if next.packages[i].plugins.iter().any(|p| p.enabled) {
             return Err("Disable all plugins first".into());
         }
-        next.packages.remove(i);
+        let removed = next.packages.remove(i);
+        next.plugin_order
+            .retain(|name| !removed.plugins.iter().any(|p| &p.name == name));
         next.retired.push(id);
         self.plan_for(&next)?;
         self.commit(next)

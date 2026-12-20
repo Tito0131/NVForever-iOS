@@ -938,7 +938,7 @@ pub struct Ai {
     /// updated every frame ([`crate::process::ProcessLevel::Coming`]).
     pub(crate) coming: std::collections::BTreeSet<FormId>,
     /// The loaded area, from the engine ([`Ai::set_loaded`]).
-    pub(crate) loaded: Option<crate::process::LoadedArea>,
+    pub(crate) loaded: Option<std::sync::Arc<crate::process::LoadedArea>>,
     /// Actors with speeds of their own (creatures, from their clips; people, by their
     /// current Speed Mult and armour); the others move at [`AiConfig::walk_speed`] and
     /// [`AiConfig::run_speed`].

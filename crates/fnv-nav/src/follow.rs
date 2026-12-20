@@ -39,7 +39,9 @@ pub const GOAL_RADIUS: f32 = 1.0;
 /// Where along a path an actor is.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Follower {
-    pub path: Path,
+    /// Shared, copy-on-write route geometry. A weak receipt can identify this
+    /// exact path without retaining its points or changing the serialized shape.
+    pub path: std::sync::Arc<Path>,
     pub leg: usize,
     /// The point of the leg being walked to.
     pub next: usize,
@@ -125,7 +127,7 @@ pub fn goal_height_fits(feet: [f32; 3], goal: [f32; 3]) -> bool {
 
 impl Follower {
     pub fn new(path: Path) -> Follower {
-        Follower { path, leg: 0, next: 1, arrive_radius: 16.0, goal_radius: GOAL_RADIUS, door_radius: 48.0, stop: 0, holding: false, passed: Vec::new() }
+        Follower { path: std::sync::Arc::new(path), leg: 0, next: 1, arrive_radius: 16.0, goal_radius: GOAL_RADIUS, door_radius: 48.0, stop: 0, holding: false, passed: Vec::new() }
     }
 
     /// The space of the leg being walked.

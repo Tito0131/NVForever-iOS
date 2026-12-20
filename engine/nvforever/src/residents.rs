@@ -1076,11 +1076,15 @@ struct Resident {
     /// The heading it is drawn with while an idle holds it in place (`Core::posed`): the
     /// one it had when the idle began.
     posed_heading: Option<f32>,
-    /// It has been drawn in the loaded area. Going from there through a door into an
+    /// Last game-calendar hour drawn in the loaded area (None if never drawn).
+    /// Going from there through a door into an
     /// interior takes the interior into the cell buffer (`carries_cell`); an actor a
     /// script keeps in a holding cell (Malcolm Holmes in RandomEncounterNPCs) never was,
     /// so its cell is not buffered and it stays at the Low level.
-    been_loaded: bool,
+    last_loaded_hours: Option<f64>,
+    loaded_cell_receipt: fnv_ai::process::LoadedCellReceipt,
+    buffered_cell_receipt: fnv_ai::process::BufferedCellReceipt,
+    incoming_path_receipt: fnv_ai::process::IncomingPathReceipt,
     /// Seen joined but not present (disabled): drawn again, it was enabled.
     absent: bool,
     /// The clips it plays in its first second drawn after a script made it, enabled it or
@@ -1340,10 +1344,8 @@ struct Core {
     /// the actors coming into the loaded area are put at their package's place
     /// ([`Core::arrive`], issue #1208).
     trip: Option<Trip>,
-    /// When (game hours: GameDaysPassed x 24) each resident was last in the loaded area,
-    /// and the game hours at the last frame: a trip leaves alone whoever the player saw
-    /// within [`RECENTLY_LOADED_HOURS`] ([`recently_loaded`]).
-    loaded_at: HashMap<FormId, f64>,
+    /// Game hours at the last frame. Each resident stores its own last-loaded
+    /// timestamp directly; only a trip enumerates those timestamps.
     clock_hours: f64,
     /// Of all trips: actors put at their package's place, actors seated at once (put on
     /// their furniture, or found on it already), and actors left where they were because
@@ -1376,8 +1378,10 @@ const RECENTLY_LOADED_HOURS: f64 = 1.0;
 
 /// The residents in the loaded area within [`RECENTLY_LOADED_HOURS`] of `now` (game
 /// hours), from when each was last there.
-fn recently_loaded(loaded_at: &HashMap<FormId, f64>, now: f64) -> HashSet<FormId> {
-    loaded_at.iter().filter(|(_, at)| now - **at <= RECENTLY_LOADED_HOURS).map(|(a, _)| *a).collect()
+fn recently_loaded(loaded_at: impl IntoIterator<Item = (FormId, Option<f64>)>, now: f64) -> HashSet<FormId> {
+    loaded_at.into_iter().filter_map(|(actor, at)| {
+        at.filter(|at| now - *at <= RECENTLY_LOADED_HOURS).map(|_| actor)
+    }).collect()
 }
 
 /// The interiors a load door of the loaded cells leads into (the original's Mid-Low
@@ -1427,6 +1431,26 @@ static RESIDENT_CELL_REUSE: std::sync::atomic::AtomicU64=std::sync::atomic::Atom
 #[cfg(target_os="ios")]
 pub(crate) fn resident_cell_reuse_total()->u64 {
     RESIDENT_CELL_REUSE.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+pub(crate) fn retained_process_admission_enabled() -> bool {
+    #[cfg(target_os = "ios")]
+    {
+        static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ENABLED.get_or_init(|| std::env::var_os("NVF_PLATINUM_RETAINED_PROCESS_CELLS")
+            .as_deref() != Some(std::ffi::OsStr::new("0")))
+    }
+    #[cfg(not(target_os = "ios"))]
+    { false }
+}
+
+#[cfg(target_os = "ios")]
+static PROCESS_ADMISSION_WORK: [std::sync::atomic::AtomicU64; 8] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 8];
+
+#[cfg(target_os = "ios")]
+pub(crate) fn process_admission_work() -> [u64; 8] {
+    core::array::from_fn(|i| PROCESS_ADMISSION_WORK[i].load(std::sync::atomic::Ordering::Relaxed))
 }
 
 /// A trip ends this many frames after the loaded cells settled and the loading screen
@@ -1852,7 +1876,6 @@ impl Core {
             aims: HashMap::new(),
             use_aims: HashMap::new(),
             trip: None,
-            loaded_at: HashMap::new(),
             clock_hours: 0.0,
             arrivals: [0; 3],
         }
@@ -1980,7 +2003,10 @@ impl Core {
             aim_heading: None,
             lock_held: None,
             posed_heading: None,
-            been_loaded: false,
+            last_loaded_hours: None,
+            loaded_cell_receipt: Default::default(),
+            buffered_cell_receipt: Default::default(),
+            incoming_path_receipt: Default::default(),
             absent: false,
             first_steps: None,
         });
@@ -2204,14 +2230,26 @@ impl Core {
         // Diagnostics (`profile::AiCount`): residents classified, remaining paths scanned
         // for the loaded area and their points tested, levels changed.
         let (mut classified, mut scans, mut points, mut changes) = (0usize, 0usize, 0usize, 0usize);
+        let retained = retained_process_admission_enabled();
+        // Ai::loaded is the local drawn area only. Guest areas may change
+        // independently; keep the original live high/path checks for co-op.
+        let local_receipts = retained && streamer.coop_areas.is_empty();
+        let mut work = [0u64; 8];
         for r in self.list.iter_mut().filter(|r| r.joined && !r.failed) {
             let Some(a) = self.ai.agents.get(&r.actor) else { continue };
             classified += 1;
             let (space, feet) = (a.walker.space, a.walker.feet);
-            let high = simulated(world, streamer, space, feet);
-            r.been_loaded |= high;
+            let cell = retained.then(|| fnv_ai::process::ProcessCell::at(space, feet));
+            let high = if local_receipts {
+                let (held, reused) = self.ai.loaded_cell_cached(cell.expect("retained local area"), &mut r.loaded_cell_receipt);
+                work[0] += 1;
+                work[1] += u64::from(reused);
+                held
+            } else {
+                simulated(world, streamer, space, feet)
+            };
             if high {
-                self.loaded_at.insert(r.actor, self.clock_hours);
+                r.last_loaded_hours = Some(self.clock_hours);
             }
             // Out of the loaded area: Mid-High in the cell buffer, Low beyond (`cell_buffer.rs`).
             // Walking out of the loaded area into a cell the buffer does not hold drops the
@@ -2222,38 +2260,61 @@ impl Core {
             // area's doors read Mid-Low there (same §3.1; Benny into the presidential suite).
             let previous_level = self.ai.level(r.actor);
             let was_high = previous_level == fnv_ai::ProcessLevel::High;
-            // High is independent of the cell buffer, path, and leader. Keep
-            // loaded_at above current even on an unchanged high frame.
+            // High is independent of the cell buffer, path, and leader. Its
+            // last-loaded timestamp above still advances on every high frame.
             let level = if high {
                 if was_high {
                     continue;
                 }
                 fnv_ai::ProcessLevel::High
             } else {
-                let new_cell = fnv_world::cell_of(r.last_feet[0], r.last_feet[1]) != fnv_world::cell_of(feet[0], feet[1]);
-                let into_interior = r.been_loaded && matches!(space, Space::Interior(_));
-                // Avoid buffer locking and process queries if carrying cannot
-                // apply. Re-read the buffer after a carry, as before.
-                let mut buffered = streamer.buffer.holds(space, feet);
-                if (new_cell || into_interior)
-                    && carries_cell(false, buffered, new_cell, into_interior, previous_level)
-                {
-                    streamer.buffer.carry(space, feet);
-                    buffered = streamer.buffer.holds(space, feet);
+                // Retain only cell membership, never an actor's level.
+                // Carry publishes a new buffer revision immediately.
+                let mut buffer_holds = || {
+                    if let Some(cell) = cell {
+                        let (held, reused) = streamer.buffer.holds_cached(cell, &mut r.buffered_cell_receipt);
+                        work[2] += 1;
+                        work[3] += u64::from(reused);
+                        held
+                    } else {
+                        streamer.buffer.holds(space, feet)
+                    }
+                };
+                let mut buffered = buffer_holds();
+                if !buffered {
+                    // A grid comparison can affect carrying only for a Mid-High
+                    // actor; a high actor can carry only the interior it entered.
+                    // Keep the original XY cell comparison even for interiors.
+                    let new_cell = previous_level == fnv_ai::ProcessLevel::MidHigh
+                        && fnv_world::cell_of(r.last_feet[0], r.last_feet[1]) != fnv_world::cell_of(feet[0], feet[1]);
+                    let into_interior = was_high && r.last_loaded_hours.is_some() && matches!(space, Space::Interior(_));
+                    if carries_cell(false, false, new_cell, into_interior, previous_level) {
+                        streamer.buffer.carry(space, feet);
+                        buffered = buffer_holds();
+                    }
                 }
                 // Only travelling actors can arrive along a path. Preserve the
                 // complete remaining-path test and follower promotion.
                 let coming = a.activity == fnv_ai::Activity::Travelling
                     && (buffered || (a.needs_leader_check() && self.ai.follows_near_leader(r.actor)))
                     && a.walker.follower.as_ref().is_some_and(|f| {
-                        let _span = info_span!("ai::coming_scan").entered();
-                        scans += 1;
-                        f.path.legs.iter().skip(f.leg).any(|l| {
-                            l.points.iter().any(|p| {
-                                points += 1;
-                                simulated(world, streamer, l.space, *p)
+                        work[4] += 1;
+                        if local_receipts {
+                            let query = self.ai.incoming_path_cached(f, &mut r.incoming_path_receipt);
+                            work[5] += u64::from(query.reused);
+                            scans += usize::from(!query.reused);
+                            points += query.points_tested;
+                            query.coming
+                        } else {
+                            let _span = info_span!("ai::coming_scan").entered();
+                            scans += 1;
+                            f.path.legs.iter().skip(f.leg).any(|l| {
+                                l.points.iter().any(|p| {
+                                    points += 1;
+                                    simulated(world, streamer, l.space, *p)
+                                })
                             })
-                        })
+                        }
                     });
                 level_for(false, coming, !coming && buffered)
             };
@@ -2292,6 +2353,14 @@ impl Core {
         crate::profile::ai_count(crate::profile::AiCount::ComingScans, scans);
         crate::profile::ai_count(crate::profile::AiCount::PathPointsTested, points);
         crate::profile::ai_count(crate::profile::AiCount::LevelChanges, changes);
+        #[cfg(target_os = "ios")]
+        {
+            work[6] = scans as u64;
+            work[7] = points as u64;
+            for (total, count) in PROCESS_ADMISSION_WORK.iter().zip(work) {
+                if count != 0 { total.fetch_add(count, std::sync::atomic::Ordering::Relaxed); }
+            }
+        }
     }
 
     /// The residents not handed to the AI yet are.
@@ -2341,7 +2410,7 @@ impl Core {
     /// the last frame's: a fast travel's hours have passed already, so the residents of
     /// the place left are not kept.
     fn begin_trip(&mut self) {
-        let before = recently_loaded(&self.loaded_at, self.clock_hours);
+        let before = recently_loaded(self.list.iter().map(|r| (r.actor, r.last_loaded_hours)), self.clock_hours);
         info!("ai [{}] trip behind a loading screen: {} residents in the loaded area in the last {RECENTLY_LOADED_HOURS} game hour(s) stay where they are", self.clock_text, before.len());
         self.arrivals[2] += before.len();
         self.trip = Some(Trip { before, seen: HashSet::new(), settled: 0, put: [0; 2], doors: None });
@@ -5053,14 +5122,14 @@ mod tests {
         let (street, earlier, never) = (FormId(0x100), FormId(0x101), FormId(0x102));
         // GameDaysPassed 5 at 12:00, as game hours; the street seen until 12:00, the
         // other a day before.
-        let at: HashMap<FormId, f64> = [(street, 5.5 * 24.0), (earlier, 4.5 * 24.0)].into();
+        let at = [(street, Some(5.5 * 24.0)), (earlier, Some(4.5 * 24.0)), (never, None)];
         // Out to Doc Mitchell's and back 20 game minutes later.
         let back = 5.5 * 24.0 + 20.0 / 60.0;
-        let kept = recently_loaded(&at, back);
+        let kept = recently_loaded(at, back);
         assert!(kept.contains(&street));
         assert!(!kept.contains(&earlier) && !kept.contains(&never));
         // A fast travel's hours later, nobody of the place left is kept.
-        assert!(recently_loaded(&at, 5.5 * 24.0 + RECENTLY_LOADED_HOURS + 0.1).is_empty());
+        assert!(recently_loaded(at, 5.5 * 24.0 + RECENTLY_LOADED_HOURS + 0.1).is_empty());
     }
 
     fn ends(frames: &[bool]) -> Vec<RunEnd> {

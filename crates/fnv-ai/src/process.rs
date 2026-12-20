@@ -276,6 +276,130 @@ impl LoadedArea {
     pub fn holds(&self, space: Space, feet: [f32; 3]) -> bool {
         space == self.space && (matches!(space, Space::Interior(_)) || self.cells.contains(&fnv_world::cell_of(feet[0], feet[1])))
     }
+
+    fn holds_cell(&self, cell: ProcessCell) -> bool {
+        match (self.space, cell) {
+            (Space::Interior(loaded), ProcessCell::Interior(cell)) => loaded == cell,
+            (Space::World(loaded), ProcessCell::Exterior(world, cell)) => loaded == world && self.cells.contains(&cell),
+            _ => false,
+        }
+    }
+}
+
+/// Exact cell membership key; the interior position is deliberately irrelevant.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ProcessCell {
+    Exterior(u32, (i32, i32)),
+    Interior(u32),
+}
+
+impl ProcessCell {
+    pub fn at(space: Space, feet: [f32; 3]) -> Self {
+        match space {
+            Space::Interior(c) => Self::Interior(c),
+            Space::World(w) => Self::Exterior(w, fnv_world::cell_of(feet[0], feet[1])),
+        }
+    }
+}
+
+use std::sync::{Arc, Weak};
+
+/// Retain the previous exact cell result for the same immutable local area.
+/// A weak reference keeps allocation identity distinct across area replacements
+/// without keeping the old cell set alive.
+#[derive(Default)]
+pub struct LoadedCellReceipt {
+    area: Weak<LoadedArea>,
+    result: Option<(ProcessCell, bool)>,
+}
+
+impl LoadedCellReceipt {
+    fn query(&mut self, area: &Arc<LoadedArea>, cell: ProcessCell) -> (bool, bool) {
+        if self.area.as_ptr() == Arc::as_ptr(area) {
+            if let Some((old, held)) = self.result.filter(|(old, _)| *old == cell) {
+                debug_assert_eq!(old, cell);
+                return (held, true);
+            }
+        } else {
+            self.area = Arc::downgrade(area);
+        }
+        let held = area.holds_cell(cell);
+        self.result = Some((cell, held));
+        (held, false)
+    }
+}
+
+/// Membership receipts for the engine's buffered cells. A new revision is
+/// required for any mutation that may change membership (including a pending
+/// carry). None means the caller cannot prove the revision and must query live.
+#[derive(Default)]
+pub struct BufferedCellReceipt {
+    result: Option<(u64, ProcessCell, bool)>,
+}
+
+impl BufferedCellReceipt {
+    pub fn query(&mut self, stamp: Option<u64>, cell: ProcessCell, live: impl FnOnce() -> bool) -> (bool, bool) {
+        if let Some((revision, old, held)) = self.result {
+            if stamp == Some(revision) && old == cell {
+                return (held, true);
+            }
+        }
+        let held = live();
+        self.result = stamp.map(|stamp| (stamp, cell, held));
+        (held, false)
+    }
+
+    pub fn invalidate(&mut self) {
+        self.result = None;
+    }
+}
+
+/// Result of a remaining-path query and the actual work performed on this call.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct IncomingPathQuery {
+    pub coming: bool,
+    pub reused: bool,
+    pub points_tested: usize,
+}
+
+/// A path and loaded area are exact immutable shared allocations; a weak
+/// receipt prevents address reuse even after either allocation's data is freed.
+/// Remember the last matching leg, so moving to a later leg needs no rescan.
+#[derive(Default)]
+pub struct IncomingPathReceipt {
+    area: Weak<LoadedArea>,
+    path: Weak<Path>,
+    scanned_from: usize,
+    last_matching: Option<usize>,
+}
+
+impl IncomingPathReceipt {
+    fn query(&mut self, area: &Arc<LoadedArea>, follower: &fnv_nav::Follower) -> IncomingPathQuery {
+        let path = &follower.path;
+        let from = follower.leg;
+        let reused = self.area.as_ptr() == Arc::as_ptr(area)
+            && self.path.as_ptr() == Arc::as_ptr(path)
+            && from >= self.scanned_from;
+        let mut points_tested = 0;
+        if !reused {
+            self.area = Arc::downgrade(area);
+            self.path = Arc::downgrade(path);
+            self.scanned_from = from;
+            // Search from the last leg backwards. The last matching leg
+            // establishes the answer for every subsequent suffix; as before,
+            // all points of a leg are considered, not only the next corner.
+            self.last_matching = path.legs.iter().enumerate().skip(from).rev()
+                .find(|(_, leg)| leg.points.iter().any(|p| {
+                    points_tested += 1;
+                    area.holds(leg.space, *p)
+                })).map(|(index, _)| index);
+        }
+        IncomingPathQuery {
+            coming: self.last_matching.is_some_and(|last| from <= last),
+            reused,
+            points_tested,
+        }
+    }
 }
 
 /// [`crate::Ai::update_low`]'s mover: the walker's own steps, every door open.
@@ -295,12 +419,24 @@ impl Ai {
     /// The engine says what is loaded, so that a low-process walk stops where it comes
     /// into the loaded area ([`Ai::low_update`]). `None`: nothing is (headless runs).
     pub fn set_loaded(&mut self, loaded: Option<LoadedArea>) {
-        self.loaded = loaded;
+        self.loaded = loaded.map(Arc::new);
     }
 
     /// The loaded area last given by [`Ai::set_loaded`].
     pub fn loaded(&self) -> Option<&LoadedArea> {
-        self.loaded.as_ref()
+        self.loaded.as_deref()
+    }
+
+    /// Local-area membership only. Co-op guest areas are not represented here.
+    pub fn loaded_cell_cached(&self, cell: ProcessCell, receipt: &mut LoadedCellReceipt) -> (bool, bool) {
+        self.loaded.as_ref().map_or((false, false), |area| receipt.query(area, cell))
+    }
+
+    /// Local-area path test only. The engine must use its live path test when
+    /// it also simulates independent guest areas.
+    pub fn incoming_path_cached(&self, follower: &fnv_nav::Follower, receipt: &mut IncomingPathReceipt) -> IncomingPathQuery {
+        self.loaded.as_ref().map_or(IncomingPathQuery { coming: false, reused: false, points_tested: 0 },
+            |area| receipt.query(area, follower))
     }
 
     /// Whether `actor` is in the high process (an actor the AI does not look after is).
@@ -603,6 +739,103 @@ impl Ai {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn route(legs: &[(Space, Vec<[f32; 3]>)]) -> fnv_nav::Follower {
+        fnv_nav::Follower::new(Path {
+            legs: legs.iter().map(|(space, points)| fnv_nav::Leg {
+                space: *space, points: points.clone(), corridor: Vec::new(), door: None,
+                door_stops: Vec::new(), hops: Vec::new(),
+            }).collect(),
+            length: 0.0, expanded: 0, start_snap: 0.0, goal_snap: 0.0,
+        })
+    }
+
+    #[test]
+    fn retained_local_cells_match_live_membership_across_area_and_cell_changes() {
+        let mut receipt = LoadedCellReceipt::default();
+        let area = Arc::new(LoadedArea { space: Space::World(7), cells: [(0, 0), (-1, 0)].into() });
+        for (space, pos, hit) in [
+            (Space::World(7), [0.0, 0.0, 0.0], false),
+            (Space::World(7), [4095.9, 0.0, 200.0], true),
+            (Space::World(7), [-0.1, 0.0, 0.0], false),
+            (Space::World(8), [-0.1, 0.0, 0.0], false),
+            (Space::Interior(7), [0.0, 0.0, 0.0], false),
+        ] {
+            assert_eq!(receipt.query(&area, ProcessCell::at(space, pos)), (area.holds(space, pos), hit));
+        }
+        let changed = Arc::new(LoadedArea { space: Space::Interior(7), cells: Default::default() });
+        assert_eq!(receipt.query(&changed, ProcessCell::Interior(7)), (true, false));
+        assert_eq!(receipt.query(&changed, ProcessCell::at(Space::Interior(7), [20000.0; 3])), (true, true));
+        // Same numeric world/cell ID and an empty exterior are not the interior.
+        let other = Arc::new(LoadedArea { space: Space::World(7), cells: Default::default() });
+        assert_eq!(receipt.query(&other, ProcessCell::Interior(7)), (false, false));
+    }
+
+    #[test]
+    fn retained_path_suffix_matches_live_scan_and_invalidates_on_route_or_area_change() {
+        let local = Arc::new(LoadedArea { space: Space::World(7), cells: [(0, 0)].into() });
+        let other = Arc::new(LoadedArea { space: Space::Interior(9), cells: Default::default() });
+        let mut follower = route(&[
+            (Space::World(8), vec![[0.0; 3]]),
+            (Space::World(7), vec![[9000.0, 0.0, 0.0], [10.0, 10.0, 0.0]]),
+            (Space::Interior(9), vec![[0.0; 3]]),
+        ]);
+        let reference = |f: &fnv_nav::Follower, a: &LoadedArea| f.path.legs.iter()
+            .skip(f.leg).any(|l| l.points.iter().any(|p| a.holds(l.space, *p)));
+        let mut receipt = IncomingPathReceipt::default();
+        for (leg, reused) in [(0, false), (0, true), (1, true), (2, true), (3, true)] {
+            follower.leg = leg;
+            let q = receipt.query(&local, &follower);
+            assert_eq!(q.coming, reference(&follower, &local));
+            assert_eq!(q.reused, reused);
+            if reused { assert_eq!(q.points_tested, 0); }
+        }
+        // A copy-on-write mutation must detach the old weak receipt even
+        // when the path's leg count and progress are unchanged.
+        follower.leg = 1;
+        Arc::make_mut(&mut follower.path).legs[1].points[1] = [9000.0, 0.0, 0.0];
+        let q = receipt.query(&local, &follower);
+        assert!(!q.reused && !q.coming);
+        assert_eq!(q.coming, reference(&follower, &local));
+        assert!(receipt.query(&other, &follower).coming);
+        // Earlier suffix than was scanned must be reconsidered, including
+        // empty legs and an out-of-range progress index.
+        follower.leg = 0;
+        let q = receipt.query(&other, &follower);
+        assert!(!q.reused && q.coming);
+        let replacement = route(&[(Space::Interior(9), Vec::new())]);
+        assert!(!receipt.query(&other, &replacement).coming);
+        // Arc's Serialize retains the same Path payload in a Follower.
+        assert_eq!(serde_json::to_value(&follower).unwrap()["path"], serde_json::to_value(follower.path.as_ref()).unwrap());
+    }
+
+    #[test]
+    fn unchanged_long_path_performs_no_more_point_tests() {
+        let local = Arc::new(LoadedArea { space: Space::World(7), cells: [(0, 0)].into() });
+        let path = route(&[(Space::World(7), vec![[16384.0, 0.0, 0.0]; 256])]);
+        let mut receipt = IncomingPathReceipt::default();
+        let initial = receipt.query(&local, &path);
+        assert_eq!((initial.coming, initial.points_tested), (false, 256));
+        for _ in 0..600 {
+            let q = receipt.query(&local, &path);
+            assert_eq!((q.coming, q.reused, q.points_tested), (false, true, 0));
+        }
+    }
+
+    #[test]
+    fn buffered_receipt_requires_exact_cell_and_live_revision() {
+        let mut receipt = BufferedCellReceipt::default();
+        let a = ProcessCell::Exterior(1, (0, 0));
+        let b = ProcessCell::Interior(1);
+        assert_eq!(receipt.query(Some(0), a, || false), (false, false));
+        assert_eq!(receipt.query(Some(0), a, || panic!("stable cell must not query")), (false, true));
+        assert_eq!(receipt.query(Some(1), a, || true), (true, false));
+        assert_eq!(receipt.query(Some(1), b, || false), (false, false));
+        assert_eq!(receipt.query(None, b, || true), (true, false));
+        assert_eq!(receipt.query(None, b, || false), (false, false));
+        receipt.invalidate();
+        assert_eq!(receipt.query(Some(1), a, || true), (true, false));
+    }
 
     #[test]
     fn restored_debt_and_level_changes_keep_the_deadlines_in_order() {

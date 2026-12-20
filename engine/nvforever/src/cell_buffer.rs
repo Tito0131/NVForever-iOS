@@ -29,7 +29,9 @@
 
 use bevy::prelude::*;
 use fnv_nav::Space;
+use fnv_ai::process::{BufferedCellReceipt, ProcessCell as Key};
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::world::{Streamer, WorldData};
 use fnv_sim::{FormId, RefTable};
@@ -56,9 +58,21 @@ pub struct CellBuffer {
     /// [`CellBuffer::remember`].
     carried: std::sync::Mutex<Vec<Key>>,
     has_carried: std::sync::atomic::AtomicBool,
+    /// Only membership changes matter, not the frame stamp of a remembered cell.
+    /// Zero identifies every pristine (empty) buffer; subsequent values are global.
+    membership: AtomicU64,
 }
 
 impl CellBuffer {
+    fn membership_changed(&self) {
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        self.membership.store(NEXT.fetch_add(1, Ordering::Relaxed), Ordering::Release);
+    }
+
+    fn membership_stamp(&self) -> Option<u64> {
+        (!self.carried.is_poisoned()).then(|| self.membership.load(Ordering::Acquire))
+    }
+
     /// The cells kept: exterior grid squares by worldspace, and interiors.
     pub fn cells(&self) -> (impl Iterator<Item = (u32, (i32, i32))> + '_, impl Iterator<Item = u32> + '_) {
         (self.exterior.keys().copied(), self.interior.keys().copied())
@@ -70,6 +84,9 @@ impl CellBuffer {
         self.frame += 1;
         *self.has_carried.get_mut() = false;
         let carried = self.carried.get_mut().map(std::mem::take).unwrap_or_default();
+        // A pending carry can expire when the capacity is enforced. Treat
+        // consuming any pending batch conservatively as a membership change.
+        let mut changed = !carried.is_empty();
         for k in carried {
             match k {
                 Key::Exterior(w, c) => self.exterior.insert((w, c), self.frame),
@@ -78,24 +95,26 @@ impl CellBuffer {
         }
         match interior {
             Some(i) => {
-                self.interior.insert(i, self.frame);
+                changed |= self.interior.insert(i, self.frame).is_none();
             }
             None => {
                 for c in exterior {
-                    self.exterior.insert((world, c), self.frame);
+                    changed |= self.exterior.insert((world, c), self.frame).is_none();
                 }
             }
         }
-        keep_newest(&mut self.exterior, EXTERIOR_CELLS);
-        keep_newest(&mut self.interior, INTERIOR_CELLS);
+        changed |= keep_newest(&mut self.exterior, EXTERIOR_CELLS);
+        changed |= keep_newest(&mut self.interior, INTERIOR_CELLS);
+        if changed { self.membership_changed(); }
     }
 
     /// An actor walked into the cell at `feet` in `space`: the cell counts as buffered
     /// from now (module notes).
     pub fn carry(&self, space: Space, feet: [f32; 3]) {
         if let Ok(mut c) = self.carried.lock() {
-            c.push(key(space, feet));
+            c.push(Key::at(space, feet));
             self.has_carried.store(true, std::sync::atomic::Ordering::Release);
+            self.membership_changed();
         }
     }
 
@@ -103,6 +122,7 @@ impl CellBuffer {
     /// (each cell looked at once).
     pub fn note_doors(&mut self, refs: &RefTable, world: u32, exterior: impl Iterator<Item = (i32, i32)>) {
         let Some(grid) = refs.world_grid.get(&FormId(world)) else { return };
+        let mut changed = false;
         for c in exterior {
             if !self.doors_seen.insert((world, c)) {
                 continue;
@@ -111,18 +131,31 @@ impl CellBuffer {
             for r in refs.by_cell.get(cell).into_iter().flatten() {
                 let to = refs.get(*r).and_then(|p| p.teleport.as_ref()).and_then(|t| refs.teleport_cell(t));
                 if let Some(to) = to.filter(|&t| refs.world_of(t).is_none()) {
-                    self.behind_doors.insert(to.0);
+                    changed |= self.behind_doors.insert(to.0);
                 }
             }
         }
+        if changed { self.membership_changed(); }
     }
 
     /// Whether the cell at `feet` in `space` is in the buffer (or an interior behind the
     /// doors of the cells drawn so far, module notes).
     pub fn holds(&self, space: Space, feet: [f32; 3]) -> bool {
+        self.holds_key(Key::at(space, feet))
+    }
+
+    /// Reuse only the exact cell and current buffer membership. A racing carry
+    /// cannot publish a stale receipt: invalidate if the stamp moved while reading.
+    pub(crate) fn holds_cached(&self, key: Key, receipt: &mut BufferedCellReceipt) -> (bool, bool) {
+        let stamp = self.membership_stamp();
+        let result = receipt.query(stamp, key, || self.holds_key(key));
+        if !result.1 && self.membership_stamp() != stamp { receipt.invalidate(); }
+        result
+    }
+
+    fn holds_key(&self, k: Key) -> bool {
         // The established buffer is immutable while borrowed. Its hits need
         // neither a mutex acquisition nor a scan of newly carried cells.
-        let k = key(space, feet);
         let remembered = match k {
             Key::Interior(c) => self.interior.contains_key(&c) || self.behind_doors.contains(&c),
             Key::Exterior(w, cell) => self.exterior.contains_key(&(w, cell)),
@@ -137,30 +170,17 @@ impl CellBuffer {
     }
 }
 
-/// A cell of the buffer.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Key {
-    Exterior(u32, (i32, i32)),
-    Interior(u32),
-}
-
-fn key(space: Space, feet: [f32; 3]) -> Key {
-    match space {
-        Space::Interior(c) => Key::Interior(c),
-        Space::World(w) => Key::Exterior(w, fnv_world::cell_of(feet[0], feet[1])),
-    }
-}
-
 /// Drop the oldest entries beyond `n` (among cells left in the same frame, any).
-fn keep_newest<K: Copy + Eq + std::hash::Hash>(m: &mut HashMap<K, u64>, n: usize) {
+fn keep_newest<K: Copy + Eq + std::hash::Hash>(m: &mut HashMap<K, u64>, n: usize) -> bool {
     if m.len() <= n {
-        return;
+        return false;
     }
     let mut by_age: Vec<(u64, K)> = m.iter().map(|(k, f)| (*f, *k)).collect();
     by_age.sort_unstable_by_key(|e| std::cmp::Reverse(e.0));
     for (_, k) in &by_age[n..] {
         m.remove(k);
     }
+    true
 }
 
 /// Note the cells drawn this frame (after `world::stream`), and the interiors behind
@@ -228,6 +248,32 @@ mod tests {
 
     fn feet(c: (i32, i32)) -> [f32; 3] {
         [c.0 as f32 * 4096.0 + 100.0, c.1 as f32 * 4096.0 + 100.0, 0.0]
+    }
+
+    #[test]
+    fn retained_buffer_membership_changes_only_when_needed_and_observes_carry_at_once() {
+        let mut b = CellBuffer::default();
+        let cell = Key::Exterior(7, (0, -3));
+        let mut receipt = BufferedCellReceipt::default();
+        assert_eq!(b.holds_cached(cell, &mut receipt), (false, false));
+        assert_eq!(b.holds_cached(cell, &mut receipt), (false, true));
+        b.remember(7, None, grid(0, 0));
+        assert_eq!(b.holds_cached(cell, &mut receipt), (false, false));
+        let stamp = b.membership_stamp();
+        // Refreshing cell ages does not change membership.
+        b.remember(7, None, grid(0, 0));
+        assert_eq!(b.membership_stamp(), stamp);
+        assert_eq!(b.holds_cached(cell, &mut receipt), (false, true));
+        b.carry(Space::World(7), feet((0, -3)));
+        assert_eq!(b.holds_cached(cell, &mut receipt), (true, false));
+        assert_eq!(b.holds_cached(cell, &mut receipt), (true, true));
+        b.remember(7, None, grid(0, 0));
+        assert_eq!(b.holds_cached(cell, &mut receipt), (true, false));
+        for y in 1..=4 { b.remember(7, None, grid(0, y)); }
+        assert_eq!(b.holds_cached(cell, &mut receipt), (false, false));
+        // A replacement buffer cannot reuse the old nonempty revision.
+        let replacement = CellBuffer::default();
+        assert_eq!(replacement.holds_cached(cell, &mut receipt), (false, false));
     }
 
     #[test]

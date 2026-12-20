@@ -630,6 +630,24 @@ fn two_handed_weapons_by_animation_type() {
 }
 
 #[test]
+fn equipped_fist_weapon_policy_uses_animation_type_and_equipped_identity() {
+    // No name, FormID or model whitelist: includes DLC and ordinary mod records,
+    // even addon-only weapons that have no separate held model.
+    for edid in ["WeapPowerFist", "WeapBallisticFist", "DisplacerGlove", "ModdedGauntlet"] {
+        let w = WeaponStats { edid: Some(edid.into()), anim_type: Some("Hand to Hand".into()), ..Default::default() };
+        assert!(w.weapon_hand_only(false), "{edid}");
+        assert!(!w.weapon_hand_only(true), "bare fists must alternate");
+        let embedded = WeaponStats { embedded: true, ..w };
+        assert!(!embedded.weapon_hand_only(false));
+    }
+    for typ in ["Melee (1 Hand)", "Melee (2 Hand)", "Pistol - Ballistic (1 Hand)"] {
+        let w = WeaponStats { anim_type: Some(typ.into()), ..Default::default() };
+        assert!(!w.weapon_hand_only(false), "{typ}");
+    }
+    assert!(!WeaponStats::default().weapon_hand_only(false));
+}
+
+#[test]
 fn automatic_fire_rate_and_regen() {
     let t = CombatTuning::default();
     let w = WeaponStats { automatic: true, fire_rate: 10.0, clip_size: 30, ..gun(10) };

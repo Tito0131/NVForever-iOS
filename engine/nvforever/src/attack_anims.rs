@@ -124,7 +124,7 @@ use fnv_actor::idle_play::DEFAULT_FADE;
 use fnv_actor::player_clips::{aim_variant, aim_weights, attack_clips, attack_stem, block_clips, reload_clips, reload_open_clips, Aim, ClipKeys, Stance};
 use fnv_actor::weapon::{AnimType, Stage};
 use fnv_game::anim_state::{shot_action, swing_action, AnimAction};
-use fnv_combat::melee::{swing_stem, NextAttack, PowerDir};
+use fnv_combat::melee::{normal_swing_stem, NextAttack, PowerDir};
 use fnv_sim::FormId;
 use nvf_assets::actor::{bind_clip, ActorCtx, ActorParts, PreparedSkeleton};
 use nvf_assets::anim_play::{BlendPlayer, BoundClip, Layer};
@@ -947,16 +947,21 @@ fn start(
                 let stance = if new_pose.crouched { Stance::Sneak } else { Stance::Stand };
                 let names = match a.kind {
                     Move::Attack => {
-                        let attack = a.weapon.and_then(|w| combat.as_deref().and_then(|c| c.forms.weapons.get(&w))).and_then(|w| w.attack_anim.clone());
-                        let stem = attack_stem(attack.as_deref());
+                        let weapon = a.weapon.and_then(|w| combat.as_deref().and_then(|c| c.forms.weapons.get(&w)));
+                        let stem = attack_stem(weapon.and_then(|w| w.attack_anim.as_deref()));
                         match (a.power, a.swing) {
                             // A person's power attack: its own clip, crouched first.
                             (Some(p), _) => {
                                 let over = a.weapon.and_then(|w| combat.as_deref()?.forms.weapons.get(&w)?.power_attack_override.clone()).filter(|_| p == Power::Normal);
                                 attack_clips(stance, prefix, over.as_deref().unwrap_or(p.dir().stem()), false)
                             }
-                            // A swing: the group named (or the weapon's own), its `_a` or `_b` form.
-                            (None, Some(p)) => attack_clips(stance, prefix, &swing_stem(&p.next.map_or(stem, |n| n.stem(p.rolls[1])), p.rolls[0]), false),
+                            // Share the player's hand policy for humanoid fist weapons;
+                            // keep creature, bare-fist and other melee chains unchanged.
+                            (None, Some(p)) => {
+                                let bare_fists = a.weapon == combat.as_deref().and_then(|c| c.fists_id());
+                                let weapon_hand_only = person_rig && weapon.is_some_and(|w| w.weapon_hand_only(bare_fists));
+                                attack_clips(stance, prefix, &normal_swing_stem(&stem, p.next, weapon_hand_only, p.rolls), false)
+                            }
                             (None, None) => attack_clips(stance, prefix, &stem, a.sights),
                         }
                     }

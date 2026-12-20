@@ -463,6 +463,13 @@ impl WeaponStats {
         self.scope_model().is_some() && self.has_flag("Scope has NightVision")
     }
 
+    /// A carried humanoid hand-to-hand weapon uses the weapon-bearing hand for
+    /// normal swings. The actual Fists form is passed separately so bare hands
+    /// retain their alternating combo; embedded creature weapons keep their own clips.
+    pub fn weapon_hand_only(&self, bare_fists: bool) -> bool {
+        !bare_fists && !self.embedded && self.anim_type.as_deref() == Some("Hand to Hand")
+    }
+
     /// Held in two hands: its DNAM animation type is one of the "(2 Hand)" types
     /// (rifles, automatic rifles, launchers, handles, two-handed melee) [observed: the
     /// schema's names].

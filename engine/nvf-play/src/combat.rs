@@ -3061,6 +3061,7 @@ fn equip_sync_step(c: &mut Combat, sim: &mut SimState, anim: &mut WeaponAnim, ke
     c.ammo = None;
     c.melee = false;
     c.swings.reset();
+    c.swings.set_weapon_hand_only(false);
     anim.swing = None;
     let Some(id) = weapon else {
         anim.attack = None;
@@ -3072,6 +3073,7 @@ fn equip_sync_step(c: &mut Combat, sim: &mut SimState, anim: &mut WeaponAnim, ke
     let chain = c.forms.chain_with(id, &w, ammo);
     let melee = AttackKind::of(&w) != AttackKind::Gun;
     c.melee = melee && chain.projectile.is_none();
+    c.swings.set_weapon_hand_only(c.melee && w.weapon_hand_only(Some(id) == c.fists));
     c.self_ammo = !melee && chain.ammo_choices.is_empty() && chain.projectile.is_some();
     c.ammo = chain.ammo;
     let carried = player_count(sim, c.ammo);

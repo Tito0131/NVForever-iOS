@@ -9,8 +9,9 @@
 //!   attack]. The `AttackRight` clips of the fists and melee weapons carry `a:L` and the
 //!   `AttackLeft` ones `a:R` [observed: `h2h`, `1hm`, `2hm` clips of both rigs in the base
 //!   meshes archive, 2026-10-11], so a run of swings goes right, left, right…, the fists
-//!   alternating hands. A press during a swing starts the next one at the `a:` key (or
-//!   when the swing ends, if it is let go later); a press after the swing has ended
+//!   alternating hands when bare. Equipped fist weapons use the right-hand normal attack
+//!   on each swing, preserving the clip's chain timing. A press during a swing starts
+//!   the next one at the `a:` key (or when the swing ends, if it is let go later); a press after the swing has ended
 //!   starts again from the weapon's own attack group [design].
 //! - **Variants.** The melee clips come in `_a` and `_b` forms (`h2hattackleft_a.kf`,
 //!   `h2hattackleft_b.kf`) [observed]; each swing picks one at random [hypothesis].
@@ -143,6 +144,21 @@ pub fn swing_stem(group: &str, roll: f32) -> String {
     format!("{group}{}", if roll < 0.5 { "_a" } else { "_b" })
 }
 
+/// Choose a normal swing at its legal start boundary. Human h2h weapons mount on the
+/// right forearm/hand, so their regular punches must never follow a left, numbered,
+/// or random combo group into a potentially empty-hand strike. Bare fists and other
+/// melee weapons retain the authored first/next groups. Power and special attacks
+/// have their own selection path.
+pub fn normal_swing_stem(first: &str, next: Option<NextAttack>, weapon_hand_only: bool, rolls: [f32; 2]) -> String {
+    if weapon_hand_only {
+        swing_stem("attackright", rolls[0])
+    } else if let Some(n) = next {
+        swing_stem(&n.stem(rolls[1]), rolls[0])
+    } else {
+        swing_stem(first, rolls[0])
+    }
+}
+
 /// One swing's timing, seconds from its start.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize)]
 pub struct SwingTiming {
@@ -238,12 +254,19 @@ pub struct Melee {
     /// after it ended.
     carry: Option<NextAttack>,
     was_trigger: bool,
+    /// Cached on equip, retained through holster/draw and other transient resets.
+    weapon_hand_only: bool,
 }
 
 impl Melee {
     /// The weapon is not ready (drawing, holstered, changed): everything stops.
     pub fn reset(&mut self) {
-        *self = Melee { was_trigger: self.was_trigger, ..Melee::default() };
+        *self = Melee { was_trigger: self.was_trigger, weapon_hand_only: self.weapon_hand_only, ..Melee::default() };
+    }
+
+    /// Set the normal-swing policy when the equipped weapon changes.
+    pub fn set_weapon_hand_only(&mut self, enabled: bool) {
+        self.weapon_hand_only = enabled;
     }
 
     /// The clip's timing for the swing playing `stem`: taken once, by the swing that
@@ -320,7 +343,7 @@ impl Melee {
             let stem = match (power, input.power_override) {
                 (Some(PowerDir::Stand), Some(o)) => o.to_string(),
                 (Some(d), _) => d.stem().to_string(),
-                (None, _) => swing_stem(&next.map_or_else(|| input.first.to_string(), |n| n.stem(input.rolls[1])), input.rolls[0]),
+                (None, _) => normal_swing_stem(input.first, next, self.weapon_hand_only, input.rolls),
             };
             events.push(MeleeEvent::Started { stem: stem.clone(), power, chained: next.is_some() });
             self.swing = Some(Swing { stem, power, t: 0.0, timing: provisional, timed: false, struck: false });
@@ -403,6 +426,77 @@ mod tests {
 
     fn started(events: &[MeleeEvent]) -> Vec<(String, bool)> {
         events.iter().filter_map(|e| if let MeleeEvent::Started { stem, chained, .. } = e { Some((stem.clone(), *chained)) } else { None }).collect()
+    }
+
+    #[test]
+    fn weapon_hand_normal_swings_resolve_only_right_hand_groups() {
+        for next in [None, Some(NextAttack::Left), Some(NextAttack::Right), Some(NextAttack::Any), Some(NextAttack::Numbered(7))] {
+            assert_eq!(normal_swing_stem("attackleft", next, true, [0.25, 0.75]), "attackright_a");
+            assert_eq!(normal_swing_stem("attack7", next, true, [0.75, 0.75]), "attackright_b");
+        }
+        assert_eq!(normal_swing_stem("attackright", Some(NextAttack::Left), false, [0.25, 0.0]), "attackleft_a");
+        assert_eq!(normal_swing_stem("attackright", Some(NextAttack::Numbered(7)), false, [0.75, 0.0]), "attack7_b");
+    }
+
+    #[test]
+    fn equipped_fist_taps_keep_the_weapon_hand_and_one_hit_per_swing() {
+        let mut m = Melee::default();
+        m.set_weapon_hand_only(true);
+        // Holstering/drawing resets progress, not the policy for the equipped weapon.
+        m.reset();
+        let taps = |t: f32| t < 2.0 && (t % 0.5) < 0.1;
+        let ev = run(&mut m, 4.0, 0.0, taps);
+        let s = started(&ev);
+        assert_eq!(s.len(), 4, "{s:?}");
+        assert!(s.iter().all(|(stem, _)| stem == "attackright_a"), "{s:?}");
+        assert!(!s[0].1 && s[1..].iter().all(|(_, chained)| *chained), "{s:?}");
+        assert_eq!(ev.iter().filter(|e| matches!(e, MeleeEvent::Strike { .. })).count(), 4);
+        assert_eq!(ev.last(), Some(&MeleeEvent::Ended));
+
+        // Switching to bare fists restores the authored right/left chain.
+        m.reset();
+        m.set_weapon_hand_only(false);
+        let s = started(&run(&mut m, 4.0, 0.0, taps));
+        assert_eq!(s.iter().map(|(stem, _)| stem.as_str()).collect::<Vec<_>>(),
+            ["attackright_a", "attackleft_a", "attackright_a", "attackleft_a"]);
+    }
+
+    #[test]
+    fn equipped_fist_continuous_swings_keep_chain_boundaries_and_hits() {
+        let mut m = Melee::default();
+        m.set_weapon_hand_only(true);
+        let t = CombatTuning::default();
+        let input = |dt, roll| MeleeInput { trigger: false, dt, forward: 0.0, right: 0.0,
+            first: "attackright", rolls: [roll, 0.75], power_override: None,
+            blocking: false, instant_power: false };
+        let a = m.tick_with_repeat(input(0.0, 0.25), &t, right(), true);
+        assert_eq!(started(&a), [("attackright_a".to_string(), false)]);
+        // Hit before the cut, then the authored a:L requests another swing. The group
+        // is constrained, but the interrupt and Hit times remain the clip's.
+        let b = m.tick_with_repeat(input(0.30, 0.75), &t, right(), true);
+        assert_eq!(b, [MeleeEvent::Strike { power: None }]);
+        let c = m.tick_with_repeat(input(0.34, 0.75), &t, right(), true);
+        assert_eq!(started(&c), [("attackright_b".to_string(), true)]);
+        let d = m.tick_with_repeat(input(0.64, 0.25), &t, right(), true);
+        assert_eq!(d, [MeleeEvent::Strike { power: None }, MeleeEvent::Started {
+            stem: "attackright_a".to_string(), power: None, chained: true,
+        }]);
+        let e = m.tick_with_repeat(input(2.0, 0.75), &t, right(), false);
+        assert_eq!(e, [MeleeEvent::Strike { power: None }, MeleeEvent::Ended]);
+        assert!(m.swing.is_none());
+    }
+
+    #[test]
+    fn equipped_fist_power_attacks_keep_their_direction_and_override() {
+        let mut m = Melee::default();
+        m.set_weapon_hand_only(true);
+        let events = run_with(&mut m, 2.5, 0.0, Some("attackcustom3power"), |t| t < 1.0);
+        assert_eq!(started(&events), [("attackcustom3power".to_string(), false)]);
+        assert!(events.contains(&MeleeEvent::Strike { power: Some(PowerDir::Stand) }));
+        m.reset();
+        let events = run_with(&mut m, 2.5, 1.0, Some("attackcustom3power"), |t| t < 1.0);
+        assert_eq!(started(&events), [("attackforwardpower".to_string(), false)]);
+        assert!(events.contains(&MeleeEvent::Strike { power: Some(PowerDir::Forward) }));
     }
 
     #[test]

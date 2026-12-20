@@ -773,9 +773,15 @@ Examples [observed, seed 1, skill 50, 100 HP target]:
     | `2hmattackright_a` | 0.57 | L 0.63 | 1.53 |
 
     A press during a swing starts the next one at the `a:` key (or at once, if the key
-    has passed), playing the group the key names, so the fists alternate right and left.
+    has passed), playing the group the key names, so bare fists alternate right and left.
     A press after the swing has ended starts again from the weapon's own attack group
     (`AttackRight` by default) [design: when the original resets a run is not known].
+    Equipped, non-embedded Hand to Hand weapons use the right-hand normal swing in both
+    player views and humanoid NPCs (the held fist weapon attaches on the right forearm,
+    actors.md §9.2). The selected variant's own Hit and interrupt times still apply;
+    only its ordinary attack group is constrained. Power attack and perk special-move
+    selection is unchanged. The player's policy is cached on equip and carried through
+    transient holster/draw resets, including touch Continuous Swing.
   - **Creature melee cadence (#2535).** **Creatures only** (the maintainer's decision
     of 2026-11-18 on #2971): a creature's next attack decision waits for its playing
     clip's `a:` key, even when later than the 1.2 s base timer; without a key it waits

@@ -239,7 +239,14 @@ pub fn marks(near: &[Near], heading: f32, here: [f32; 2], bodies: &dyn Fn(u32) -
 
 /// [`marks`] with each mark's distance from the player (game units) and its rise.
 pub fn marks_far(near: &[Near], heading: f32, here: [f32; 2], bodies: &dyn Fn(u32) -> Option<[f32; 2]>) -> Vec<(Mark, f32, f32, i8)> {
-    let mut out: Vec<(Mark, f32, f32, i8)> = near
+    let mut out = Vec::new();
+    marks_far_into(&mut out, near, heading, here, bodies);
+    out
+}
+
+fn marks_far_into(out: &mut Vec<(Mark, f32, f32, i8)>, near: &[Near], heading: f32, here: [f32; 2], bodies: &dyn Fn(u32) -> Option<[f32; 2]>) {
+    out.clear();
+    out.extend(near
         .iter()
         .filter_map(|n| {
             let at = n.body.and_then(bodies).unwrap_or(n.at);
@@ -249,10 +256,8 @@ pub fn marks_far(near: &[Near], heading: f32, here: [f32; 2], bodies: &dyn Fn(u3
                 Mark::Quest | Mark::Player => Some((n.mark, pinned(x), d, n.rise)),
                 _ => on_compass(x).then_some((n.mark, x, d, n.rise)),
             }
-        })
-        .collect();
+        }));
     out.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.total_cmp(&b.1)));
-    out
 }
 
 /// Each mark's strength in [`CompassView`]'s order: 1, or under the player's
@@ -522,6 +527,9 @@ fn gather(
             // The nearest hostile mark's distance and offset, of all and of those not
             // invisible (Invisibility or Chameleon).
             let mut nearest: [Option<(f32, f32)>; 2] = [None; 2];
+            // The sneak state scans the awareness table. It is identical
+            // for all candidates in this poll, not an actor-specific value.
+            let mut in_danger = None;
             for (r, at) in actors_near(g, &bodies) {
                 let d = ((at[0] - feet[0]).powi(2) + (at[1] - feet[1]).powi(2) + (at[2] - feet[2]).powi(2)).sqrt();
                 if d > range || !g.present(r) {
@@ -559,7 +567,9 @@ fn gather(
                     continue;
                 }
                 // The player's tweaks: no pips unless in danger, and foes in the usual colour [design: docs/design/tweaks.md].
-                if pips_in_danger_only && crate::hud::sneak_now(g) != crate::hud::Sneak::Danger {
+                if pips_in_danger_only && !*in_danger.get_or_insert_with(||
+                    crate::hud::sneak_now(g) == crate::hud::Sneak::Danger)
+                {
                     continue;
                 }
                 let mark = if hostile && !neutral_foes {
@@ -725,6 +735,7 @@ pub(crate) fn place(
     near: Res<CompassNear>,
     mut view: ResMut<CompassView>,
     (mut alpha, sim, tweaks, mut rise): (ResMut<CompassAlpha>, Option<Res<SimState>>, Option<Res<crate::tweaks::TweakSettings>>, ResMut<CompassRise>),
+    mut far: Local<Vec<(Mark, f32, f32, i8)>>,
 ) {
     if *state.get() != PlayState::Playing {
         return;
@@ -733,9 +744,17 @@ pub(crate) fn place(
     let heading = control.as_deref().map_or(player.heading, |c| c.view_heading(player.heading)).to_degrees();
     let here = [player.feet[0], player.feet[1]];
     let body = |id: u32| phys.as_deref().and_then(|p| p.npcs.get(&id)).map(|b| [b.ch.feet[0], b.ch.feet[1]]);
-    let far = marks_far(&near.0, heading, here, &body);
-    view.set_if_neq(CompassView(far.iter().map(|&(m, x, _, _)| (m, x)).collect()));
-    rise.set_if_neq(CompassRise(far.iter().map(|m| m.3).collect()));
+    marks_far_into(&mut far, &near.0, heading, here, &body);
+    let marks = far.iter().map(|&(m, x, _, _)| (m, x));
+    if !view.0.iter().copied().eq(marks.clone()) {
+        view.0.clear();
+        view.0.extend(marks);
+    }
+    let heights = far.iter().map(|m| m.3);
+    if !rise.0.iter().copied().eq(heights.clone()) {
+        rise.0.clear();
+        rise.0.extend(heights);
+    }
     // The player's tweak: the sneak range, fSneakMaxDistance (times
     // fSneakExteriorDistanceMult outdoors), fades actors' pips [design: docs/design/tweaks.md].
     let fade = tweaks.as_ref().is_some_and(|t| t.compass_pips_fade);
@@ -756,7 +775,11 @@ pub(crate) fn place(
         Mark::Door if doors > 0.0 => (1.0 - d / doors).clamp(FARTHEST_PIP, 1.0),
         _ => 1.0,
     };
-    alpha.set_if_neq(CompassAlpha(far.iter().map(shade).collect()));
+    let shades = far.iter().map(shade);
+    if !alpha.0.iter().copied().eq(shades.clone()) {
+        alpha.0.clear();
+        alpha.0.extend(shades);
+    }
 }
 
 /// Each target check's (quest, objective, place in its list) last logged mark place: the
@@ -889,6 +912,40 @@ fn rise_bar_at(left: f32, rise: i8) -> (f32, f32) {
     (x, y)
 }
 
+fn compass_mark_colour(mark: Mark, x: f32, companion: Option<Color>, fade_left: bool, alpha: Option<f32>) -> Color {
+    let colour = match mark {
+        Mark::Hostile => crime_colour(),
+        Mark::Companion => companion.unwrap_or_else(|| amber(255.0)),
+        _ => amber(255.0),
+    };
+    let colour = if fade_left && !matches!(mark, Mark::Quest | Mark::Player) {
+        colour.with_alpha(left_fade(x))
+    } else { colour };
+    match alpha.filter(|a| *a < 1.0) {
+        Some(a) => colour.with_alpha(colour.alpha() * a),
+        None => colour,
+    }
+}
+
+fn set_compass_ink(image: Option<Mut<ImageNode>>, fill: Option<Mut<BackgroundColor>>, colour: Color) {
+    if let Some(mut image) = image {
+        if image.color != colour { image.color = colour; }
+    }
+    if let Some(mut fill) = fill {
+        if fill.0 != colour { fill.0 = colour; }
+    }
+}
+
+#[cfg(target_os = "ios")]
+static COMPASS_REUSED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+#[cfg(target_os = "ios")]
+static COMPASS_REBUILT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+#[cfg(target_os = "ios")]
+pub fn presentation_totals() -> [u64; 2] {
+    use std::sync::atomic::Ordering::Relaxed;
+    [COMPASS_REUSED.load(Relaxed), COMPASS_REBUILT.load(Relaxed)]
+}
+
 #[allow(clippy::too_many_arguments)]
 fn draw(
     mut commands: Commands,
@@ -899,7 +956,7 @@ fn draw(
     layers: Query<Entity, With<CompassMarks>>,
     under: Query<Entity, With<CompassTicks>>,
     added: Query<(), Added<CompassMarks>>,
-    mut nodes: Query<&mut Node>,
+    mut nodes: Query<(&mut Node, Option<&mut ImageNode>, Option<&mut BackgroundColor>)>,
     mut art: Local<Option<Art>>,
     mut spawned: Local<Spawned>,
     tweaks: Option<Res<crate::tweaks::TweakSettings>>,
@@ -919,7 +976,9 @@ fn draw(
     let (Ok(layer), Ok(under)) = (layers.single(), under.single()) else { return };
     let fresh = added.get(layer).is_ok();
     let alpha_changed = alpha.as_ref().is_some_and(|a| a.is_changed()) || rise.as_ref().is_some_and(|r| r.is_changed());
-    if !view.is_changed() && !fresh && !alpha_changed {
+    if !view.is_changed() && !fresh && !alpha_changed
+        && !tweaks.as_ref().is_some_and(|t| t.is_changed())
+    {
         return;
     }
     let art = art.get_or_insert_with(|| {
@@ -935,25 +994,40 @@ fn draw(
         Mark::Place => &art.landmark,
         Mark::Door => &art.door,
     };
-    // The same kinds in the same order: the nodes move, every frame while the player
-    // turns, without being spawned again (T12d) [design].
-    // The player's tweak: marks fade toward the compass's left end; drawn again each
-    // frame for their shade [design: docs/design/tweaks.md].
+    // Fade/colour and position are presentation data, not topology. Keep
+    // the same entities (including elevation bars) when their layout still
+    // matches and only write components whose values actually change.
     let fade_left = tweaks.as_ref().is_some_and(|t| t.compass_fade_left);
-    if !fade_left && !alpha_changed && !fresh && spawned.0.len() == view.0.len() && spawned.0.iter().zip(&view.0).all(|(a, b)| a.0 == b.0) {
-        for (&(mark, entity, bar), &(_, x)) in spawned.0.iter().zip(&view.0) {
+    let colour_of = |mark, x, k| compass_mark_colour(
+        mark, x, companion, fade_left, alpha.as_ref().and_then(|a| a.0.get(k)).copied(),
+    );
+    if !fresh && spawned.0.len() == view.0.len()
+        && spawned.0.iter().zip(&view.0).enumerate().all(|(k, (a, b))|
+            a.0 == b.0 && a.2.map_or(0, |(r, _)| r) == rise_of_mark(k)
+                && nodes.contains(a.1) && a.2.is_none_or(|(_, e)| nodes.contains(e)))
+    {
+        for (k, (&(mark, entity, bar), &(_, x))) in spawned.0.iter().zip(&view.0).enumerate() {
             let left = mark_left(mark, x, image_of(mark).is_some());
-            if let Ok(mut node) = nodes.get_mut(entity) {
-                node.left = u(left);
+            let colour = colour_of(mark, x, k);
+            if let Ok((mut node, image, fill)) = nodes.get_mut(entity) {
+                let left = u(left);
+                if node.left != left { node.left = left; }
+                set_compass_ink(image, fill, colour);
             }
             if let Some((r, bar)) = bar {
-                if let Ok(mut node) = nodes.get_mut(bar) {
-                    node.left = u(rise_bar_at(left, r).0);
+                if let Ok((mut node, image, fill)) = nodes.get_mut(bar) {
+                    let left = u(rise_bar_at(left, r).0);
+                    if node.left != left { node.left = left; }
+                    set_compass_ink(image, fill, colour);
                 }
             }
         }
+        #[cfg(target_os = "ios")]
+        COMPASS_REUSED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         return;
     }
+    #[cfg(target_os = "ios")]
+    COMPASS_REBUILT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let mut out = Vec::with_capacity(view.0.len());
     commands.entity(layer).despawn_related::<Children>();
     commands.entity(under).despawn_related::<Children>();
@@ -964,17 +1038,7 @@ fn draw(
             let left = mark_left(mark, x, image.is_some());
             let (bx, by, bw, bh) = mark_box(mark, left);
             let node = at(bx, by, bw, bh);
-            let colour = match mark {
-                Mark::Hostile => crime_colour(),
-                Mark::Companion => companion.unwrap_or_else(|| amber(255.0)),
-                _ => amber(255.0),
-            };
-            let colour = if fade_left && !matches!(mark, Mark::Quest | Mark::Player) { colour.with_alpha(left_fade(x)) } else { colour };
-            // The Fade Pips by Distance tweak (`CompassAlpha`).
-            let colour = match alpha.as_ref().and_then(|a| a.0.get(k)).copied().filter(|a| *a < 1.0) {
-                Some(a) => colour.with_alpha(colour.alpha() * a),
-                None => colour,
-            };
+            let colour = colour_of(mark, x, k);
             // Where a tick kind is first drawn, once each (#3310, smoke `compass-tick-place`).
             let kind = match mark {
                 Mark::Actor => Some(0),
@@ -1020,6 +1084,34 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn reused_compass_scratch_replaces_old_marks_and_preserves_capacity() {
+        let mut marks = Vec::with_capacity(12);
+        let near = [
+            Near { mark: Mark::Actor, at: [0.0, 10.0], body: Some(3), rise: 0 },
+            Near { mark: Mark::Quest, at: [20.0, 0.0], body: None, rise: 1 },
+        ];
+        marks_far_into(&mut marks, &near, 0.0, [0.0, 0.0], &|id| (id == 3).then_some([0.0, 30.0]));
+        assert_eq!(marks, [(Mark::Actor, 0.0, 30.0, 0), (Mark::Quest, COMPASS_VISIBLE, 20.0, 1)]);
+        let allocation = marks.capacity();
+        marks_far_into(&mut marks, &near, 180.0, [0.0, 0.0], &|_| None);
+        assert_eq!(marks, [(Mark::Quest, -COMPASS_VISIBLE, 20.0, 1)]);
+        marks_far_into(&mut marks, &[], 0.0, [0.0, 0.0], &|_| None);
+        assert!(marks.is_empty());
+        assert_eq!(marks.capacity(), allocation);
+    }
+
+    #[test]
+    fn compass_fades_multiply_and_quest_markers_keep_their_left_edge_brightness() {
+        let at = -COMPASS_VISIBLE / 2.0;
+        let hostile = compass_mark_colour(Mark::Hostile, at, None, true, Some(0.5));
+        assert!((hostile.alpha() - 0.25).abs() < 1e-5);
+        let quest = compass_mark_colour(Mark::Quest, at, None, true, Some(0.5));
+        assert!((quest.alpha() - 0.5).abs() < 1e-5);
+        let colour = Color::srgb(0.1, 0.6, 0.3);
+        assert_eq!(compass_mark_colour(Mark::Companion, 0.0, Some(colour), false, None), colour);
+    }
 
     /// Two objectives marking one reference at two doors (one ignores locks) each keep
     /// their own logged place: logged once each, not again every look while nothing

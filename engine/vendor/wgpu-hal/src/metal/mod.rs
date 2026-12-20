@@ -118,6 +118,24 @@ pub fn platinum_discard_packing_totals() -> [u64; 4] {
     core::array::from_fn(|i| PLATINUM_DISCARD_PACKING[i].load(atomic::Ordering::Relaxed))
 }
 
+// [render pre-pass allocation avoided, compute pre-pass allocation avoided,
+// current-discard packed, current-discard rejected].
+#[cfg(target_os = "ios")]
+static PLATINUM_PASS_PREFIX: [atomic::AtomicU64; 4] =
+    [const { atomic::AtomicU64::new(0) }; 4];
+#[cfg(target_os = "ios")]
+pub fn platinum_note_pass_transition_elision(compute: bool) {
+    PLATINUM_PASS_PREFIX[usize::from(compute)].fetch_add(1, atomic::Ordering::Relaxed);
+}
+#[cfg(target_os = "ios")]
+pub fn platinum_note_current_discard_packing(packed: bool) {
+    PLATINUM_PASS_PREFIX[2 + usize::from(!packed)].fetch_add(1, atomic::Ordering::Relaxed);
+}
+#[cfg(target_os = "ios")]
+pub fn platinum_pass_prefix_totals() -> [u64; 4] {
+    core::array::from_fn(|i| PLATINUM_PASS_PREFIX[i].load(atomic::Ordering::Relaxed))
+}
+
 #[cfg(target_os = "ios")]
 pub fn platinum_pass_packing_totals() -> (bool, u64, u64) {
     (platinum_metal_pass_packing_enabled(),

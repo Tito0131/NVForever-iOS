@@ -631,6 +631,19 @@ pub(crate) struct InnerCommandEncoder {
 }
 
 impl InnerCommandEncoder {
+    /// Native Metal transitions are no-ops for the audited retained-reference
+    /// queue. Never use this for another backend or an external/relay queue.
+    fn can_skip_metal_pass_transition(&self) -> bool {
+        #[cfg(all(target_os = "ios", metal))]
+        {
+            hal::metal::platinum_metal_pass_packing_enabled()
+                && self.raw.as_ref().as_any().downcast_ref::<hal::metal::CommandEncoder>()
+                    .is_some_and(hal::metal::CommandEncoder::platinum_can_pack_camera_passes)
+        }
+        #[cfg(not(all(target_os = "ios", metal)))]
+        { false }
+    }
+
     fn can_pack_metal_camera_passes(&self, commands: &[ArcCommand]) -> bool {
         #[cfg(all(target_os = "ios", metal))]
         {
@@ -638,9 +651,7 @@ impl InnerCommandEncoder {
                 hal::metal::PLATINUM_PACKED_CAMERA_LABEL
                 | "platinum late direct output"
                 | "mojave late present copy")
-                && hal::metal::platinum_metal_pass_packing_enabled()
-                && self.raw.as_ref().as_any().downcast_ref::<hal::metal::CommandEncoder>()
-                    .is_some_and(hal::metal::CommandEncoder::platinum_can_pack_camera_passes)
+                && self.can_skip_metal_pass_transition()
                 && !commands.iter().any(|command| matches!(command,
                     ArcCommand::WriteTimestamp { .. }
                     | ArcCommand::ResolveQuerySet { .. }

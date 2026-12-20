@@ -2304,23 +2304,61 @@ pub(super) fn encode_render_pass(
     let mut indirect_draw_validation_batcher = crate::indirect_validation::DrawBatcher::new();
 
     // Metal's tracked resources require no explicit transitions between
-    // these native encoders. Preserve all existing validation, query and
-    // current-pass store restrictions. Previous discarded attachments only
-    // block packing when this pass could actually touch one of them.
+    // native encoders. Keep query and validation boundaries. A discard at
+    // the end of this pass is safe to pack only when no other attachment or
+    // command can access the discarded texture during this pass. This is a
+    // whole-resource proof, even for nonoverlapping subresources.
     let pack_candidate = pack_metal_passes
         && device.indirect_validation.is_none()
         && timestamp_writes.is_none()
         && occlusion_query_set.is_none()
-        && color_attachments.iter().flatten().all(|at| at.store_op == StoreOp::Store)
-        && depth_stencil_attachment.as_ref().is_none_or(|at|
-            at.depth.store_op() == StoreOp::Store && at.stencil.store_op() == StoreOp::Store)
         && (!device.features.intersects(wgt::Features::TIMESTAMP_QUERY_INSIDE_PASSES
             | wgt::Features::PIPELINE_STATISTICS_QUERY)
             || !base.commands.iter().any(|command| matches!(command,
                 ArcRenderCommand::WriteTimestamp { .. }
                 | ArcRenderCommand::BeginPipelineStatisticsQuery { .. }
             )));
-    let prior_discards = pack_candidate && parent_state.texture_memory_actions.has_pending_discards();
+    let mut current_discards = AttachmentDataVec::<&Arc<Texture>>::new();
+    let mut divergent_discard = false;
+    if pack_candidate {
+        for at in color_attachments.iter().flatten() {
+            if at.store_op == StoreOp::Discard {
+                current_discards.push(&at.view.parent);
+            }
+        }
+        if let Some(at) = depth_stencil_attachment.as_ref() {
+            let aspects = at.view.desc.aspects();
+            let depth = aspects.contains(hal::FormatAspects::DEPTH);
+            let stencil = aspects.contains(hal::FormatAspects::STENCIL);
+            let depth_discard = depth && at.depth.store_op() == StoreOp::Discard;
+            let stencil_discard = stencil && at.stencil.store_op() == StoreOp::Discard;
+            if depth_discard || stencil_discard {
+                divergent_discard = depth && stencil && depth_discard != stencil_discard;
+                current_discards.push(&at.view.parent);
+            }
+        }
+    }
+    let has_current_discard = !current_discards.is_empty();
+    let current_discard_conflict = divergent_discard || (has_current_discard && {
+        let touches_discard = |texture: &Arc<Texture>| current_discards.iter()
+            .any(|discard| Arc::ptr_eq(discard, texture));
+        // Each discarded texture must occur exactly once among attachments,
+        // including resolve targets and the depth/stencil attachment.
+        current_discards.iter().any(|discard| {
+            color_attachments.iter().flatten()
+                .flat_map(|at| core::iter::once(&at.view.parent)
+                    .chain(at.resolve_target.as_ref().map(|view| &view.parent)))
+                .chain(depth_stencil_attachment.as_ref().map(|at| &at.view.parent))
+                .filter(|texture| Arc::ptr_eq(discard, texture)).count() != 1
+        }) || base.commands.iter().any(|command| match command {
+            ArcRenderCommand::SetBindGroup { bind_group: Some(group), .. } =>
+                group.texture_init_actions.iter().any(|action| touches_discard(&action.texture)),
+            ArcRenderCommand::ExecuteBundle(_) => true,
+            _ => false,
+        })
+    });
+    let prior_discards = pack_candidate && !current_discard_conflict
+        && parent_state.texture_memory_actions.has_pending_discards();
     let discard_conflict = prior_discards && {
         let actions = &*parent_state.texture_memory_actions;
         color_attachments.iter().flatten().any(|at| {
@@ -2337,11 +2375,16 @@ pub(super) fn encode_render_pass(
                 _ => false,
             })
     };
-    let can_pack = pack_candidate && !discard_conflict;
+    let can_pack = pack_candidate && !current_discard_conflict && !discard_conflict;
+    #[cfg(all(target_os = "ios", metal))]
+    if has_current_discard {
+        hal::metal::platinum_note_current_discard_packing(can_pack);
+    }
     #[cfg(all(target_os = "ios", metal))]
     if prior_discards {
         hal::metal::platinum_note_discard_packing(false, !discard_conflict);
     }
+    drop(current_discards);
     let raw_encoder = if can_pack {
         parent_state.raw_encoder.open_packed_metal_pass(base.label.as_deref())
     } else {
@@ -2749,9 +2792,6 @@ pub(super) fn encode_render_pass(
 
         let pending_discard_init_fixups = state.pass.pending_discard_init_fixups;
 
-        if !can_pack {
-            parent_state.raw_encoder.close().map_pass_err(pass_scope)?;
-        }
         (trackers, pending_discard_init_fixups, pending_query_resets)
     };
 
@@ -2771,6 +2811,26 @@ pub(super) fn encode_render_pass(
         return Ok(());
     }
 
+    // Even when this pass must have its own native command buffer, a
+    // transition-only prefix need not allocate another one on tracked Metal.
+    // Update the exact same resource tracker while its pass buffer is open;
+    // native transition methods emit no work. Real clears, query resets and
+    // indirect validation retain the original pre-pass buffer and ordering.
+    if encoder.can_skip_metal_pass_transition()
+        && pending_discard_init_fixups.is_empty()
+        && pending_query_resets.is_empty()
+        && device.indirect_validation.is_none()
+    {
+        CommandEncoder::insert_barriers_from_scope(
+            encoder.raw.as_mut(), tracker, &scope, parent_state.snatch_guard,
+        );
+        encoder.close().map_pass_err(pass_scope)?;
+        #[cfg(all(target_os = "ios", metal))]
+        hal::metal::platinum_note_pass_transition_elision(false);
+        return Ok(());
+    }
+
+    encoder.close().map_pass_err(pass_scope)?;
     {
         let transit = encoder
             .open_pass(hal_label(

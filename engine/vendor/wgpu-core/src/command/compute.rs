@@ -952,6 +952,23 @@ pub(super) fn encode_compute_pass(
         return Ok(());
     }
 
+    // Preserve the isolated compute pass, but avoid a native buffer that
+    // would contain only Metal's no-op transitions. Initialization work
+    // still follows the original insertion path.
+    if parent_state.raw_encoder.can_skip_metal_pass_transition()
+        && pending_discard_init_fixups.is_empty()
+        && device.indirect_validation.is_none()
+    {
+        CommandEncoder::insert_barriers_from_tracker(
+            parent_state.raw_encoder.raw.as_mut(), parent_state.tracker,
+            &intermediate_trackers, parent_state.snatch_guard,
+        );
+        parent_state.raw_encoder.close().map_pass_err(pass_scope)?;
+        #[cfg(all(target_os = "ios", metal))]
+        hal::metal::platinum_note_pass_transition_elision(true);
+        return Ok(());
+    }
+
     // Stop the current command encoder.
     parent_state.raw_encoder.close().map_pass_err(pass_scope)?;
 

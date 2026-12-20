@@ -64,7 +64,7 @@ use nvf_assets::model::PreparedModel;
 use nvf_assets::model::ModelCtx;
 use nvf_play::script::ScriptState;
 use nvf_play::script_draw::ScriptDrawnRig;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
 /// NIF cycle type "clamp": played once [documented: nif.xml CycleType].
@@ -534,14 +534,31 @@ type PosedRig = (&'static Playing, AnyOf<(&'static nvf_play::RefVisual, &'static
 /// of scripted groups, idles, activators and containers alike.
 /// The full-detail ring's draw-only rigs (`nvf_play::DrawOnly`) are not the game's: their
 /// poses are not published.
-pub fn publish_poses(poses: Option<ResMut<nvf_play::phys::ObjectPoses>>, rigs: Query<PosedRig, Without<nvf_play::DrawOnly>>) {
+pub fn publish_poses(poses: Option<ResMut<nvf_play::phys::ObjectPoses>>, rigs: Query<PosedRig, Without<nvf_play::DrawOnly>>, mut seen: Local<HashSet<u32>>) {
     let Some(mut poses) = poses else { return };
-    let poses = &mut poses.playing;
-    poses.clear();
+    seen.clear();
+    let mut changed = false;
+    let playing = &mut poses.bypass_change_detection().playing;
     for (p, (visual, group)) in &rigs {
         let Some(r) = group.map(|g| g.form_id).or(visual.map(|v| v.0)) else { continue };
-        poses.insert(r, (p.name.clone(), p.sequence_time() - p.start));
+        seen.insert(r);
+        let t = p.sequence_time() - p.start;
+        // Keep the original query's last-writer order if a reference has two rigs.
+        match playing.entry(r) {
+            std::collections::hash_map::Entry::Occupied(mut e) => {
+                let (name, time) = e.get_mut();
+                if *name != p.name { name.clone_from(&p.name); changed = true; }
+                if time.to_bits() != t.to_bits() { *time = t; changed = true; }
+            }
+            std::collections::hash_map::Entry::Vacant(e) => {
+                e.insert((p.name.clone(), t));
+                changed = true;
+            }
+        }
     }
+    let before = playing.len();
+    playing.retain(|r, _| seen.contains(r));
+    if changed || playing.len() != before { poses.set_changed(); }
 }
 
 /// A model a script enabled at run time (`nvf_play::script_draw`) whose rig has named

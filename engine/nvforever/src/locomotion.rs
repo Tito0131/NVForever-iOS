@@ -1027,6 +1027,9 @@ pub struct ActorAnimCost {
     pub dead_tracks: u64,
     /// Frames in which a creature's blow showed on its head and neck only, over its run.
     pub head_blow_frames: u64,
+    pub living_pose_reuses: u64,
+    pub serial_batches: u64,
+    pub parallel_batches: u64,
     pub peak: usize,
 }
 
@@ -1058,28 +1061,45 @@ const DRIVE_CHUNK: usize = 8;
 pub fn drive(
     time: Res<Time>,
     mut actors: Query<ActorAnimParts>,
-    mut transforms: Query<&mut Transform>,
+    mut transforms: ParamSet<(Query<Ref<Transform>>, Query<&mut Transform>)>,
     mut cost: ResMut<ActorAnimCost>,
 ) {
     #[cfg(target_os="ios")]
     let _profile=crate::ios_platform::profiler::span(crate::ios_platform::profiler::NPC_ANIMATION);
     let t0 = std::time::Instant::now();
     let (dt, now) = (time.delta_secs(), time.elapsed_secs());
+    let retained = retained_living_pose_enabled();
     let mut items: Vec<_> = actors.iter_mut().collect();
-    // A dead actor's pose stands only while nothing else wrote its bones
-    // (`BlendPlayer::pose_held`): asked here, before anything is written.
-    let written: Vec<bool> = items.iter().map(|it| it.3.is_some() && it.1.written_since(&mut transforms)).collect();
-    let mut jobs: Vec<(_, bool)> = items.iter_mut().zip(written).collect();
-    let one_chunk = |chunk: &mut [(&mut ActorAnimItem, bool)]| {
-        let mut c = ActorAnimCost::default();
-        let (mut scratch, mut out) = (Vec::new(), Vec::new());
-        for (item, written) in chunk.iter_mut() {
-            drive_one(item, *written, dt, now, &mut scratch, &mut out, &mut c);
+    let parts = {
+        // The read-only Transform view is shared across actor tasks; the write
+        // view is borrowed only after all tasks join. Preserve original order.
+        let bones = transforms.p0();
+        let one_chunk = |chunk: &mut [ActorAnimItem<'_, '_>]| {
+            let mut c = ActorAnimCost::default();
+            let (mut scratch, mut out) = (Vec::new(), Vec::new());
+            for item in chunk.iter_mut() {
+                drive_one(item, &bones, retained, dt, now, &mut scratch, &mut out, &mut c);
+            }
+            (c, out)
+        };
+        if items.len() <= DRIVE_CHUNK || ComputeTaskPool::get().thread_num() <= 1 {
+            cost.serial_batches += 1;
+            vec![one_chunk(&mut items)]
+        } else {
+            let pool = ComputeTaskPool::get();
+            // Bound tasks to twice the usable workers. Avoid a flood of tiny
+            // animation jobs on the A19's small compute pool, keeping enough
+            // chunks to absorb differing actor/rig costs.
+            let chunk = if cfg!(target_os="ios") {
+                DRIVE_CHUNK.max(items.len().div_ceil(pool.thread_num().saturating_mul(2).max(1)))
+            } else { DRIVE_CHUNK };
+            let parts=items.par_chunk_map_mut(pool, chunk, |_, part| one_chunk(part));
+            cost.parallel_batches += parts.len() as u64;
+            parts
         }
-        (c, out)
     };
-    let parts = if jobs.len() <= DRIVE_CHUNK { vec![one_chunk(&mut jobs)] } else { jobs.par_chunk_map_mut(ComputeTaskPool::get(), DRIVE_CHUNK, |_, chunk| one_chunk(chunk)) };
     let mut n = 0;
+    let mut transforms = transforms.p1();
     for (c, out) in parts {
         for (e, tr) in out {
             if let Ok(mut t) = transforms.get_mut(e) {
@@ -1094,13 +1114,32 @@ pub fn drive(
     cost.peak = cost.peak.max(n);
 }
 
+pub(crate) fn retained_living_pose_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| cfg!(target_os="ios") && std::env::var_os("NVF_PLATINUM_RETAINED_LIVING_POSE").is_none_or(|v| v != "0"))
+}
+
+fn sample_living(player: &mut BlendPlayer, bones: &Query<Ref<Transform>>, retained: bool, scratch: &mut Vec<(usize, Transform)>, out: &mut Vec<(Entity, Transform)>, cost: &mut ActorAnimCost) {
+    if retained {
+        match player.sample_retained_into(bones, scratch, out) {
+            Some(tracks) => { cost.tracks += tracks as u64; cost.actor_frames += 1; }
+            None => cost.living_pose_reuses += 1,
+        }
+    } else {
+        // An ordinary sample supersedes any prior held-pose receipt.
+        player.forget_pose();
+        cost.tracks += player.sample_into(scratch, out) as u64;
+        cost.actor_frames += 1;
+    }
+}
+
 /// One item of [`drive`]'s query.
 type ActorAnimItem<'w, 's> = bevy::ecs::query::QueryItem<'w, 's, ActorAnimParts>;
 
 /// One actor of [`drive`]: its clips chosen and blended and its bones sampled into
-/// `out` (written by the caller); `written` is [`BlendPlayer::written_since`] for a dead
-/// one. Only the actor's own components are touched.
-fn drive_one(item: &mut ActorAnimItem<'_, '_>, written: bool, dt: f32, now: f32, scratch: &mut Vec<(usize, Transform)>, out: &mut Vec<(Entity, Transform)>, cost: &mut ActorAnimCost) {
+/// `out` (written by the caller). The read-only bones view detects later
+/// writers only when an exact retained pose is otherwise reusable.
+fn drive_one(item: &mut ActorAnimItem<'_, '_>, bones: &Query<Ref<Transform>>, retained: bool, dt: f32, now: f32, scratch: &mut Vec<(usize, Transform)>, out: &mut Vec<(Entity, Transform)>, cost: &mut ActorAnimCost) {
     let (lo, player, weapon, dying, flinch, seated, idle, pose, creature, name, talk) = item;
     let (flinch, seated, idle, name, talk) = (*flinch, *seated, *idle, *name, *talk);
     // Set below for a standing actor's idle only.
@@ -1130,7 +1169,7 @@ fn drive_one(item: &mut ActorAnimItem<'_, '_>, written: bool, dt: f32, now: f32,
         }
         // The layers stay on the player for those who read them (`actor_materials`,
         // `anim_sounds`); the bones are sampled only if that makes a different pose.
-        match player.sample_held_into(written, scratch, out) {
+        match player.sample_retained_into(bones, scratch, out) {
             None => {
                 cost.held_frames += 1;
                 cost.finished_held_frames += u64::from(finished);
@@ -1160,8 +1199,7 @@ fn drive_one(item: &mut ActorAnimItem<'_, '_>, written: bool, dt: f32, now: f32,
         if let Some(i) = idle {
             i.layers(player);
         }
-        cost.tracks += player.sample_into(scratch, out) as u64;
-        cost.actor_frames += 1;
+        sample_living(player, bones, retained, scratch, out, cost);
         return;
     }
     if !lo.hold {
@@ -1256,8 +1294,7 @@ fn drive_one(item: &mut ActorAnimItem<'_, '_>, written: bool, dt: f32, now: f32,
     let layers = player.layers.iter().flatten().count() as u64 + u64::from(under);
     cost.layer_frames += layers;
     cost.blend_frames += u64::from(layers > 1);
-    cost.tracks += player.sample_into(scratch, out) as u64;
-    cost.actor_frames += 1;
+    sample_living(player, bones, retained && (dt == 0.0 || lo.hold || layers == 0), scratch, out, cost);
 }
 
 impl ActorAnimCost {
@@ -1277,6 +1314,7 @@ impl ActorAnimCost {
         self.finished_sampled_frames += o.finished_sampled_frames;
         self.dead_tracks += o.dead_tracks;
         self.head_blow_frames += o.head_blow_frames;
+        self.living_pose_reuses += o.living_pose_reuses;
     }
 }
 

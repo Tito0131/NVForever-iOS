@@ -254,6 +254,8 @@ pub struct ScriptState {
     pub query_job: Option<crate::query_job::QueryJob>,
     /// A save to restore when the runtime is made (`crate::save`, nvforever `--load`).
     pending_game: Option<PendingGame>,
+    /// Epoch of the next warm runtime after retiring a session to the title.
+    next_runtime_epoch: u64,
     live_title_loading: bool,
     pub(crate) live_title_error: Option<String>,
     /// The runtime is not made (nor the save put back) while this is set: a load while
@@ -273,6 +275,36 @@ impl ScriptState {
     /// The scripts are being loaded: not running yet, and not switched off.
     pub fn loading(&self) -> bool {
         self.rt.is_none() && self.off.is_none()
+    }
+
+    /// Retire the gameplay session and prepare the ordinary cold-title runtime
+    /// initialization using already-loaded immutable plugin/script data.
+    pub(crate) fn retire_to_title(&mut self, sim: &mut SimState) -> Result<Vec<FormId>, String> {
+        let old = self.rt.as_ref().ok_or("The script runtime is unavailable")?;
+        if old.game.coop_game { return Err("Return to title after leaving co-op".into()); }
+        let next_epoch = old.session_epoch.checked_add(1).ok_or("Session epoch exhausted")?;
+        let data = old.game.data;
+        let redraw: Vec<_> = sim.world.changed().map(|(id, _)| id).collect();
+        let (tx, rx) = mpsc::channel();
+        tx.send(Ok((data, 0.0))).map_err(|_| "Unable to prepare title data")?;
+        self.rt = None;
+        self.loader = Some(Mutex::new(rx));
+        self.next_runtime_epoch = next_epoch;
+        self.pending_game = None;
+        self.live_title_loading = false;
+        self.live_title_error = None;
+        self.new_game = true;
+        self.held = false;
+        self.off = None;
+        self.used.clear();
+        self.walks.clear();
+        self.console.clear();
+        self.console_out.clear();
+        self.on_screen = None;
+        self.gates.clear();
+        self.mod_log = None;
+        sim.world = fnv_sim::World::new(sim.forms, sim.refs, fnv_sim::SimConfig::default());
+        Ok(redraw)
     }
 
     pub(crate) fn start_title_load(&mut self, pending: PendingGame) {
@@ -310,8 +342,8 @@ pub struct Runtime {
     /// residents leave it alone, `Core::prepare` in `nvforever::residents`). A restore that
     /// fails installs no runtime ([`run_scripts`]), so `false` is always a new game.
     pub restored_from_save: bool,
-    /// Monotonic counter incremented only after a save restore commits (failed loads leave
-    /// this unchanged), so engine UI services can separate committed session epochs from
+    /// Monotonic counter advanced after a committed restore or deliberate session retirement
+    /// (failed loads leave it unchanged), so engine UI services separate session epochs from
     /// transient loading gates [design: docs/spec-notes/local-map-ui-service.md].
     pub(crate) session_epoch: u64,
     /// `--new-game`: the opening starts on the first frame scripts run.
@@ -428,7 +460,7 @@ impl ScriptState {
         let write = (!unattended || own_home).then(|| fnv_install::EngineHome::default_root().map(|r| fnv_install::EngineHome::new(r).mods())).flatten();
         fnv_game::mod_files::update_roots(|r| r.write = write);
         let loader = off.is_none().then(|| Mutex::new(start_loading(d, refs)));
-        ScriptState { loader, rt: None, off, trace, aids, aids_started: false, gates: HashMap::new(), auto_close, no_messages, on_screen: None, walks: Vec::new(), new_game, start: GameStart::default(), used: Vec::new(), console: Vec::new(), console_out: Vec::new(), query_job: crate::query_job::QueryJob::from_env(), pending_game: None, live_title_loading:false, live_title_error:None, held: false, mod_log: None }
+        ScriptState { loader, rt: None, off, trace, aids, aids_started: false, gates: HashMap::new(), auto_close, no_messages, on_screen: None, walks: Vec::new(), new_game, start: GameStart::default(), used: Vec::new(), console: Vec::new(), console_out: Vec::new(), query_job: crate::query_job::QueryJob::from_env(), pending_game: None, next_runtime_epoch:0, live_title_loading:false, live_title_error:None, held: false, mod_log: None }
     }
 
     /// The player answers the script's open menu: `Some(b)` picks button b (0 = first) of
@@ -721,7 +753,7 @@ fn inventory_sources(_data: &GameData, sim: &SimState, game: &Game<'_>) -> std::
 }
 
 impl Runtime {
-    /// Changes only when a validated save replaces the simulation.
+    /// Changes when a validated save replaces the simulation or a session is retired.
     pub fn committed_session_epoch(&self) -> u64 { self.session_epoch }
 
     fn new(
@@ -2405,6 +2437,8 @@ pub(crate) fn run_scripts(
                 st.loader = None;
                 let tweaks = tweak_settings.as_deref().map(|settings| &settings.game);
                 let mut rt = Runtime::new(data, &mut sim, st.new_game, play.0.packages, tweaks);
+                rt.session_epoch = st.next_runtime_epoch;
+
                 // A save loaded later keeps the game's configuration (`Runtime::restore_save`).
                 rt.game.cfg.answer_ok_boxes = st.no_messages;
                 rt.start = st.start.clone();
@@ -2414,7 +2448,11 @@ pub(crate) fn run_scripts(
                 }
                 tiles.install_measure(&mut rt.game);
                 let mut restored = false;
-                if let Some(PendingGame(snap, path)) = st.pending_game.take() {
+                if let Some(PendingGame(mut snap, path)) = st.pending_game.take() {
+                    // The save body is already remapped to the active plugin IDs.
+                    if let Ok(saved) = fnv_save::read_header(&path) {
+                        crate::save::reconcile_mod_placements(&play.0, sim.refs, &saved.header, &mut snap);
+                    }
                     // The original's main menu is its start menu, and a save is loaded
                     // from it: its MenuMode 1013 blocks run before the save is read, with
                     // the quests' variables at their start, where an MCM mod adds itself
@@ -3308,7 +3346,7 @@ impl ScriptState {
             choices_passed: None,
             activate_pick: None,
         };
-        ScriptState { loader: None, rt: Some(rt), off: None, trace: None, aids: Vec::new(), aids_started: false, gates: HashMap::new(), auto_close: None, no_messages: false, on_screen: None, walks: Vec::new(), new_game: false, start: GameStart::default(), used: Vec::new(), console: Vec::new(), console_out: Vec::new(), query_job: None, pending_game: None, live_title_loading:false, live_title_error:None, held: false, mod_log: None }
+        ScriptState { loader: None, rt: Some(rt), off: None, trace: None, aids: Vec::new(), aids_started: false, gates: HashMap::new(), auto_close: None, no_messages: false, on_screen: None, walks: Vec::new(), new_game: false, start: GameStart::default(), used: Vec::new(), console: Vec::new(), console_out: Vec::new(), query_job: None, pending_game: None, next_runtime_epoch:0, live_title_loading:false, live_title_error:None, held: false, mod_log: None }
     }
 
     /// The player answered the open menu: it closes after this frame's scripts.
@@ -3389,6 +3427,24 @@ mod restore_tests {
         assert!(rt.game.script_looks.fade_moves.is_empty(), "nothing is left to make it again");
         // What a script reads in its turn.
         with_world(&mut rt, &mut sim, |rt| assert_eq!(rt.game.world.peek(ACTOR).unwrap().pos, there));
+    }
+
+    #[test]
+    fn returning_to_title_retires_the_world_but_keeps_loaded_plugin_data() {
+        let (rt, mut sim, _) = in_fade();
+        let data = rt.game.data;
+        let expected_epoch = rt.session_epoch + 1;
+        let mut state = ScriptState::over_no_plugins();
+        state.rt = Some(rt);
+        assert!(sim.world.peek(MARKER).is_some());
+        let redraw = state.retire_to_title(&mut sim).unwrap();
+        assert!(redraw.contains(&MARKER));
+        assert!(sim.world.peek(MARKER).is_none());
+        assert!(state.rt.is_none());
+        assert!(state.new_game);
+        assert_eq!(state.next_runtime_epoch, expected_epoch);
+        let (reused_data, _) = state.loader.as_ref().unwrap().lock().unwrap().try_recv().unwrap().unwrap();
+        assert!(std::ptr::eq(data, reused_data));
     }
 
     /// Loading A after the actor moved in B must restore the saved cell,

@@ -449,6 +449,106 @@ impl RefTable {
     }
 }
 
+/// A save may have materialized an otherwise untouched placed reference before a
+/// plugin override moved it. Apply a new authored location only when the saved
+/// placement exactly matches the previous winning definition. All gameplay state
+/// (inventory, locks, count, enabled/deleted, scripts, actor and dynamic positions)
+/// remains the save's, except an explicitly deleted non-actor placement must
+/// not be resurrected. Runs once at load, never in the simulation schedule.
+pub fn reconcile_added_placements(
+    refs: &RefTable,
+    lo: &LoadOrder,
+    saved_plugins: &[(&str, u64)],
+    snapshot: &mut crate::world::Snapshot,
+) -> usize {
+    use fnv_esm::raw::{group_type, visit_records};
+    if saved_plugins.len() == lo.plugins.len() && saved_plugins.iter().zip(lo.plugins).all(|((name, _), p)| name.eq_ignore_ascii_case(&p.name)) {
+        return 0;
+    }
+    // Recover the former winner in the saved order using the loaded definitions.
+    // Do not infer an old placement if a required source file is missing or changed.
+    let mut ranks = vec![None; lo.plugins.len()];
+    for (rank, (name, size)) in saved_plugins.iter().enumerate() {
+        let Some(pi) = lo.plugins.iter().position(|p| name.eq_ignore_ascii_case(&p.name) && *size == p.file_size) else { return 0 };
+        if ranks[pi].replace(rank).is_some() { return 0; }
+    }
+    let mut work: BTreeMap<usize, HashMap<u32, u32>> = BTreeMap::new();
+    let mut changed = 0;
+    for (&id, state) in &mut snapshot.refs {
+        if id == FormId::PLAYER_REF || id.is_dynamic() || state.deleted() { continue; }
+        let Some(now) = refs.get(id) else {
+            // A new winning record may intentionally remove an old decoration
+            // or item. Require an explicit deletion of a non-actor placement,
+            // not merely an unresolved reference or an absent source plugin.
+            if let Some(defs) = lo.index.get(&id.0) {
+                let prior = defs.iter().filter_map(|d| ranks[d.plugin as usize].map(|rank| (rank, d))).max_by_key(|(rank, _)| *rank).map(|(_, d)| d);
+                if let (Some(old), Some(new)) = (prior, defs.last()) {
+                    let record = lo.records[new.plugin as usize][new.ordinal as usize];
+                    if old.plugin != new.plugin && matches!(&record.header.sig, b"REFR" | b"PGRE") && record.header.flags & record_flags::DELETED != 0 {
+                        state.suppress_deleted_placement();
+                        changed += 1;
+                    }
+                }
+            }
+            continue;
+        };
+        if !matches!(&now.sig, b"REFR" | b"PGRE") || state.base != now.base { continue; }
+        if state.cell == now.cell && state.pos == now.pos && state.rot == now.rot { continue; }
+        let Some(defs) = lo.index.get(&id.0) else { continue };
+        let Some(old) = defs.iter().filter_map(|d| ranks[d.plugin as usize].map(|rank| (rank, d))).max_by_key(|(rank, _)| *rank).map(|(_, d)| d) else { continue };
+        if old.plugin == now.plugin { continue; }
+        work.entry(old.plugin as usize).or_default().insert(id.0, old.ordinal);
+    }
+    // Visit each necessary prior plugin only once. Match the actual selected
+    // definition, not a repeated FormID in an unrelated group.
+    for (pi, wanted) in work {
+        visit_records(&lo.plugins[pi].nodes[1..], &mut |rec, stack| {
+            let Some(id) = lo.to_global(pi, rec.header.form_id) else { return };
+            let Some(&ordinal) = wanted.get(&id) else { return };
+            if !std::ptr::eq(rec, lo.records[pi][ordinal as usize]) || rec.header.flags & record_flags::DELETED != 0 { return; }
+            let Some(group) = stack.iter().rev().find(|g| matches!(g.group_type, group_type::CELL_PERSISTENT_CHILDREN | group_type::CELL_TEMPORARY_CHILDREN | group_type::CELL_VISIBLE_DISTANT_CHILDREN)) else { return };
+            let Some(cell) = lo.to_global(pi, group.label_u32()).map(FormId) else { return };
+            let Some((base, pos, rot)) = authored_transform(lo, pi, rec) else { return };
+            let old_cell = if refs.world_persistent.values().any(|&persistent| persistent == cell) { refs.exterior_cell_at(cell, pos).unwrap_or(cell) } else { cell };
+            let id = FormId(id);
+            let Some(now) = refs.get(id) else { return };
+            let Some(state) = snapshot.refs.get_mut(&id) else { return };
+            if relocate_unchanged(state, base, Some(old_cell), pos, rot, now) { changed += 1; }
+        });
+    }
+    changed
+}
+
+/// Read the exact six authored floats; malformed or absent positional data
+/// may not establish provenance. The same local FormID mapping as load_ref.
+fn authored_transform(lo: &LoadOrder, pi: usize, rec: &Record) -> Option<(FormId, [f32; 3], [f32; 3])> {
+    let (mut base, mut pose) = (None, None);
+    rec.visit_subrecords(|sig, bytes| {
+        if sig == b"NAME" && base.is_none() && bytes.len() == 4 {
+            base = lo.to_global(pi, u32::from_le_bytes(bytes.try_into().expect("four bytes"))).map(FormId);
+        }
+        if sig == b"DATA" && pose.is_none() && bytes.len() == 24 {
+            let a: [f32; 6] = std::array::from_fn(|i| f32::from_le_bytes(bytes[i*4..i*4+4].try_into().expect("four bytes")));
+            if a.iter().all(|v| v.is_finite()) { pose = Some(([a[0], a[1], a[2]], [a[3], a[4], a[5]])); }
+        }
+    }).ok()?;
+    let (pos, rot) = pose?;
+    Some((base?, pos, rot))
+}
+
+fn relocate_unchanged(state: &mut crate::world::RefState, old_base: FormId, cell: Option<FormId>, pos: [f32; 3], rot: [f32; 3], now: &PlacedRef) -> bool {
+    if state.deleted() || state.base != old_base || state.base != now.base ||
+        !matches!(&now.sig, b"REFR" | b"PGRE") || state.cell != cell || state.pos != pos || state.rot != rot ||
+        !now.pos.iter().chain(&now.rot).all(|v| v.is_finite()) ||
+        (state.cell == now.cell && state.pos == now.pos && state.rot == now.rot) {
+        return false;
+    }
+    state.cell = now.cell;
+    state.pos = now.pos;
+    state.rot = now.rot;
+    true
+}
+
 fn field_fid(
     lo: &LoadOrder,
     pi: usize,

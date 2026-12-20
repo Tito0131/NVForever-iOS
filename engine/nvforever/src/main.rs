@@ -2613,6 +2613,9 @@ pub(crate) fn run_with_args(line: Vec<String>) -> AppExit {
     // After Bevy's window-closed exit, which writes AppExit in Last too: before it, closing
     // the window left no clean-exit line and the run was reported as a native crash (#2203).
     .add_systems(Last, crash::report_exit.after(bevy::window::ExitSystems));
+    #[cfg(target_os = "ios")]
+    app.add_systems(Last, ios_platform::finish_user_exit.after(nvf_play::save::flush_on_exit).after(crash::report_exit));
+
     if let Some(probe) = actor_feet::from_env() {
         app.insert_resource(probe).add_systems(Last, actor_feet::probe);
     }

@@ -260,6 +260,13 @@ impl RefState {
     pub fn deleted(&self) -> bool {
         self.deleted
     }
+
+    /// A new plugin explicitly deletes a placed reference. Keep its saved
+    /// inventory/variables for bookkeeping, but do not resurrect it on load.
+    pub(crate) fn suppress_deleted_placement(&mut self) {
+        self.deleted = true;
+        self.enabled = false;
+    }
 }
 
 /// A script's lock on an item of an actor [documented: GECK wiki EquipItem, "If

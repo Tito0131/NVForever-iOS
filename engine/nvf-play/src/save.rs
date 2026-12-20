@@ -1206,7 +1206,7 @@ fn report_written(world: &mut World) {
 
 /// Quitting (or starting again for a load) while saves are not on disk: write those still
 /// waiting for their picture without one and wait for the writer threads.
-fn flush_on_exit(world: &mut World) {
+pub fn flush_on_exit(world: &mut World) {
     if world.resource::<Messages<AppExit>>().is_empty() || !world.resource::<SaveWrites>().busy() {
         return;
     }
@@ -1443,6 +1443,48 @@ fn apply_engine(world: &mut World) {
     }
 }
 
+/// Return a covered solo game to its main menu without relaunching the app.
+pub fn return_live_to_title(world: &mut World) -> Result<(), String> {
+    if !world.resource::<crate::loading::Loading>().can_restore_covered() {
+        return Err("The loading cover is not ready".into());
+    }
+    if world.contains_resource::<PendingEngine>() || world.resource::<SaveWrites>().busy() {
+        return Err("A save operation is already active".into());
+    }
+    if world.get_resource::<crate::coop_progress::CoopProgress>().is_some_and(|p| p.role != crate::coop_progress::Role::Solo) {
+        return Err("Leave co-op before returning to the main menu".into());
+    }
+    let redraw = world.resource_scope(|world, mut sim: Mut<SimState>| {
+        world.resource_mut::<ScriptState>().retire_to_title(&mut sim)
+    })?;
+    if let Some(mut epoch) = world.get_resource_mut::<crate::PlatinumWorldEpoch>() { epoch.advance(); }
+    if let Some(mut control) = world.get_resource_mut::<crate::control::PlayerControl>() { *control = Default::default(); }
+    if let Some(mut combat) = world.get_resource_mut::<crate::combat::Combat>() { combat.reset_for_live_load(); }
+    if let Some(mut grab) = world.get_resource_mut::<crate::grab::GrabState>() { *grab = Default::default(); }
+    if let Some(mut hud) = world.get_resource_mut::<crate::script_hud::ScriptHud>() { *hud = Default::default(); }
+    if let Some(mut corner) = world.get_resource_mut::<crate::corner_messages::CornerMessages>() { *corner = Default::default(); }
+    if let Some(mut quests) = world.get_resource_mut::<crate::quest_messages::QuestMessages>() { *quests = Default::default(); }
+    if let Some(mut intro) = world.get_resource_mut::<crate::intro::Intro>() { intro.retire_session(); }
+    world.resource_mut::<SaveQueue>().0.clear();
+    world.resource_mut::<FastTravelLanding>().0 = false;
+    *world.resource_mut::<death_recovery::DeathRecovery>() = Default::default();
+    if let Some(mut menu) = world.get_resource_mut::<crate::menu::ActiveMenu>() { menu.0 = None; }
+    world.resource_mut::<crate::pause::Paused>().0 = true;
+    for id in redraw { world.write_message(crate::RefChanged::restored(id.0)); }
+    crate::main_menu::reopen(world);
+    world.resource_mut::<crate::loading::Loading>().return_to_menu_covered();
+    world.write_message(crate::loading::Uncover);
+    info!("main menu: retired solo session in the existing process");
+    Ok(())
+}
+
+/// Resolve stale materialized placements when plugins were installed after the save.
+pub(crate) fn reconcile_mod_placements(play: &crate::PlayData, refs: &fnv_sim::RefTable, header: &SaveHeader, game: &mut fnv_game::game::GameSnapshot) {
+    let saved: Vec<_> = header.plugins.iter().map(|p| (p.name.as_str(), p.size)).collect();
+    let changed = fnv_sim::refs::reconcile_added_placements(refs, play.lo, &saved, &mut game.sim);
+    if changed != 0 { info!("load: reconciled {changed} changed or explicitly deleted plugin placements; preserved gameplay moves, collected items and actor state"); }
+}
+
 /// Restore a validated save while the existing solo game is covered by a loading screen.
 /// Keep the app, renderer, assets and plugin data alive. No on-disk save is changed.
 pub fn load_live(world: &mut World, path: PathBuf) -> Result<(), String> {
@@ -1462,7 +1504,7 @@ pub fn load_live(world: &mut World, path: PathBuf) -> Result<(), String> {
         return Err("The solo script runtime is not ready".into());
     }
     let plugins = plugin_list(&world.resource::<PlayWorld>().0);
-    let (mut header, body, order) = read_for_load(&path, &plugins)?;
+    let (mut header, mut body, order) = read_for_load(&path, &plugins)?;
     if let Some(o) = &order {
         for id in [&mut header.place.world, &mut header.place.interior].into_iter().flatten() {
             *id = o.remap.map(*id).ok_or_else(|| format!("Saved place 0x{id:08X} is not loaded"))?;
@@ -1483,6 +1525,7 @@ pub fn load_live(world: &mut World, path: PathBuf) -> Result<(), String> {
         world.insert_resource(TitleLoad{travel,path});
         return Ok(());
     }
+    reconcile_mod_placements(&world.resource::<PlayWorld>().0, world.resource::<SimState>().refs, &header, &mut body.game);
     // Runtime::restore_save validates the entire replacement before swapping either
     // the simulation or game. Refusal leaves the active world intact.
     let redraw = world.resource_scope(|world, mut sim: Mut<SimState>| {

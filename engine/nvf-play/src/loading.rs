@@ -339,6 +339,12 @@ impl Loading {
         self.cover && self.trip.is_none() && self.start.is_none()
     }
 
+    /// A covered session retirement returns to Menu, not the state from which
+    /// the request originated (e.g. credits or a script's ExitToMainMenu).
+    pub(crate) fn return_to_menu_covered(&mut self) {
+        self.cover_from = Some((PlayState::Menu, true));
+    }
+
     pub fn restoring_save(&self) -> bool {
         self.restored_trip && self.trip.is_some()
     }

@@ -207,6 +207,8 @@ impl Phase {
 #[derive(Resource, Default)]
 pub struct MainMenu {
     pub open: bool,
+    /// A deliberate return to title must not auto-continue the save.
+    returned: bool,
     selected: usize,
     saves: usize,
     /// The Co-op switch as of this frame (`crate::lobby::CoopSwitch`).
@@ -226,6 +228,17 @@ pub struct MainMenu {
     theme: Option<Theme>,
     logo_aspect: Option<f32>,
     logo_hidden: bool,
+}
+
+/// Reopen the existing title UI without a second application/event loop.
+pub(crate) fn reopen(world: &mut World) {
+    let old_theme = world.get_resource_mut::<MainMenu>().and_then(|mut m| m.theme.take().map(|t| t.entity));
+    if let Some(e) = old_theme { let _ = world.despawn(e); }
+    close_for_load(world);
+    world.insert_resource(MainMenu { returned: true, ..Default::default() });
+    world.insert_resource(MainMenuStart);
+    if let Some(mut page) = world.get_resource_mut::<Page>() { *page = Page::Main; }
+    if let Some(mut request) = world.get_resource_mut::<PageRequest>() { request.0 = None; }
 }
 
 pub(crate) fn close_for_load(world: &mut World) {
@@ -803,7 +816,7 @@ fn choose(
     // The player's tweak continues the newest save once, at the first menu; Shift held
     // stays on the menu (a way back to it) [design: docs/design/tweaks.md].
     let shift = keys.any_pressed([KeyCode::ShiftLeft, KeyCode::ShiftRight]);
-    if take.is_none() && !*auto_done && !shift && tweaks.as_ref().is_some_and(|t| t.auto_continue) {
+    if take.is_none() && !menu.returned && !*auto_done && !shift && tweaks.as_ref().is_some_and(|t| t.auto_continue) {
         *auto_done = true;
         if Entry::Continue.enabled(saves, coop) {
             info!("main menu: continuing the newest save (tweak)");
@@ -1196,6 +1209,21 @@ mod tests {
         assert_eq!(Phase::Hold(1.0).alpha(), 1.0);
         assert!((Phase::Out(FADE_SECS / 2.0).alpha() - 0.5).abs() < 1e-6);
     }
+    #[test]
+    fn deliberate_return_reopens_title_without_auto_continue() {
+        let mut world = World::new();
+        world.insert_resource(MainMenu { open: true, ..default() });
+        world.init_resource::<Page>();
+        world.init_resource::<PageRequest>();
+        let old_root = world.spawn(MenuRoot).id();
+        reopen(&mut world);
+        assert!(world.get_entity(old_root).is_err());
+        assert!(world.contains_resource::<MainMenuStart>());
+        let menu = world.resource::<MainMenu>();
+        assert!(menu.returned);
+        assert!(!menu.open);
+    }
+
     #[test]
     fn new_game_keeps_the_actual_menu_until_cover_commit_and_emits_intro_once() {
         use bevy::input::{keyboard::{Key, KeyboardInput}, ButtonState, InputPlugin};

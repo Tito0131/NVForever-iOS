@@ -6930,16 +6930,20 @@ impl<'a> Game<'a> {
     /// Scripted references now in `cells` and not deleted, disabled ones included, in
     /// FormID order: those placed there that stayed, and those moved or created there.
     fn scripted_refs_in(&self, cells: &BTreeSet<FormId>) -> Vec<FormId> {
-        let mut out: BTreeSet<FormId> = BTreeSet::new();
+        // Filter before sorting so a long-running save's accumulated moved
+        // references outside the active cells never allocate tree nodes. The
+        // ordered/deduplicated result is identical, including disabled scripts.
+        let mut out = Vec::new();
+        let present = |r: FormId| self.cell_of(r).is_some_and(|c| cells.contains(&c)) && self.world.peek(r).is_none_or(|s| !s.deleted());
         for c in cells {
             if let Some(v) = self.data.scripted_by_cell.get(c) {
-                out.extend(v.iter().copied());
+                out.extend(v.iter().copied().filter(|&r| present(r)));
             }
         }
-        out.extend(self.moved.iter().copied());
-        out.into_iter()
-            .filter(|&r| self.cell_of(r).is_some_and(|c| cells.contains(&c)) && self.world.peek(r).is_none_or(|s| !s.deleted()))
-            .collect()
+        out.extend(self.moved.iter().copied().filter(|&r| present(r)));
+        out.sort_unstable();
+        out.dedup();
+        out
     }
 
     /// Actors placed in `cell` that are scripted only through their template

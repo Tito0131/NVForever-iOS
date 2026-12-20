@@ -1097,6 +1097,7 @@ impl BlendPlayer {
         self.contribs.push(([CONTRIB_NONE; MAX_POSE_LAYERS], 0));
         self.driven.push(false);
         self.part_nodes.push((name.to_string(), i));
+        self.forget_pose();
     }
 
     /// The node index of the part node named `name` ([`Self::add_part_node`]).
@@ -1434,6 +1435,22 @@ impl BlendPlayer {
             None
         };
         Some(n)
+    }
+
+    /// Exact retained-pose publication for the parallel actor driver. The
+    /// read-only ECS query is checked only after all pose inputs match, so
+    /// moving/advancing clips never pay a separate scan of their old bones.
+    pub fn sample_retained_into(&mut self, transforms: &Query<Ref<Transform>>, scratch: &mut Vec<(usize, Transform)>, out: &mut Vec<(Entity, Transform)>) -> Option<usize> {
+        let same = self.script_layers.is_empty()
+            && pose_stands(self.posed_from.as_ref(), self.layers.iter().chain(std::iter::once(&self.pose_only)), &self.pose_only_mask, self.rest_changes)
+            && self.posed_from.as_ref().is_some_and(|f| f.over_movement == self.over_movement);
+        if same && !self.posed.iter().any(|&i| {
+            self.nodes.get(i).is_none_or(|&e| transforms.get(e).map_or(true, |t| t.is_changed()))
+        }) {
+            return None;
+        }
+        // No retained receipt is admitted if a writer changed a bone.
+        self.sample_held_into(true, scratch, out)
     }
 
     /// Whether a node posed last time was written since the calling system last ran
@@ -2093,7 +2110,7 @@ mod tests {
         let (mut wa, mut wb) = (World::new(), World::new());
         let (na, nb) = (wa.spawn(bind).id(), wb.spawn(bind).id());
         let (mut a, mut b) = (BlendPlayer::new(vec![na], Arc::new(vec![bind])), BlendPlayer::new(vec![nb], Arc::new(vec![bind])));
-        let (mut sa, mut sb) = (SystemState::<Query<&mut Transform>>::new(&mut wa), SystemState::<Query<&mut Transform>>::new(&mut wb));
+        let (mut sa, mut sb) = (SystemState::<Query<&mut Transform>>::new(&mut wa), SystemState::<ParamSet<(Query<Ref<Transform>>, Query<&mut Transform>)>>::new(&mut wb));
         let mut scratch = Vec::new();
         let clip = on_node_0(9.0);
         let steps: [(Option<f32>, Option<Transform>); 6] = [(Some(0.5), None), (Some(0.5), None), (Some(0.999), None), (Some(0.999), Some(bind)), (Some(0.999), None), (None, None)];
@@ -2107,9 +2124,10 @@ mod tests {
                 w.clear_trackers();
             }
             let held = a.pose_held(&mut scratch, &mut sa.get_mut(&mut wa).unwrap());
-            let (written, mut out) = (b.written_since(&mut sb.get_mut(&mut wb).unwrap()), Vec::new());
-            let apart = b.sample_held_into(written, &mut scratch, &mut out);
-            let mut q = sb.get_mut(&mut wb).unwrap();
+            let mut out = Vec::new();
+            let mut queries = sb.get_mut(&mut wb).unwrap();
+            let apart = b.sample_retained_into(&queries.p0(), &mut scratch, &mut out);
+            let mut q = queries.p1();
             for (e, tr) in out {
                 q.get_mut(e).unwrap().set_if_neq(tr);
             }

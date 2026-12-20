@@ -410,19 +410,13 @@ pub fn leave(
                     });
                     return;
                 }
-                // Returning to the title screen still uses the cold-start mechanism
-                // until the New Game lifecycle can discard an existing session safely.
-                match crate::ios_platform::queue_restart(r.as_ref().map(|v| v.path.as_path())) {
-                    Ok(()) => {
-                        warn!("iOS: load/menu request saved. Close and reopen Mojave to apply it.");
-                        crate::ios_platform::notice("Save/load request queued. Close Mojave from the app switcher, then reopen it to continue.".into());
+                commands.queue(move |world: &mut World| {
+                    if let Err(e) = nvf_play::save::return_live_to_title(world) {
+                        warn!("iOS: return to title refused: {e}");
+                        crate::ios_platform::notice(format!("Unable to return to the main menu: {e}. The current game was kept."));
+                        world.write_message(Uncover);
                     }
-                    Err(e) => {
-                        warn!("iOS: could not queue load/menu request: {e}");
-                        crate::ios_platform::notice(format!("Unable to queue load: {e}. Choose another save."));
-                    }
-                }
-                uncover.write(Uncover);
+                });
                 return;
             }
             #[cfg(not(target_os = "android"))]

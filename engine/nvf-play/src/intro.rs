@@ -166,6 +166,11 @@ pub struct Intro {
 }
 
 impl Intro {
+    pub(crate) fn retire_session(&mut self) {
+        self.queue.clear();
+        self.intro_shown = false;
+    }
+
     pub fn frame_ready(&self) -> bool {
         self.playing.as_ref().is_some_and(|p| p.frame_uploaded)
     }

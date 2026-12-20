@@ -2877,3 +2877,36 @@ fn builtin_default_gmsts_resolve_mutate_and_yield_to_esm_overrides() {
     w_esm.change_setting("FCharacterDefaultTurningSpeed", Setting::Float(225.0)).unwrap();
     assert_eq!(w_esm.setting_f32("fCharacterDefaultTurningSpeed"), Some(225.0));
 }
+
+#[test]
+fn installed_placement_override_relocates_only_unchanged_saved_refs() {
+    let plugins = vec![Plugin::parse(&plugin_bytes(), "Test.esm".into()).unwrap(), Plugin::parse(&mover_bytes(), "Mover.esp".into()).unwrap()];
+    let old_lo = LoadOrder::new(&plugins[..1]).unwrap();
+    let old_refs = RefTable::build(&old_lo, &schema());
+    let forms = FormStore::build(&old_lo, &schema());
+    let mut world = World::new(&forms, &old_refs, SimConfig::default());
+    world.get(id(STIM_REF)).unwrap().count = 2; // save materialized the item
+    world.get(id(KEY_REF)).unwrap().pos[0] += 1.0; // gameplay moved it
+    world.get(id(GUN_REF)).unwrap(); // moves to exterior in mod
+    world.get(id(CHAIR_REF)).unwrap(); // deleted by later plugin, no new placement
+    let mut snap = world.snapshot();
+    let old_key = snap.refs[&id(KEY_REF)].clone();
+    let lo = LoadOrder::new(&plugins).unwrap();
+    let refs = RefTable::build(&lo, &schema());
+    let saved = [(plugins[0].name.as_str(), plugins[0].file_size)];
+    assert_eq!(fnv_sim::refs::reconcile_added_placements(&refs, &lo, &saved, &mut snap), 3);
+    for id in [id(STIM_REF), id(GUN_REF)] {
+        let authored = refs.get(id).unwrap();
+        let state = &snap.refs[&id];
+        assert_eq!((state.cell, state.pos, state.rot), (authored.cell, authored.pos, authored.rot));
+    }
+    assert_eq!(snap.refs[&id(STIM_REF)].count, 2);
+    assert_eq!(snap.refs[&id(KEY_REF)], old_key);
+    assert!(refs.get(id(CHAIR_REF)).is_none());
+    assert!(snap.refs[&id(CHAIR_REF)].deleted());
+    assert_eq!(fnv_sim::refs::reconcile_added_placements(&refs, &lo, &saved, &mut snap), 0);
+    let mut unknown = world.snapshot();
+    let changed_source = [(plugins[0].name.as_str(), plugins[0].file_size + 1)];
+    assert_eq!(fnv_sim::refs::reconcile_added_placements(&refs, &lo, &changed_source, &mut unknown), 0);
+    assert_eq!(unknown, world.snapshot());
+}

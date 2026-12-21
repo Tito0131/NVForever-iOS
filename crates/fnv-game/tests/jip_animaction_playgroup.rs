@@ -330,3 +330,19 @@ fn playgroup_fires_from_script_and_locomotion_with_keywords_and_literal_zero() {
     assert_eq!(ui(&g, "eq_n"), 1.0, "removed Equip handler must not fire");
     assert_eq!(ui(&g, "idle_n"), 2.0, "removed Idle handler must not fire");
 }
+
+#[test]
+fn scripted_switch_animation_survives_default_activation() {
+    let f = fixture();
+    let mut g = game(&f);
+    let on = FormId(ACTI_REF);
+    g.anims.driven = true;
+    g.anims.requests.clear();
+    g.ask_anim(fnv_game::anims::AnimRequest { on, group: 3, name: Some("Forward".into()), start: fnv_game::anims::Start::Immediate });
+    assert!(g.set_ref_open(on, true).unwrap());
+    assert_eq!(g.anims.requests.len(), 1);
+    assert_eq!(g.anims.playing(on), Some(3));
+    assert_eq!(g.anims.asked(on), Some((3, "Forward")));
+    assert_eq!(g.anim_group_name(177).as_deref(), Some("ReloadA"));
+    assert_eq!(g.anim_group_name(182).as_deref(), Some("ReloadF"));
+}

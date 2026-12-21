@@ -58,7 +58,7 @@ const TICK_BLOCK: f32 = 6.0;
 /// §14.9]. The tile HUD writes it too (`tiles::vanilla::write_corners`).
 pub(crate) const METER_BRIGHTNESS: f32 = 175.0;
 /// The compass window in the health piece: place and size.
-const COMPASS_AT: Vec2 = Vec2::new(20.0, 65.0);
+pub(crate) const COMPASS_AT: Vec2 = Vec2::new(20.0, 65.0);
 pub const COMPASS: Vec2 = Vec2::new(345.0, 64.0);
 /// The heading's x in compass-window units: where a mark straight ahead stands
 /// [observed: hud.md §14.5].
@@ -1072,7 +1072,7 @@ fn spawn_hud(commands: &mut Commands, art: &mut Art, images: &mut Assets<Image>,
     commands.spawn((HudRoot, screen.clone(), Visibility::Hidden, Pickable::IGNORE)).with_children(|root| {
         // Health and compass, bottom left.
         let piece = Node { position_type: PositionType::Absolute, left: u(MARGIN_X), top: if cfg!(target_os = "ios") { u(MARGIN_Y) } else { Val::Auto }, bottom: if cfg!(target_os = "ios") { Val::Auto } else { u(MARGIN_Y) }, width: u(HP_PANEL.x), height: u(HP_PANEL.y), ..default() };
-        root.spawn((screen.clone(), Pickable::IGNORE, crate::hud_readability::HudSize(crate::hud_readability::Part::Health))).with_children(|wrapper| {
+        root.spawn((screen.clone(), Pickable::IGNORE, crate::hud_readability::HudSize(crate::hud_readability::Part::Health), crate::hud_readability::HandHud)).with_children(|wrapper| {
           let mut health=piece.clone();
           if cfg!(target_os="ios") { health.left=Val::Percent(51.0); }
           wrapper.spawn((HpPiece, health, DrawnByTiles)).with_children(|p| {
@@ -1082,7 +1082,7 @@ fn spawn_hud(commands: &mut Commands, art: &mut Art, images: &mut Assets<Image>,
           });
         });
         // The compass is a sibling so changing health size cannot resize its marks.
-        root.spawn((screen.clone(), Pickable::IGNORE, crate::hud_readability::HudSize(crate::hud_readability::Part::Compass))).with_children(|wrapper| {
+        root.spawn((screen.clone(), Pickable::IGNORE, crate::hud_readability::HudSize(crate::hud_readability::Part::Compass), crate::hud_readability::HandHud)).with_children(|wrapper| {
           let mut compass = piece;
           if cfg!(target_os="ios") { compass.left=Val::Percent(51.0); }
           wrapper.spawn((HpPiece, compass, DrawnByTiles)).with_children(|p| {
@@ -1129,7 +1129,7 @@ fn spawn_hud(commands: &mut Commands, art: &mut Art, images: &mut Assets<Image>,
         });
         // Action points, condition and ammo, bottom right.
         let piece = Node { position_type: PositionType::Absolute, right: if cfg!(target_os="ios"){Val::Percent(51.0)}else{u(MARGIN_X)}, top: if cfg!(target_os = "ios") { u(MARGIN_Y) } else { Val::Auto }, bottom: if cfg!(target_os = "ios") { Val::Auto } else { u(MARGIN_Y) }, width: u(AP_PANEL.x), height: u(AP_PANEL.y), ..default() };
-        root.spawn((screen.clone(), Pickable::IGNORE, crate::hud_readability::HudSize(crate::hud_readability::Part::ActionPoints))).with_children(|wrapper| {
+        root.spawn((screen.clone(), Pickable::IGNORE, crate::hud_readability::HudSize(crate::hud_readability::Part::ActionPoints), crate::hud_readability::HandHud)).with_children(|wrapper| {
           wrapper.spawn((ApPiece, piece, DrawnByTiles)).with_children(|p| {
             spawn_bracket(p, &art.right_bracket, RIGHT_BRACKET_X, &[RIGHT_UPRIGHT, DIVIDER], color);
             spawn_row(p, Bar::ActionPoints, places.ap_meter, places.meter_y, METER_WIDTH, PIPS, amber(METER_BRIGHTNESS));

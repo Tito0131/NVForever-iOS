@@ -35,7 +35,7 @@ jobs:
           cargo test --locked -p fnv-game --test integration npc_doors::
           cargo test --locked -p fnv-ai --test talk a_spectator_runs_from_a_fight_that_comes_too_close
           cargo test --locked -p fnv-script --test compile zeta_controller_patch_bytecode_matches_the_compiler
-          cargo test --locked -p fnv-world --lib uniformly_shifted_weapon_texture_lists_can_follow_their_named_parts
+          cargo test --locked -p fnv-world --lib alt_textures::tests::
           python3 -m unittest discover -s tools/zeta -p test_compatibility.py -v
           cargo test --locked -p fnv-game --test integration destruction_stage_blocks::
 
@@ -67,3 +67,5 @@ jobs:
         run: |
           cargo test --locked --manifest-path engine/Cargo.toml -p nvforever --lib object_animation_loops_stop_on_sequence_change_stop_key_and_despawn
           cargo test --locked --manifest-path engine/Cargo.toml -p nvforever --lib object_anims::tests::
+      - name: Check mobile HUD size and anchor regression
+        run: cargo test --locked --manifest-path engine/Cargo.toml -p nvf-play --lib mobile_compass_follows_the_scaled_health_panel_not_the_bottom_anchor

@@ -983,7 +983,20 @@ fn draw(
     }
     let art = art.get_or_insert_with(|| {
         let bc = bc_supported(formats.as_deref());
-        let mut read = |p: &str| data.as_deref().and_then(|d| texture(p, d, &mut images, bc)).map(|t| t.0);
+        let mut read = |p: &str| data.as_deref().and_then(|d| {
+            let loaded = texture(p, d, &mut images, bc);
+            // Capture asset alpha and upload format just once, at Compass Art creation.
+            // The node geometry log alone cannot identify an opaque marker texture.
+            #[cfg(target_os = "ios")]
+            if let Some((handle, _)) = &loaded {
+                let opaque = d.read(p).and_then(|bytes| nvf_assets::texture::alpha_all_opaque(&bytes));
+                if let Some(image) = images.get(handle) {
+                    info!("compass art: {p}: opaque source={opaque:?}, format={:?}, mip levels={}, size={:?}",
+                        image.texture_descriptor.format, image.texture_descriptor.mip_level_count, image.size());
+                }
+            }
+            loaded
+        }).map(|t| t.0);
         Art { tick: read(TICK), landmark: read(LANDMARK), found: read(LANDMARK_FOUND), quest: read(QUEST), player: read(PLAYER_MARKER), door: read(DOOR) }
     });
     let image_of = |mark: Mark| match mark {

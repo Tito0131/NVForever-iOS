@@ -102,25 +102,45 @@ pub fn targets(entry: &AltTexture, shapes: &[(Option<&str>, usize)]) -> Vec<usiz
     (0..shapes.len()).filter(|&i| shapes[i].0.is_some_and(|n| n.eq_ignore_ascii_case(entry.shape.trim()))).collect()
 }
 
+/// Resolve all entries to distinct, unambiguous named shapes, or none.
+fn distinct_named_targets(entries: &[AltTexture], shapes: &[(Option<&str>, usize)]) -> Option<Vec<usize>> {
+    let mut selected = Vec::with_capacity(entries.len());
+    for entry in entries {
+        let mut matches = shapes.iter().enumerate().filter(|(_, (name, _))| name.is_some_and(|n| n.eq_ignore_ascii_case(entry.shape.trim())));
+        let (i, _) = matches.next()?;
+        if matches.next().is_some() || selected.contains(&i) { return None; }
+        selected.push(i);
+    }
+    Some(selected)
+}
+
 /// Detect a texture list authored against a uniformly shifted geometry ordering.
 /// Every selector must name exactly one shape and have the same nonzero offset;
 /// isolated stale names/indices retain the ordinary index-first semantics.
 pub fn coherent_named_targets(entries: &[AltTexture], shapes: &[(Option<&str>, usize)]) -> Option<Vec<usize>> {
     if entries.len() < 2 { return None; }
+    let selected = distinct_named_targets(entries, shapes)?;
     let mut delta = None;
-    let mut selected = Vec::with_capacity(entries.len());
-    for entry in entries {
+    for (entry, &i) in entries.iter().zip(&selected) {
         if entry.index < 0 { return None; }
-        let mut matches = shapes.iter().enumerate().filter(|(_, (name, _))| name.is_some_and(|n| n.eq_ignore_ascii_case(entry.shape.trim())));
-        let (i, (_, index)) = matches.next()?;
-        if matches.next().is_some() { return None; }
-        let difference = i64::from(entry.index) - *index as i64;
+        let difference = i64::from(entry.index) - shapes[i].1 as i64;
         if difference == 0 || delta.is_some_and(|d| d != difference) { return None; }
-        if selected.contains(&i) { return None; }
         delta = Some(difference);
-        selected.push(i);
     }
     Some(selected)
+}
+
+/// AER14's base first-person STAT authors four distinct parts, with a different
+/// texture set on LaserRifle:1. A geometry-order mismatch can otherwise move its
+/// regular material onto a unique part. Accept the known selector signature only,
+/// and only when every named part is present exactly once in the loaded mesh.
+/// A changed or ambiguous modded list keeps the ordinary resolution rules.
+pub fn aer14_named_targets(entries: &[AltTexture], shapes: &[(Option<&str>, usize)]) -> Option<Vec<usize>> {
+    let authored = [("Object02:0", 1), ("baggies:0", 2), ("LaserRifle:0", 3), ("LaserRifle:1", 4)];
+    if entries.len() != authored.len() || !authored.iter().all(|(name, index)| {
+        entries.iter().any(|e| e.index == *index && e.shape.eq_ignore_ascii_case(name))
+    }) { return None; }
+    distinct_named_targets(entries, shapes)
 }
 
 #[cfg(test)]
@@ -139,6 +159,19 @@ mod tests {
         assert_eq!(coherent_named_targets(&[entry("stale", 0), entry("LaserRifle:1", 3)], &shapes), None);
         assert_eq!(coherent_named_targets(&[entry("Object02:0", 0), entry("LaserRifle:1", 4)], &shapes), None);
         assert_eq!(targets(&entry("baggies:0", 0), &shapes), vec![0], "ordinary index semantics remain intact");
+    }
+
+    #[test]
+    fn aer14_selectors_keep_their_materials_with_nonuniform_geometry_order() {
+        let entries = [entry("Object02:0", 1), entry("baggies:0", 2), entry("LaserRifle:0", 3), entry("LaserRifle:1", 4)];
+        let shapes = [(Some("LaserRifle:1"), 0), (Some("Object02:0"), 1), (Some("LaserRifle:0"), 2), (Some("baggies:0"), 3), (Some("other"), 4)];
+        assert_eq!(coherent_named_targets(&entries, &shapes), None);
+        assert_eq!(aer14_named_targets(&entries, &shapes), Some(vec![1, 3, 2, 0]));
+        let mut ambiguous = shapes;
+        ambiguous[4].0 = Some("baggies:0");
+        assert_eq!(aer14_named_targets(&entries, &ambiguous), None);
+        assert_eq!(aer14_named_targets(&entries[..3], &shapes), None);
+        assert_eq!(targets(&entries[3], &shapes), vec![4], "ordinary index semantics unchanged");
     }
 
     #[test]

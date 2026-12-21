@@ -15,6 +15,10 @@ pub(crate) enum Part {
 #[require(UiTransform)]
 pub(crate) struct HudSize(pub Part);
 
+/// The native full-screen HUD wrappers; tile-menu slots retain their own anchors.
+#[derive(Component)]
+pub(crate) struct HandHud;
+
 #[derive(Resource, Clone, Copy, Debug, PartialEq)]
 pub struct HudReadability {
     pub health: f32,
@@ -71,9 +75,36 @@ fn transform(part: Part, scale: f32) -> UiTransform {
     }
 }
 
-fn apply(sizes: Res<HudReadability>, mut nodes: Query<(&HudSize, &mut UiTransform)>) {
-    for (part, mut current) in &mut nodes {
-        current.set_if_neq(transform(part.0, sizes.scale(part.0)));
+/// iOS renders the hand-built panels at the top centre, not bottom corners.
+/// Scaling around the desktop anchor shifts the compass/health independently by
+/// fractions of the entire screen. Anchor both at the real mobile panel origin,
+/// and keep the compass origin below the *scaled* health piece even if their
+/// individual sizes differ. At 100% the original positions are unchanged.
+fn mobile_transform(part: Part, sizes: HudReadability, ui_scale: f32) -> UiTransform {
+    let scale = sizes.scale(part);
+    let anchor_x = if part == Part::ActionPoints { 0.49 } else { 0.51 };
+    let compass_top = (crate::hud::MARGIN_Y + crate::hud::COMPASS_AT.y) * ui_scale / 9.6;
+    let follow_health = if part == Part::Compass {
+        (sizes.scale(Part::Health) - scale) * compass_top
+    } else { 0.0 };
+    UiTransform {
+        scale: Vec2::splat(scale),
+        translation: Val2::percent(
+            (anchor_x - 0.5) * (1.0 - scale) * 100.0,
+            (scale - 1.0) * 50.0 + follow_health,
+        ),
+        ..UiTransform::IDENTITY
+    }
+}
+
+fn apply(sizes: Res<HudReadability>, mut nodes: Query<(&HudSize, Option<&HandHud>, &mut UiTransform)>) {
+    for (part, hand, mut current) in &mut nodes {
+        let wanted = if cfg!(target_os = "ios") && hand.is_some() {
+            mobile_transform(part.0, *sizes, crate::interface::ui_scale())
+        } else {
+            transform(part.0, sizes.scale(part.0))
+        };
+        current.set_if_neq(wanted);
     }
 }
 
@@ -208,6 +239,25 @@ mod tests {
         sizes.health = 1.0;
         assert_eq!(sizes, HudReadability::default());
     }
+    #[test]
+    fn mobile_compass_follows_the_scaled_health_panel_not_the_bottom_anchor() {
+        assert_eq!(mobile_transform(Part::Compass, HudReadability::default(), 1.0), UiTransform::IDENTITY);
+        for ui_scale in [0.8, 1.0, 1.5] {
+            for health in [0.75, 1.0, 1.5, 2.0] {
+                for compass in [0.75, 1.0, 1.5, 2.0] {
+                    let sizes = HudReadability { health, compass, ..HudReadability::default() };
+                    let top = (crate::hud::MARGIN_Y + crate::hud::COMPASS_AT.y) * ui_scale / 9.6;
+                    let t = mobile_transform(Part::Compass, sizes, ui_scale);
+                    let (Val::Percent(tx), Val::Percent(ty)) = (t.translation.x, t.translation.y) else { panic!("percentage anchors") };
+                    let after_y = 50.0 + (top - 50.0) * t.scale.y + ty;
+                    let after_x = 50.0 + (51.0 - 50.0) * t.scale.x + tx;
+                    assert!((after_y - health * top).abs() < 0.0001);
+                    assert!((after_x - 51.0).abs() < 0.0001);
+                }
+            }
+        }
+    }
+
     #[test]
     fn live_subtree_scaling_keeps_bottom_anchors_and_default_geometry() {
         let mut app = App::new();

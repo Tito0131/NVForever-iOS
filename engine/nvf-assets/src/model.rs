@@ -2112,9 +2112,19 @@ fn prepare_unguarded(sink: &mut impl ModelSink, path: &str, keep_cpu: bool, firs
         let shapes: Vec<(usize, Option<&str>, usize)> =
             objects.iter().filter(|o| !o.is_node).filter_map(|o| Some((o.block, o.name.as_deref(), *order.get(&o.block)?))).collect();
         let named: Vec<(Option<&str>, usize)> = shapes.iter().map(|s| (s.1, s.2)).collect();
-        let corrected = (first_person && path.to_ascii_lowercase().contains("\\weapons\\"))
-            .then(|| fnv_world::alt_textures::coherent_named_targets(swaps, &named)).flatten();
-        if corrected.is_some() { info!("{path}: first-person weapon texture list follows a consistent geometry-index shift; matching named parts"); }
+        let weapon_path = path.to_ascii_lowercase();
+        let aer14 = first_person && weapon_path == r"meshes\weapons\2handrifle\laserrifleunique.nif";
+        let specific = aer14.then(|| fnv_world::alt_textures::aer14_named_targets(swaps, &named)).flatten();
+        let corrected = if specific.is_some() { specific } else {
+            (first_person && weapon_path.contains("\\weapons\\"))
+                .then(|| fnv_world::alt_textures::coherent_named_targets(swaps, &named)).flatten()
+        };
+        if aer14 {
+            info!("{path}: AER14 texture selector audit: authored={:?}, mesh={named:?}, resolved={corrected:?}",
+                swaps.iter().map(|e| (&e.shape, e.index, e.texture_set)).collect::<Vec<_>>());
+        } else if corrected.is_some() {
+            info!("{path}: first-person weapon texture list follows a consistent geometry-index shift; matching named parts");
+        }
         for (entry_index, e) in swaps.iter().enumerate() {
             let to = corrected.as_ref().map_or_else(|| fnv_world::alt_textures::targets(e, &named), |targets| vec![targets[entry_index]]);
             if to.is_empty() {

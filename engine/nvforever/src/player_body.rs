@@ -2360,6 +2360,10 @@ fn ensure_body(
         // them (`nvf_assets::texture::first_person_texture`).
         // With the weapon's alternate textures for the view (texture-swaps.md §4).
         let swaps = weapon.map_or(&[][..], |id| world.actors.weapon_alt_textures(id, rig.view == View::First, weapon_mods));
+        if rig.view == View::First && path.eq_ignore_ascii_case(r"meshes\weapons\2handrifle\laserrifleunique.nif") {
+            info!("AER14 equip: {} resolved texture selectors: {:?}", swaps.len(),
+                swaps.iter().map(|e| (&e.shape, e.index, e.texture_set, &e.textures)).collect::<Vec<_>>());
+        }
         let pm = models.model_swapped(&path, rig.view == View::First, swaps);
         match pm {
             Some(pm) => {

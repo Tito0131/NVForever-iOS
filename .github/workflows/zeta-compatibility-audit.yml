@@ -67,5 +67,7 @@ jobs:
         run: |
           cargo test --locked --manifest-path engine/Cargo.toml -p nvforever --lib object_animation_loops_stop_on_sequence_change_stop_key_and_despawn
           cargo test --locked --manifest-path engine/Cargo.toml -p nvforever --lib object_anims::tests::
-      - name: Check mobile HUD size and anchor regression
-        run: cargo test --locked --manifest-path engine/Cargo.toml -p nvf-play --lib mobile_compass_follows_the_scaled_health_panel_not_the_bottom_anchor
+      - name: Check mobile HUD anchors and transparent retained compass markers
+        run: |
+          cargo test --locked --manifest-path engine/Cargo.toml -p nvf-play --lib mobile_compass_follows_the_scaled_health_panel_not_the_bottom_anchor
+          cargo test --locked --manifest-path engine/Cargo.toml -p nvf-play --lib retained_compass_icons_keep_their_transparent_backgrounds

@@ -927,12 +927,23 @@ fn compass_mark_colour(mark: Mark, x: f32, companion: Option<Color>, fade_left: 
     }
 }
 
+/// An image node also carries a normally transparent BackgroundColor. Tint only
+/// the image on retained updates: colouring that background paints the entire
+/// icon box over the compass, including the transparent texels. Only the
+/// texture-less stand-in and elevation bars should receive a coloured fill.
 fn set_compass_ink(image: Option<Mut<ImageNode>>, fill: Option<Mut<BackgroundColor>>, colour: Color) {
-    if let Some(mut image) = image {
-        if image.color != colour { image.color = colour; }
-    }
-    if let Some(mut fill) = fill {
-        if fill.0 != colour { fill.0 = colour; }
+    match (image, fill) {
+        (Some(mut image), fill) => {
+            if image.color != colour { image.color = colour; }
+            // Recover even an icon whose background was inadvertently coloured.
+            if let Some(mut fill) = fill {
+                if fill.0.alpha() != 0.0 { fill.0 = Color::NONE; }
+            }
+        }
+        (None, Some(mut fill)) => {
+            if fill.0 != colour { fill.0 = colour; }
+        }
+        (None, None) => {}
     }
 }
 
@@ -1106,6 +1117,29 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn retained_compass_icons_keep_their_transparent_backgrounds() {
+        let mut world = World::new();
+        // The real icon spawn includes Node, which supplies a transparent fill.
+        let icon = world.spawn((Node::default(), ImageNode::default())).id();
+        let corrupted = world.spawn((Node::default(), ImageNode::default(), BackgroundColor(Color::WHITE))).id();
+        let fallback = world.spawn((Node::default(), BackgroundColor(Color::WHITE))).id();
+        let mut query = world.query::<(Option<&mut ImageNode>, Option<&mut BackgroundColor>)>();
+        assert_eq!(world.get::<BackgroundColor>(icon).unwrap().0.alpha(), 0.0);
+        for colour in [amber(255.0), crime_colour(), amber(110.0), amber(255.0)] {
+            for entity in [icon, corrupted, fallback] {
+                let (image, fill) = query.get_mut(&mut world, entity).unwrap();
+                set_compass_ink(image, fill, colour);
+            }
+            for entity in [icon, corrupted] {
+                assert_eq!(world.get::<ImageNode>(entity).unwrap().color, colour);
+                assert_eq!(world.get::<BackgroundColor>(entity).unwrap().0.alpha(), 0.0,
+                    "reusing a compass icon must not paint its transparent rectangle");
+            }
+            assert_eq!(world.get::<BackgroundColor>(fallback).unwrap().0, colour);
+        }
+    }
 
     #[test]
     fn reused_compass_scratch_replaces_old_marks_and_preserves_capacity() {

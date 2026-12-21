@@ -419,6 +419,21 @@ impl WeaponHold {
         // The furniture layer already contains the track. Do not add stance layers 2/3.
     }
 
+    /// Furniture fidgets and scripted idles live above the furniture base layer.
+    /// An idle that explicitly animates Weapon owns its parent and transform too.
+    pub fn idle_weapon_layers(&mut self, player: &mut BlendPlayer) {
+        if self.stance.no_weapon_node { return; }
+        let first = crate::idles::IDLE_LAYER;
+        let authored = player.layers[first..first + 2].iter().flatten()
+            .filter(|layer| layer.weight >= 0.5 && layer.clip.tracks.iter().any(|(node, _, _)| *node == self.stance.weapon_node))
+            .max_by(|a, b| a.weight.total_cmp(&b.weight)).cloned();
+        if let Some(layer) = authored {
+            player.layers[2] = None;
+            player.layers[3] = None;
+            self.furniture_weapon_layers(player, &layer.clip, layer.phase);
+        }
+    }
+
     /// The node the weapon should hang from now, if the skeleton has that bone.
     pub fn parent_node(&self) -> Option<usize> {
         if self.authored_parent.is_some() { return self.authored_parent; }
@@ -708,6 +723,27 @@ mod tests {
         ]);
         let bones = HashMap::from([("Bip01 Pelvis".to_string(), 3), ("Bip01 R Hand".to_string(), 7)]);
         Arc::new(Stance { prefix: "1hp".into(), clips: BTreeMap::new(), weapon_only: BTreeMap::new(), sneak_facts: facts.clone(), facts, holster: "Bip01 Pelvis".into(), drawn: "Bip01 R Hand".into(), weapon_node: 8, no_weapon_node: false, bones, weapon_rest: None, sneak_weapon_rest: None, grip: None, sneak_grip: None, holstered_off: Vec::new(), moves: Arc::default(), folder: r"meshes\characters\_male".into(), sneak: BTreeMap::new(), sneak_weapon_only: BTreeMap::new() })
+    }
+
+    #[test]
+    fn authored_idle_weapon_uses_native_parent_without_stance_overlays() {
+        let mut clip = nvf_assets::anim_play::Clip::from_controllers(Vec::new(), Vec::new(), Vec::new());
+        clip.tracks.push(("Weapon".into(), Arc::new(fnv_nif::anim::TransformTrack {
+            translation: fnv_nif::anim::Channel::Static(Some([10.0, 20.0, 30.0])),
+            rotation: fnv_nif::anim::Channel::Static(None), euler: None,
+            scale: fnv_nif::anim::Channel::Static(None), per_cycle: None,
+        })));
+        let clip = Arc::new(BoundClip::bind(Arc::new(clip), |name| (name == "Weapon").then_some(8)));
+        let mut w = WeaponHold::new(stance(), false, 7);
+        let mut player = BlendPlayer::new(vec![Entity::PLACEHOLDER; 10], Arc::new(vec![Transform::IDENTITY; 10]));
+        let layer = Layer { clip, phase: 0.5, weight: 1.0 };
+        player.layers[2] = Some(layer.clone());
+        w.idle_weapon_layers(&mut player);
+        assert!(player.layers[2].is_some(), "ordinary stance survives without an authored idle");
+        player.layers[crate::idles::IDLE_LAYER] = Some(layer);
+        w.idle_weapon_layers(&mut player);
+        assert_eq!(w.parent_node(), Some(7));
+        assert!(player.layers[2].is_none() && player.layers[3].is_none());
     }
 
     #[test]

@@ -55,3 +55,24 @@ supplied Fallout3/FalloutNV masters; these four links are not evidence of a mapp
 fault. Missing particles/effect rendering and exact claw alignment remain open.
 No Rust toolchain is installed in this executor; compilation and Rust regressions
 must pass CI. No full Fallout 3 behavior parity or device validation is claimed.
+
+
+## Build 459 diagnostics follow-up
+
+The supplied December 21 14:26 export identifies f3037284, run 459, before the
+7886647e follow-up. It cannot validate the subsequent loop/audio/UI changes.
+The claw controller DLC05ClawNPCRef is logged fleeing the guards' combat at
+12:35:11 UTC. Its pickup plays as FurnitureFidget at 12:35:34 UTC, rather than
+through the base furniture pose alone. Extend explicit Weapon-track attachment
+ownership to the two idle layers, including removal of competing stance layers.
+This addresses that uncovered animation path; controller AI anchoring still needs
+investigation and is not claimed fixed by the attachment change.
+
+Sally enters the crawl marker at 13:40:17 UTC and becomes seated at 13:40:27 UTC,
+consistent with the independently established 10 s versus 10.5 s timer mismatch.
+The generator reaches destruction index 4 (script stage 5), continues playing
+ReloadE and its stage-06 sound, and no combat explosion/shot-fx explosion entry is
+present. This export does not demonstrate a dispatched explosion failing to render;
+the destruction progression before explosion dispatch needs investigation first.
+A separate staging branch runs only compatibility checks for the additional
+idle-attachment change, avoiding another automatic IPA while diagnosis continues.

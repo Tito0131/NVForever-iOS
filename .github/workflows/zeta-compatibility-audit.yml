@@ -2,7 +2,7 @@
 name: Zeta engine compatibility audit
 on:
   push:
-    branches: [zeta-runtime-compatibility-458]
+    branches: [zeta-runtime-compatibility-458, zeta-claw-idle-followup]
     paths:
       - 'crates/**'
       - 'engine/**'
@@ -55,3 +55,5 @@ jobs:
         run: |
           cargo test --locked --manifest-path engine/Cargo.toml -p nvforever --lib reused_furniture_sequences_hold_only_the_embedded_loop
           cargo test --locked --manifest-path engine/Cargo.toml -p nvforever --lib animation_loops_keep_distinct_actor_owners_and_do_not_stack
+      - name: Check idle-driven weapon attachment regression
+        run: cargo test --locked --manifest-path engine/Cargo.toml -p nvforever --lib authored_idle_weapon_uses_native_parent_without_stance_overlays

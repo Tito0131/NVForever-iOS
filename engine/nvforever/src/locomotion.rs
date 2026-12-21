@@ -1199,6 +1199,7 @@ fn drive_one(item: &mut ActorAnimItem<'_, '_>, bones: &Query<Ref<Transform>>, re
         player.layers[0] = Some(Layer { clip, phase, weight: 1.0 });
         if let Some(i) = idle {
             i.layers(player);
+            if let Some(w) = weapon.as_mut() { w.idle_weapon_layers(player); }
         }
         sample_living(player, bones, retained, scratch, out, cost);
         return;
@@ -1285,6 +1286,7 @@ fn drive_one(item: &mut ActorAnimItem<'_, '_>, bones: &Query<Ref<Transform>>, re
     if let Some(i) = idle.filter(|i| i.over_pose()) {
         i.layers(player);
     }
+    if let Some(w) = weapon.as_mut() { w.idle_weapon_layers(player); }
     // A robot's `Talking` while it says a line (`talk_clips.rs`).
     if let Some(t) = talk {
         t.layers(player);

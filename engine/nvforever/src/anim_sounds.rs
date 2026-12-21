@@ -120,6 +120,18 @@ const RUSTLE: u32 = 101;
 const CONSCIOUS: u8 = 2;
 const MOVEMENT: u8 = 3;
 const ANIMATION_LOOP: u8 = 13;
+const OBJECT_ANIMATION_LOOP: u8 = 14;
+
+pub(crate) fn stops_animation_sounds(key: &str) -> bool {
+    key.trim().split_once(':').is_some_and(|(kind, value)| kind.trim().eq_ignore_ascii_case("enum") && value.trim().eq_ignore_ascii_case("stopsounds"))
+}
+
+#[derive(Default)]
+struct ObjectLoops {
+    serial: u64,
+    sounds: Vec<(FormId, u32)>,
+}
+
 
 /// Whose clips: the player's rig (true: the first-person one) or an actor's.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -167,6 +179,7 @@ pub struct AnimSounds {
     by_edid: HashMap<String, FormId>,
     keyed_loops: HashMap<Entity, Vec<(usize, FormId, u32)>>,
     next_keyed_loop: u32,
+    object_loops: HashMap<u32, ObjectLoops>,
     built: bool,
     /// Clip time last frame, by clip playing.
     last: HashMap<Playing, f32>,
@@ -207,6 +220,7 @@ impl Default for AnimSounds {
             by_edid: HashMap::new(),
             keyed_loops: HashMap::new(),
             next_keyed_loop: 0,
+            object_loops: HashMap::new(),
             built: false,
             last: HashMap::new(),
             worn: HashMap::new(),
@@ -723,7 +737,7 @@ fn actor_keys(
                     creature_heard(s, &mut by_actors, who, kind, list, feet.to_array());
                     continue;
                 }
-                if k.trim().split_once(':').is_some_and(|(kind, value)| kind.trim().eq_ignore_ascii_case("enum") && value.trim().eq_ignore_ascii_case("stopsounds")) {
+                if stops_animation_sounds(k) {
                     s.keyed_loops.remove(&e);
                     continue;
                 }
@@ -984,19 +998,44 @@ fn door_sounds(
 
 /// The sound keys of animation groups scripts play on objects (object_anims.rs), where
 /// the object is; sfx logs what becomes of each (`sfx: sound key …`).
-fn object_sounds(mut s: ResMut<AnimSounds>, sfx: Option<Res<Sfx>>, mut keys: MessageReader<crate::object_anims::ObjectSound>, mut out: MessageWriter<KeyedSound>) {
-    let Some(sfx) = sfx else {
-        keys.clear();
-        return;
-    };
+fn object_sounds(
+    mut s: ResMut<AnimSounds>, sfx: Option<Res<Sfx>>,
+    mut keys: MessageReader<crate::object_anims::ObjectSound>,
+    mut frames: MessageReader<crate::object_anims::ObjectSoundFrame>,
+    mut out: MessageWriter<KeyedSound>, mut loops: MessageWriter<SoundSource>,
+    mut live: Local<HashMap<u32, [f32; 3]>>,
+) {
+    let Some(sfx) = sfx else { keys.clear(); frames.clear(); return; };
     let s = &mut *s;
     build(s, &sfx);
+    live.clear();
+    for frame in frames.read() {
+        live.insert(frame.reference, frame.at);
+        let owner = s.object_loops.entry(frame.reference).or_default();
+        if owner.serial != frame.serial { owner.serial = frame.serial; owner.sounds.clear(); }
+    }
+    s.object_loops.retain(|reference, _| live.contains_key(reference));
     for k in keys.read() {
-        // A key naming no SOUN is counted by `sound`.
+        if stops_animation_sounds(&k.key) {
+            if let Some(owner) = s.object_loops.get_mut(&k.reference) { owner.sounds.clear(); }
+            continue;
+        }
         if let Some(sound) = s.sound(&k.key) {
             s.counts.object_sounds += 1;
-            debug!("anim sounds: object key {} at {:?}", k.key, k.at);
-            out.write(KeyedSound { sound, at: k.at });
+            if sfx.forms.sounds.get(&sound).is_some_and(|record| record.has("Loop")) {
+                if let Some(owner) = s.object_loops.get_mut(&k.reference) {
+                    if !owner.sounds.iter().any(|(id, _)| *id == sound) {
+                        s.next_keyed_loop = s.next_keyed_loop.wrapping_add(1);
+                        owner.sounds.push((sound, s.next_keyed_loop));
+                    }
+                }
+            } else { out.write(KeyedSound { sound, at: k.at }); }
+        }
+    }
+    for (reference, owner) in &s.object_loops {
+        let at = live[reference];
+        for &(sound, key) in &owner.sounds {
+            loops.write(SoundSource { key: SoundSource::key(OBJECT_ANIMATION_LOOP, key), sound, at, looping: true });
         }
     }
 }
@@ -1087,6 +1126,40 @@ mod tests {
         assert_eq!(sounds.keyed_loops[&b].len(), 1);
         sounds.keyed_loops.get_mut(&b).unwrap().retain(|(clip, _, _)| *clip == 20);
         assert!(sounds.keyed_loops[&b].is_empty(), "interrupted clip drops its loop");
+    }
+
+    #[test]
+    fn object_animation_loops_stop_on_sequence_change_stop_key_and_despawn() {
+        use crate::object_anims::{ObjectSound, ObjectSoundFrame};
+        let mut app = App::new();
+        app.init_resource::<AnimSounds>().add_message::<ObjectSound>().add_message::<ObjectSoundFrame>()
+            .add_message::<KeyedSound>().add_message::<SoundSource>();
+        let mut forms = fnv_combat::fx::FxForms::default();
+        forms.sounds.insert(FormId(1), fnv_combat::fx::Sound { edid: Some("LoopA".into()), flags: vec!["Loop".into()], ..default() });
+        forms.sounds.insert(FormId(2), fnv_combat::fx::Sound { edid: Some("Once".into()), ..default() });
+        app.insert_resource(Sfx::new(forms));
+        let tick = |app: &mut App, serial: Option<u64>, key: Option<&str>| {
+            let w = app.world_mut();
+            w.resource_mut::<Messages<ObjectSound>>().clear();
+            w.resource_mut::<Messages<ObjectSoundFrame>>().clear();
+            if let Some(serial) = serial { w.write_message(ObjectSoundFrame { reference: 7, serial, at: [1.0, 2.0, 3.0] }); }
+            if let Some(key) = key { w.write_message(ObjectSound { reference: 7, at: [1.0, 2.0, 3.0], key: key.into() }); }
+            w.run_system_once(object_sounds).unwrap();
+            w.resource_mut::<Messages<SoundSource>>().drain().collect::<Vec<_>>()
+        };
+        let first = tick(&mut app, Some(1), Some("LoopA"));
+        assert_eq!(first.len(), 1);
+        let repeat = tick(&mut app, Some(1), Some("LoopA"));
+        assert_eq!(repeat.len(), 1);
+        assert_eq!(first[0].key, repeat[0].key, "cycle keys must not restart or stack a loop");
+        assert_eq!(tick(&mut app, Some(1), None).len(), 1);
+        assert!(tick(&mut app, Some(2), None).is_empty(), "replacement sequence stops the old loop");
+        assert_eq!(tick(&mut app, Some(2), Some("LoopA")).len(), 1);
+        assert!(tick(&mut app, Some(2), Some("Enum: StopSounds")).is_empty());
+        assert_eq!(tick(&mut app, Some(2), Some("LoopA")).len(), 1);
+        assert!(tick(&mut app, None, None).is_empty(), "a removed/disabled object stops emitting");
+        assert!(tick(&mut app, Some(3), Some("Once")).is_empty());
+        assert_eq!(app.world_mut().resource_mut::<Messages<KeyedSound>>().drain().count(), 1);
     }
 
     fn clip(keys: &[(f32, &str)]) -> Clip {

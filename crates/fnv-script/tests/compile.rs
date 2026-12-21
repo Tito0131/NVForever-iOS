@@ -2563,3 +2563,29 @@ fn inline_declarations_in_if_testexpr_and_typed_colon_equals() {
     assert!(warnings(&c, "unknown_function").is_empty(), "{:?}", c.diags);
     assert!(c.variables.iter().any(|v| v.name == "iElem"), "{:?}", c.variables);
 }
+
+#[test]
+fn zeta_controller_patch_bytecode_matches_the_compiler() {
+    let source = r#"ScriptName DLC05ClawNPCScript
+
+Begin OnActivate
+	Return
+End
+
+Begin OnLoad
+	StopCombat
+	SetRestrained 1
+	SetPos X 3015.516357422
+	SetPos Y 4428.187988281
+	SetPos Z 6976.000000000
+	SetAngle Z 0.000000000
+End
+
+Begin GameMode
+	SetRestrained 1
+End
+"#;
+    let (compiled, _) = build(source);
+    let expected: &[u8] = &[29, 0, 0, 0, 16, 0, 8, 0, 2, 0, 8, 0, 0, 0, 0, 0, 30, 0, 0, 0, 17, 0, 0, 0, 16, 0, 6, 0, 21, 0, 83, 0, 0, 0, 23, 16, 0, 0, 243, 16, 7, 0, 1, 0, 110, 1, 0, 0, 0, 7, 16, 12, 0, 2, 0, 88, 122, 0, 0, 0, 96, 8, 143, 167, 64, 7, 16, 12, 0, 2, 0, 89, 122, 0, 0, 0, 32, 48, 76, 177, 64, 7, 16, 12, 0, 2, 0, 90, 122, 0, 0, 0, 0, 0, 64, 187, 64, 9, 16, 12, 0, 2, 0, 90, 122, 0, 0, 0, 0, 0, 0, 0, 0, 17, 0, 0, 0, 16, 0, 6, 0, 0, 0, 15, 0, 0, 0, 243, 16, 7, 0, 1, 0, 110, 1, 0, 0, 0, 17, 0, 0, 0];
+    assert_eq!(compiled.bytes, expected);
+}

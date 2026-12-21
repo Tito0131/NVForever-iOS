@@ -2,7 +2,7 @@ name: Platinum Engine - Fast iOS Integration Check
 
 on:
   push:
-    branches: [platinum-native-reconstruction, platinum-sustained-efficiency]
+    branches: [platinum-native-reconstruction, platinum-sustained-efficiency, zeta-claw-idle-followup]
     paths:
       - 'engine/**'
       - 'crates/**'

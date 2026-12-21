@@ -33,6 +33,10 @@ jobs:
         run: |
           cargo test --locked -p fnv-game --test integration jip_animaction_playgroup::
           cargo test --locked -p fnv-game --test integration npc_doors::
+          cargo test --locked -p fnv-ai --test talk a_spectator_runs_from_a_fight_that_comes_too_close
+          cargo test --locked -p fnv-script --test compile zeta_controller_patch_bytecode_matches_the_compiler
+          cargo test --locked -p fnv-game --test integration destruction_stage_blocks::
+
   presentation-regressions:
     runs-on: ubuntu-latest
     timeout-minutes: 65
@@ -57,3 +61,7 @@ jobs:
           cargo test --locked --manifest-path engine/Cargo.toml -p nvforever --lib animation_loops_keep_distinct_actor_owners_and_do_not_stack
       - name: Check idle-driven weapon attachment regression
         run: cargo test --locked --manifest-path engine/Cargo.toml -p nvforever --lib authored_idle_weapon_uses_native_parent_without_stance_overlays
+      - name: Check object animation loop lifetime and sequence regressions
+        run: |
+          cargo test --locked --manifest-path engine/Cargo.toml -p nvforever --lib object_animation_loops_stop_on_sequence_change_stop_key_and_despawn
+          cargo test --locked --manifest-path engine/Cargo.toml -p nvforever --lib object_anims::tests::

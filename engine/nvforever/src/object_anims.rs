@@ -94,6 +94,7 @@ pub struct GroupRig {
     /// `SetAnimSequenceFrequency`, so clearing overrides restores the clip's own
     /// frequency while unmodded vanilla frames do zero per-rig work [design].
     freq_overridden: bool,
+    sound_serial: u64,
 }
 
 impl GroupRig {
@@ -108,6 +109,7 @@ impl GroupRig {
             last: None,
             run_time: false,
             freq_overridden: false,
+            sound_serial: 0,
         }
     }
 
@@ -171,8 +173,17 @@ fn clamped_ended(p: &Playing) -> bool {
 /// A sound key a playing group passed: SOUN editor ID, where (game units).
 #[derive(Message, Clone, Debug)]
 pub struct ObjectSound {
+    pub reference: u32,
     pub at: [f32; 3],
     pub key: String,
+}
+
+/// A live object sequence owns any looping sound until it ends or is replaced.
+#[derive(Message, Clone, Copy, Debug)]
+pub struct ObjectSoundFrame {
+    pub reference: u32,
+    pub serial: u64,
+    pub at: [f32; 3],
 }
 
 #[derive(Resource, Default)]
@@ -248,6 +259,7 @@ fn start(
     let clip_start = clip.start;
     commands.entity(root).insert(p);
     rig.freq_overridden = overridden;
+    rig.sound_serial = rig.sound_serial.wrapping_add(1);
     rig.current = Some((group, i));
     rig.next = None;
     // From its start, keys at the start time included; shown at its end, none.
@@ -267,6 +279,7 @@ pub fn drive(
     mut script: Option<ResMut<ScriptState>>,
     mut rigs: Query<(Entity, &mut GroupRig, Option<&mut Playing>, Option<&mut RigMaterials>, &GlobalTransform)>,
     mut sounds: MessageWriter<ObjectSound>,
+    mut sound_frames: MessageWriter<ObjectSoundFrame>,
     actors: Query<&ActorRig>,
     sim: Option<Res<nvf_play::sim::SimState>>,
     mut for_actors: ResMut<ActorGroups>,
@@ -429,9 +442,13 @@ pub fn drive(
     // Ends, queued groups, live frequency overrides, and sound keys.
     for (root, mut rig, playing, mats, at) in &mut rigs {
         if started.contains(&root) {
+            sound_frames.write(ObjectSoundFrame { reference: rig.form_id, serial: rig.sound_serial, at: crate::world::bevy_to_game(at.translation()).to_array() });
             continue;
         }
         let Some(p_ref) = playing.as_deref() else { continue };
+        if !clamped_ended(p_ref) && !p_ref.held {
+            sound_frames.write(ObjectSoundFrame { reference: rig.form_id, serial: rig.sound_serial, at: crate::world::bevy_to_game(at.translation()).to_array() });
+        }
         let cycles = cycle_count(p_ref.time, p_ref.start, p_ref.stop, p_ref.cycle_type);
         let t = p_ref.sequence_time();
         let p_start = p_ref.start;
@@ -442,11 +459,14 @@ pub fn drive(
             if let Some(clip) = rig.clip(i) {
                 for (kt, k) in &clip.text_keys {
                     if passed(*kt, (t0, c0), (t, cycles), p_start) {
+                        if crate::anim_sounds::stops_animation_sounds(k) {
+                            sounds.write(ObjectSound { reference: rig.form_id, at: crate::world::bevy_to_game(at.translation()).to_array(), key: k.clone() });
+                        }
                         if let Some(key) = fnv_collide::anim::AnimSequence::sound_of(k) {
                             st.stats.sounds += 1;
                             let w = crate::world::bevy_to_game(at.translation()).to_array();
                             info!("playgroup: {} passes the sound key {key} of {} at {kt:.3} s", game.data.name(FormId(rig.form_id)), clip.name);
-                            sounds.write(ObjectSound { at: w, key: key.to_string() });
+                            sounds.write(ObjectSound { reference: rig.form_id, at: w, key: key.to_string() });
                         }
                     }
                 }
@@ -607,7 +627,7 @@ impl Plugin for ObjectAnimsPlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<ObjectAnims>()
             .init_resource::<ActorGroups>()
-            .add_message::<ObjectSound>()
+            .add_message::<ObjectSound>().add_message::<ObjectSoundFrame>()
             .add_systems(Update, (script_drawn, drive).chain().after(nvf_play::PlaySet::Scripts).before(crate::advance_animations))
             // Before physics poses the collision from it (`nvf_play::phys::pose_groups`):
             // what was drawn last frame.
@@ -678,7 +698,7 @@ mod tests {
         app.insert_resource(Time::<()>::default())
             .init_resource::<ObjectAnims>()
             .init_resource::<ActorGroups>()
-            .add_message::<ObjectSound>()
+            .add_message::<ObjectSound>().add_message::<ObjectSoundFrame>()
             .insert_resource(ScriptState::over_plugins(&[]))
             .add_systems(Update, (drive, advance_test_animations).chain());
         app

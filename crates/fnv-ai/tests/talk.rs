@@ -1346,6 +1346,14 @@ fn a_spectator_runs_from_a_fight_that_comes_too_close() {
     s.player_to(far);
     s.run_social(2.0);
     assert!(!s.events().iter().any(|e| matches!(e, AiEvent::SpectatorFlee { .. })), "{:?}", s.events());
+    // A scene controller restrained in place must not become a fleeing spectator.
+    s.player_to(close);
+    s.game.extra.entry(FormId(R_IDLE)).or_default().restrained = true;
+    let anchored = s.agent(R_IDLE).walker.feet;
+    s.run_social(1.0);
+    assert!(!s.events().iter().any(|e| matches!(e, AiEvent::SpectatorFlee { .. } | AiEvent::Flee { .. })));
+    assert_eq!(s.agent(R_IDLE).walker.feet, anchored);
+    s.game.extra.entry(FormId(R_IDLE)).or_default().restrained = false;
     // Too close: it runs, out of a combat state.
     // Between it and the room's corner, so there is room to run (it idles near the corner).
     assert!(dist(close, s.agent(R_IDLE).walker.feet) <= SPECTATOR_FLEE_DISTANCE);

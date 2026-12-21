@@ -119,6 +119,7 @@ const RUSTLE: u32 = 101;
 /// [`SoundSource::key`] kinds: a creature's conscious and movement loops.
 const CONSCIOUS: u8 = 2;
 const MOVEMENT: u8 = 3;
+const ANIMATION_LOOP: u8 = 13;
 
 /// Whose clips: the player's rig (true: the first-person one) or an actor's.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -164,6 +165,8 @@ struct Counts {
 #[derive(Resource)]
 pub struct AnimSounds {
     by_edid: HashMap<String, FormId>,
+    keyed_loops: HashMap<Entity, Vec<(usize, FormId, u32)>>,
+    next_keyed_loop: u32,
     built: bool,
     /// Clip time last frame, by clip playing.
     last: HashMap<Playing, f32>,
@@ -202,6 +205,8 @@ impl Default for AnimSounds {
     fn default() -> Self {
         AnimSounds {
             by_edid: HashMap::new(),
+            keyed_loops: HashMap::new(),
+            next_keyed_loop: 0,
             built: false,
             last: HashMap::new(),
             worn: HashMap::new(),
@@ -225,6 +230,14 @@ impl Default for AnimSounds {
 }
 
 impl AnimSounds {
+    fn start_keyed_loop(&mut self, actor: Entity, owner: usize, sound: FormId) {
+        let active = self.keyed_loops.entry(actor).or_default();
+        if !active.iter().any(|(clip, id, _)| *clip == owner && *id == sound) {
+            self.next_keyed_loop = self.next_keyed_loop.wrapping_add(1);
+            active.push((owner, sound, self.next_keyed_loop));
+        }
+    }
+
     /// Whether a footfall, a rustle or a creature sound (`channel`: [`FOOT`], [`RUSTLE`]
     /// or the creature sound type) of `who` may sound now; marks it if so.
     fn step_due(&mut self, who: Who, channel: u32) -> bool {
@@ -698,6 +711,10 @@ fn actor_keys(
             }
         }
         let mut heard: Vec<(&Clip, KeySound)> = Vec::new();
+        // An interrupted or replaced clip relinquishes the loops it started.
+        if let Some(active) = s.keyed_loops.get_mut(&e) {
+            active.retain(|(owner, _, _)| actor_sound_sources(bp, lo).any(|(clip, _)| Arc::as_ptr(clip) as usize == *owner));
+        }
         for (clip, phase) in actor_sound_sources(bp, lo) {
             let now = clip.start + phase.clamp(0.0, 1.0) * clip.length();
             for k in keys_of(&s.last, &mut seen, (who, Arc::as_ptr(clip) as usize, 0), clip, now, false) {
@@ -706,9 +723,24 @@ fn actor_keys(
                     creature_heard(s, &mut by_actors, who, kind, list, feet.to_array());
                     continue;
                 }
-                if let Some(k) = parse(k) {
-                    heard.push((clip, k));
+                if k.trim().split_once(':').is_some_and(|(kind, value)| kind.trim().eq_ignore_ascii_case("enum") && value.trim().eq_ignore_ascii_case("stopsounds")) {
+                    s.keyed_loops.remove(&e);
+                    continue;
                 }
+                if let Some(key) = parse(k) {
+                    if let KeySound::Sound(edid) = key {
+                        if let Some(sound) = s.sound(edid).filter(|id| sfx.forms.sounds.get(id).is_some_and(|sound| sound.has("Loop"))) {
+                            s.start_keyed_loop(e, Arc::as_ptr(clip) as usize, sound);
+                            continue;
+                        }
+                    }
+                    heard.push((clip, key));
+                }
+            }
+        }
+        if let Some(active) = s.keyed_loops.get(&e) {
+            for &(_, sound, key) in active {
+                loops.write(SoundSource { key: SoundSource::key(ANIMATION_LOOP, key), sound, at: feet.to_array(), looping: true });
             }
         }
         if heard.is_empty() {
@@ -747,6 +779,7 @@ fn actor_keys(
     }
     s.last.retain(|(w, _, _), _| matches!(w, Who::Player(_)));
     s.last.extend(seen.drain(..));
+    s.keyed_loops.retain(|actor, _| moved.contains_key(actor));
     s.last_pos = moved;
 }
 
@@ -1037,6 +1070,24 @@ mod tests {
     use super::*;
     use bevy::ecs::system::RunSystemOnce;
     use fnv_actor::anim_sounds::Gait;
+
+    #[test]
+    fn animation_loops_keep_distinct_actor_owners_and_do_not_stack() {
+        let mut world = World::new();
+        let a = world.spawn_empty().id();
+        let b = world.spawn_empty().id();
+        let mut sounds = AnimSounds::default();
+        let sound = FormId(42);
+        sounds.start_keyed_loop(a, 10, sound);
+        sounds.start_keyed_loop(a, 10, sound);
+        sounds.start_keyed_loop(b, 10, sound);
+        assert_eq!(sounds.keyed_loops[&a].len(), 1);
+        assert_ne!(sounds.keyed_loops[&a][0].2, sounds.keyed_loops[&b][0].2);
+        sounds.keyed_loops.remove(&a); // StopSounds belongs to this actor.
+        assert_eq!(sounds.keyed_loops[&b].len(), 1);
+        sounds.keyed_loops.get_mut(&b).unwrap().retain(|(clip, _, _)| *clip == 20);
+        assert!(sounds.keyed_loops[&b].is_empty(), "interrupted clip drops its loop");
+    }
 
     fn clip(keys: &[(f32, &str)]) -> Clip {
         Clip {

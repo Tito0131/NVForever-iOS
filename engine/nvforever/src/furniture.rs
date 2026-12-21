@@ -131,6 +131,15 @@ fn refused(refusal: Refusal, detail: impl Into<String>) -> PlanError {
     PlanError { refusal, detail: detail.into() }
 }
 
+/// A furniture sequence reused as its own idle must hold its authored loop,
+/// rather than replaying the approach/pickup/crawl from the beginning.
+fn embedded_furniture_loop(start: f32, stop: f32, keys: &[(f32, String)]) -> Option<(f32, f32)> {
+    let begin = keys.iter().find(|(_, k)| k.trim().eq_ignore_ascii_case("startloop"))?.0;
+    let end = keys.iter().find(|(t, k)| *t > begin && k.trim().eq_ignore_ascii_case("endloop"))?.0;
+    (begin.is_finite() && end.is_finite() && begin >= start && end <= stop && end > begin)
+        .then_some((begin, end))
+}
+
 /// Who uses the furniture, as the IDLE conditions need it.
 #[derive(Debug, Clone, Copy)]
 struct Who {
@@ -355,7 +364,17 @@ impl Furnishings {
         let pick = |tree: &UseIdles, s: u8| tree.pick_in(&Self::user(&entry, furniture, base, who, s), game);
         let on = pick(&self.tree, state::GETTING_ON).ok_or_else(|| refused(Refusal::NoClip, format!("no clip for getting onto marker {}", entry.marker_id)))?;
         let get_on = ctx.clip(&on.clip).ok_or_else(|| missing(&format!("{} does not load", on.clip)))?;
-        let (stay, stay_path) = pick(&self.tree, state::LOOP).and_then(|p| Some((ctx.clip(&p.clip)?, p.clip))).unzip();
+        let (mut stay, stay_path) = pick(&self.tree, state::LOOP).and_then(|p| Some((ctx.clip(&p.clip)?, p.clip))).unzip();
+        if stay_path.as_deref().is_some_and(|path| path.eq_ignore_ascii_case(&on.clip)) {
+            if let Some(clip) = stay.as_mut() {
+                if let Some((start, stop)) = embedded_furniture_loop(clip.start, clip.stop, &clip.text_keys) {
+                    let mut held = (**clip).clone();
+                    held.start = start;
+                    held.stop = stop;
+                    *clip = Arc::new(held);
+                }
+            }
+        }
         let ends = clip_ends(&get_on);
         let standing_yaw = ends.start.yaw;
         let loop_yaw = stay.as_ref().map_or(standing_yaw, |c| clip_body(c, c.start).yaw);
@@ -1081,6 +1100,17 @@ mod tests {
 
     /// The numbers of `chair_forwardenter`, `chair_forwardexit` and Doc Mitchell's
     /// `SpecialIdle_NVDocChairFrontExit` (furniture.md §4; Bip01 from the KF's B-spline).
+    #[test]
+    fn reused_furniture_sequences_hold_only_the_embedded_loop() {
+        // Zeta's supplied crawl and claw timelines, without copyrighted assets.
+        for (stop, begin, end) in [(10.0, 9.666666, 9.966667), (30.333334, 30.0, 30.3)] {
+            let keys = vec![(0.0, "start".into()), (begin, "startloop".into()), (end, "Endloop".into()), (stop, "end".into())];
+            assert_eq!(embedded_furniture_loop(0.0, stop, &keys), Some((begin, end)));
+        }
+        assert_eq!(embedded_furniture_loop(0.0, 10.0, &[]), None);
+        assert_eq!(embedded_furniture_loop(0.0, 10.0, &[(9.0, "startloop".into()), (11.0, "endloop".into())]), None);
+    }
+
     #[test]
     fn exits_start_where_the_body_sits() {
         let at = |x: f32, y: f32| BodyAt { bip01: [x, y, 0.0], yaw: 0.0 };

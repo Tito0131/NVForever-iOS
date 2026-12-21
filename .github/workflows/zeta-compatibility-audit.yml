@@ -51,3 +51,7 @@ jobs:
         run: cargo test --locked --manifest-path engine/Cargo.toml -p nvforever --lib authored_furniture_attachment_takes_precedence_until_cleared
       - name: Run animation state regression
         run: cargo test --locked --manifest-path engine/Cargo.toml -p nvforever --lib missing_group_does_not_clear_a_live_scripted_sequence
+      - name: Check Zeta furniture loop and animation audio ownership regressions
+        run: |
+          cargo test --locked --manifest-path engine/Cargo.toml -p nvforever --lib reused_furniture_sequences_hold_only_the_embedded_loop
+          cargo test --locked --manifest-path engine/Cargo.toml -p nvforever --lib animation_loops_keep_distinct_actor_owners_and_do_not_stack

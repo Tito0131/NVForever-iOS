@@ -25,3 +25,33 @@ Scope: the supplied converted Zeta ESM and original user-provided Zeta archive; 
 - Do not describe this static audit as device validation. The exact branch needs passing compilation/regression checks and the real DLC needs clean-start and existing-save testing: hold-cell gate, release switch single activation and physical movement, log spin, claw animation orientation and audio, all generator stage progress (including death-ray core), linked activator state, streaming, and save/reload.
 - One-time activation policy is content-specific: the supplied modified holding-cell script explicitly resets its State to 0. If a release button must be irrevocably one-shot, implement that policy in the companion plugin after confirming the loaded revision. Do not globally change how activation toggles work.
 - A static audit cannot guarantee no later engine issue; neither non-Zeta assets, all possible player paths, nor every save-state transition were executed. No IPA has been launched from this audit.
+
+## December 21 device follow-up
+
+User reports: cell release works and switches animate, but explosion visuals/audio,
+Sally vent progression, claw placement, compass pips, and mobile mod controls remain faulty.
+
+Confirmed from the supplied assets: Sally's crawl is 10 s, with embedded loop
+9.666666–9.966667 s; the quest only decrements a 10.5 s timer during GetSitting 2.
+The claw pickup is 30.333334 s, with embedded loop 30.0–30.3 s and StopSounds cues
+at 16 s and 29.933332 s. Furniture reused the entire entry clip as its stay loop;
+actor animation audio ignored StopSounds and sent keyed looping sounds as one-shots.
+
+Changes: constrain same-path furniture stay clips to valid authored loop keys;
+route actor animation SOUN loops through individually owned SoundSource entries,
+clear them on StopSounds or clip interruption, and discard absent actors' entries;
+give mobile mod buttons stable minimum widths and nonwrapping captions; refresh
+complete retained compass marker geometry. The compass change requires screenshot
+comparison and is not a confirmed diagnosis of the reported HUD regression.
+
+Companion 0.1.4 changes only the first Sally vent timer comparison from ==2 to >=2,
+in SCDA and SCTX of SCPT 0100096D. Precisely two bytes differ from 0.1.3; plugin
+inventory reports no errors/warnings. The reproducible patcher rejects other input
+revisions. It does not reset saved quest state or claim to fix effects/claw alignment.
+
+The generator EXPL still names the correct supplied 2.5 s effect NIF. Its inherited
+light, two sounds, and image-space modifier have identical IDs and EDIDs in the
+supplied Fallout3/FalloutNV masters; these four links are not evidence of a mapping
+fault. Missing particles/effect rendering and exact claw alignment remain open.
+No Rust toolchain is installed in this executor; compilation and Rust regressions
+must pass CI. No full Fallout 3 behavior parity or device validation is claimed.

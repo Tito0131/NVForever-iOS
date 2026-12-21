@@ -273,8 +273,13 @@ fn styled_button(
     enabled: bool,
     selected: bool,
 ) {
+    let caption = s.into();
+    // Give flex layout a stable intrinsic width before text measurement.
+    // Short controls must never collapse into a column of characters.
+    let caption_width = caption.chars().count() as f32 * 10.0 + 20.0;
     let mut child = p.spawn((
         Node {
+            min_width: Val::Px(caption_width),
             min_height: Val::Px(44.0),
             flex_shrink: 0.0,
             padding: UiRect::axes(Val::Px(10.0), Val::Px(3.0)),
@@ -295,12 +300,14 @@ fn styled_button(
         child.insert((Button, a));
     }
     child.with_children(|p| {
-        text(
-            p,
-            s,
-            15.0,
-            INK.with_alpha(if enabled || selected { 1.0 } else { 0.5 }),
-        )
+        p.spawn((
+            Text::new(caption),
+            TextFont { font_size: FontSize::Px(15.0), ..default() },
+            TextLayout::linebreak(LineBreak::NoWrap),
+            TextColor(INK.with_alpha(if enabled || selected { 1.0 } else { 0.5 })),
+            Node { flex_shrink: 0.0, ..default() },
+            Pickable::IGNORE,
+        ));
     });
 }
 fn row() -> Node {

@@ -1010,8 +1010,17 @@ fn draw(
             let left = mark_left(mark, x, image_of(mark).is_some());
             let colour = colour_of(mark, x, k);
             if let Ok((mut node, image, fill)) = nodes.get_mut(entity) {
-                let left = u(left);
-                if node.left != left { node.left = left; }
+                // Retained entities must receive the complete current geometry,
+                // including the actor-tick box and the no-texture fallback.
+                let picture = image.is_some();
+                let (bx, by, bw, bh) = if picture { mark_box(mark, left) } else {
+                    (left, if matches!(mark, Mark::Actor | Mark::Hostile | Mark::Companion) { 10.0 } else { 40.0 }, 4.0, 12.0)
+                };
+                let wanted = at(bx, by, bw, bh);
+                if node.left != wanted.left { node.left = wanted.left; }
+                if node.top != wanted.top { node.top = wanted.top; }
+                if node.width != wanted.width { node.width = wanted.width; }
+                if node.height != wanted.height { node.height = wanted.height; }
                 set_compass_ink(image, fill, colour);
             }
             if let Some((r, bar)) = bar {

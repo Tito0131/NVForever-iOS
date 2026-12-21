@@ -385,7 +385,12 @@ pub fn drive(
             if fresh {
                 info!("playgroup: {who} plays {group}: its model has no sequence of that name");
             }
-            game.anims.set_playing(r.on, None);
+            // A rejected request does not stop the sequence actually running.
+            // Preserve its group for IsAnimPlaying (including a valid request
+            // earlier in this frame, whose Playing component is deferred).
+            let active = started.contains(&root)
+                || playing.as_deref().is_some_and(|p| !clamped_ended(p) && !p.held);
+            game.anims.set_playing(r.on, if active { rig.current.map(|(group, _)| group) } else { None });
             // Not what it shows when drawn again (#2420).
             if let Some(n) = r.name.as_deref() {
                 game.anims.not_in_model(r.on, n);
@@ -704,6 +709,27 @@ mod tests {
             name: Some(name.to_string()),
             start: Start::Immediate,
         });
+    }
+
+    #[test]
+    fn missing_group_does_not_clear_a_live_scripted_sequence() {
+        let mut app = test_app();
+        let ref_id = 0x0001_00A1;
+        let forward = make_clip("Forward", 0.0, 4.0, 1.0, CLAMP);
+        let model = make_model(vec![forward], None);
+        let root = app.world_mut()
+            .spawn((GroupRig::new(ref_id, model, "test.nif", HashMap::new()), GlobalTransform::default()))
+            .id();
+        // The activator asks for a valid clip and a missing one in one update.
+        queue_play_group(&mut app, ref_id, 2, "Forward");
+        queue_play_group(&mut app, ref_id, 99, "Open");
+        step_app(&mut app, 0.1);
+        assert_eq!(app.world().get::<Playing>(root).unwrap().name, "Forward");
+        assert_eq!(app.world().resource::<ScriptState>().rt.as_ref().unwrap().game.anims.playing(FormId(ref_id)), Some(2));
+        // A later missing request must not interrupt the first clip either.
+        queue_play_group(&mut app, ref_id, 99, "Open");
+        step_app(&mut app, 0.1);
+        assert_eq!(app.world().resource::<ScriptState>().rt.as_ref().unwrap().game.anims.playing(FormId(ref_id)), Some(2));
     }
 
     #[test]

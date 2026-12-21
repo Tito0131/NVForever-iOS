@@ -740,3 +740,18 @@ fn a_save_with_the_player_disabled_loads_with_the_player_enabled() {
     h.activate(FormId::PLAYER_REF, FormId(REF_PLAYER_LOAD), ActMode::Hand).unwrap();
     assert_eq!(teleports(&h, REF_PLAYER_LOAD), 1);
 }
+
+#[test]
+fn walking_through_an_open_physical_door_does_not_toggle_or_refuse_it() {
+    let f = fixture();
+    let mut g = game(&f);
+    let npc = FormId(NPC_REF);
+    let door = FormId(REF_PLAYER);
+    assert_eq!(g.npc_door(npc, door), DoorAnswer::Refused);
+    assert!(g.set_ref_open(door, true).unwrap());
+    let used_before = used(&g, REF_PLAYER);
+    assert_eq!(g.npc_door(npc, door), DoorAnswer::Let);
+    assert_eq!(used(&g, REF_PLAYER), used_before);
+    assert!(g.world.peek(door).unwrap().open);
+    assert!(!g.refused_doors(npc).contains(&door.0));
+}

@@ -78,7 +78,8 @@
       "7": "FastForward", "8": "FastBackward", "9": "FastLeft", "10": "FastRight", "15": "TurnLeft",
       "17": "Aim", "18": "AimUp", "19": "AimDown", "20": "AimIS", "21": "AimISUp", "22": "AimISDown",
       "24": "Equip", "25": "Unequip", "44": "Attack4", "47": "Attack4IS", "50": "Attack5",
-      "62": "Attack7", "201": "JamB", "223": "Stagger", "227": "JumpStart", "228": "JumpLoop"
+      "62": "Attack7", "177": "ReloadA", "178": "ReloadB", "179": "ReloadC",
+      "180": "ReloadD", "181": "ReloadE", "182": "ReloadF", "201": "JamB", "223": "Stagger", "227": "JumpStart", "228": "JumpLoop"
     },
     "sex": {"0": "Male", "1": "Female"},
     "form_type": {"27": "Container"},

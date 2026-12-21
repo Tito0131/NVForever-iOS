@@ -238,6 +238,10 @@ pub struct WeaponHold {
     pub hold: bool,
     /// The node the `Weapon` node hangs from now.
     pub parent: usize,
+    /// The original skeleton parent, before the combat stance reparents Weapon.
+    native_parent: usize,
+    /// A furniture clip explicitly animates Weapon; its own attachment wins.
+    authored_parent: Option<usize>,
     /// Test aid: draw and holster every `period` seconds; the time into the cycle.
     pub test: Option<(f32, f32)>,
     /// [design, #2512] Model targets and the shapes whose visibility they control.
@@ -265,7 +269,7 @@ pub struct WeaponHold {
 
 impl WeaponHold {
     pub fn new(stance: Arc<Stance>, drawn: bool, skel_parent: usize) -> WeaponHold {
-        WeaponHold { stance, anim: WeaponAnim::new(drawn), drawn, hold: false, parent: skel_parent, test: None, visibility: WeaponVisibility::default(), visibility_stage: None, back: Vec::new(), parts: Vec::new(), parts_in_hand: None, crouched: false, prev_crouched: false, logged: Vec::new(), body: false }
+        WeaponHold { stance, anim: WeaponAnim::new(drawn), drawn, hold: false, parent: skel_parent, native_parent: skel_parent, authored_parent: None, test: None, visibility: WeaponVisibility::default(), visibility_stage: None, back: Vec::new(), parts: Vec::new(), parts_in_hand: None, crouched: false, prev_crouched: false, logged: Vec::new(), body: false }
     }
 
     /// Crouch with the weapon or stand up with it (the actor's locomotion sneaking,
@@ -392,8 +396,32 @@ impl WeaponHold {
         self.set_layers(player, true);
     }
 
+    /// Clear a transient authored attachment before choosing this frame's clips.
+    pub fn clear_authored_weapon(&mut self) {
+        self.authored_parent = None;
+    }
+
+    /// An explicit Weapon track in a furniture KF owns its transform and attachment.
+    /// Ordinary sitting clips without this track retain the normal holster overlay.
+    /// A PRN key may select a parent; absent one, use the skeleton's original parent.
+    pub fn furniture_weapon_layers(&mut self, player: &mut BlendPlayer, clip: &BoundClip, phase: f32) {
+        if self.stance.no_weapon_node || !clip.tracks.iter().any(|(node, _, _)| *node == self.stance.weapon_node) {
+            self.weapon_layers(player);
+            return;
+        }
+        let time = clip.clip.start + (clip.clip.stop - clip.clip.start) * phase.clamp(0.0, 1.0);
+        self.authored_parent = Some(clip.clip.text_keys.iter().rev()
+            .filter(|(at, _)| *at <= time)
+            .find_map(|(_, key)| fnv_actor::weapon::prn_bone(key).and_then(|bone| self.stance.bones.get(&bone).copied()))
+            .filter(|&parent| parent != self.stance.weapon_node)
+            .unwrap_or(self.native_parent));
+        player.set_rest(self.stance.weapon_node, None);
+        // The furniture layer already contains the track. Do not add stance layers 2/3.
+    }
+
     /// The node the weapon should hang from now, if the skeleton has that bone.
     pub fn parent_node(&self) -> Option<usize> {
+        if self.authored_parent.is_some() { return self.authored_parent; }
         let st = &self.stance;
         st.bones.get(self.anim.parent(&st.holster, &st.drawn, st.facts_for(self.crouched))).copied()
     }
@@ -680,6 +708,16 @@ mod tests {
         ]);
         let bones = HashMap::from([("Bip01 Pelvis".to_string(), 3), ("Bip01 R Hand".to_string(), 7)]);
         Arc::new(Stance { prefix: "1hp".into(), clips: BTreeMap::new(), weapon_only: BTreeMap::new(), sneak_facts: facts.clone(), facts, holster: "Bip01 Pelvis".into(), drawn: "Bip01 R Hand".into(), weapon_node: 8, no_weapon_node: false, bones, weapon_rest: None, sneak_weapon_rest: None, grip: None, sneak_grip: None, holstered_off: Vec::new(), moves: Arc::default(), folder: r"meshes\characters\_male".into(), sneak: BTreeMap::new(), sneak_weapon_only: BTreeMap::new() })
+    }
+
+    #[test]
+    fn authored_furniture_attachment_takes_precedence_until_cleared() {
+        let mut w = WeaponHold::new(stance(), false, 7);
+        assert_eq!(w.parent_node(), Some(3));
+        w.authored_parent = Some(7);
+        assert_eq!(w.parent_node(), Some(7));
+        w.clear_authored_weapon();
+        assert_eq!(w.parent_node(), Some(3));
     }
 
     #[test]

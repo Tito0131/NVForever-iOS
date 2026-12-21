@@ -2575,10 +2575,10 @@ End
 Begin OnLoad
 	StopCombat
 	SetRestrained 1
-	SetPos X 3015.516357422
-	SetPos Y 4428.187988281
-	SetPos Z 6976.000000000
-	SetAngle Z 0.000000000
+	SetPos X 3015.516357421875
+	SetPos Y 4428.18798828125
+	SetPos Z 6976.0
+	SetAngle Z 0.0
 End
 
 Begin GameMode

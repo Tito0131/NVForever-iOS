@@ -61,9 +61,9 @@ def claw_script(position, angle):
     lines = ['StopCombat', 'SetRestrained 1']
     for axis, value in zip('XYZ', position):
         setup += stmt(0x1007, struct.pack('<Hcc d', 2, axis.encode(), b'z', value))
-        lines.append(f'SetPos {axis} {value:.9f}')
+        lines.append(f'SetPos {axis} {value!r}')
     setup += stmt(0x1009, struct.pack('<Hcc d', 2, b'Z', b'z', angle))
-    lines.append(f'SetAngle Z {angle:.9f}')
+    lines.append(f'SetAngle Z {angle!r}')
     # OnLoad recovers an already-displaced controller. GameMode keeps it restrained
     # in existing saves; scripted furniture idles remain available.
     # OnActivate has an optional parameter count, unlike OnLoad / GameMode.

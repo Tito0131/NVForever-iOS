@@ -200,7 +200,8 @@ impl Game<'_> {
     pub fn refused_doors(&self, actor: FormId) -> Vec<u32> {
         self.door_gates
             .iter()
-            .filter(|((a, _), g)| *a == actor && g.answer == DoorAnswer::Refused && self.time < g.until)
+            .filter(|((a, door), g)| *a == actor && g.answer == DoorAnswer::Refused
+                && self.time < g.until && !self.physical_door_open(*door))
             .map(|((_, d), _)| d.0)
             .collect()
     }

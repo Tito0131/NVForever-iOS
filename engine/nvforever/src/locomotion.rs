@@ -1142,6 +1142,7 @@ type ActorAnimItem<'w, 's> = bevy::ecs::query::QueryItem<'w, 's, ActorAnimParts>
 fn drive_one(item: &mut ActorAnimItem<'_, '_>, bones: &Query<Ref<Transform>>, retained: bool, dt: f32, now: f32, scratch: &mut Vec<(usize, Transform)>, out: &mut Vec<(Entity, Transform)>, cost: &mut ActorAnimCost) {
     let (lo, player, weapon, dying, flinch, seated, idle, pose, creature, name, talk) = item;
     let (flinch, seated, idle, name, talk) = (*flinch, *seated, *idle, *name, *talk);
+    if let Some(w) = weapon.as_deref_mut() { w.clear_authored_weapon(); }
     // Set below for a standing actor's idle only.
     player.over_movement = 0;
     player.pose_only = None;
@@ -1187,15 +1188,15 @@ fn drive_one(item: &mut ActorAnimItem<'_, '_>, bones: &Query<Ref<Transform>>, re
     if let Some((clip, phase)) = seated.and_then(|s| s.pose.clone()) {
         // Getting onto, on, or getting off furniture (`furniture.rs`): its clip, and
         // over it the idle the actor plays there (a seated speaker's gesture). The
-        // weapon stays where its stance hangs it, following that bone.
+        // weapon stays where its stance hangs it unless the authored clip drives it.
         player.layers = Default::default();
-        player.layers[0] = Some(Layer { clip, phase, weight: 1.0 });
         if let Some(w) = weapon.as_mut() {
             if !w.hold {
                 w.step(dt);
             }
-            w.weapon_layers(player);
+            w.furniture_weapon_layers(player, &clip, phase);
         }
+        player.layers[0] = Some(Layer { clip, phase, weight: 1.0 });
         if let Some(i) = idle {
             i.layers(player);
         }

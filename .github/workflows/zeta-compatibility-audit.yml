@@ -30,7 +30,9 @@ jobs:
         with:
           toolchain: stable
       - name: Run engine script and NPC door regressions
-        run: cargo test --locked -p fnv-game --test jip_animaction_playgroup --test npc_doors
+        run: |
+          cargo test --locked -p fnv-game --test integration jip_animaction_playgroup::
+          cargo test --locked -p fnv-game --test integration npc_doors::
   presentation-regressions:
     runs-on: ubuntu-latest
     timeout-minutes: 65

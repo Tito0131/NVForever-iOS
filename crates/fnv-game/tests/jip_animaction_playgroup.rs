@@ -77,8 +77,10 @@ struct Fixture {
     refs: RefTable,
 }
 
-fn fixture() -> Fixture {
-    let plugins = vec![Plugin::parse(&plugin_bytes(), "JipAnimEvents.esm".into()).unwrap()];
+fn fixture() -> Fixture { fixture_named("JipAnimEvents.esm") }
+
+fn fixture_named(name: &str) -> Fixture {
+    let plugins = vec![Plugin::parse(&plugin_bytes(), name.into()).unwrap()];
     let lo = LoadOrder::new(&plugins).unwrap();
     let schema = Schema::load_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/../../schemas/fnv")).unwrap();
     let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../schemas/script/functions.json");
@@ -345,4 +347,30 @@ fn scripted_switch_animation_survives_default_activation() {
     assert_eq!(g.anims.asked(on), Some((3, "Forward")));
     assert_eq!(g.anim_group_name(177).as_deref(), Some("ReloadA"));
     assert_eq!(g.anim_group_name(182).as_deref(), Some("ReloadF"));
+}
+
+#[test]
+fn zeta_legacy_and_native_reload_codes_share_object_animation_state() {
+    use fnv_game::functions::{Args, Ctx};
+    use fnv_script::vm::{ArgValue, Value};
+    let f = fixture_named("Zeta.esm");
+    let mut g = game(&f);
+    g.anims.driven = true;
+    let ctx = Ctx {
+        unit: "legacy test".into(), opcode: 0x1013, on: Some(FormId(ACTI_REF)),
+        self_ref: None, action_ref: None, quest: None, inst: None, in_condition: false,
+    };
+    for (legacy, native) in (142u16..=147).zip(177u16..=182) {
+        fnv_game::anims::play_group(&mut g, &ctx, &Args(&[ArgValue::Enum(legacy), ArgValue::Value(Value::Num(1.0))])).unwrap();
+        let request = g.anims.requests.last().unwrap();
+        assert_eq!(request.group, legacy);
+        assert_eq!(request.name.as_deref(), Some(format!("Reload{}", char::from(b'A' + (legacy - 142) as u8)).as_str()));
+        assert_eq!(fnv_game::anims::is_anim_playing(&mut g, &ctx, &Args(&[ArgValue::Enum(native)])).unwrap().num(), 1.0);
+        g.anims.set_playing(FormId(ACTI_REF), Some(native));
+        assert_eq!(fnv_game::anims::is_anim_playing(&mut g, &ctx, &Args(&[ArgValue::Enum(legacy)])).unwrap().num(), 1.0);
+    }
+    let f = fixture();
+    let mut g = game(&f);
+    g.anims.set_playing(FormId(ACTI_REF), Some(142));
+    assert_eq!(fnv_game::anims::is_anim_playing(&mut g, &ctx, &Args(&[ArgValue::Enum(177)])).unwrap().num(), 0.0);
 }

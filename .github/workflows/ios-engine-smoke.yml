@@ -21,7 +21,7 @@ on:
         options: [macos-15-intel, macos-15, xcode-27, macos-26-intel]
         default: macos-15-intel
   push:
-    branches: [mojave-engine-integration, mojave-0.0.29-dev, mojave-0.0.30-dev, mojave-0.0.31-dev, platinum-native-reconstruction, platinum-sustained-efficiency, platinum-thermal-isolation]
+    branches: [mojave-engine-integration, mojave-0.0.29-dev, mojave-0.0.30-dev, mojave-0.0.31-dev, platinum-native-reconstruction, platinum-sustained-efficiency, platinum-thermal-isolation, zeta-runtime-compatibility-458]
     paths:
       - '.github/workflows/ios-engine-smoke.yml'
       - 'docs/platinum-ipa-milestone.txt'

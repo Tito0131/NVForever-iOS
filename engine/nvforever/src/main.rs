@@ -1212,6 +1212,15 @@ fn damaged_archives(broken: &[(String, String)]) -> Option<(String, String)> {
 /// plugins; loose files override them all).
 fn report_archives(data: Res<GameData>, world: Res<WorldData>) {
     info!("archives: {}", data.vfs.archives().collect::<Vec<_>>().join(", "));
+    // Log the actual parsed plugin, not the mod-manager selection. A small
+    // startup-only fingerprint distinguishes a stale Zeta ESM from a new
+    // companion revision without per-frame hashing or exposing user paths.
+    for (index, plugin) in world.lo.plugins.iter().enumerate() {
+        if plugin.name.eq_ignore_ascii_case("Zeta.esm") {
+            info!("zeta compatibility: loaded plugin={} index={index:02X} bytes={} serialized_sha256={}",
+                plugin.name, plugin.file_size, fnv_util::sha256::hex(&plugin.to_bytes()));
+        }
+    }
     // Read before the log was up: said now. A broken mod's files are skipped, not fatal.
     for (name, why) in data.vfs.skipped() {
         warn!("skipped {name}: cannot be read: {why}");

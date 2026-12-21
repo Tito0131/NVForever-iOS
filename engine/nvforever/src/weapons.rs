@@ -428,6 +428,9 @@ impl WeaponHold {
             .filter(|layer| layer.weight >= 0.5 && layer.clip.tracks.iter().any(|(node, _, _)| *node == self.stance.weapon_node))
             .max_by(|a, b| a.weight.total_cmp(&b.weight)).cloned();
         if let Some(layer) = authored {
+            // A furniture base pose also lives in layers 0/1. An explicit idle
+            // Weapon track must replace it, rather than average with it.
+            player.over_movement |= (1 << first) | (1 << (first + 1));
             player.layers[2] = None;
             player.layers[3] = None;
             self.furniture_weapon_layers(player, &layer.clip, layer.phase);
@@ -743,6 +746,8 @@ mod tests {
         player.layers[crate::idles::IDLE_LAYER] = Some(layer);
         w.idle_weapon_layers(&mut player);
         assert_eq!(w.parent_node(), Some(7));
+        let idle = crate::idles::IDLE_LAYER;
+        assert_eq!(player.over_movement & (1 << idle), 1 << idle);
         assert!(player.layers[2].is_none() && player.layers[3].is_none());
     }
 

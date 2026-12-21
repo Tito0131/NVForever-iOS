@@ -276,6 +276,21 @@ fn group_code(a: &Args, i: usize) -> Option<u16> {
     }
 }
 
+/// Resolve the legacy Fallout 3 reload enum in Zeta's object-clip namespace.
+/// Match the original and recompiled native enum values without affecting actor
+/// groups or changing the code already stored in an existing save.
+fn zeta_reload_native(g: &Game, on: FormId, group: u16) -> Option<u16> {
+    let canonical = match group {
+        142..=147 => group + 35,
+        177..=182 => group,
+        _ => return None,
+    };
+    crate::functions::base_of(g, on)
+        .filter(|base| g.data.sig(*base).as_ref() == Some(b"ACTI")
+            && g.data.form_plugins(*base).iter().any(|p| p.eq_ignore_ascii_case("Zeta.esm")))
+        .map(|_| canonical)
+}
+
 /// `ref.PlayGroup group flag`: play an animation group on the calling reference
 /// [documented: GECK wiki PlayGroup].
 pub fn play_group(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, String> {
@@ -286,13 +301,7 @@ pub fn play_group(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, String> {
     // bytecodes (142-147). These are object sequences in that content, not
     // FNV character attack groups. Scope the compatibility alias to Zeta
     // activator bases and keep the original code for IsAnimPlaying.
-    let name = if (142..=147).contains(&group) && crate::functions::base_of(g, on)
-        .is_some_and(|base| g.data.sig(base).as_ref() == Some(b"ACTI")
-            && g.data.form_plugins(base).iter().any(|p| p.eq_ignore_ascii_case("Zeta.esm"))) {
-        Some(format!("Reload{}", char::from(b'A' + (group - 142) as u8)))
-    } else {
-        g.anim_group_name(group)
-    };
+    let name = g.anim_group_name(zeta_reload_native(g, on, group).unwrap_or(group));
     g.ask_anim(AnimRequest { on, group, name, start });
     none()
 }
@@ -337,7 +346,8 @@ pub(crate) fn call_ext(g: &mut Game, name: &str, subject: Option<FormId>, args: 
 pub fn is_anim_playing(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, String> {
     let on = ctx.subject()?;
     if let Some(playing) = g.anims.playing(on) {
-        return yes(group_code(a, 0).is_none_or(|want| playing == want));
+        return yes(group_code(a, 0).is_none_or(|want| playing == want
+            || zeta_reload_native(g, on, playing).is_some_and(|native| zeta_reload_native(g, on, want) == Some(native))));
     }
     let Some(body) = g.anim_state(on).and_then(|s| s.group) else { return none() };
     yes(match group_code(a, 0) {

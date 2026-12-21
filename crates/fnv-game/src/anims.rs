@@ -243,7 +243,13 @@ impl Game<'_> {
         }
         let base = crate::functions::base_of(self, r);
         let animated = base.is_some_and(|b| self.data.sig(b).as_ref() == Some(b"ACTI") && !self.data.radio_receivers.contains(&b));
-        if animated {
+        // A scripted switch may PlayGroup Forward and then Activate itself to fire
+        // its linked objects. The default action changes the state, but must not
+        // replace that explicit sequence with a speculative Open/Close request.
+        let explicit_pending = self.anims.requests.iter().rev().find(|a| a.on == r)
+            .is_some_and(|a| a.group != OPEN_GROUP && a.group != CLOSE_GROUP
+                && a.name.as_deref().is_some_and(|n| !n.eq_ignore_ascii_case("Open") && !n.eq_ignore_ascii_case("Close")));
+        if animated && !explicit_pending {
             let name = if open { "Open" } else { "Close" };
             // A code of its own when the table has none for the name [design: the
             // engine plays by name; IsAnimPlaying compares codes].
@@ -276,7 +282,17 @@ pub fn play_group(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, String> {
     let on = ctx.subject()?;
     let group = group_code(a, 0).ok_or("parameter 1 is not an animation group")?;
     let start = Start::from_flag(a.num_or(1, 0.0) as i32);
-    let name = g.anim_group_name(group);
+    // A converted Fallout 3 Zeta plugin may still carry FO3 ReloadA-F
+    // bytecodes (142-147). These are object sequences in that content, not
+    // FNV character attack groups. Scope the compatibility alias to Zeta
+    // activator bases and keep the original code for IsAnimPlaying.
+    let name = if (142..=147).contains(&group) && crate::functions::base_of(g, on)
+        .is_some_and(|base| g.data.sig(base).as_ref() == Some(b"ACTI")
+            && g.data.form_plugins(base).iter().any(|p| p.eq_ignore_ascii_case("Zeta.esm"))) {
+        Some(format!("Reload{}", char::from(b'A' + (group - 142) as u8)))
+    } else {
+        g.anim_group_name(group)
+    };
     g.ask_anim(AnimRequest { on, group, name, start });
     none()
 }

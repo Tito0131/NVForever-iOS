@@ -22,17 +22,21 @@ on:
         description: 'macOS runner (Intel reuses existing caches; Apple Silicon is an alternative)'
         type: choice
         options: [macos-15, macos-15-intel]
-        default: macos-15
+        default: macos-15-intel
 
 permissions:
   contents: read
+
+concurrency:
+  group: platinum-ios-check-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
   ios-integration-check:
     # The sustained-efficiency branch defers standalone verification until
     # explicitly requested; manual dispatch remains available.
     if: ${{ github.event_name == 'workflow_dispatch' || github.ref_name != 'platinum-sustained-efficiency' || contains(github.event.head_commit.message, '[platinum-check]') }}
-    runs-on: ${{ inputs.runner || 'macos-15' }}
+    runs-on: ${{ inputs.runner || 'macos-15-intel' }}
     timeout-minutes: 90
     env:
       CARGO_TARGET_DIR: ${{ github.workspace }}/engine/target/platinum-check

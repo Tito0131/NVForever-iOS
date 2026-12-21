@@ -111,3 +111,13 @@ Release gates are root script/AI/destruction tests, full engine host check plus
 presentation regressions, and the actual iOS entry point type-check. No IPA should
 be launched until the user explicitly requests launch. Passing static tests cannot
 prove every DLC scene or every existing save has Fallout 3 parity.
+
+
+Final release-hold correction: pushes to zeta-runtime-compatibility-458 now require
+[platinum-ipa] or manual workflow_dispatch before packaging. The candidate can be
+fast-forwarded into the active branch without starting an IPA. The controller is
+anchored to DLC05ClawAnimMarker (including its heading), not its standby NPC spawn.
+Generated source uses round-trippable float literals and remains under the strict
+byte-for-byte compiler regression. The typed-link audit found four dangling targets,
+all absent from the original archive as well; their referring records are unchanged,
+and built-in player/marker forms are excluded from missing-dependency claims.

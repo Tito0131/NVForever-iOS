@@ -58,8 +58,8 @@ jobs:
   ios-native-build:
     # Reconstruction commits normally use the independent cargo-check workflow.
     # Explicit marker on the pushed head commit or a manual dispatch requests
-    # an optimized device IPA. Other existing development branches are unchanged.
-    if: ${{ github.event_name == 'workflow_dispatch' || (github.ref_name != 'platinum-native-reconstruction' && github.ref_name != 'platinum-sustained-efficiency' && github.ref_name != 'platinum-thermal-isolation') || contains(github.event.head_commit.message, '[platinum-ipa]') }}
+    # an optimized device IPA. Zeta integration also requires an explicit launch.
+    if: ${{ github.event_name == 'workflow_dispatch' || (github.ref_name != 'platinum-native-reconstruction' && github.ref_name != 'platinum-sustained-efficiency' && github.ref_name != 'platinum-thermal-isolation' && github.ref_name != 'zeta-runtime-compatibility-458') || contains(github.event.head_commit.message, '[platinum-ipa]') }}
     # Explicit one-build fallback for a hosted-runner allocation failure on the thermal branch.
     runs-on: ${{ inputs.runner || (github.ref_name == 'platinum-thermal-isolation' && contains(github.event.head_commit.message, '[platinum-macos26-intel]') && 'macos-26-intel') || 'macos-15-intel' }}
     timeout-minutes: 350

@@ -64,7 +64,8 @@ def claw_script(position, angle):
         lines.append(f'SetPos {axis} {value!r}')
     setup += stmt(0x1009, struct.pack('<Hcc d', 2, b'Z', b'z', angle))
     lines.append(f'SetAngle Z {angle!r}')
-    # OnLoad recovers an already-displaced controller. GameMode keeps it restrained
+    # OnLoad anchors a displaced controller at its authored animation marker.
+    # GameMode keeps it restrained
     # in existing saves; scripted furniture idles remain available.
     # OnActivate has an optional parameter count, unlike OnLoad / GameMode.
     # The parameter count belongs to the Begin body, not to its statements.
@@ -104,7 +105,7 @@ def records(data, begin=0, end=None):
 def patch(data):
     assert hashlib.sha256(data).hexdigest() == EXPECTED, 'Expected companion 0.1.4'
     all_records = list(records(data))
-    placed = next(body for _, fid, body in all_records if fid == 0x01006BDB)
+    placed = next(body for _, fid, body in all_records if fid == 0x01006867)
     at = next(v for k,v in subs(placed) if k == b'DATA')
     position = struct.unpack_from('<3f', at)
     angle = math.degrees(struct.unpack_from('<f', at, 20)[0])

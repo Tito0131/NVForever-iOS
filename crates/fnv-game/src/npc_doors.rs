@@ -110,10 +110,27 @@ impl Game<'_> {
         self.ref_script(door).and_then(|s| self.data.script(s)).is_some_and(|u| u.has_block(event::ON_ACTIVATE))
     }
 
+    /// A physical door which is already open is passable without activating it
+    /// again. Never apply this to teleport doors or a locked door.
+    fn physical_door_open(&self, door: FormId) -> bool {
+        self.world.placed.get(door).is_some_and(|p| p.teleport.is_none())
+            && crate::functions::base_of(self, door).is_some_and(|b| self.data.sig(b).as_ref() == Some(b"DOOR"))
+            && self.world.lock_status(door).ok() == Some(0)
+            && self.world.peek(door).map_or_else(
+                || self.world.check_default_open(door).unwrap_or(false),
+                |state| state.open)
+    }
+
     /// `actor` (an NPC the AI walks) is about to go through `door`: unless it was asked
     /// lately, the extender hears the activation and the door's OnActivate block runs for
     /// it; say whether it may go through.
     pub fn npc_door(&mut self, actor: FormId, door: FormId) -> DoorAnswer {
+        // Traversing an open physical door is not a new activation: otherwise
+        // a toggle script closes it on the NPC or player behind them.
+        if self.physical_door_open(door) {
+            self.door_gates.remove(&(actor, door));
+            return DoorAnswer::Let;
+        }
         // The extender hears the crossing first, block or none, refused or not, answer
         // kept or not (module notes), before the block's run is set up [design, #2123].
         self.hear_npc_door(actor, door);
@@ -126,7 +143,9 @@ impl Game<'_> {
         let outer = self.npc_door_run.replace(DoorRun { actor, door, let_through: false });
         let ran = self.ref_event(door, event::ON_ACTIVATE, Some(Value::Ref(actor.0)), Some(actor));
         let run = std::mem::replace(&mut self.npc_door_run, outer).expect("set above");
-        let (answer, keep) = match (ran, run.let_through) {
+        // SetOpenState is also a valid way for an OnActivate block to allow
+        // passage; the block need not call Activate again.
+        let (answer, keep) = match (ran, run.let_through || self.physical_door_open(door)) {
             // `Begin OnActivate player`: the block is not for this actor.
             (false, _) => (DoorAnswer::NoBlock, ASKED_SECONDS),
             (true, true) => (DoorAnswer::Let, ASKED_SECONDS),

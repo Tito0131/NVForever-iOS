@@ -597,8 +597,7 @@ impl Ai {
             .iter()
             .filter(|(id, a)| a.walker.space == player.space && self.is_high(**id) && here(game, **id) && a.chat.is_none() && a.talk.is_none())
             .filter(|(_, a)| a.package.and_then(|p| game.package_def(&p)).is_some_and(|d| allows(d, behaviour) && d.ty != PackageType::Sleep))
-            .filter(|(id, _)| !in_combat(game, **id) && !game.is_talking(**id)
-                && !game.extra.get(*id).is_some_and(|e| e.restrained || e.out_cold()))
+            .filter(|(id, _)| !in_combat(game, **id) && !game.is_talking(**id))
             .map(|(id, a)| (*id, Place { space: a.walker.space, pos: a.walker.feet }, dist(a.walker.feet, player.pos)))
             .filter(|(_, _, d)| *d <= REACT_DISTANCE)
             .collect()
@@ -670,7 +669,8 @@ impl Ai {
             .iter()
             .filter(|(id, a)| self.is_high(**id) && here(game, **id) && a.chat.is_none() && a.talk.is_none() && a.search.is_none() && !self.social.fleeing.contains_key(id))
             .filter(|(_, a)| a.package.and_then(|p| game.package_def(&p)).is_some_and(|d| allows(d, fallout::OBSERVE_COMBAT) && d.ty != PackageType::Sleep))
-            .filter(|(id, _)| !in_combat(game, **id) && !game.is_talking(**id))
+            .filter(|(id, _)| !in_combat(game, **id) && !game.is_talking(**id)
+                && !game.extra.get(*id).is_some_and(|e| e.restrained || e.out_cold()))
             .filter_map(|(id, a)| {
                 let place = Place { space: a.walker.space, pos: a.walker.feet };
                 let (fighter, _, away) = nearest_fighter(&fighters, *id, place)?;

@@ -102,12 +102,43 @@ pub fn targets(entry: &AltTexture, shapes: &[(Option<&str>, usize)]) -> Vec<usiz
     (0..shapes.len()).filter(|&i| shapes[i].0.is_some_and(|n| n.eq_ignore_ascii_case(entry.shape.trim()))).collect()
 }
 
+/// Detect a texture list authored against a uniformly shifted geometry ordering.
+/// Every selector must name exactly one shape and have the same nonzero offset;
+/// isolated stale names/indices retain the ordinary index-first semantics.
+pub fn coherent_named_targets(entries: &[AltTexture], shapes: &[(Option<&str>, usize)]) -> Option<Vec<usize>> {
+    if entries.len() < 2 { return None; }
+    let mut delta = None;
+    let mut selected = Vec::with_capacity(entries.len());
+    for entry in entries {
+        if entry.index < 0 { return None; }
+        let mut matches = shapes.iter().enumerate().filter(|(_, (name, _))| name.is_some_and(|n| n.eq_ignore_ascii_case(entry.shape.trim())));
+        let (i, (_, index)) = matches.next()?;
+        if matches.next().is_some() { return None; }
+        let difference = i64::from(entry.index) - *index as i64;
+        if difference == 0 || delta.is_some_and(|d| d != difference) { return None; }
+        if selected.contains(&i) { return None; }
+        delta = Some(difference);
+        selected.push(i);
+    }
+    Some(selected)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn entry(shape: &str, index: i32) -> AltTexture {
         AltTexture { shape: shape.into(), index, texture_set: 1, textures: Default::default() }
+    }
+
+    #[test]
+    fn uniformly_shifted_weapon_texture_lists_can_follow_their_named_parts() {
+        let shapes = [(Some("Object02:0"), 0), (Some("baggies:0"), 1), (Some("LaserRifle:0"), 2), (Some("LaserRifle:1"), 3)];
+        let entries = [entry("Object02:0", 1), entry("baggies:0", 2), entry("LaserRifle:0", 3), entry("LaserRifle:1", 4)];
+        assert_eq!(coherent_named_targets(&entries, &shapes), Some(vec![0, 1, 2, 3]));
+        assert_eq!(coherent_named_targets(&[entry("stale", 0), entry("LaserRifle:1", 3)], &shapes), None);
+        assert_eq!(coherent_named_targets(&[entry("Object02:0", 0), entry("LaserRifle:1", 4)], &shapes), None);
+        assert_eq!(targets(&entry("baggies:0", 0), &shapes), vec![0], "ordinary index semantics remain intact");
     }
 
     #[test]

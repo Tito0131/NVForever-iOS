@@ -76,3 +76,38 @@ present. This export does not demonstrate a dispatched explosion failing to rend
 the destruction progression before explosion dispatch needs investigation first.
 A separate staging branch runs only compatibility checks for the additional
 idle-attachment change, avoiding another automatic IPA while diagnosis continues.
+
+
+## Integrated candidate after Build 460 (IPA held)
+
+The idle-driven Weapon attachment correction is retained. Spectator fleeing now
+rejects restrained/unconscious actors and relinquishes a flee already in progress
+when restraint is applied. Companion 0.1.5 restores and restrains only the dedicated
+claw controller, and saturates both generator core heat gates at three or more
+coolants. This is a demonstrated source-level edge case, not a claim that the log
+exposes the original coolant counter. All 0.1.4 scripts outside the three named
+SCPT records are byte-preserved; group and record inventories are validated.
+
+Object sequence sound keys now create retained loops when the SOUN is looping;
+loop lifetime is bounded by the current sequence serial, explicit StopSounds, and
+the object's presence. One-shots retain their prior dispatch. A system-level
+regression checks repeated keys, sequence changes, stop cues and despawns.
+
+A separate optional Unique-Weapon-Mods.esp gives the 14 eligible base-game uniques
+regular-counterpart mod slots and effects. It preserves unique DATA/CRDT, model
+paths, texture lists and WNAM. Scope overlays supplied by a counterpart's zoom mod
+are inherited only if the unique has no authored scope. Counterpart attachment
+geometry is deliberately not copied over unique models; this package does not
+claim support for arbitrary DLC/mod weapons whose records were not supplied.
+
+AER14's first-person STAT has four named texture overrides. The loader can recover
+a uniform geometry-index shift only when ALL entries unambiguously identify
+distinct named shapes and agree on the same nonzero offset. This recovery is
+restricted to first-person weapon models; armor and ordinary index precedence
+remain unchanged. It is a compatibility safeguard and requires device verification
+for the reported AER14 visual defect; the actual NIF was not supplied in this task.
+
+Release gates are root script/AI/destruction tests, full engine host check plus
+presentation regressions, and the actual iOS entry point type-check. No IPA should
+be launched until the user explicitly requests launch. Passing static tests cannot
+prove every DLC scene or every existing save has Fallout 3 parity.

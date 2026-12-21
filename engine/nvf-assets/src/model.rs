@@ -2112,8 +2112,11 @@ fn prepare_unguarded(sink: &mut impl ModelSink, path: &str, keep_cpu: bool, firs
         let shapes: Vec<(usize, Option<&str>, usize)> =
             objects.iter().filter(|o| !o.is_node).filter_map(|o| Some((o.block, o.name.as_deref(), *order.get(&o.block)?))).collect();
         let named: Vec<(Option<&str>, usize)> = shapes.iter().map(|s| (s.1, s.2)).collect();
-        for e in swaps {
-            let to = fnv_world::alt_textures::targets(e, &named);
+        let corrected = (first_person && path.to_ascii_lowercase().contains("\\weapons\\"))
+            .then(|| fnv_world::alt_textures::coherent_named_targets(swaps, &named)).flatten();
+        if corrected.is_some() { info!("{path}: first-person weapon texture list follows a consistent geometry-index shift; matching named parts"); }
+        for (entry_index, e) in swaps.iter().enumerate() {
+            let to = corrected.as_ref().map_or_else(|| fnv_world::alt_textures::targets(e, &named), |targets| vec![targets[entry_index]]);
             if to.is_empty() {
                 info!("{path}: texture swap: no shape {:?} (index {}) for texture set {:08X}", e.shape, e.index, e.texture_set);
             }

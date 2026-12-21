@@ -1,0 +1,51 @@
+# Targeted compatibility gate; no IPA packaging and no game data required.
+name: Zeta engine compatibility audit
+on:
+  push:
+    branches: [zeta-runtime-compatibility-458]
+    paths:
+      - 'crates/**'
+      - 'engine/**'
+      - '.github/workflows/zeta-compatibility-audit.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: zeta-compatibility-${{ github.ref }}
+  cancel-in-progress: true
+env:
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_PROFILE_TEST_DEBUG: "0"
+  CARGO_BUILD_JOBS: "2"
+jobs:
+  script-and-door-regressions:
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec
+        with:
+          toolchain: stable
+      - name: Run engine script and NPC door regressions
+        run: cargo test --locked -p fnv-game --test jip_animaction_playgroup --test npc_doors
+  presentation-regressions:
+    runs-on: ubuntu-latest
+    timeout-minutes: 65
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec
+        with:
+          toolchain: stable
+      - name: Install Linux system libraries
+        run: sudo apt-get update && sudo apt-get install -y libasound2-dev libudev-dev libwayland-dev libxkbcommon-dev
+      - name: Check the complete engine library
+        run: cargo check --locked --manifest-path engine/Cargo.toml -p nvforever --lib
+      - name: Run authored weapon attachment regression
+        run: cargo test --locked --manifest-path engine/Cargo.toml -p nvforever --lib authored_furniture_attachment_takes_precedence_until_cleared
+      - name: Run animation state regression
+        run: cargo test --locked --manifest-path engine/Cargo.toml -p nvforever --lib missing_group_does_not_clear_a_live_scripted_sequence

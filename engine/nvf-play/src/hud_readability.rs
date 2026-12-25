@@ -98,11 +98,27 @@ fn mobile_transform(part: Part, sizes: HudReadability, ui_scale: f32) -> UiTrans
 }
 
 fn apply(sizes: Res<HudReadability>, mut nodes: Query<(&HudSize, Option<&HandHud>, &mut UiTransform)>) {
+    // Every tagged tile in a section uses the same transform. Compute each
+    // section once rather than repeating scale fitting and mobile anchor math
+    // for every tile. Recompute each frame so settings and UI scale stay live.
+    let parts = [Part::Health, Part::ActionPoints, Part::Compass];
+    let desktop = parts.map(|part| transform(part, sizes.scale(part)));
+    let mobile = if cfg!(target_os = "ios") {
+        let ui_scale = crate::interface::ui_scale();
+        parts.map(|part| mobile_transform(part, *sizes, ui_scale))
+    } else {
+        desktop.clone()
+    };
     for (part, hand, mut current) in &mut nodes {
+        let index = match part.0 {
+            Part::Health => 0,
+            Part::ActionPoints => 1,
+            Part::Compass => 2,
+        };
         let wanted = if cfg!(target_os = "ios") && hand.is_some() {
-            mobile_transform(part.0, *sizes, crate::interface::ui_scale())
+            mobile[index].clone()
         } else {
-            transform(part.0, sizes.scale(part.0))
+            desktop[index].clone()
         };
         current.set_if_neq(wanted);
     }

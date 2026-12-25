@@ -112,3 +112,7 @@ The user authorizes the optimized native device IPA. Includes CPU-first retained
 
 Zeta integrated compatibility IPA (2026-12-21)
 User explicitly authorized IPA launch after readiness confirmation. Runtime source: 03d3b5bb8dff2276b71b258665fea3825c16d3d1. Exact-source Zeta audit 50874278221 and Fast iOS Integration Check 50874278180 passed, including engine regressions, actual iOS entry-point type-check, SGSR2 shaders and reduced DDS allocation test. This launch commit changes documentation only. Preserve existing optimized native workflow, toolchain, runtime settings and mandatory checks. Companion 0.1.5 is delivered separately; do not bundle game data. Native IPA compilation, linkage and on-device visual/gameplay verification remain pending.
+
+
+Native compass and HUD update IPA (2026-12-25)
+Runtime source: 7e874da8eedf52024f7e2793e29cfb0c5abd9a11. User explicitly requested immediate IPA compilation without waiting for the separate iOS and compatibility checks. Those checks are not represented as passed. Includes compass transparency/mobile anchors, AER14 selector safeguard, and shared HUD transform calculation. Device visuals and thermal improvements remain unverified. This trigger changes documentation only; native workflow preflight, compilation, and packaging checks remain enabled. No game data is bundled.

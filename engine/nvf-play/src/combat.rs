@@ -2054,6 +2054,26 @@ impl Combat {
         attacker(script, sim, &self.rules, FormId::PLAYER_REF, &w, false).skill
     }
 
+    /// Target-independent item-card damage, using the same attacker values and damage
+    /// entry point as actual hits. The supplied stats already include the selected
+    /// instance's mods. Do not include criticals, armour, sneak or target-only perks.
+    pub(crate) fn player_preview_damage(&self, mut script: Option<&mut ScriptState>, sim: &mut SimState, weapon: FormId, stats: &WeaponStats, condition: f32) -> f32 {
+        // Record-only/headless cards have no player state; retain their prior value.
+        if !script.as_ref().is_some_and(|s| s.rt.is_some()) {
+            return damage::weapon_condition_damage(&self.rules, stats, condition).max(0.0);
+        }
+        let player = FormId::PLAYER_REF;
+        let actor = attacker(script.as_deref_mut(), sim, &self.rules, player, stats, false);
+        let perks = script.and_then(|s| s.rt.as_mut()).map_or_else(damage::EntryOps::default, |rt| {
+            with_world(rt, sim, |rt| entry_ops(&mut rt.game, player, &[fnv_game::perks::CALCULATE_WEAPON_DAMAGE], &[Some(weapon), None], None))
+        });
+        // Perks act per projectile in combat. Sum that contribution for the card,
+        // including additive/set perks without multiplying them at the wrong stage.
+        let projectiles = if AttackKind::of(stats) == AttackKind::Gun { stats.projectile_count.max(1) } else { 1 };
+        let hit = HitInput { weapon: stats, projectiles, condition, ammo_effects: &[], part: Default::default(), power: 1.0 };
+        damage::hit(&self.rules, &self.tuning, &hit, &actor, &Target::default(), &perks, &NoPerks, 1.0).modified * projectiles as f32
+    }
+
     /// The BPTD part an actor's hit volume part is (VATS mode's marks).
     pub fn vats_part(&self, parts: &ActorParts, actor: u32, part: Option<u8>) -> Option<BodyPart> {
         body_part(self, parts, actor as ActorId, part)

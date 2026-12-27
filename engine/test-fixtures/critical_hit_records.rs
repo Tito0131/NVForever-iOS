@@ -46,10 +46,10 @@ fn group(label: [u8; 4], kind: i32, body: &[u8]) -> Vec<u8> {
     ]
     .concat()
 }
-fn weapon(id: FormId, name: &str, melee: bool) -> Vec<u8> {
+fn weapon(id: FormId, name: &str, melee: bool, energy: bool) -> Vec<u8> {
     // The accepted WeaponDNAM/CRDT schema: melee-one-hand=1, pistol=3,
     // animation multiplier/reach at4/8, projectile at36, projectile count at42.
-    let mut dn = vec![0; 204];
+    let mut dn = vec![0; if energy { 136 } else { 204 }];
     dn[..4].copy_from_slice(&(if melee { 1u32 } else { 3 }).to_le_bytes());
     dn[4..8].copy_from_slice(&1f32.to_le_bytes());
     dn[8..12].copy_from_slice(&1f32.to_le_bytes());
@@ -57,6 +57,10 @@ fn weapon(id: FormId, name: &str, melee: bool) -> Vec<u8> {
         dn[36..40].copy_from_slice(&PROJECTILE.0.to_le_bytes());
     }
     dn[42] = 1;
+    if energy {
+        // FO3-length DNAM, as in converted Zeta rifles: Energy Weapons at 104.
+        dn[104..108].copy_from_slice(&34u32.to_le_bytes());
+    }
     let cr = [11u16.to_le_bytes().to_vec(), vec![0; 2], 1f32.to_le_bytes().to_vec(), vec![0; 8]].concat();
     let data = [
         0i32.to_le_bytes().to_vec(),
@@ -77,6 +81,14 @@ fn placed(id: FormId, y: f32) -> Vec<u8> {
     record(b"ACHR", id, &[sub(b"NAME", ACTOR.0.to_le_bytes().to_vec()), sub(b"DATA", pose)])
 }
 pub(super) fn plugin() -> fnv_esm::Plugin {
+    build_plugin(false)
+}
+
+pub(super) fn energy_rifle_plugin() -> fnv_esm::Plugin {
+    build_plugin(true)
+}
+
+fn build_plugin(energy: bool) -> fnv_esm::Plugin {
     let header = record(
         b"TES4",
         FormId(0),
@@ -97,9 +109,9 @@ pub(super) fn plugin() -> fnv_esm::Plugin {
     };
     let npcs = [npc(FormId::PLAYER_BASE, "Player"), npc(ACTOR, "CriticalHitActor")].concat();
     let weapons = [
-        weapon(GUN, "CriticalHitGun", false),
-        weapon(CLUB, "CriticalHitClub", true),
-        weapon(NEIGHBOR, "CriticalHitNeighbor", false),
+        weapon(GUN, "CriticalHitGun", false, energy),
+        weapon(CLUB, "CriticalHitClub", true, false),
+        weapon(NEIGHBOR, "CriticalHitNeighbor", false, energy),
     ]
     .concat();
     // Accepted ProjectileData schema, a single physical non-hitscan missile.
@@ -112,9 +124,26 @@ pub(super) fn plugin() -> fnv_esm::Plugin {
     let refs = [placed(SHOOTER, -100.0), placed(TARGET, 80.0)].concat();
     let children = group(CELL.0.to_le_bytes(), 6, &group(CELL.0.to_le_bytes(), 9, &refs));
     let cells = group(0i32.to_le_bytes(), 2, &group(0i32.to_le_bytes(), 3, &[cell, children].concat()));
+    let perks = if energy {
+        // Weapon-tab OR chain with raw 28-byte conditions, matching the legacy
+        // layout. GUN is listed; the energy NEIGHBOR is deliberately not listed.
+        let mut fields = vec![sub(b"EDID", z("EnergyRiflePerk")), sub(b"DATA", vec![0, 0, 1, 1, 0]),
+            sub(b"PRKE", vec![2, 0, 0]), sub(b"DATA", vec![0, 3, 3]), sub(b"PRKC", vec![1])];
+        for (i, id) in [CLUB, GUN, CLUB].into_iter().enumerate() {
+            let mut condition = vec![0; 28];
+            condition[0] = u8::from(i < 2);
+            condition[4..8].copy_from_slice(&1f32.to_le_bytes());
+            condition[8..10].copy_from_slice(&72u16.to_le_bytes());
+            condition[12..16].copy_from_slice(&id.0.to_le_bytes());
+            fields.push(sub(b"CTDA", condition));
+        }
+        fields.extend([sub(b"EPFT", vec![1]), sub(b"EPFD", 1.2f32.to_le_bytes().to_vec()), sub(b"PRKF", vec![])]);
+        group(*b"PERK", 0, &record(b"PERK", FormId(0xa48), &fields))
+    } else { Vec::new() };
     fnv_esm::Plugin::parse(
         &[
             header,
+            perks,
             group(*b"NPC_", 0, &npcs),
             group(*b"WEAP", 0, &weapons),
             group(*b"PROJ", 0, &proj),

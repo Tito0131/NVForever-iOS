@@ -1,0 +1,36 @@
+name: Zeta weapon damage audit
+on:
+  push:
+    branches: [zeta-unique-reskins-damage-preview]
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: zeta-weapon-damage-${{ github.ref }}
+  cancel-in-progress: true
+env:
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_PROFILE_TEST_DEBUG: "0"
+  CARGO_BUILD_JOBS: "2"
+jobs:
+  damage-regressions:
+    runs-on: ubuntu-latest
+    timeout-minutes: 65
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec
+        with:
+          toolchain: stable
+      - name: Install engine test dependencies
+        run: sudo apt-get update && sudo apt-get install -y libasound2-dev libudev-dev libwayland-dev libxkbcommon-dev
+      - name: Validate portable Zeta tools
+        run: python3 -m unittest discover -s tools/zeta -p test_compatibility.py -v
+      - name: Compile and test actor-aware weapon damage
+        run: cargo test --locked --manifest-path engine/Cargo.toml -p nvf-play --lib player_preview_tracks_energy_skill_and_weapon_conditioned_perks
+      - name: Run item-card regressions
+        run: cargo test --locked --manifest-path engine/Cargo.toml -p nvf-play --lib pipboy::items::
+      - name: Run physical hit regressions
+        run: cargo test --locked --manifest-path engine/Cargo.toml -p nvf-play --lib combat::critical_damage_hit_tests::

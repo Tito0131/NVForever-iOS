@@ -20,7 +20,11 @@ pub(super) fn query(a: &mut App, body: &str) -> XVal {
     })
 }
 pub(super) fn app() -> App {
-    let plugins = Box::leak(vec![plugin()].into_boxed_slice());
+    app_with_plugin(plugin())
+}
+
+fn app_with_plugin(plugin: fnv_esm::Plugin) -> App {
+    let plugins = Box::leak(vec![plugin].into_boxed_slice());
     let script = ScriptState::over_plugins(plugins);
     let game = &script.rt.as_ref().unwrap().game;
     let (forms, refs) = (game.world.forms, game.world.placed);
@@ -457,17 +461,8 @@ fn explosion_falloff_reaches_get_hit_base_weapon_damage() {
 /// base/condition alone. The weapon-tab predicate must not leak to a neighbor.
 #[test]
 fn player_preview_tracks_energy_skill_and_weapon_conditioned_perks() {
-    use fnv_game::cond::{Cmp, Condition, Operand, RunOn};
-    use fnv_game::data::{EntryPointDef, PerkDef, PerkEffect, PerkEntry};
-    use fnv_script::vm::{ArgValue, Value};
-    let mut a = app();
-    for id in [GUN, NEIGHBOR] {
-        let mut combat = a.world_mut().resource_mut::<Combat>();
-        let stats = combat.forms.weapons.get_mut(&id).unwrap();
-        stats.skill = Some("Energy Weapons".into());
-        stats.base_damage = 20;
-        stats.projectile_count = 1;
-    }
+    let mut a = app_with_plugin(energy_rifle_plugin());
+    assert_eq!(a.world().resource::<ScriptState>().rt.as_ref().unwrap().game.data.weapon_skills[&GUN], 34);
     let preview = |a: &mut App, id| {
         a.world_mut().resource_scope(|world, mut script: Mut<ScriptState>| {
             world.resource_scope(|world, combat: Mut<Combat>| {
@@ -480,31 +475,35 @@ fn player_preview_tracks_energy_skill_and_weapon_conditioned_perks() {
     assert!((preview(&mut a, GUN) - 10.0).abs() < 0.001);
     query(&mut a, "Player.SetAV EnergyWeapons 100");
     assert!((preview(&mut a, GUN) - 20.0).abs() < 0.001);
-    let perk = FormId(0xb10);
-    {
-        let mut script = a.world_mut().resource_mut::<ScriptState>();
-        let game = &mut script.rt.as_mut().unwrap().game;
-        game.lu3.perk_edits.insert(perk, PerkDef {
-            ranks: 1,
-            entries: vec![PerkEntry {
-                effect: PerkEffect::EntryPoint(EntryPointDef {
-                    point: fnv_game::perks::CALCULATE_WEAPON_DAMAGE,
-                    function: fnv_game::perks::MULTIPLY_VALUE,
-                    value: Some(1.2),
-                    param_type: Some(1),
-                    conditions: Some(vec![(1, Condition {
-                        cmp: Cmp::Eq, or: false, run_on: RunOn::Subject, function: 72,
-                        params: vec![ArgValue::Value(Value::Ref(GUN.0))],
-                        rhs: Operand::Value(1.0),
-                    })]),
-                    ..Default::default()
-                }),
-                ..Default::default()
-            }],
-            ..Default::default()
-        });
-        game.player.perks.insert(perk, 1);
-    }
+    query(&mut a, "Player.AddPerk EnergyRiflePerk");
     assert!((preview(&mut a, GUN) - 24.0).abs() < 0.001);
     assert!((preview(&mut a, NEIGHBOR) - 20.0).abs() < 0.001);
+}
+
+/// Exercise the loaded legacy record, physical projectile collision and health
+/// consumer, not only the preview formula. No user game assets are required.
+#[test]
+fn legacy_energy_rifle_hits_scale_with_skill_and_xenotech_style_perk() {
+    let trial = |skill: u32, perk: bool, neighbor: bool| {
+        let mut a = app_with_plugin(energy_rifle_plugin());
+        let name = if neighbor { "CriticalHitNeighbor" } else { "CriticalHitGun" };
+        query(&mut a, &format!("Player.SetAV EnergyWeapons {skill}\nPlayer.SetAV CriticalChance 0\nPlayer.AddItem {name} 10 1"));
+        if perk { query(&mut a, "Player.AddPerk EnergyRiflePerk"); }
+        let before = health(&mut a);
+        query(&mut a, &format!("Player.FireWeapon {name}"));
+        let mut events = Vec::new();
+        for _ in 0..180 {
+            events.extend(tick(&mut a));
+            if !events.is_empty() { break; }
+        }
+        assert_eq!(events.len(), 1, "one physical projectile must reach the target");
+        before - health(&mut a)
+    };
+    let low = trial(0, false, false);
+    let high = trial(100, false, false);
+    let boosted = trial(100, true, false);
+    assert!(low > 0.0);
+    assert!((high - low * 2.0).abs() < 0.001, "skill 0 to 100 must double noncritical base damage: {low} -> {high}");
+    assert!((boosted - high * 1.2).abs() < 0.001, "weapon-conditioned perk must increase the hit by 20%: {high} -> {boosted}");
+    assert!((trial(100, true, true) - high).abs() < 0.001, "perk must not boost the unlisted energy weapon");
 }

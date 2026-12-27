@@ -209,14 +209,17 @@ pub fn weapon_dps(w: &fnv_combat::data::WeaponStats, condition: f32) -> f32 {
 }
 
 pub(crate) fn weapon_dps_with(r: &fnv_combat::Rules, w: &fnv_combat::data::WeaponStats, condition: f32) -> f32 {
-    let per_second = if w.automatic && w.fire_rate > 0.0 {
+    weapon_damage_with(r, w, condition) * weapon_attacks_per_second(w)
+}
+
+fn weapon_attacks_per_second(w: &fnv_combat::data::WeaponStats) -> f32 {
+    if w.automatic && w.fire_rate > 0.0 {
         w.fire_rate
     } else if w.attack_shots_per_sec > 0.0 {
         w.attack_shots_per_sec
     } else {
         1.0
-    };
-    weapon_damage_with(r, w, condition) * per_second
+    }
 }
 
 /// One card of the figures, canvas units inside the figures' rectangle.
@@ -362,7 +365,7 @@ pub fn info_of(r: &Row, combat: Option<&crate::combat::Combat>, sim: &mut SimSta
         Some(ItemKind::Weapon) => {
             if let Some(w) = cf.and_then(|f| f.weapons.get(&r.item)).map(|w| w.modded(r.mods)) {
                 let w = &w;
-                let rules = &combat.expect("weapon stats came from combat").rules;
+                let combat = combat.expect("weapon stats came from combat");
                 let condition = r.condition.or(r.at).unwrap_or(1.0);
                 // A mod that reduces weight changes the selected instance's card too.
                 if !hidden && r.weight.is_some() {
@@ -371,24 +374,25 @@ pub fn info_of(r: &Row, combat: Option<&crate::combat::Combat>, sim: &mut SimSta
                 }
                 // Binoculars and the like are weapons without damage: no DAM or STR
                 // [hypothesis].
-                i.first = (w.base_damage > 0).then(|| (FirstStat::Damage, built_in_label("sInventoryDamage"), format!("{:.0}", weapon_damage_with(rules, w, condition))));
+                let damage = (w.base_damage > 0).then(|| combat.player_preview_damage(script.as_deref_mut(), sim, r.item, w, condition));
+                let dps = damage.map(|d| d * weapon_attacks_per_second(w));
+                i.first = damage.map(|d| (FirstStat::Damage, built_in_label("sInventoryDamage"), format!("{d:.0}")));
                 i.strength = (w.strength_req > 0).then_some(w.strength_req);
                 i.badge = w.skill.as_deref().and_then(skill_badge).map(str::to_string);
                 i.skill_req = i.badge.is_some().then_some(w.skill_req);
-                if w.base_damage > 0 {
-                    i.dps = Some(format!("{:.0}", weapon_dps_with(rules, w, condition)));
-                }
+                i.dps = dps.map(|d| format!("{d:.0}"));
                 // Compare the actual selected and equipped instances, including
                 // copies of the same base weapon with different condition/mods.
                 if tweaks.compare_weapons && w.base_damage > 0 && !r.equipped {
                     let held = sim.world.peek(FormId::PLAYER_REF).and_then(|s|s.inventory.as_ref())
                         .and_then(|inv| inv.equipped_iter().find_map(|id| {
                             let base=cf?.weapons.get(&id)?;
-                            Some((base.modded(inv.mods_in_use(id)),inv.condition_in_use(id).unwrap_or(1.0)))
+                            Some((id,base.modded(inv.mods_in_use(id)),inv.condition_in_use(id).unwrap_or(1.0)))
                         }));
-                    if let Some((cur, held_condition)) = held {
-                        let dam = (weapon_damage_with(rules, w, condition) - weapon_damage_with(rules, &cur, held_condition)).round() as i64;
-                        let dps = weapon_dps_with(rules, w, condition) - weapon_dps_with(rules, &cur, held_condition);
+                    if let Some((held_id, cur, held_condition)) = held {
+                        let held_damage = combat.player_preview_damage(script.as_deref_mut(), sim, held_id, &cur, held_condition);
+                        let dam = (damage.unwrap_or(0.0) - held_damage).round() as i64;
+                        let dps = dps.unwrap_or(0.0) - held_damage * weapon_attacks_per_second(&cur);
                         if let Some((_, _, v)) = i.first.as_mut() {
                             *v = format!("{v} ({dam:+})");
                         }

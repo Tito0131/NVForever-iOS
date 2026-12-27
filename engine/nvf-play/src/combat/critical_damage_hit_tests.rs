@@ -452,3 +452,59 @@ fn explosion_falloff_reaches_get_hit_base_weapon_damage() {
     assert!(bd_far > 0.0 && bd_far < 99.0, "distant blast GetHitBaseWeaponDamage must include distance falloff (< 100), got {bd_far}");
     assert!((hd_far - bd_far).abs() < 1e-3, "distant blast health damage must scale from attenuated base ({hd_far} vs {bd_far})");
 }
+
+/// The item preview must read the current actor skill/perks, not the weapon's
+/// base/condition alone. The weapon-tab predicate must not leak to a neighbor.
+#[test]
+fn player_preview_tracks_energy_skill_and_weapon_conditioned_perks() {
+    use fnv_game::cond::{Cmp, Condition, Operand, RunOn};
+    use fnv_game::data::{EntryPointDef, PerkDef, PerkEffect, PerkEntry};
+    use fnv_script::vm::{ArgValue, Value};
+    let mut a = app();
+    for id in [GUN, NEIGHBOR] {
+        let mut combat = a.world_mut().resource_mut::<Combat>();
+        let stats = combat.forms.weapons.get_mut(&id).unwrap();
+        stats.skill = Some("Energy Weapons".into());
+        stats.base_damage = 20;
+        stats.projectile_count = 1;
+    }
+    let preview = |a: &mut App, id| {
+        a.world_mut().resource_scope(|world, mut script: Mut<ScriptState>| {
+            world.resource_scope(|world, combat: Mut<Combat>| {
+                let mut sim = world.resource_mut::<SimState>();
+                combat.player_preview_damage(Some(&mut script), &mut sim, id, &combat.forms.weapons[&id], 1.0)
+            })
+        })
+    };
+    query(&mut a, "Player.SetAV EnergyWeapons 0");
+    assert!((preview(&mut a, GUN) - 10.0).abs() < 0.001);
+    query(&mut a, "Player.SetAV EnergyWeapons 100");
+    assert!((preview(&mut a, GUN) - 20.0).abs() < 0.001);
+    let perk = FormId(0xb10);
+    {
+        let mut script = a.world_mut().resource_mut::<ScriptState>();
+        let game = &mut script.rt.as_mut().unwrap().game;
+        game.lu3.perk_edits.insert(perk, PerkDef {
+            ranks: 1,
+            entries: vec![PerkEntry {
+                effect: PerkEffect::EntryPoint(EntryPointDef {
+                    point: fnv_game::perks::CALCULATE_WEAPON_DAMAGE,
+                    function: fnv_game::perks::MULTIPLY_VALUE,
+                    value: Some(1.2),
+                    param_type: Some(1),
+                    conditions: Some(vec![(1, Condition {
+                        cmp: Cmp::Eq, or: false, run_on: RunOn::Subject, function: 72,
+                        params: vec![ArgValue::Value(Value::Ref(GUN.0))],
+                        rhs: Operand::Value(1.0),
+                    })]),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+        game.player.perks.insert(perk, 1);
+    }
+    assert!((preview(&mut a, GUN) - 24.0).abs() < 0.001);
+    assert!((preview(&mut a, NEIGHBOR) - 20.0).abs() < 0.001);
+}

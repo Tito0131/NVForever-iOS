@@ -14,6 +14,10 @@ pub(super) fn compute_workers(requested: Option<usize>) -> usize {
 }
 
 
+// Display policy is deliberately separate from CPU/GPU performance tuning.
+// Unknown devices fail closed to the legacy conventional-iPhone controls.
+pub(super) fn select_duo_display(model:&str)->bool { model=="iPhone19,4" }
+
 pub(super) fn select_a19_profile(model:&str, cores:Option<usize>, baseline:bool)->bool {
     !baseline && cores.is_some_and(|n|n>=6) && matches!(model,"iPhone18,1"|"iPhone18,2"|"iPhone18,3"|"iPhone18,4"|"iPhone18,5")
 }
@@ -29,6 +33,12 @@ mod hardware_tests {
         for n in [1,2,3] { assert_eq!(super::compute_workers(Some(n)),n); }
         for n in [None,Some(0),Some(4),Some(usize::MAX)] {
             assert_eq!(super::compute_workers(n),super::A19_COMPUTE);
+        }
+    }
+    #[test] fn duo_display_only_matches_the_foldable_hardware() {
+        assert!(super::select_duo_display("iPhone19,4"));
+        for model in ["iPhone19,2","iPhone19,3","iPhone19,7","iPhone18,1","iPhone18,2","iPhone18,3","iPhone18,4","iPhone18,5","iPhone17,2","arm64","unknown",""] {
+            assert!(!super::select_duo_display(model));
         }
     }
     #[test] fn known_models_and_fallback() {

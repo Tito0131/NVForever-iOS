@@ -28,6 +28,16 @@ mod hardware_policy;
 use hardware_policy::select_a19_profile;
 pub(crate) use hardware_policy::{A19_IO,A19_ASYNC,A19_COMPUTE,A19_RAYON,A19_BEVY_TOTAL};
 static A19_PROFILE:std::sync::OnceLock<bool>=std::sync::OnceLock::new();
+static DUO_DISPLAY_PROFILE:std::sync::OnceLock<bool>=std::sync::OnceLock::new();
+pub(crate) fn duo_display_profile()->bool {
+    *DUO_DISPLAY_PROFILE.get_or_init(|| {
+        #[cfg(target_abi="sim")]
+        if let Ok(model)=std::env::var("SIMULATOR_MODEL_IDENTIFIER") {
+            return hardware_policy::select_duo_display(&model);
+        }
+        hardware_policy::select_duo_display(&device_model().unwrap_or_default())
+    })
+}
 pub(crate) fn a19_profile()->bool { *A19_PROFILE.get_or_init(||select_a19_profile(&device_model().unwrap_or_default(),std::thread::available_parallelism().ok().map(|n|n.get()),BENCHMARK.get().is_some_and(|b|b.baseline_cpu_pools))) }
 pub(crate) fn benchmark_cap(requested:u32)->u32 { crate::mobile_performance::ios_frame_cap(BENCHMARK.get().and_then(|b|b.frame_cap).unwrap_or(requested)) }
 pub(crate) fn a19_compute_workers()->usize { hardware_policy::compute_workers(BENCHMARK.get().and_then(|b|b.compute_workers)) }
@@ -289,9 +299,16 @@ pub fn run() -> AppExit {
     }
     // Before the engine creates worker threads. Keep the established iOS landscape adapter.
     std::env::set_var("MOJAVE_LANDSCAPE","1");
-    // Scene-based build supports both orientations; the compatibility IPA
-    // branch stays untouched. The compact deck activates by viewport shape.
-    std::env::set_var("NVF_IOS_ADAPTIVE_ORIENTATIONS","1");
+    // Only the Duo enables the new foldable orientation/control policy.
+    // The common scene lifecycle and all performance defaults remain universal.
+    if duo_display_profile() {
+        std::env::set_var("NVF_IOS_ADAPTIVE_ORIENTATIONS","1");
+    } else {
+        std::env::remove_var("NVF_IOS_ADAPTIVE_ORIENTATIONS");
+    }
+    if let Ok(mut out)=fs::OpenOptions::new().append(true).open(&log) {
+        let _=writeln!(out,"display_profile={}",if duo_display_profile() {"duo-adaptive"} else {"conventional-landscape"});
+    }
     std::env::set_var("NVFOREVER_HOME",&home);
     std::env::set_var("NVF_REPORTS","0");
     std::env::set_var("WGPU_BACKEND","metal");

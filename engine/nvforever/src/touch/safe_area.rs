@@ -9,7 +9,9 @@ pub(super) fn install(app: &mut App) {
     #[cfg(target_os="android")]
     app.add_systems(PreUpdate,poll.in_set(Publish));
     #[cfg(target_os="ios")]
-    app.add_systems(PreUpdate,poll_ios.in_set(Publish));
+    if crate::ios_platform::duo_display_profile() {
+        app.add_systems(PreUpdate,poll_ios.in_set(Publish));
+    }
 }
 #[cfg(target_os="android")]
 fn poll(windows:Query<&Window,With<PrimaryWindow>>,time:Res<Time<Real>>,mut safe:ResMut<SafeInsets>,mut last:Local<Option<(UVec2,f32,f64)>>) {

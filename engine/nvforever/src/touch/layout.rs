@@ -157,6 +157,8 @@ impl Config {
     }
     pub(super) fn adaptive_deck(&self,size:Vec2) -> Option<super::adaptive_controls::Deck> {
         if !cfg!(target_os="ios") { return None; }
+        #[cfg(target_os="ios")]
+        if !crate::ios_platform::duo_display_profile() { return None; }
         let s=self.viewport_insets;
         super::adaptive_controls::Deck::new(size.to_array(),[s.left,s.top,s.right,s.bottom])
     }

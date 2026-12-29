@@ -347,7 +347,9 @@ pub fn run() -> AppExit {
         .and_then(|p|fs::read_to_string(p).ok())
         .and_then(|ini|fnv_install::ini_get(&ini,nvf_play::settings::SECTION,"mobile-texture-detail"));
     nvf_assets::texture::initialize_mobile_texture_detail(match detail.as_deref().map(str::trim) {
-        Some("Half")=>1,Some("Quarter")=>2,_=>0,
+        Some("Half")=>1,Some("Quarter")=>2,
+        None if !benchmark_active()=>2,
+        _=>0,
     });
     if let Ok(mut out)=fs::OpenOptions::new().append(true).open(&log) {
         let _=writeln!(out,"texture_detail_startup_mip_skip={}",nvf_assets::texture::mobile_texture_detail());
@@ -362,9 +364,8 @@ pub fn run() -> AppExit {
         return app.run();
     }
     let mut args=vec!["mojave".into(),"--data".into(),game.display().to_string(),"--play".into(),"--window".into(),"borderless".into(),"--msaa".into(),"1".into(),"--graphics".into(),"vanilla".into(),"--no-grass".into(),"--no-sun-shadows".into(),"--no-lodgen".into(),"--upscaler".into(),"off".into(),"--frame-generation".into(),"off".into()];
-    // Fresh installs do not run the virtual INI migration when the file is
-    // missing. Give those installs the same 60 FPS / Low output / 67% world
-    // defaults. Existing saved choices remain canonical.
+    // Start with the iOS factory 60 FPS / Low output / 60% world profile
+    // before the settings rows are loaded. Existing saved choices remain canonical.
     if !benchmark_active() {
         let stored=nvf_play::settings::SettingsFile::for_run(false).0
             .and_then(|path|fs::read_to_string(path).ok()).unwrap_or_default();
@@ -372,7 +373,7 @@ pub fn run() -> AppExit {
         if !has("upscaler") && !has("fsr-upscaling") {
             if let Some(index)=args.iter().position(|arg|arg=="--upscaler") {
                 args[index+1]="sgsr2".into();
-                args.extend(["--upscaler-quality".into(),"quality".into()]);
+                args.extend(["--upscaler-quality".into(),"balanced".into()]);
             }
         }
         if !has("frame-cap") { args.extend(["--frame-cap".into(),"60".into()]); }

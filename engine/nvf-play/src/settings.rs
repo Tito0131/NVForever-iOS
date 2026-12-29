@@ -631,6 +631,29 @@ pub fn add_ini_migration(app: &mut App, key: &'static str, migrate: fn(&str) -> 
     else {migrations.0.push((key,migrate));}
 }
 
+/// Platform-owned factory defaults, distinct from saved user settings.
+#[derive(Resource)]
+struct IniFactoryDefaults(&'static str);
+
+/// Supply defaults for missing rows and the settings page's Defaults action.
+/// Only registered rows are used; explicit saved values take precedence.
+pub fn add_ini_factory_defaults(app: &mut App, text: &'static str) {
+    app.insert_resource(IniFactoryDefaults(text));
+}
+
+fn with_factory_defaults(mut text: String, factory: &str, settings: &Settings) -> String {
+    for (i, row) in settings.list().iter().enumerate() {
+        if ini_get(&text, SECTION, row.key).is_some()
+            || settings.older_key(i).is_some_and(|key| ini_get(&text, SECTION, key).is_some()) {
+            continue;
+        }
+        if let Some(value) = ini_get(factory, SECTION, row.key) {
+            text = ini_set(&text, SECTION, row.key, &value);
+        }
+    }
+    text
+}
+
 /// Register a switch of the settings page.
 pub fn add_setting(app: &mut App, s: Setting) {
     app.init_resource::<Settings>();
@@ -1206,13 +1229,35 @@ fn own(world: &mut World, i: usize) {
 /// Set the rows the INI lists (module notes), after noting the states before.
 pub fn apply_stored(world: &mut World) {
     let Some(settings) = world.get_resource::<Settings>() else { return };
-    let start = settings.values(world);
-    let choices = (0..settings.list().len()).filter_map(|i| settings.choices(i).map(|c| (i, (c.save)(world)))).collect();
+    let mut start = settings.values(world);
+    let list = settings.list().to_vec();
+    let lists: Vec<(usize, ChoiceList)> = (0..list.len()).filter_map(|i| Some((i, settings.choices(i)?))).collect();
+    let keys: Vec<&str> = lists.iter().map(|(i, _)| list[*i].key).collect();
+    let factory = world.get_resource::<IniFactoryDefaults>().map(|f| f.0);
+    let mut choices: Vec<(usize, String)> = lists.iter().map(|(i,c)| (*i, (c.save)(world))).collect();
+    if let Some(factory) = factory {
+        let mut bad = Vec::new();
+        for (i, value) in stored(factory, &list, &keys, &mut bad) {
+            start[i] = value;
+        }
+        for (i, value) in &mut choices {
+            if let Some(raw) = ini_get(factory, SECTION, list[*i].key) {
+                if let Some((_, c)) = lists.iter().find(|(row, _)| *row == *i) {
+                    if let Some(index) = (c.names)(world).iter().position(|name| name == &raw) {
+                        start[*i] = index as f32;
+                    }
+                }
+                *value = raw;
+            }
+        }
+        for value in bad { warn!("settings: invalid factory default {value}"); }
+    }
     world.insert_resource(StartStates(start));
     world.insert_resource(StartChoices(choices));
     let Some(path) = world.get_resource::<SettingsFile>().and_then(|f| f.0.clone()) else { return };
     let mut text = match std::fs::read_to_string(&path) {
         Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound && factory.is_some() => String::new(),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
         Err(e) => {
             warn!("settings: {} not read: {e}", path.display());
@@ -1224,9 +1269,10 @@ pub fn apply_stored(world: &mut World) {
     }
     // An older row's value as the values of the rows that took over from it (set_older_split).
     let text = world.resource::<Settings>().split_older(&text);
-    let list = world.resource::<Settings>().list().to_vec();
-    let lists: Vec<(usize, ChoiceList)> = (0..list.len()).filter_map(|i| Some((i, world.resource::<Settings>().choices(i)?))).collect();
-    let keys: Vec<&str> = lists.iter().map(|(i, _)| list[*i].key).collect();
+    let text = match factory {
+        Some(factory) => with_factory_defaults(text, factory, world.resource::<Settings>()),
+        None => text,
+    };
     let mut bad = Vec::new();
     let found = stored(&text, &list, &keys, &mut bad);
     let given = world.get_resource::<GivenSwitches>().cloned().unwrap_or_default();
@@ -1374,6 +1420,24 @@ fn write(path: &Path, states: &[(&str, String)]) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn factory_defaults_fill_only_missing_registered_rows() {
+        let mut app = App::new();
+        add_setting(&mut app, setting("lamp", "Test"));
+        add_setting(&mut app, slider("reach"));
+        let factory = "[Settings]\nlamp=1\nreach=0.50\nunknown=1\n";
+        let saved = "[Settings]\nlamp=0\n[Other]\nprivate=keep\n";
+        let settings = app.world().resource::<Settings>();
+        let merged = with_factory_defaults(saved.to_string(), factory, settings);
+        assert_eq!(ini_get(&merged, SECTION, "lamp").as_deref(), Some("0"));
+        assert_eq!(ini_get(&merged, SECTION, "reach").as_deref(), Some("0.50"));
+        assert!(ini_get(&merged, SECTION, "unknown").is_none());
+        assert_eq!(ini_get(&merged, "Other", "private").as_deref(), Some("keep"));
+        let fresh = with_factory_defaults(String::new(), factory, settings);
+        assert_eq!(ini_get(&fresh, SECTION, "lamp").as_deref(), Some("1"));
+        assert_eq!(ini_get(&fresh, SECTION, "reach").as_deref(), Some("0.50"));
+    }
 
     #[derive(Resource, Default)]
     struct ProbeEvents(Vec<(String, bool, bool)>);

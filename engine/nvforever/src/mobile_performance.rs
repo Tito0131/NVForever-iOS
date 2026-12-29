@@ -293,12 +293,14 @@ fn sustained_defaults(text:&str)->String {
     let mut migrated=text.to_string();
     if get("mobile-output-resolution").is_none() {
         for (key,value) in [("mobile-output-resolution","Low"),("frame-cap","60"),
-            ("mobile-spatial-scaling","1"),("mobile-thermal-auto","1"),("mobile-resolution-auto","0")] {
+            ("mobile-spatial-scaling","0"),("mobile-thermal-auto","1"),("mobile-resolution-auto","0")] {
             if get(key).is_none() { migrated=fnv_install::ini_set(&migrated,section,key,value); }
         }
         if get("upscaler").is_none() && get("fsr-upscaling").is_none() {
             migrated=fnv_install::ini_set(&migrated,section,"upscaler","SGSR 2");
-            migrated=fnv_install::ini_set(&migrated,section,"upscaler-quality","Quality");
+            if get("upscaler-quality").is_none() {
+                migrated=fnv_install::ini_set(&migrated,section,"upscaler-quality","Balanced");
+            }
         }
     }
     // Build 178's Low request still used the native 3x drawable on the
@@ -318,6 +320,9 @@ pub fn register(app: &mut App) {
     {
         app.init_resource::<OutputResolution>();
         settings::add_ini_migration(app,"mobile-output-resolution",sustained_defaults);
+        if !crate::ios_platform::benchmark_active() {
+            settings::add_ini_factory_defaults(app, include_str!("ios_factory_graphics.ini"));
+        }
         // Persist the calibration on the next normal settings save, without
         // exposing an internal migration marker or writing files on read.
         settings::add_setting(app,Setting {

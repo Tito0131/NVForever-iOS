@@ -152,7 +152,9 @@ impl WinitWindows {
         {
             use crate::converters::convert_screen_edge;
             use winit::platform::ios::{WindowAttributesExtIOS, ValidOrientations};
-            if std::env::var_os("MOJAVE_LANDSCAPE").is_some() {
+            if std::env::var_os("NVF_IOS_ADAPTIVE_ORIENTATIONS").is_some() {
+                winit_window_attributes = winit_window_attributes.with_valid_orientations(ValidOrientations::LandscapeAndPortrait);
+            } else if std::env::var_os("MOJAVE_LANDSCAPE").is_some() {
                 winit_window_attributes = winit_window_attributes.with_valid_orientations(ValidOrientations::Landscape);
             }
 

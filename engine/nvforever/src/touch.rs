@@ -23,6 +23,7 @@ mod safe_area;
 mod tray_editor;
 mod icons;
 mod layout;
+mod adaptive_controls;
 mod modal;
 mod menu_sheets;
 mod practice;
@@ -1395,10 +1396,12 @@ struct MobileCombatGlyph { normal: Handle<Image>, melee: Handle<Image> }
 
 #[cfg(target_os = "ios")]
 fn show_mobile_combat(state: Res<TouchState>, layout: Res<Layout>,
+    window: Query<&Window, With<PrimaryWindow>>,
     parents: Query<&TouchVisual>,
     mut children: Query<(&ChildOf, &TouchVisual, Option<&MobileCombatGlyph>, Option<&mut ImageNode>, Option<&mut Text>)>,
 ) {
     let melee = state.mobile_melee && layout.editor.is_none();
+    let compact=window.single().ok().is_some_and(|w| layout.config.adaptive_deck(Vec2::new(w.width(),w.height())).is_some());
     for (parent, visual, glyph, image, text) in &mut children {
         let Ok(TouchVisual::Button(i)) = parents.get(parent.parent()) else { continue; };
         let i = *i;
@@ -1408,10 +1411,14 @@ fn show_mobile_combat(state: Res<TouchState>, layout: Res<Layout>,
         }
         if matches!(visual, TouchVisual::Caption) {
             if let Some(mut text) = text {
-                let label = if melee && ads_fire(i) { "Continuous Swing" }
+                let label = if i == POV_BUTTON { continue; } // perspective_caption owns this label
+                    else if melee && ads_fire(i) { if compact {"Auto Swing"} else {"Continuous Swing"} }
                     else if melee && BUTTONS[i].control == Some(Control::Use) { "Swing" }
-                    else if !state.mobile_ammo_available && layout.editor.is_none() && i == AMMO_CYCLE_BUTTON { "Unavailable" }
-                    else if ads_fire(i) || BUTTONS[i].control == Some(Control::Use) || i == AMMO_CYCLE_BUTTON { BUTTONS[i].text }
+                    else if i == AMMO_CYCLE_BUTTON {
+                        if !state.mobile_ammo_available && layout.editor.is_none() { if compact {"No ammo"} else {"Unavailable"} }
+                        else if compact {"Ammo"} else {BUTTONS[i].text}
+                    } else if ads_fire(i) { if compact {"ADS+Fire"} else {BUTTONS[i].text} }
+                    else if BUTTONS[i].control == Some(Control::Use) { BUTTONS[i].text }
                     else { continue; };
                 if text.0 != label { text.0 = label.into(); }
             }
@@ -1638,6 +1645,7 @@ fn labels(mut commands: Commands, mut images: ResMut<Assets<Image>>) {
 #[derive(PartialEq)]
 struct OverlayPaintKey {
     size: Vec2,
+    viewport_insets: nvf_play::touch_safe_area::SafeInsets,
     buttons: [(Vec2,f32,bool); BUTTONS.len()],
     stick: (Vec2,f32,bool),
     shape: usize,
@@ -1779,6 +1787,7 @@ fn show_labels(
             let placement=|p:&layout::Placement| (p.center,p.scale,p.visible);
             let key=OverlayPaintKey {
                 size,
+                viewport_insets: layout.config.viewport_insets,
                 buttons:std::array::from_fn(|i|placement(&layout.config.buttons[i])),
                 stick:placement(&layout.config.stick),
                 shape:profiles::SHAPES.iter().position(|s|s.0==layout.config.appearance.shape).unwrap_or(0),
@@ -1951,7 +1960,8 @@ fn show_labels(
                         // Clamping just its left edge shifts every edge button's caption.
                         // Stock controls have room for one line; custom edge placements
                         // may wrap instead of clipping or shifting the hit rectangle.
-                        let width=136.0_f32.min(2.0*center.x.min(size.x-center.x).max(1.0));
+                        let max_width=if layout.config.adaptive_deck(size).is_some() {geometry.width+6.0} else {136.0};
+                        let width=max_width.min(2.0*center.x.min(size.x-center.x).max(1.0));
                         let offset=px((geometry.width-width)*0.5);
                         if node.width!=px(width){node.width=px(width);}
                         if node.left!=offset{node.left=offset;}

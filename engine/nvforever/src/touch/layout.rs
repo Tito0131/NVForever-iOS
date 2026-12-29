@@ -155,7 +155,23 @@ impl Config {
         }
         c
     }
+    pub(super) fn adaptive_deck(&self,size:Vec2) -> Option<super::adaptive_controls::Deck> {
+        if !cfg!(target_os="ios") { return None; }
+        let s=self.viewport_insets;
+        super::adaptive_controls::Deck::new(size.to_array(),[s.left,s.top,s.right,s.bottom])
+    }
+    fn adaptive_spot(&self,target:Target,size:Vec2)->Option<super::adaptive_controls::Spot> {
+        use super::adaptive_controls::{STICK,stock_mirror};
+        let id=match target {Target::Stick=>STICK,Target::Button(i)=>i,Target::Tray=>return None};
+        let mirror=stock_mirror(id,self.placement(target).center.to_array())?;
+        self.adaptive_deck(size)?.spot(id,mirror)
+    }
     pub fn diameter(&self, target: Target, size: Vec2) -> f32 {
+        let id=match target {Target::Stick=>Some(super::adaptive_controls::STICK),Target::Button(i)=>Some(i),Target::Tray=>None};
+        if let Some(spot)=id.and_then(|id|self.adaptive_deck(size)?.spot(id,false)) {
+            let reference=if target==Target::Button(super::ADS_FIRE_BUTTON) {1.5}else{1.0};
+            return (spot.diameter*self.placement(target).scale/reference).max(20.0);
+        }
         if target==Target::Tray {return (size.min_element()*0.11*self.tray.scale).clamp(48.0,96.0)}
         let base = if target == Target::Stick {
             (size.min_element() * 0.28).max(104.0)
@@ -189,7 +205,8 @@ impl Config {
         let midpoint=(start+end)*0.5;
         let min=(start+Vec2::splat(r)).min(midpoint);
         let max=(end-Vec2::splat(r)).max(midpoint);
-        (self.placement(target).center * size).clamp(min,max)
+        let preferred=self.adaptive_spot(target,size).map_or_else(||self.placement(target).center*size,|spot|Vec2::from_array(spot.center));
+        preferred.clamp(min,max)
     }
     pub fn hit(&self, point: Vec2, size: Vec2, playing: bool, editing: bool) -> Option<Target> {
         self.hit_filtered(point, size, playing, editing, |_| true)

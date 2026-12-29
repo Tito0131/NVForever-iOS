@@ -350,6 +350,7 @@ jobs:
             <key>UIViewControllerBasedStatusBarAppearance</key><true/>
             <key>UISupportedInterfaceOrientations</key>
             <array>
+              <string>UIInterfaceOrientationPortrait</string>
               <string>UIInterfaceOrientationLandscapeLeft</string>
               <string>UIInterfaceOrientationLandscapeRight</string>
             </array>
@@ -401,7 +402,7 @@ jobs:
               manifest=p['UIApplicationSceneManifest']
           assert manifest['UIApplicationSupportsMultipleScenes'] is False
           assert manifest['UISceneConfigurations']['UIWindowSceneSessionRoleApplication'][0]['UISceneDelegateClassName']=='PlatinumSceneDelegate'
-          assert set(p['UISupportedInterfaceOrientations']) == {'UIInterfaceOrientationLandscapeLeft','UIInterfaceOrientationLandscapeRight'}
+          assert set(p['UISupportedInterfaceOrientations']) == {'UIInterfaceOrientationPortrait','UIInterfaceOrientationLandscapeLeft','UIInterfaceOrientationLandscapeRight'}
               assert prefix + p['CFBundleExecutable'] in z.namelist()
               assert prefix + '_CodeSignature/CodeResources' in z.namelist()
               assert prefix + 'schemas/script/functions.json' in z.namelist()

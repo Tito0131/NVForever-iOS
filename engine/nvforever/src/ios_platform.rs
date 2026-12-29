@@ -289,6 +289,9 @@ pub fn run() -> AppExit {
     }
     // Before the engine creates worker threads. Keep the established iOS landscape adapter.
     std::env::set_var("MOJAVE_LANDSCAPE","1");
+    // Scene-based build supports both orientations; the compatibility IPA
+    // branch stays untouched. The compact deck activates by viewport shape.
+    std::env::set_var("NVF_IOS_ADAPTIVE_ORIENTATIONS","1");
     std::env::set_var("NVFOREVER_HOME",&home);
     std::env::set_var("NVF_REPORTS","0");
     std::env::set_var("WGPU_BACKEND","metal");

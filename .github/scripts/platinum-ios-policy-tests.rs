@@ -27,3 +27,6 @@ mod declaration_cache;
 
 #[path = "../../engine/vendor/winit/src/platform_impl/ios/platinum_display_geometry.rs"]
 mod display_geometry;
+
+#[path = "../../engine/nvforever/src/touch/adaptive_controls.rs"]
+mod adaptive_controls;

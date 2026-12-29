@@ -12,7 +12,7 @@ static PLATINUM_LIFECYCLE: AtomicU64 = AtomicU64::new(0);
 pub(crate) fn platinum_lifecycle_stamp() -> u64 {
     PLATINUM_LIFECYCLE.load(Ordering::Acquire)
 }
-fn platinum_lifecycle_note(state: u64) {
+pub(super) fn platinum_lifecycle_note(state: u64) {
     let _ = PLATINUM_LIFECYCLE.fetch_update(Ordering::AcqRel, Ordering::Acquire, |old| {
         if old & 7 == 4 { return None; }
         let serial = old >> 3;
@@ -68,7 +68,7 @@ impl ActiveEventLoop {
 
     pub fn primary_monitor(&self) -> Option<MonitorHandle> {
         #[allow(deprecated)]
-        Some(MonitorHandle::new(UIScreen::mainScreen(self.mtm)))
+        Some(MonitorHandle::new(super::platinum_scene::screen_and_bounds().map(|(screen, _)| screen).unwrap_or_else(|| UIScreen::mainScreen(self.mtm))))
     }
 
     #[inline]
@@ -199,6 +199,7 @@ impl<T: 'static> EventLoop<T> {
             // `application:didFinishLaunchingWithOptions:`
             unsafe { UIApplicationDidFinishLaunchingNotification },
             move |_| {
+                if super::platinum_scene::enabled() { return; }
                 platinum_lifecycle_note(2);
                 app_state::did_finish_launching(mtm);
             },
@@ -208,6 +209,7 @@ impl<T: 'static> EventLoop<T> {
             // `applicationDidBecomeActive:`
             unsafe { UIApplicationDidBecomeActiveNotification },
             move |_| {
+                if super::platinum_scene::enabled() { return; }
                 platinum_lifecycle_note(1);
                 app_state::handle_nonuser_event(mtm, EventWrapper::StaticEvent(Event::Resumed));
             },
@@ -217,6 +219,7 @@ impl<T: 'static> EventLoop<T> {
             // `applicationWillResignActive:`
             unsafe { UIApplicationWillResignActiveNotification },
             move |_| {
+                if super::platinum_scene::enabled() { return; }
                 platinum_lifecycle_note(2);
                 app_state::handle_nonuser_event(mtm, EventWrapper::StaticEvent(Event::Suspended));
             },
@@ -226,6 +229,7 @@ impl<T: 'static> EventLoop<T> {
             // `applicationWillEnterForeground:`
             unsafe { UIApplicationWillEnterForegroundNotification },
             move |notification| {
+                if super::platinum_scene::enabled() { return; }
                 platinum_lifecycle_note(2);
                 let app = unsafe { notification.object() }.expect(
                     "UIApplicationWillEnterForegroundNotification to have application object",
@@ -241,6 +245,7 @@ impl<T: 'static> EventLoop<T> {
             // `applicationDidEnterBackground:`
             unsafe { UIApplicationDidEnterBackgroundNotification },
             move |notification| {
+                if super::platinum_scene::enabled() { return; }
                 platinum_lifecycle_note(3);
                 let app = unsafe { notification.object() }.expect(
                     "UIApplicationDidEnterBackgroundNotification to have application object",
@@ -317,6 +322,7 @@ impl<T: 'static> EventLoop<T> {
         let handler = EventLoopHandler { handler, event_loop: self.window_target };
 
         app_state::will_launch(self.mtm, handler);
+        super::platinum_scene::register();
 
         extern "C" {
             // These functions are in crt_externs.h.

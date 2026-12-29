@@ -80,9 +80,15 @@ impl WinitUIWindow {
         frame: CGRect,
         view_controller: &UIViewController,
     ) -> Retained<Self> {
-        let this: Retained<Self> = unsafe { msg_send_id![mtm.alloc(), initWithFrame: frame] };
+        let this: Retained<Self> = if let Some(scene) = super::platinum_scene::current() {
+            unsafe { msg_send_id![mtm.alloc(), initWithWindowScene: &*scene] }
+        } else {
+            unsafe { msg_send_id![mtm.alloc(), initWithFrame: frame] }
+        };
 
         this.setRootViewController(Some(view_controller));
+        super::platinum_scene::remember_window(&this);
+        if super::platinum_scene::enabled() { return this; }
 
         match window_attributes.fullscreen.clone().map(Into::into) {
             Some(Fullscreen::Exclusive(ref video_mode)) => {
@@ -156,7 +162,7 @@ impl Inner {
     pub fn pre_present_notify(&self) {}
 
     pub fn inner_position(&self) -> Result<PhysicalPosition<i32>, NotSupportedError> {
-        let safe_area = self.safe_area_screen_space();
+        let safe_area = if super::platinum_scene::enabled() { self.view.bounds() } else { self.safe_area_screen_space() };
         let position =
             LogicalPosition { x: safe_area.origin.x as f64, y: safe_area.origin.y as f64 };
         let scale_factor = self.scale_factor();
@@ -298,6 +304,8 @@ impl Inner {
     }
 
     pub(crate) fn set_fullscreen(&self, monitor: Option<Fullscreen>) {
+        // Single-scene iOS windows follow their system-provided geometry.
+        if super::platinum_scene::enabled() { return; }
         let mtm = MainThreadMarker::new().unwrap();
         let uiscreen = match &monitor {
             Some(Fullscreen::Exclusive(video_mode)) => {
@@ -410,7 +418,7 @@ impl Inner {
 
     pub fn primary_monitor(&self) -> Option<MonitorHandle> {
         #[allow(deprecated)]
-        Some(MonitorHandle::new(UIScreen::mainScreen(MainThreadMarker::new().unwrap())))
+        Some(MonitorHandle::new(if super::platinum_scene::enabled() { self.window.screen() } else { UIScreen::mainScreen(MainThreadMarker::new().unwrap()) }))
     }
 
     pub fn id(&self) -> WindowId {
@@ -498,7 +506,8 @@ impl Window {
         // TODO: transparency, visible
 
         #[allow(deprecated)]
-        let main_screen = UIScreen::mainScreen(mtm);
+        let scene_geometry = super::platinum_scene::screen_and_bounds();
+        let main_screen = scene_geometry.as_ref().map(|(screen, _)| screen.clone()).unwrap_or_else(|| UIScreen::mainScreen(mtm));
         let fullscreen = window_attributes.fullscreen.clone().map(Into::into);
         let screen = match fullscreen {
             Some(Fullscreen::Exclusive(ref video_mode)) => video_mode.monitor.ui_screen(mtm),
@@ -506,9 +515,9 @@ impl Window {
             Some(Fullscreen::Borderless(None)) | None => &main_screen,
         };
 
-        let screen_bounds = screen.bounds();
+        let screen_bounds = scene_geometry.as_ref().map(|(_, bounds)| *bounds).unwrap_or_else(|| screen.bounds());
 
-        let frame = match window_attributes.inner_size {
+        let frame = if scene_geometry.is_some() { screen_bounds } else { match window_attributes.inner_size {
             Some(dim) => {
                 let scale_factor = screen.scale();
                 let size = dim.to_logical::<f64>(scale_factor as f64);
@@ -518,7 +527,7 @@ impl Window {
                 }
             },
             None => screen_bounds,
-        };
+        }};
 
         let view = WinitView::new(mtm, &window_attributes, frame);
 
@@ -545,7 +554,7 @@ impl Window {
             let bounds = view.bounds();
             let screen = window.screen();
             let screen_space = screen.coordinateSpace();
-            let screen_frame = view.convertRect_toCoordinateSpace(bounds, &screen_space);
+            let screen_frame = if super::platinum_scene::enabled() { bounds } else { view.convertRect_toCoordinateSpace(bounds, &screen_space) };
             let size = LogicalSize {
                 width: screen_frame.size.width as f64,
                 height: screen_frame.size.height as f64,

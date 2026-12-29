@@ -61,7 +61,7 @@ jobs:
     # an optimized device IPA. Other existing development branches are unchanged.
     if: ${{ github.event_name == 'workflow_dispatch' || (github.ref_name != 'platinum-native-reconstruction' && github.ref_name != 'platinum-sustained-efficiency' && github.ref_name != 'platinum-thermal-isolation') || contains(github.event.head_commit.message, '[platinum-ipa]') }}
     # Explicit one-build fallback for a hosted-runner allocation failure on the thermal branch.
-    runs-on: ${{ inputs.runner || (github.ref_name == 'platinum-thermal-isolation' && contains(github.event.head_commit.message, '[platinum-macos26-intel]') && 'macos-26-intel') || 'macos-15-intel' }}
+    runs-on: ${{ (github.ref_name == 'platinum-iphone-duo' && 'xcode-27') || inputs.runner || (github.ref_name == 'platinum-thermal-isolation' && contains(github.event.head_commit.message, '[platinum-macos26-intel]') && 'macos-26-intel') || 'macos-15-intel' }}
     timeout-minutes: 350
     env:
       CARGO_INCREMENTAL: '0'
@@ -84,7 +84,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          if [[ "${{ inputs.runner || (github.ref_name == 'platinum-thermal-isolation' && contains(github.event.head_commit.message, '[platinum-macos26-intel]') && 'macos-26-intel') || 'macos-15-intel' }}" == xcode-27 ]]; then
+          if [[ "${{ (github.ref_name == 'platinum-iphone-duo' && 'xcode-27') || inputs.runner || (github.ref_name == 'platinum-thermal-isolation' && contains(github.event.head_commit.message, '[platinum-macos26-intel]') && 'macos-26-intel') || 'macos-15-intel' }}" == xcode-27 ]]; then
             sudo xcode-select -s /Applications/Xcode_27.2.app/Contents/Developer
             echo 'PLATINUM_XCODE_CACHE=xcode27.2' >> "$GITHUB_ENV"
           elif [[ "${{ inputs.runner || (github.ref_name == 'platinum-thermal-isolation' && contains(github.event.head_commit.message, '[platinum-macos26-intel]') && 'macos-26-intel') || 'macos-15-intel' }}" == macos-26-intel ]]; then
@@ -97,6 +97,10 @@ jobs:
           fi
           xcodebuild -version
           xcrun --sdk iphoneos --show-sdk-path
+          if [[ "$GITHUB_REF_NAME" == platinum-iphone-duo ]]; then
+            sdk=$(xcrun --sdk iphoneos --show-sdk-version)
+            python3 -c 'import sys; assert tuple(map(int,sys.argv[1].split(".")[:2])) >= (27,1), "Duo requires iOS SDK 27.1+"' "$sdk"
+          fi
 
       - name: Configure Rust
         run: |
@@ -329,6 +333,19 @@ jobs:
             <key>UIDeviceFamily</key><array><integer>1</integer></array>
             <key>UIRequiredDeviceCapabilities</key><array><string>arm64</string></array>
             <key>UILaunchScreen</key><dict/>
+            <key>UIApplicationSceneManifest</key>
+            <dict>
+              <key>UIApplicationSupportsMultipleScenes</key><false/>
+              <key>UISceneConfigurations</key>
+              <dict>
+                <key>UIWindowSceneSessionRoleApplication</key>
+                <array><dict>
+                  <key>UISceneConfigurationName</key><string>Platinum Gameplay</string>
+                  <key>UISceneClassName</key><string>UIWindowScene</string>
+                  <key>UISceneDelegateClassName</key><string>PlatinumSceneDelegate</string>
+                </dict></array>
+              </dict>
+            </dict>
             <key>UIStatusBarHidden</key><true/>
             <key>UIViewControllerBasedStatusBarAppearance</key><true/>
             <key>UISupportedInterfaceOrientations</key>
@@ -381,7 +398,10 @@ jobs:
                   icon = z.read(prefix + f'AppIcon60x60@{suffix}.png')
                   assert icon[:8] == b'\x89PNG\r\n\x1a\n'
                   assert struct.unpack('>II', icon[16:24]) == (size,size)
-              assert set(p['UISupportedInterfaceOrientations']) == {'UIInterfaceOrientationLandscapeLeft','UIInterfaceOrientationLandscapeRight'}
+              manifest=p['UIApplicationSceneManifest']
+          assert manifest['UIApplicationSupportsMultipleScenes'] is False
+          assert manifest['UISceneConfigurations']['UIWindowSceneSessionRoleApplication'][0]['UISceneDelegateClassName']=='PlatinumSceneDelegate'
+          assert set(p['UISupportedInterfaceOrientations']) == {'UIInterfaceOrientationLandscapeLeft','UIInterfaceOrientationLandscapeRight'}
               assert prefix + p['CFBundleExecutable'] in z.namelist()
               assert prefix + '_CodeSignature/CodeResources' in z.namelist()
               assert prefix + 'schemas/script/functions.json' in z.namelist()

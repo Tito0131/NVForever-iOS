@@ -11,6 +11,8 @@ pub struct Placement {
 }
 #[derive(Clone, Debug)]
 pub struct Config {
+    // Runtime-only scene geometry; never persisted in a layout profile.
+    pub(super) viewport_insets: nvf_play::touch_safe_area::SafeInsets,
     pub buttons: Vec<Placement>,
     pub stick: Placement,
     pub tray: Placement,
@@ -58,6 +60,7 @@ fn ios_stock_spacing(buttons: &mut [Placement], migrate: bool, mirrored: bool) {
 impl Default for Config {
     fn default() -> Self {
         let mut config = Self {
+            viewport_insets: Default::default(),
             buttons: BUTTONS
                 .iter()
                 .map(|b| Placement {
@@ -180,7 +183,13 @@ impl Config {
     pub fn center(&self, target: Target, size: Vec2) -> Vec2 {
         if target==Target::Tray {return self.tray.center*size}
         let r = self.diameter(target, size) * 0.5 + 4.0;
-        (self.placement(target).center * size).clamp(Vec2::splat(r), size - Vec2::splat(r))
+        let safe=self.viewport_insets;
+        let start=Vec2::new(safe.left,safe.top).clamp(Vec2::ZERO,size*0.45);
+        let end=size-Vec2::new(safe.right,safe.bottom).clamp(Vec2::ZERO,size*0.45);
+        let midpoint=(start+end)*0.5;
+        let min=(start+Vec2::splat(r)).min(midpoint);
+        let max=(end-Vec2::splat(r)).max(midpoint);
+        (self.placement(target).center * size).clamp(min,max)
     }
     pub fn hit(&self, point: Vec2, size: Vec2, playing: bool, editing: bool) -> Option<Target> {
         self.hit_filtered(point, size, playing, editing, |_| true)
@@ -1364,5 +1373,24 @@ mod ios_spacing_tests {
         let custom=Vec2::new(0.7,0.3);c.buttons[0].center=custom;
         ios_stock_spacing(&mut c.buttons,true,false);
         assert_eq!(c.buttons[0].center,custom);
+    }
+}
+
+#[cfg(test)]
+mod viewport_inset_tests {
+    use super::*;
+    #[test]
+    fn scene_insets_clamp_controls_without_changing_saved_profile() {
+        let size=Vec2::new(890.0,626.0);
+        let mut c=Config::default();
+        let target=Target::Button(0);
+        c.placement_mut(target).center=Vec2::new(0.99,0.25);
+        let saved=c.encode();
+        c.viewport_insets=nvf_play::touch_safe_area::SafeInsets {right:80.0,..Default::default()};
+        let center=c.center(target,size);
+        assert!(center.x+c.diameter(target,size)*0.5+4.0<=size.x-80.0+0.01);
+        assert_eq!(c.encode(),saved);
+        c.viewport_insets=Default::default();
+        assert!(c.center(target,size).x>center.x);
     }
 }

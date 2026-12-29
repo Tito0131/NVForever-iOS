@@ -23,3 +23,7 @@ mod fragment_policy;
 
 #[path = "../../engine/vendor/wgpu-hal/src/metal/platinum_declaration_cache.rs"]
 mod declaration_cache;
+
+
+#[path = "../../engine/vendor/winit/src/platform_impl/ios/platinum_display_geometry.rs"]
+mod display_geometry;

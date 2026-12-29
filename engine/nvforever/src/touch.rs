@@ -184,7 +184,7 @@ struct TouchState {
     look_owner: Option<u64>,
     taps: movement::Taps,
     pulses: Vec<Control>,
-    viewport: Option<Vec2>,
+    viewport: Option<(Vec2, f32, nvf_play::touch_safe_area::SafeInsets)>,
     interactive_actions: bool,
     ui_capture: bool,
     physical_keys: HashSet<KeyCode>,
@@ -700,8 +700,10 @@ fn input(
     };
     let size = Vec2::new(window.width().max(1.0), window.height().max(1.0));
     modal.prepare_retirements(window_id, state.contacts.keys().copied());
-    let resized = state.viewport.is_some_and(|previous| previous != size);
-    state.viewport = Some(size);
+    let viewport=(size,window.scale_factor(),safe.as_deref().copied().unwrap_or_default());
+    let resized = state.viewport.is_some_and(|previous| previous != viewport);
+    state.viewport = Some(viewport);
+    if cfg!(target_os="ios") && layout.config.viewport_insets!=viewport.2 { layout.config.viewport_insets=viewport.2; }
     // Bevy applies StateTransition after PreUpdate. Release old-mode contacts for
     // the pending transition now, before the new state's gameplay/UI reads input.
     let effective_play = match next_play.as_deref() {

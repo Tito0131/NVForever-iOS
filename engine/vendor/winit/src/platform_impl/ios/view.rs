@@ -14,7 +14,7 @@ use objc2_ui_kit::{
 
 use super::app_state::{self, EventWrapper};
 use super::window::WinitUIWindow;
-use crate::dpi::PhysicalPosition;
+use crate::dpi::{PhysicalPosition, PhysicalSize};
 use crate::event::{ElementState, Event, Force, KeyEvent, Touch, TouchPhase, WindowEvent};
 use crate::keyboard::{Key, KeyCode, KeyLocation, NamedKey, NativeKeyCode, PhysicalKey};
 use crate::platform_impl::platform::DEVICE_ID;
@@ -31,7 +31,16 @@ pub(crate) fn platinum_output_scale() -> Option<CGFloat> {
         .map(|value| value as CGFloat)
 }
 
+// Updated only by UIKit layout/inset callbacks; consumers get an internally
+// consistent physical-size, scale and logical-inset snapshot.
+pub(crate) type SafeAreaSnapshot = ([u32; 2], f32, [f32; 4]);
+static SAFE_AREA: std::sync::Mutex<Option<SafeAreaSnapshot>> = std::sync::Mutex::new(None);
+pub(crate) fn platinum_safe_area() -> Option<SafeAreaSnapshot> {
+    *SAFE_AREA.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 pub struct WinitViewState {
+    last_size: Cell<Option<PhysicalSize<u32>>>,
     pinch_gesture_recognizer: RefCell<Option<Retained<UIPinchGestureRecognizer>>>,
     doubletap_gesture_recognizer: RefCell<Option<Retained<UITapGestureRecognizer>>>,
     rotation_gesture_recognizer: RefCell<Option<Retained<UIRotationGestureRecognizer>>>,
@@ -61,7 +70,7 @@ declare_class!(
         #[method(drawRect:)]
         fn draw_rect(&self, rect: CGRect) {
             let mtm = MainThreadMarker::new().unwrap();
-            let window = self.window().unwrap();
+            let Some(window) = self.window() else { return; };
             app_state::handle_nonuser_event(
                 mtm,
                 EventWrapper::StaticEvent(Event::WindowEvent {
@@ -76,92 +85,36 @@ declare_class!(
         fn layout_subviews(&self) {
             let mtm = MainThreadMarker::new().unwrap();
             let _: () = unsafe { msg_send![super(self), layoutSubviews] };
-            if let Some(scale) = platinum_output_scale() {
-                if self.contentScaleFactor() != scale {
-                    self.setContentScaleFactor(scale);
-                }
+            let Some(window) = self.window() else { return; };
+            // Retain the legacy startup correction only outside scene mode.
+            // A UIWindowScene owns the frame and can resize it independently.
+            if !super::platinum_scene::enabled() {
+                let window_bounds = window.bounds();
+                if self.frame() != window_bounds { self.setFrame(window_bounds); }
             }
-
-            let window = self.window().unwrap();
-            let window_bounds = window.bounds();
-            let screen = window.screen();
-            let screen_space = screen.coordinateSpace();
-            let screen_frame = self.convertRect_toCoordinateSpace(window_bounds, &screen_space);
-            let scale_factor = self.contentScaleFactor();
-            let size = crate::dpi::LogicalSize {
-                width: screen_frame.size.width as f64,
-                height: screen_frame.size.height as f64,
+            if let Some(scale) = self.target_output_scale() {
+                if self.contentScaleFactor() != scale { self.setContentScaleFactor(scale); }
             }
-            .to_physical(scale_factor as f64);
+            self.publish_geometry(mtm, window, false);
+        }
 
-            // If the app is started in landscape, the view frame and window bounds can be mismatched.
-            // The view frame will be in portrait and the window bounds in landscape. So apply the
-            // window bounds to the view frame to make it consistent.
-            let view_frame = self.frame();
-            if view_frame != window_bounds {
-                self.setFrame(window_bounds);
+        #[method(safeAreaInsetsDidChange)]
+        fn safe_area_insets_did_change(&self) {
+            let _: () = unsafe { msg_send![super(self), safeAreaInsetsDidChange] };
+            if let Some(window) = self.window() {
+                self.publish_geometry(MainThreadMarker::new().unwrap(), window, false);
             }
-
-            app_state::handle_nonuser_event(
-                mtm,
-                EventWrapper::StaticEvent(Event::WindowEvent {
-                    window_id: RootWindowId(window.id()),
-                    event: WindowEvent::Resized(size),
-                }),
-            );
         }
 
         #[method(setContentScaleFactor:)]
         fn set_content_scale_factor(&self, untrusted_scale_factor: CGFloat) {
             let mtm = MainThreadMarker::new().unwrap();
-            let scale = platinum_output_scale().unwrap_or(untrusted_scale_factor);
-            let _: () =
-                unsafe { msg_send![super(self), setContentScaleFactor: scale] };
-
-            // `window` is null when `setContentScaleFactor` is invoked prior to `[UIWindow
-            // makeKeyAndVisible]` at window creation time (either manually or internally by
-            // UIKit when the `UIView` is first created), in which case we send no events here
-            let window = match self.window() {
-                Some(window) => window,
-                None => return,
-            };
-            // `setContentScaleFactor` may be called with a value of 0, which means "reset the
-            // content scale factor to a device-specific default value", so we can't use the
-            // parameter here. We can query the actual factor using the getter
-            let scale_factor = self.contentScaleFactor();
-            assert!(
-                !scale_factor.is_nan()
-                    && scale_factor.is_finite()
-                    && scale_factor.is_sign_positive()
-                    && scale_factor > 0.0,
-                "invalid scale_factor set on UIView",
-            );
-            let scale_factor = scale_factor as f64;
-            let bounds = self.bounds();
-            let screen = window.screen();
-            let screen_space = screen.coordinateSpace();
-            let screen_frame = self.convertRect_toCoordinateSpace(bounds, &screen_space);
-            let size = crate::dpi::LogicalSize {
-                width: screen_frame.size.width as f64,
-                height: screen_frame.size.height as f64,
-            };
-            let window_id = RootWindowId(window.id());
-            app_state::handle_nonuser_events(
-                mtm,
-                std::iter::once(EventWrapper::ScaleFactorChanged(
-                    app_state::ScaleFactorChanged {
-                        window,
-                        scale_factor,
-                        suggested_size: size.to_physical(scale_factor),
-                    },
-                ))
-                .chain(std::iter::once(EventWrapper::StaticEvent(
-                    Event::WindowEvent {
-                        window_id,
-                        event: WindowEvent::Resized(size.to_physical(scale_factor)),
-                    },
-                ))),
-            );
+            let previous = self.contentScaleFactor();
+            let scale = self.target_output_scale().unwrap_or(untrusted_scale_factor);
+            let _: () = unsafe { msg_send![super(self), setContentScaleFactor: scale] };
+            if let Some(window) = self.window() {
+                self.publish_geometry(mtm, window, previous != self.contentScaleFactor());
+            }
         }
 
         #[method(touchesBegan:withEvent:)]
@@ -376,6 +329,7 @@ impl WinitView {
         frame: CGRect,
     ) -> Retained<Self> {
         let this = mtm.alloc().set_ivars(WinitViewState {
+            last_size: Cell::new(None),
             pinch_gesture_recognizer: RefCell::new(None),
             doubletap_gesture_recognizer: RefCell::new(None),
             rotation_gesture_recognizer: RefCell::new(None),
@@ -397,6 +351,46 @@ impl WinitView {
         }
 
         this
+    }
+
+    fn target_output_scale(&self) -> Option<CGFloat> {
+        let requested = platinum_output_scale()?;
+        if !super::platinum_scene::enabled() { return Some(requested); }
+        let size = self.bounds().size;
+        Some(super::platinum_display_geometry::bounded_scale(requested as f64, size.width as f64, size.height as f64) as CGFloat)
+    }
+
+    fn publish_geometry(&self, mtm: MainThreadMarker, window: Retained<WinitUIWindow>, scale_changed: bool) {
+        let scale_factor = self.contentScaleFactor() as f64;
+        let bounds = self.bounds();
+        let frame = if super::platinum_scene::enabled() { bounds } else {
+            let screen = window.screen();
+            self.convertRect_toCoordinateSpace(bounds, &screen.coordinateSpace())
+        };
+        if !scale_factor.is_finite() || scale_factor <= 0.0
+            || !frame.size.width.is_finite() || !frame.size.height.is_finite()
+            || frame.size.width <= 0.0 || frame.size.height <= 0.0 { return; }
+        let size: PhysicalSize<u32> = crate::dpi::LogicalSize::new(frame.size.width as f64, frame.size.height as f64).to_physical(scale_factor);
+        if size.width == 0 || size.height == 0 { return; }
+        let safe = self.safeAreaInsets();
+        *SAFE_AREA.lock().unwrap_or_else(|e| e.into_inner()) = Some((
+            [size.width, size.height], scale_factor as f32,
+            [safe.left as f32, safe.top as f32, safe.right as f32, safe.bottom as f32],
+        ));
+        let previous = self.ivars().last_size.replace(Some(size));
+        let window_id = RootWindowId(window.id());
+        if scale_changed {
+            app_state::handle_nonuser_events(mtm,
+                std::iter::once(EventWrapper::ScaleFactorChanged(app_state::ScaleFactorChanged {
+                    window, scale_factor, suggested_size: size,
+                })).chain(std::iter::once(EventWrapper::StaticEvent(Event::WindowEvent {
+                    window_id, event: WindowEvent::Resized(size),
+                }))));
+        } else if previous != Some(size) {
+            app_state::handle_nonuser_event(mtm, EventWrapper::StaticEvent(Event::WindowEvent {
+                window_id, event: WindowEvent::Resized(size),
+            }));
+        }
     }
 
     fn window(&self) -> Option<Retained<WinitUIWindow>> {

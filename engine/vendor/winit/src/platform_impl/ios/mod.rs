@@ -1,6 +1,9 @@
 #![allow(clippy::let_unit_value)]
 
 mod app_state;
+mod platinum_scene;
+mod platinum_display_geometry;
+pub(crate) use self::view::platinum_safe_area;
 mod platinum_display_link;
 pub(crate) use self::platinum_display_link::{request as platinum_display_request, target_hz as platinum_display_target_hz, owns_frame as platinum_display_owns_frame, totals as platinum_display_totals, timing_totals as platinum_display_timing_totals, step as platinum_display_step};
 mod event_loop;

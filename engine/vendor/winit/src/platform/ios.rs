@@ -83,9 +83,12 @@ use crate::event_loop::EventLoop;
 use crate::monitor::{MonitorHandle, VideoModeHandle};
 use crate::window::{Window, WindowAttributes};
 
-/// NVForever/Platinum extension: latest UIKit lifecycle stamp. Low three
-/// bits encode unknown/active/inactive/background/stopped (0/1/2/3/4);
-/// upper bits are the monotonic callback epoch. Read-only, thread-safe.
+/// UIKit safe-area snapshot: physical size, scale, logical left/top/right/bottom.
+pub fn platinum_safe_area() -> Option<([u32; 2], f32, [f32; 4])> {
+    crate::platform_impl::platinum_safe_area()
+}
+
+/// Latest packed lifecycle stamp.
 pub fn platinum_lifecycle_stamp() -> u64 {
     crate::platform_impl::platinum_lifecycle_stamp()
 }

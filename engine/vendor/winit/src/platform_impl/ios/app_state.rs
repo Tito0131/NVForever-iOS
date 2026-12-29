@@ -472,6 +472,11 @@ pub fn did_finish_launching(mtm: MainThreadMarker) {
     drop(this);
 
     for window in windows {
+        if let Some(scene) = super::platinum_scene::current() {
+            let _: () = unsafe { msg_send![&*window, setWindowScene: &*scene] };
+            window.makeKeyAndVisible();
+            continue;
+        }
         // Do a little screen dance here to account for windows being created before
         // `UIApplicationMain` is called. This fixes visual issues such as being
         // offcenter and sized incorrectly. Additionally, to fix orientation issues, we
@@ -760,6 +765,8 @@ fn handle_hidpi_proxy(handler: &mut EventLoopHandler, event: ScaleFactorChanged)
         },
     };
     handler.handle_event(event);
+    // The scene owns view geometry; a density event cannot resize it.
+    if super::platinum_scene::enabled() { return; }
     let (view, screen_frame) = get_view_and_screen_frame(&window);
     let physical_size = *new_inner_size.lock().unwrap();
     drop(new_inner_size);

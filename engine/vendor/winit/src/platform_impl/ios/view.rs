@@ -355,7 +355,11 @@ impl WinitView {
 
     fn target_output_scale(&self) -> Option<CGFloat> {
         let requested = platinum_output_scale()?;
-        if !super::platinum_scene::enabled() { return Some(requested); }
+        static ADAPTIVE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if !super::platinum_scene::enabled()
+            || !*ADAPTIVE.get_or_init(|| std::env::var_os("NVF_IOS_ADAPTIVE_ORIENTATIONS").is_some()) {
+            return Some(requested);
+        }
         let size = self.bounds().size;
         Some(super::platinum_display_geometry::bounded_scale(requested as f64, size.width as f64, size.height as f64) as CGFloat)
     }
@@ -488,11 +492,16 @@ impl WinitView {
     }
 
     fn handle_touches(&self, touches: &NSSet<UITouch>) {
-        let window = self.window().unwrap();
+        // UIKit may cancel a contact while the scene temporarily detaches.
+        let Some(window) = self.window() else { return; };
         let mut touch_events = Vec::new();
         let os_supports_force = app_state::os_capabilities().force_touch;
         for touch in touches {
-            let logical_location = touch.locationInView(None);
+            let logical_location = if super::platinum_scene::enabled() {
+                touch.locationInView(Some(&**self))
+            } else {
+                touch.locationInView(None)
+            };
             let touch_type = touch.r#type();
             let force = if os_supports_force {
                 let trait_collection = self.traitCollection();

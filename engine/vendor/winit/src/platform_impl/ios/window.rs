@@ -191,7 +191,9 @@ impl Inner {
 
     pub fn inner_size(&self) -> PhysicalSize<u32> {
         let scale_factor = self.scale_factor();
-        let safe_area = self.safe_area_screen_space();
+        // Match scene resize events and view-local touch coordinates. Safe
+        // insets describe usable content, not the drawable's dimensions.
+        let safe_area = if super::platinum_scene::enabled() { self.view.bounds() } else { self.safe_area_screen_space() };
         let size = LogicalSize {
             width: safe_area.size.width as f64,
             height: safe_area.size.height as f64,
@@ -201,7 +203,7 @@ impl Inner {
 
     pub fn outer_size(&self) -> PhysicalSize<u32> {
         let scale_factor = self.scale_factor();
-        let screen_frame = self.screen_frame();
+        let screen_frame = if super::platinum_scene::enabled() { self.window.bounds() } else { self.screen_frame() };
         let size = LogicalSize {
             width: screen_frame.size.width as f64,
             height: screen_frame.size.height as f64,

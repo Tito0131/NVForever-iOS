@@ -39,7 +39,7 @@ pub(super) fn stock_mirror(id: usize, center: [f32;2]) -> Option<bool> {
 impl Deck {
     pub fn new(size: [f32;2], insets: [f32;4]) -> Option<Self> {
         let [w,h]=size;
-        if !w.is_finite() || !h.is_finite() || w<=0.0 || h<=0.0 || w/h>1.75 { return None; }
+        if !w.is_finite() || !h.is_finite() || w<=0.0 || h<=0.0 { return None; }
         if !insets.iter().all(|v| v.is_finite()) { return None; }
         let left=insets[0].clamp(0.0,w*0.45);
         let top=insets[1].clamp(0.0,h*0.45);
@@ -97,7 +97,7 @@ mod tests {
     use super::*;
     #[test]
     fn folded_unfolded_landscape_portrait_and_mirrored_have_no_contact_overlap() {
-        for size in [[678.,466.],[890.,626.],[466.,678.],[626.,890.],[320.,450.],[500.,360.]] {
+        for size in [[678.,466.],[890.,626.],[466.,678.],[626.,890.],[320.,450.],[500.,360.],[852.,393.],[740.,350.]] {
             for safe in [[0.;4],[24.,12.,30.,20.],[0.,40.,0.,34.]] {
                 let deck=Deck::new(size,safe).expect("usable scene");
                 for mirror in [false,true] {
@@ -122,8 +122,10 @@ mod tests {
         }
     }
     #[test]
-    fn normal_widescreen_and_custom_placements_stay_unchanged() {
-        assert!(Deck::new([852.,393.],[0.;4]).is_none());
+    fn wide_duo_scenes_adapt_and_custom_placements_stay_unchanged() {
+        // Device gating is in Config, not the viewport geometry. Wide Duo split
+        // scenes still need the adaptive deck; normal iPhones never call it.
+        assert!(Deck::new([852.,393.],[0.;4]).is_some());
         assert_eq!(stock_mirror(22,[0.088,0.220]),Some(false));
         assert_eq!(stock_mirror(22,[0.912,0.220]),Some(true));
         assert_eq!(stock_mirror(22,[0.3,0.4]),None);

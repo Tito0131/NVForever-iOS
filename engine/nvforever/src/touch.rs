@@ -822,6 +822,11 @@ fn input(
     sync_touch(&mut state, bindings.as_deref(), pause);
     if resized {
         vats.cancel();
+        // Gesture owners outside the gameplay deck must not complete against
+        // a different display's hit regions after fold/rotation.
+        if cfg!(target_os="ios") {
+            sheets.cancel(); arm.cancel(); model.cancel(); bar.cancel();
+        }
         practice.cancel(); world_touch.cancel(); map.cancel(); state.cancel_touch(); drawer.drawer.cancel(); touches.clear(); held_sneak.active = false;
         sync_touch(&mut state, bindings.as_deref(), pause); return;
     }

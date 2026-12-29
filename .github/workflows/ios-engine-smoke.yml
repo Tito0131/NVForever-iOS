@@ -372,7 +372,7 @@ jobs:
           /usr/libexec/PlistBuddy -c "Add :CFBundleIcons:CFBundlePrimaryIcon:CFBundleIconFiles:0 string AppIcon60x60" "$APP/Info.plist"
           /usr/libexec/PlistBuddy -c "Add :CFBundleIcons:CFBundlePrimaryIcon:UIPrerenderedIcon bool true" "$APP/Info.plist"
           plutil -lint "$APP/Info.plist"
-          # winit owns UIApplicationMain; do not register the UIKit diagnostic scene delegate.
+          # Winit owns UIApplicationMain and registers the packaged PlatinumSceneDelegate.
           codesign --force --sign - "$APP"
           codesign --verify --strict --verbose=2 "$APP"
           (
@@ -400,9 +400,9 @@ jobs:
                   assert icon[:8] == b'\x89PNG\r\n\x1a\n'
                   assert struct.unpack('>II', icon[16:24]) == (size,size)
               manifest=p['UIApplicationSceneManifest']
-          assert manifest['UIApplicationSupportsMultipleScenes'] is False
-          assert manifest['UISceneConfigurations']['UIWindowSceneSessionRoleApplication'][0]['UISceneDelegateClassName']=='PlatinumSceneDelegate'
-          assert set(p['UISupportedInterfaceOrientations']) == {'UIInterfaceOrientationPortrait','UIInterfaceOrientationLandscapeLeft','UIInterfaceOrientationLandscapeRight'}
+              assert manifest['UIApplicationSupportsMultipleScenes'] is False
+              assert manifest['UISceneConfigurations']['UIWindowSceneSessionRoleApplication'][0]['UISceneDelegateClassName']=='PlatinumSceneDelegate'
+              assert set(p['UISupportedInterfaceOrientations']) == {'UIInterfaceOrientationPortrait','UIInterfaceOrientationLandscapeLeft','UIInterfaceOrientationLandscapeRight'}
               assert prefix + p['CFBundleExecutable'] in z.namelist()
               assert prefix + '_CodeSignature/CodeResources' in z.namelist()
               assert prefix + 'schemas/script/functions.json' in z.namelist()

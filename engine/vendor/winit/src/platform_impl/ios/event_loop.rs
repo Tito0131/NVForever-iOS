@@ -322,7 +322,7 @@ impl<T: 'static> EventLoop<T> {
         let handler = EventLoopHandler { handler, event_loop: self.window_target };
 
         app_state::will_launch(self.mtm, handler);
-        super::platinum_scene::register();
+        let scene_delegate = super::platinum_scene::register();
 
         extern "C" {
             // These functions are in crt_externs.h.
@@ -334,10 +334,10 @@ impl<T: 'static> EventLoop<T> {
             UIApplicationMain(
                 *_NSGetArgc(),
                 NonNull::new(*_NSGetArgv()).unwrap(),
-                // We intentionally override neither the application nor the delegate, to allow the
-                // user to do so themselves!
+                // Keep legacy apps unchanged; scene-manifest apps explicitly
+                // register their application delegate before UIKit starts.
                 None,
-                None,
+                scene_delegate.as_deref(),
             )
         };
         unreachable!()

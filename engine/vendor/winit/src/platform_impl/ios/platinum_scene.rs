@@ -1,11 +1,12 @@
 //! Single-scene UIKit bridge for the engine's single persistent game session.
 //! The fold/unfold path is a view resize, not a new world or event loop.
 use std::cell::{Cell, RefCell};
+use std::io::Write;
 use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
 use objc2::{class, declare_class, msg_send, msg_send_id, mutability, ClassType, DeclaredClass};
 use objc2_foundation::{CGRect, MainThreadMarker, NSObject, NSString};
-use objc2_ui_kit::UIScreen;
+use objc2_ui_kit::{UIResponder, UIScreen};
 use super::{app_state, event_loop, window::WinitUIWindow};
 use crate::event::{Event, WindowEvent};
 use crate::window::WindowId as RootWindowId;
@@ -14,6 +15,7 @@ thread_local! {
     static SCENE: RefCell<Option<Retained<AnyObject>>> = const { RefCell::new(None) };
     static WINDOW: RefCell<Option<Retained<WinitUIWindow>>> = const { RefCell::new(None) };
     static LAUNCHED: Cell<bool> = const { Cell::new(false) };
+    static ENGINE_RESUMED: Cell<bool> = const { Cell::new(false) };
 }
 
 // Opt in by the actual packaged manifest, not an assumed OS version or model.
@@ -40,21 +42,49 @@ pub(super) fn screen_and_bounds() -> Option<(Retained<UIScreen>, CGRect)> {
 pub(super) fn remember_window(window: &Retained<WinitUIWindow>) {
     if enabled() { WINDOW.with(|slot| *slot.borrow_mut() = Some(window.clone())); }
 }
-pub(super) fn register() {
-    if enabled() {
-        // The manifest asks UIKit for a UIWindowSceneDelegate. Register the
-        // Objective-C class and its formal protocol before UIApplicationMain.
-        extern "C" {
-            fn objc_getProtocol(name: *const std::ffi::c_char) -> *const std::ffi::c_void;
-            fn class_addProtocol(class: *const std::ffi::c_void, protocol: *const std::ffi::c_void) -> bool;
-        }
-        let class=PlatinumSceneDelegate::class();
-        unsafe {
-            let protocol=objc_getProtocol(b"UIWindowSceneDelegate\0".as_ptr().cast());
-            if !protocol.is_null() { let _=class_addProtocol((class as *const objc2::runtime::AnyClass).cast(), protocol); }
+// Keep the launch trace independent of the periodic engine diagnostics writer.
+fn startup_trace(message: &str, reset: bool) {
+    let home = std::env::var_os("HOME").map(std::path::PathBuf::from).or_else(std::env::home_dir);
+    if let Some(home) = home {
+        let path = home.join("Documents").join("Platinum-Startup.txt");
+        if let Ok(mut out) = std::fs::OpenOptions::new().create(true).write(true)
+            .append(!reset).truncate(reset).open(path)
+        {
+            let _ = writeln!(out, "{message}");
         }
     }
 }
+
+fn add_protocol(class: &objc2::runtime::AnyClass, name: &[u8]) {
+    extern "C" {
+        fn objc_getProtocol(name: *const std::ffi::c_char) -> *const std::ffi::c_void;
+        fn class_addProtocol(class: *const std::ffi::c_void, protocol: *const std::ffi::c_void) -> bool;
+    }
+    unsafe {
+        let protocol = objc_getProtocol(name.as_ptr().cast());
+        if !protocol.is_null() { let _ = class_addProtocol((class as *const objc2::runtime::AnyClass).cast(), protocol); }
+    }
+}
+
+pub(super) fn register() -> Option<Retained<NSString>> {
+    if !enabled() { return None; }
+    startup_trace("scene startup: registering UIKit delegates", true);
+    add_protocol(PlatinumApplicationDelegate::class(), b"UIApplicationDelegate\0");
+    add_protocol(PlatinumSceneDelegate::class(), b"UIWindowSceneDelegate\0");
+    startup_trace("scene startup: entering UIApplicationMain", false);
+    Some(NSString::from_str("PlatinumApplicationDelegate"))
+}
+
+declare_class!(
+    pub(crate) struct PlatinumApplicationDelegate;
+    unsafe impl ClassType for PlatinumApplicationDelegate {
+        type Super = NSObject;
+        type Mutability = mutability::MainThreadOnly;
+        const NAME: &'static str = "PlatinumApplicationDelegate";
+    }
+    impl DeclaredClass for PlatinumApplicationDelegate {}
+);
+
 fn window() -> Option<Retained<WinitUIWindow>> {
     WINDOW.with(|slot| slot.borrow().clone())
 }
@@ -65,9 +95,16 @@ fn publish_occlusion(mtm: MainThreadMarker, occluded: bool) {
         }));
     }
 }
+fn resume(mtm: MainThreadMarker) {
+    if !ENGINE_RESUMED.with(|v| v.replace(true)) {
+        app_state::handle_nonuser_event(mtm, app_state::EventWrapper::StaticEvent(Event::Resumed));
+    }
+}
 fn suspend(mtm: MainThreadMarker) {
     if event_loop::platinum_lifecycle_stamp() & 7 == 1 {
         event_loop::platinum_lifecycle_note(2);
+    }
+    if ENGINE_RESUMED.with(|v| v.replace(false)) {
         app_state::handle_nonuser_event(mtm, app_state::EventWrapper::StaticEvent(Event::Suspended));
     }
 }
@@ -75,12 +112,17 @@ fn suspend(mtm: MainThreadMarker) {
 declare_class!(
     pub(crate) struct PlatinumSceneDelegate;
     unsafe impl ClassType for PlatinumSceneDelegate {
-        type Super = NSObject;
+        #[inherits(NSObject)]
+        type Super = UIResponder;
         type Mutability = mutability::MainThreadOnly;
         const NAME: &'static str = "PlatinumSceneDelegate";
     }
     impl DeclaredClass for PlatinumSceneDelegate {}
     unsafe impl PlatinumSceneDelegate {
+        #[method_id(window)]
+        fn scene_window(&self) -> Option<Retained<WinitUIWindow>> {
+            window()
+        }
         #[method(scene:willConnectToSession:options:)]
         fn connect(&self, scene: &AnyObject, _session: &AnyObject, _options: &AnyObject) {
             let mtm = MainThreadMarker::new().unwrap();
@@ -88,7 +130,18 @@ declare_class!(
             SCENE.with(|slot| *slot.borrow_mut() = Some(retained));
             event_loop::platinum_lifecycle_note(2);
             if !LAUNCHED.with(|v| v.replace(true)) {
+                startup_trace("scene startup: willConnect entered", false);
                 app_state::did_finish_launching(mtm);
+                startup_trace("scene startup: winit Init dispatched", false);
+                // Bevy creates its initial UIWindow on Resumed. Attach it before
+                // returning from willConnect, as UIKit expects; GPU pacing still
+                // uses the real scene activation stamp, which remains inactive.
+                resume(mtm);
+                if window().is_some() {
+                    startup_trace("scene startup: root window attached", false);
+                } else {
+                    startup_trace("scene startup: no root window after Resumed", false);
+                }
             } else if let Some(window) = window() {
                 // Reconnect the existing window and gameplay session, never relaunch Bevy.
                 let _: () = unsafe { msg_send![&*window, setWindowScene: scene] };
@@ -99,7 +152,8 @@ declare_class!(
         fn active(&self, _scene: &AnyObject) {
             if event_loop::platinum_lifecycle_stamp() & 7 != 1 {
                 event_loop::platinum_lifecycle_note(1);
-                app_state::handle_nonuser_event(MainThreadMarker::new().unwrap(), app_state::EventWrapper::StaticEvent(Event::Resumed));
+                startup_trace("scene lifecycle: didBecomeActive", false);
+                resume(MainThreadMarker::new().unwrap());
             }
         }
         #[method(sceneWillResignActive:)]

@@ -256,6 +256,17 @@ pub(crate) fn queue_restart(save: Option<&Path>) -> Result<(),String> {
     fs::write(&temp,bytes).map_err(|e|e.to_string())?;
     fs::rename(&temp,&p).map_err(|e|e.to_string())
 }
+// Synchronous, startup-only checkpoints survive ordinary early exits and
+// process termination even before the normal run logger has been installed.
+pub(crate) fn startup_checkpoint(message: &str) {
+    use std::io::Write as _;
+    if let Some(doc) = documents() {
+        if let Ok(mut out) = fs::OpenOptions::new().append(true).open(doc.join("Mojave-Engine-Diagnostics.txt")) {
+            let _ = writeln!(out, "startup: {}", crate::crash::redact(message));
+        }
+    }
+}
+
 pub fn run() -> AppExit {
     let Some(doc)=documents() else { return AppExit::error(); };
     let home=doc.join("NVForever");
@@ -354,15 +365,27 @@ pub fn run() -> AppExit {
     if let Ok(mut out)=fs::OpenOptions::new().append(true).open(&log) {
         let _=writeln!(out,"texture_detail_startup_mip_skip={}",nvf_assets::texture::mobile_texture_detail());
     }
+    // Preserve the existing panic handler until the ordinary crash reporter replaces it.
+    let previous_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        startup_checkpoint(&format!("early panic: {info}"));
+        previous_hook(info);
+    }));
+    startup_checkpoint("validating imported game data");
     let install=fnv_install::GameInstall::open(&game).and_then(|i|{i.check_files()?;Ok(i)});
     if let Err(e)=install {
         let message=format!("PLATINUM ENGINE {VERSION}\n{BUILD_ID}\n\nImport your own Fallout New Vegas files into\nPlatinum Engine / Game / Data in Files.\nClose and reopen Platinum Engine after copying.\n\n{e}");
-        let _=fs::write(&log,&message);
+        startup_checkpoint(&format!("game data validation failed: {e}"));
+        startup_checkpoint("creating import-instructions app");
         let mut app=App::new();
         app.add_plugins(DefaultPlugins.set(WindowPlugin{primary_window:Some(Window{title:"Platinum Engine".into(),mode:bevy::window::WindowMode::BorderlessFullscreen(bevy::window::MonitorSelection::Primary),prefers_status_bar_hidden:true,prefers_home_indicator_hidden:true,..default()}),..default()}));
         app.add_systems(Startup,move |mut commands:Commands|{commands.spawn(Camera2d);commands.spawn((Text::new(message.clone()),TextFont{font_size:FontSize::Px(18.0),..default()},Node{position_type:PositionType::Absolute,left:Val::Px(45.0),top:Val::Px(45.0),right:Val::Px(45.0),..default()}));});
-        return app.run();
+        startup_checkpoint("running import-instructions app");
+        let exit = app.run();
+        startup_checkpoint(&format!("import-instructions app returned: success={}", exit == AppExit::Success));
+        return exit;
     }
+    startup_checkpoint("game data validated");
     let mut args=vec!["mojave".into(),"--data".into(),game.display().to_string(),"--play".into(),"--window".into(),"borderless".into(),"--msaa".into(),"1".into(),"--graphics".into(),"vanilla".into(),"--no-grass".into(),"--no-sun-shadows".into(),"--no-lodgen".into(),"--upscaler".into(),"off".into(),"--frame-generation".into(),"off".into()];
     // Start with the iOS factory 60 FPS / Low output / 60% world profile
     // before the settings rows are loaded. Existing saved choices remain canonical.
@@ -381,7 +404,10 @@ pub fn run() -> AppExit {
     // Use authored New Game / save restoration rather than a fabricated quest checkpoint.
     let next=marker().and_then(|p| {let bytes=fs::read(&p).ok()?;let value=serde_json::from_slice::<Option<PathBuf>>(&bytes).ok()?;let _=fs::remove_file(p);Some(value)}).flatten();
     if let Some(save)=next {args.extend(["--load".into(),save.display().to_string()]);} else {args.push("--menu".into());}
-    crate::run_with_args(args)
+    startup_checkpoint("entering shared runtime");
+    let exit = crate::run_with_args(args);
+    startup_checkpoint(&format!("shared runtime returned: success={}", exit == AppExit::Success));
+    exit
 }
 
 // Public iOS thermal state via Foundation. The Objective-C message returns NSInteger.

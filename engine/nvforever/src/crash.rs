@@ -266,6 +266,8 @@ pub fn install(data: &Path, previous_running: bool) {
     let dir = match logs_dir(data) {
         Ok(d) => d,
         Err(e) => {
+            #[cfg(target_os = "ios")]
+            crate::ios_platform::startup_checkpoint(&format!("normal run log directory error: {e}"));
             eprintln!("run log: not written ({})", redact(&e));
             set_hook();
             return;
@@ -298,7 +300,11 @@ pub fn install(data: &Path, previous_running: bool) {
             crate::exit_watch::start(&path);
             crate::run_end::install();
         }
-        Err(e) => eprintln!("run log: {}: {e}", redact(&path.display().to_string())),
+        Err(e) => {
+            #[cfg(target_os = "ios")]
+            crate::ios_platform::startup_checkpoint(&format!("normal run log creation failed: {e}"));
+            eprintln!("run log: {}: {e}", redact(&path.display().to_string()));
+        }
     }
     // A native crash on Linux, where no dump can be written (#2167): a line in the same
     // log. The signal handler is armed from `.init_array` (native_crash_unix.rs, before
@@ -781,6 +787,8 @@ fn set_hook() {
             .or_else(|| info.payload().downcast_ref::<String>().cloned())
             .unwrap_or_else(|| "(not text)".to_string());
         let location = info.location().map_or_else(|| "unknown".to_string(), |l| format!("{}:{}:{}", l.file(), l.line(), l.column()));
+        #[cfg(target_os = "ios")]
+        crate::ios_platform::startup_checkpoint(&format!("panic in {thread} at {location}: {message}"));
         let place = PLACE.try_lock().map(|p| p.clone()).unwrap_or_default();
         let backtrace = std::backtrace::Backtrace::force_capture().to_string();
         // After a lost graphics device a panic is its consequence (module notes): the

@@ -1360,6 +1360,8 @@ pub fn run_android() {
 }
 
 pub(crate) fn run_with_args(line: Vec<String>) -> AppExit {
+    #[cfg(target_os = "ios")]
+    ios_platform::startup_checkpoint("shared runtime entered");
     let launched = std::time::Instant::now();
     let mut line = with_default_mode(line);
     if let Some(dir) = std::env::current_exe().ok().and_then(|e| e.parent().map(std::path::Path::to_path_buf)) {
@@ -1371,10 +1373,16 @@ pub(crate) fn run_with_args(line: Vec<String>) -> AppExit {
         }
     }
     let parsed = Args::try_parse_from(&line);
+    #[cfg(target_os = "ios")]
+    if let Err(error) = &parsed {
+        ios_platform::startup_checkpoint(&format!("argument parsing failed: {error}"));
+    }
     // Even help, version and parse errors need their standard streams before printing.
     #[cfg(windows)]
     launch_console::init(parsed.as_ref().is_ok_and(|args| args.console));
     let mut args = parsed.unwrap_or_else(|error| error.exit());
+    #[cfg(target_os = "ios")]
+    ios_platform::startup_checkpoint("runtime arguments parsed");
     if std::env::var_os("NVF_GAMECONTROLLERDB_FILE").is_none() {
         if let Some(db) = setup::user_controller_db() {
             // Before any thread starts; read by vendored gilrs (`MappingDb::add_env_mappings`).
@@ -1406,14 +1414,20 @@ pub(crate) fn run_with_args(line: Vec<String>) -> AppExit {
     // On a processor with L3 domains of different sizes, the game's threads on the largest
     // (cpu_placement.rs): before any thread pool or other thread starts, so all of them
     // start there. Logged once the log is up.
+    #[cfg(target_os = "ios")]
+    ios_platform::startup_checkpoint("configuring worker pools");
     let mut cpu_placed = cpu_placement::place(args.cpu_cache_placement);
     // Rayon's global pool (the load-time data building) with the same budget, before its
     // first use (#3148).
     cpu_placed.size_rayon();
+    #[cfg(target_os = "ios")]
+    ios_platform::startup_checkpoint("worker pool initialization returned");
     if args.explore {
         eprintln!("explore: the free-camera explorer (--explore)");
     }
     let developer_data = args.data.is_some();
+    #[cfg(target_os = "ios")]
+    ios_platform::startup_checkpoint("loading text configuration");
     let (code_page_named, cjk_font_path) = match setup::text_code_page() {
         Ok((c, named, cjk_font_path)) => {
             if c != fnv_util::text::CodePage::default() {
@@ -1423,6 +1437,8 @@ pub(crate) fn run_with_args(line: Vec<String>) -> AppExit {
             (named, cjk_font_path)
         }
         Err(e) => {
+            #[cfg(target_os = "ios")]
+            ios_platform::startup_checkpoint(&format!("text configuration failed: {e}"));
             eprintln!("error: {e}");
             return AppExit::error();
         }
@@ -1434,15 +1450,23 @@ pub(crate) fn run_with_args(line: Vec<String>) -> AppExit {
         eprintln!("warning: language file skipped: {problem}");
     }
     // The game's folder: `--data`, NVForever.ini or asked for; its files checked (setup.rs).
+    #[cfg(target_os = "ios")]
+    ios_platform::startup_checkpoint("opening shared runtime game install");
     let install = match setup::game_install(args.data.as_deref()) {
         Ok(g) => g,
         Err(e) => {
+            #[cfg(target_os = "ios")]
+            ios_platform::startup_checkpoint(&format!("shared game install failed: {e}"));
             eprintln!("error: {e}");
             return AppExit::error();
         }
     };
     args.data = Some(install.data.clone());
+    #[cfg(target_os = "ios")]
+    ios_platform::startup_checkpoint("install validated; preparing fonts");
     setup::install_fonts(&install, cjk_font_path);
+    #[cfg(target_os = "ios")]
+    ios_platform::startup_checkpoint("font setup returned");
     // Every `fnv_install::guard_write` from here on refuses writes into this install,
     // also where the writer has none at hand (saves, test aids; #994).
     fnv_install::remember_game(&install);
@@ -1537,7 +1561,11 @@ pub(crate) fn run_with_args(line: Vec<String>) -> AppExit {
         return exit;
     }
     // The run log and crash reports in NVForever's home (crash.rs).
+    #[cfg(target_os = "ios")]
+    ios_platform::startup_checkpoint("installing normal run logger");
     crash::install(args.data(), args.handoff.is_some());
+    #[cfg(target_os = "ios")]
+    ios_platform::startup_checkpoint("normal run logger setup returned");
     let pre_window_start = std::time::Instant::now();
     let mut pre_window = start_times::PreWindowTimes::default();
     reports::decide(developer_data, args.handoff.is_some());
@@ -2169,6 +2197,8 @@ pub(crate) fn run_with_args(line: Vec<String>) -> AppExit {
     if let Some(file) = args.handoff.as_deref() {
         handoff::before_gpu(file);
     }
+    #[cfg(target_os = "ios")]
+    ios_platform::startup_checkpoint("constructing Bevy app");
     let mut app = App::new();
     // A command for an entity that is gone is logged, not fatal (stray_commands.rs).
     app.set_error_handler(stray_commands::handler);
@@ -3097,7 +3127,11 @@ pub(crate) fn run_with_args(line: Vec<String>) -> AppExit {
             platinum_billboards::install();
         }
     }
+    #[cfg(target_os = "ios")]
+    ios_platform::startup_checkpoint("entering Bevy app.run");
     let exit = app.run();
+    #[cfg(target_os = "ios")]
+    ios_platform::startup_checkpoint("Bevy app.run returned");
     // The device-polling thread ended and waited for before anything else (gpu_poll.rs, #1825):
     // on Linux a thread still polling while `main` returns faults inside the GPU driver's
     // destructors, and Streamline's shutdown below wants no Vulkan call in parallel.

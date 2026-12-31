@@ -60,10 +60,12 @@ jobs:
     # Explicit marker on the pushed head commit or a manual dispatch requests
     # an optimized device IPA. Other existing development branches are unchanged.
     if: ${{ github.event_name == 'workflow_dispatch' || (github.ref_name != 'platinum-native-reconstruction' && github.ref_name != 'platinum-sustained-efficiency' && github.ref_name != 'platinum-thermal-isolation' && github.ref_name != 'platinum-iphone-duo') || contains(github.event.head_commit.message, '[platinum-ipa]') }}
-    # Explicit one-build fallback for a hosted-runner allocation failure on the thermal branch.
-    runs-on: ${{ (github.ref_name == 'platinum-iphone-duo' && 'xcode-27') || inputs.runner || (github.ref_name == 'platinum-thermal-isolation' && contains(github.event.head_commit.message, '[platinum-macos26-intel]') && 'macos-26-intel') || 'macos-15-intel' }}
+    # Explicit one-build fallback for the Duo diagnostic only: keep the normal SDK 27.1+ gate.
+    # The standard free macOS 26 arm64 image has Xcode 26.3; this is a comparison, not a release SDK.
+    runs-on: ${{ ((github.ref_name == 'platinum-iphone-duo' && contains(github.event.head_commit.message, '[platinum-duo-sdk26-diagnostic]')) && 'macos-26') || (github.ref_name == 'platinum-iphone-duo' && 'xcode-27') || inputs.runner || (github.ref_name == 'platinum-thermal-isolation' && contains(github.event.head_commit.message, '[platinum-macos26-intel]') && 'macos-26-intel') || 'macos-15-intel' }}
     timeout-minutes: 350
     env:
+      DUO_SDK26_DIAGNOSTIC: ${{ (github.ref_name == 'platinum-iphone-duo' && contains(github.event.head_commit.message, '[platinum-duo-sdk26-diagnostic]')) }}
       CARGO_INCREMENTAL: '0'
       CARGO_BUILD_JOBS: '3'
       # Match the existing phone-only Info.plist minimum in the actual Mach-O.
@@ -84,7 +86,11 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          if [[ "${{ (github.ref_name == 'platinum-iphone-duo' && 'xcode-27') || inputs.runner || (github.ref_name == 'platinum-thermal-isolation' && contains(github.event.head_commit.message, '[platinum-macos26-intel]') && 'macos-26-intel') || 'macos-15-intel' }}" == xcode-27 ]]; then
+          if [[ "$DUO_SDK26_DIAGNOSTIC" == true ]]; then
+            sudo xcode-select -s /Applications/Xcode_26.3.app/Contents/Developer
+            echo 'PLATINUM_XCODE_CACHE=xcode26.3-macos26-arm64' >> "$GITHUB_ENV"
+            echo 'Duo diagnostic comparison only: intentionally linked with SDK 26.'
+          elif [[ "${{ (github.ref_name == 'platinum-iphone-duo' && 'xcode-27') || inputs.runner || (github.ref_name == 'platinum-thermal-isolation' && contains(github.event.head_commit.message, '[platinum-macos26-intel]') && 'macos-26-intel') || 'macos-15-intel' }}" == xcode-27 ]]; then
             sudo xcode-select -s /Applications/Xcode_27.2.app/Contents/Developer
             echo 'PLATINUM_XCODE_CACHE=xcode27.2' >> "$GITHUB_ENV"
           elif [[ "${{ inputs.runner || (github.ref_name == 'platinum-thermal-isolation' && contains(github.event.head_commit.message, '[platinum-macos26-intel]') && 'macos-26-intel') || 'macos-15-intel' }}" == macos-26-intel ]]; then
@@ -99,7 +105,11 @@ jobs:
           xcrun --sdk iphoneos --show-sdk-path
           if [[ "$GITHUB_REF_NAME" == platinum-iphone-duo ]]; then
             sdk=$(xcrun --sdk iphoneos --show-sdk-version)
-            python3 -c 'import sys; assert tuple(map(int,sys.argv[1].split(".")[:2])) >= (27,1), "Duo requires iOS SDK 27.1+"' "$sdk"
+            if [[ "$DUO_SDK26_DIAGNOSTIC" == true ]]; then
+              python3 -c 'import sys; assert int(sys.argv[1].split(".")[0]) == 26, "SDK 26 diagnostic comparison requires SDK 26"' "$sdk"
+            else
+              python3 -c 'import sys; assert tuple(map(int,sys.argv[1].split(".")[:2])) >= (27,1), "Duo requires iOS SDK 27.1+"' "$sdk"
+            fi
           fi
 
       - name: Configure Rust
@@ -247,7 +257,7 @@ jobs:
           set -euo pipefail
           export PLATINUM_IOS_CPU=apple-a11
           export PLATINUM_IOS_PROFILE=ios-performance
-          export MOJAVE_BUILD_ID="run=${GITHUB_RUN_NUMBER} attempt=${GITHUB_RUN_ATTEMPT} commit=${GITHUB_SHA} compile_started_utc=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          export MOJAVE_BUILD_ID="run=${GITHUB_RUN_NUMBER} attempt=${GITHUB_RUN_ATTEMPT} commit=${GITHUB_SHA} compile_started_utc=$(date -u +%Y-%m-%dT%H:%M:%SZ) sdk=$(xcrun --sdk iphoneos --show-sdk-version) duo_sdk26_diagnostic=${DUO_SDK26_DIAGNOSTIC}"
           printf 'MOJAVE_BUILD_ID=%s\n' "$MOJAVE_BUILD_ID" >> "$GITHUB_ENV"
           printf '%s\n' "$MOJAVE_BUILD_ID" | tee ../ios-build-identity.txt
           # Record the optimized profile and keep Cargo fingerprint reasons for cache auditing.

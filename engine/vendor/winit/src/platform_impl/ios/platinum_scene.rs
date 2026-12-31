@@ -47,11 +47,22 @@ fn startup_trace(message: &str, reset: bool) {
     let home = std::env::var_os("HOME").map(std::path::PathBuf::from).or_else(std::env::home_dir);
     if let Some(home) = home {
         let path = home.join("Documents").join("Platinum-Startup.txt");
+        if std::env::var("NVF_IOS_STARTUP_METAL_TRACE").is_ok_and(|v| v == "1") {
+            if let Ok(mut out) = std::fs::OpenOptions::new().append(true).open(home.join("Documents").join("Mojave-Engine-Diagnostics.txt")) {
+                let _ = writeln!(out, "UIKit startup: {message}");
+            }
+        }
         if let Ok(mut out) = std::fs::OpenOptions::new().create(true).write(true)
             .append(!reset).truncate(reset).open(path)
         {
             let _ = writeln!(out, "{message}");
         }
+    }
+}
+
+pub(super) fn diagnostic_trace(message: &str) {
+    if std::env::var("NVF_IOS_STARTUP_METAL_TRACE").is_ok_and(|v| v == "1") {
+        startup_trace(message, false);
     }
 }
 

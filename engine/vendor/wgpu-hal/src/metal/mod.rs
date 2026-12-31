@@ -50,6 +50,26 @@ mod library_from_metallib;
 mod surface;
 mod time;
 
+/// Bounded launch breadcrumbs for the diagnostic IPA. Each stage is written once.
+/// All callers use distinct bit positions; disabled builds never touch the filesystem.
+#[cfg(target_os = "ios")]
+pub fn platinum_startup_trace(stage: u32, message: core::fmt::Arguments<'_>) {
+    use std::io::Write as _;
+    use core::sync::atomic::{AtomicU64, Ordering};
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    static SEEN: AtomicU64 = AtomicU64::new(0);
+    if !*ENABLED.get_or_init(|| std::env::var("NVF_IOS_STARTUP_METAL_TRACE").is_ok_and(|v| v == "1")) { return; }
+    let Some(bit) = 1u64.checked_shl(stage) else { return; };
+    if SEEN.load(Ordering::Relaxed) & bit != 0 || SEEN.fetch_or(bit, Ordering::Relaxed) & bit != 0 { return; }
+    let home = std::env::var_os("HOME").map(std::path::PathBuf::from).or_else(std::env::home_dir);
+    if let Some(home) = home {
+        let path = home.join("Documents").join("Mojave-Engine-Diagnostics.txt");
+        if let Ok(mut out) = std::fs::OpenOptions::new().append(true).open(path) {
+            let _ = writeln!(out, "metal startup [{stage}]: {message}");
+        }
+    }
+}
+
 #[cfg(target_os = "ios")]
 pub const PLATINUM_PACKED_CAMERA_LABEL: &str = "platinum ordered camera";
 
@@ -267,6 +287,8 @@ impl crate::Instance for Instance {
 
     unsafe fn init(desc: &crate::InstanceDescriptor<'_>) -> Result<Self, crate::InstanceError> {
         profiling::scope!("Init Metal Backend");
+        #[cfg(target_os = "ios")]
+        platinum_startup_trace(0, format_args!("Metal backend instance initialization"));
         // We do not enable metal validation based on the validation flags as it affects the entire
         // process. Instead, we enable the validation inside the test harness itself in tests/src/native.rs.
         Ok(Instance { flags: desc.flags })
@@ -277,6 +299,8 @@ impl crate::Instance for Instance {
         display_handle: raw_window_handle::RawDisplayHandle,
         window_handle: raw_window_handle::RawWindowHandle,
     ) -> Result<Surface, crate::InstanceError> {
+        #[cfg(target_os = "ios")]
+        platinum_startup_trace(1, format_args!("creating Metal surface from native window handle"));
         let layer = match (display_handle, window_handle) {
             (
                 raw_window_handle::RawDisplayHandle::AppKit(_),
@@ -299,6 +323,8 @@ impl crate::Instance for Instance {
             Retained::from_raw(layer.into_raw().cast::<CAMetalLayer>().as_ptr()).unwrap()
         };
 
+        #[cfg(target_os = "ios")]
+        platinum_startup_trace(2, format_args!("CAMetalLayer obtained from native window"));
         Ok(Surface::new(layer))
     }
 
@@ -306,7 +332,11 @@ impl crate::Instance for Instance {
         &self,
         _surface_hint: Option<&Surface>,
     ) -> Vec<crate::ExposedAdapter<Api>> {
+        #[cfg(target_os = "ios")]
+        platinum_startup_trace(3, format_args!("enumerating Metal devices"));
         let devices = objc2_metal::MTLCopyAllDevices();
+        #[cfg(target_os = "ios")]
+        platinum_startup_trace(4, format_args!("Metal device enumeration returned"));
         let instance_flags = self.flags;
         let mut adapters: Vec<crate::ExposedAdapter<Api>> = devices
             .into_iter()
@@ -318,6 +348,8 @@ impl crate::Instance for Instance {
                 ad.adapter.shared.private_caps.headless,
             )
         });
+        #[cfg(target_os = "ios")]
+        platinum_startup_trace(5, format_args!("Metal adapters exposed: {}", adapters.len()));
         adapters
     }
 }
@@ -1656,6 +1688,7 @@ impl crate::Queue for Queue {
 
             #[cfg(target_os = "ios")]
             if let Some(texture) = fused_present {
+                platinum_startup_trace(19, format_args!("scheduling fused drawable presentation"));
                 // All encoding is complete. Attach the drawable to the final
                 // real command buffer (which also carries the existing fence).
                 let raw = &command_buffers.last().expect("admitted native work").raw;
@@ -1667,7 +1700,11 @@ impl crate::Queue for Queue {
             }
 
             for cmd_buffer in command_buffers {
+                #[cfg(target_os = "ios")]
+                platinum_startup_trace(17, format_args!("committing first native work command buffer"));
                 cmd_buffer.raw.commit();
+                #[cfg(target_os = "ios")]
+                platinum_startup_trace(18, format_args!("native work command buffer commit returned"));
                 // One command buffer per `end_encoding` call moves from the
                 // "created but not yet submitted" bucket into the submitted
                 // set, so update the counter.
@@ -1701,9 +1738,12 @@ impl crate::Queue for Queue {
                     // This exact acquisition was scheduled on its final work
                     // buffer. Do not schedule twice or sample a second time.
                     PLATINUM_FUSED_PRESENTS.fetch_add(1, atomic::Ordering::Relaxed);
+                    platinum_startup_trace(20, format_args!("drawable already scheduled on final work buffer"));
                     return;
                 }
             }
+            #[cfg(target_os = "ios")]
+            platinum_startup_trace(21, format_args!("scheduling ordinary drawable presentation"));
             // We do not bother adjusting `command_buffer_created_not_submitted`
             // because we immediately commit this buffer.
             let command_buffer = self.shared.raw.commandBuffer().unwrap();
@@ -1727,6 +1767,8 @@ impl crate::Queue for Queue {
                 texture.drawable.present();
             }
         });
+        #[cfg(target_os = "ios")]
+        platinum_startup_trace(22, format_args!("drawable presentation submission returned"));
         Ok(())
     }
 

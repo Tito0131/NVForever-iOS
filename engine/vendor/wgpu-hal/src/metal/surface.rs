@@ -251,6 +251,8 @@ impl crate::Surface for super::Surface {
         config: &crate::SurfaceConfiguration,
     ) -> Result<(), crate::SurfaceError> {
         log::debug!("build swapchain {config:?}");
+        #[cfg(target_os = "ios")]
+        super::platinum_startup_trace(9, format_args!("configuring CAMetalLayer drawable={}x{} format={:?}", config.extent.width, config.extent.height, config.format));
 
         let caps = &device.shared.private_texture_format_caps;
         *self.swapchain_format.write() = Some(config.format);
@@ -273,7 +275,11 @@ impl crate::Surface for super::Surface {
         }
 
         let device_raw = &device.shared.device;
+        #[cfg(target_os = "ios")]
+        super::platinum_startup_trace(10, format_args!("setting CAMetalLayer device"));
         render_layer.setDevice(Some(device_raw));
+        #[cfg(target_os = "ios")]
+        super::platinum_startup_trace(11, format_args!("CAMetalLayer setDevice returned"));
         render_layer.setPixelFormat(caps.map_format(config.format));
         render_layer.setFramebufferOnly(framebuffer_only);
         // Opt into Metal EDR for the HDR color spaces (more display power, memory,
@@ -348,6 +354,8 @@ impl crate::Surface for super::Surface {
             framebuffer_only, config.extent.width, config.extent.height
         );
 
+        #[cfg(target_os = "ios")]
+        super::platinum_startup_trace(12, format_args!("CAMetalLayer configuration completed"));
         Ok(())
     }
 
@@ -381,14 +389,25 @@ impl crate::Surface for super::Surface {
             }
         }
 
+        #[cfg(target_os = "ios")]
+        super::platinum_startup_trace(13, format_args!("calling CAMetalLayer nextDrawable"));
         let (drawable, texture) = match autoreleasepool(|_| {
-            render_layer
-                .nextDrawable()
-                .map(|drawable| (drawable.to_owned(), drawable.texture().to_owned()))
+            let acquired = render_layer.nextDrawable();
+            #[cfg(target_os = "ios")]
+            if acquired.is_some() {
+                super::platinum_startup_trace(14, format_args!("nextDrawable returned a drawable"));
+            }
+            acquired.map(|drawable| (drawable.to_owned(), drawable.texture().to_owned()))
         }) {
             Some(pair) => pair,
-            None => return Err(crate::SurfaceError::Timeout),
+            None => {
+                #[cfg(target_os = "ios")]
+                super::platinum_startup_trace(15, format_args!("nextDrawable returned nil (timeout)"));
+                return Err(crate::SurfaceError::Timeout);
+            }
         };
+        #[cfg(target_os = "ios")]
+        super::platinum_startup_trace(16, format_args!("drawable texture acquired"));
 
         let swapchain_format = self.swapchain_format.read().unwrap();
         let extent = self.extent.read();

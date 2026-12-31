@@ -80,13 +80,16 @@ impl WinitUIWindow {
         frame: CGRect,
         view_controller: &UIViewController,
     ) -> Retained<Self> {
+        super::platinum_scene::diagnostic_trace("allocating UIWindow");
         let this: Retained<Self> = if let Some(scene) = super::platinum_scene::current() {
             unsafe { msg_send_id![mtm.alloc(), initWithWindowScene: &*scene] }
         } else {
             unsafe { msg_send_id![mtm.alloc(), initWithFrame: frame] }
         };
 
+        super::platinum_scene::diagnostic_trace("UIWindow allocated; attaching root view controller");
         this.setRootViewController(Some(view_controller));
+        super::platinum_scene::diagnostic_trace("root view controller attached");
         super::platinum_scene::remember_window(&this);
         if super::platinum_scene::enabled() { return this; }
 
@@ -509,6 +512,7 @@ impl Window {
 
         #[allow(deprecated)]
         let scene_geometry = super::platinum_scene::screen_and_bounds();
+        super::platinum_scene::diagnostic_trace("resolved UIWindowScene geometry");
         let main_screen = scene_geometry.as_ref().map(|(screen, _)| screen.clone()).unwrap_or_else(|| UIScreen::mainScreen(mtm));
         let fullscreen = window_attributes.fullscreen.clone().map(Into::into);
         let screen = match fullscreen {
@@ -531,15 +535,21 @@ impl Window {
             None => screen_bounds,
         }};
 
+        super::platinum_scene::diagnostic_trace("creating native UIView");
         let view = WinitView::new(mtm, &window_attributes, frame);
+        super::platinum_scene::diagnostic_trace("native UIView created");
 
         let gl_or_metal_backed =
             view.isKindOfClass(class!(CAMetalLayer)) || view.isKindOfClass(class!(CAEAGLLayer));
 
+        super::platinum_scene::diagnostic_trace("creating UIViewController");
         let view_controller = WinitViewController::new(mtm, &window_attributes, &view);
+        super::platinum_scene::diagnostic_trace("UIViewController created");
         let window = WinitUIWindow::new(mtm, &window_attributes, frame, &view_controller);
 
+        super::platinum_scene::diagnostic_trace("making UIWindow key and visible");
         app_state::set_key_window(mtm, &window);
+        super::platinum_scene::diagnostic_trace("key window setup returned");
         // Attaching a view to its UIWindow can restore the native screen scale.
         // Reassert the selected backing scale before reporting initial pixels.
         if let Some(scale) = super::view::platinum_output_scale() {
@@ -578,6 +588,7 @@ impl Window {
             );
         }
 
+        super::platinum_scene::diagnostic_trace("Winit native window initialization complete");
         let inner = Inner { window, view_controller, view, gl_or_metal_backed };
         Ok(Window { inner: MainThreadBound::new(inner, mtm) })
     }

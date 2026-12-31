@@ -137,6 +137,8 @@ pub fn render_system(
 ) {
     #[cfg(feature = "trace")]
     let _span = info_span!("main_render_schedule").entered();
+    #[cfg(target_os = "ios")]
+    wgpu::hal::metal::platinum_startup_trace(23, format_args!("Bevy first render system entered"));
 
     // A stand-in is a render attachment + copy source, never a sampled
     // texture. Independent offscreen cameras do not write this window.
@@ -168,6 +170,8 @@ pub fn render_system(
     }
     #[cfg(target_os = "ios")]
     wgpu::hal::metal::platinum_profile_submit(1, || world.run_schedule(RenderGraph));
+    #[cfg(target_os = "ios")]
+    wgpu::hal::metal::platinum_startup_trace(24, format_args!("Bevy first render graph returned"));
 
     // Recheck consumers after graph execution. If a late output draw
     // needs materialization, record it in the readback encoder below,
@@ -282,6 +286,8 @@ pub fn render_system(
         flush_empty_finalization(world.resource::<RenderQueue>());
     }
     crate::view::screenshot::collect_screenshots(world);
+    #[cfg(target_os = "ios")]
+    wgpu::hal::metal::platinum_startup_trace(25, format_args!("Bevy render system finished first pass"));
 }
 
 wgpu_wrapper! {
@@ -350,6 +356,8 @@ pub async fn initialize_renderer(
     #[cfg(feature = "raw_vulkan_init")]
     raw_vulkan_init_settings: raw_vulkan_init::RawVulkanInitSettings,
 ) -> RenderResources {
+    #[cfg(target_os = "ios")]
+    wgpu::hal::metal::platinum_startup_trace(26, format_args!("Bevy renderer initialization entered"));
     #[cfg(target_os = "ios")]
     if options.instance_flags.contains(wgpu::InstanceFlags::VALIDATION_INDIRECT_CALL) {
         wgpu::hal::metal::platinum_icb_suspend_for_indirect_validation();
@@ -468,6 +476,8 @@ pub async fn initialize_renderer(
     }
 
     let adapter = selected_adapter.expect(GPU_NOT_FOUND_ERROR_MESSAGE);
+    #[cfg(target_os = "ios")]
+    wgpu::hal::metal::platinum_startup_trace(27, format_args!("Bevy selected GPU adapter"));
     let adapter_info = adapter.get_info();
     info!("{:?}", adapter_info);
 
@@ -522,6 +532,8 @@ pub async fn initialize_renderer(
         trace: Trace::Off,
     };
 
+    #[cfg(target_os = "ios")]
+    wgpu::hal::metal::platinum_startup_trace(28, format_args!("Bevy requesting GPU logical device"));
     #[cfg(not(feature = "raw_vulkan_init"))]
     let (device, queue) = adapter.request_device(&device_descriptor).await.unwrap();
 
@@ -535,6 +547,8 @@ pub async fn initialize_renderer(
     .await
     .unwrap();
 
+    #[cfg(target_os = "ios")]
+    wgpu::hal::metal::platinum_startup_trace(29, format_args!("Bevy GPU device and queue ready"));
     debug!("Configured wgpu adapter Limits: {:#?}", device.limits());
     debug!("Configured wgpu adapter Features: {:#?}", device.features());
 

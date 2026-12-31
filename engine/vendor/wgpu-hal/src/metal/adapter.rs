@@ -72,11 +72,15 @@ impl crate::Adapter for super::Adapter {
         _memory_hints: &wgt::MemoryHints,
     ) -> Result<crate::OpenDevice<super::Api>, crate::DeviceError> {
         autoreleasepool(|_| {
+            #[cfg(target_os = "ios")]
+            super::platinum_startup_trace(6, format_args!("opening Metal device and command queue"));
             let queue = self
                 .shared
                 .device
                 .newCommandQueueWithMaxCommandBufferCount(MAX_COMMAND_BUFFERS)
                 .unwrap();
+            #[cfg(target_os = "ios")]
+            super::platinum_startup_trace(7, format_args!("Metal command queue created"));
 
             // Acquiring the meaning of timestamp ticks is hard with Metal!
             // The only thing there is a method correlating cpu & gpu timestamps (`device.sample_timestamps`).
@@ -104,6 +108,8 @@ impl crate::Adapter for super::Adapter {
                 1.0
             };
 
+            #[cfg(target_os = "ios")]
+            super::platinum_startup_trace(8, format_args!("Metal device and queue opening complete"));
             Ok(crate::OpenDevice {
                 device: super::Device {
                     shared: Arc::clone(&self.shared),

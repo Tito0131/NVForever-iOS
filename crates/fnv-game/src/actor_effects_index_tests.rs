@@ -139,6 +139,12 @@ fn active_cell_queries_exclude_remote_history_and_follow_relocation() {
     g.moved.extend(remote.iter().copied());
     g.loaded_cells.insert(near);
 
+    // Rechecking already-equipped actors must not generate spurious writes.
+    g.world.get(local).unwrap().outfitted = true;
+    let _ = g.world.take_touched_refs();
+    assert!(!g.world.outfit(local).unwrap());
+    assert!(g.world.take_touched_refs().is_empty());
+
     // High-cardinality path; compare against the exact prior selection rule.
     let expected = |g: &Game<'_>| g.moved.iter().copied()
         .filter(|r| g.cell_of(*r).is_some_and(|c| g.loaded_cells.contains(&c)))

@@ -1135,6 +1135,21 @@ impl<'a> World<'a> {
         }
     }
 
+    /// Append materialised references in the requested cells, synchronising the
+    /// existing spatial index once for the whole query. No distant bucket is walked.
+    pub fn changed_in_cells(&self, cells: &BTreeSet<FormId>, out: &mut Vec<FormId>) {
+        if cells.is_empty() {
+            return;
+        }
+        let mut idx = self.cell_index.lock().unwrap_or_else(|e| e.into_inner());
+        idx.sync(&self.refs);
+        for cell in cells {
+            if let Some(bucket) = idx.by_cell.get(cell) {
+                out.extend_from_slice(bucket);
+            }
+        }
+    }
+
     /// [design, #2538] The applicable lock (`World::lock_source`), from runtime state
     /// or its placed XLOC at `World::lock_read_level`, without materialising it.
     pub fn lock_of(&self, id: FormId) -> Option<LockState> {

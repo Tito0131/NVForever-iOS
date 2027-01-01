@@ -1248,6 +1248,38 @@ fn android_startup_line(mut extra: Vec<String>) -> Vec<String> {
     extra
 }
 
+/// The native launch command is shared with host tests so a mobile factory
+/// default cannot accidentally introduce a required benchmark-only argument.
+#[cfg(any(target_os = "ios", test))]
+fn ios_startup_line(game: &std::path::Path, save: Option<&std::path::Path>, stored: &str, benchmark: bool) -> Vec<String> {
+    let mut args: Vec<String> = vec![
+        "mojave".into(), "--data".into(), game.display().to_string(), "--play".into(),
+        "--window".into(), "borderless".into(), "--msaa".into(), "1".into(),
+        "--graphics".into(), "vanilla".into(), "--no-grass".into(),
+        "--no-sun-shadows".into(), "--no-lodgen".into(), "--upscaler".into(), "off".into(),
+        "--frame-generation".into(), "off".into(),
+    ];
+    if !benchmark {
+        let has = |key| fnv_install::ini_get(stored, nvf_play::settings::SECTION, key).is_some();
+        if !has("upscaler") && !has("fsr-upscaling") {
+            if let Some(index) = args.iter().position(|arg| arg == "--upscaler") {
+                args[index + 1] = "sgsr2".into();
+                args.extend(["--upscaler-quality".into(), "balanced".into()]);
+            }
+        }
+    }
+    // Do NOT pass --frame-cap: the shared CLI requires --log-frame-times
+    // with that test-aid flag, which would also disable vsync. The iOS
+    // FramePacePlugin already defaults to 60, then applies saved settings
+    // (and the explicit mobile benchmark policy when requested).
+    if let Some(save) = save {
+        args.extend(["--load".into(), save.display().to_string()]);
+    } else {
+        args.push("--menu".into());
+    }
+    args
+}
+
 /// `--esm-schema` and `--nif-schema` from beside the program (the release archive:
 /// `schemas/fnv`, `schemas/nif` next to the executable) when the command line does not
 /// name them and they are there; the build's checkout otherwise (the options' defaults).
@@ -3637,6 +3669,34 @@ mod tests {
     fn parse(a: &[&str]) -> Args {
         let line: Vec<String> = std::iter::once("nvforever").chain(a.iter().copied()).map(String::from).collect();
         Args::try_parse_from(with_default_mode(line)).unwrap()
+    }
+
+    #[test]
+    fn ios_startup_arguments_parse_without_frame_time_benchmarking() {
+        use std::path::Path;
+        let saved = format!("[{}]\nupscaler=off\nframe-cap=60\n", nvf_play::settings::SECTION);
+        let legacy = format!("[{}]\nfsr-upscaling=off\n", nvf_play::settings::SECTION);
+        let game = Path::new("/imported/Game Data");
+        let save = Path::new("/imported/save with spaces.nvfsave");
+        for (stored, benchmark, expected_upscaler) in [
+            ("", false, "sgsr2"), (saved.as_str(), false, "off"),
+            (legacy.as_str(), false, "off"), ("", true, "off"),
+        ] {
+            for next in [None, Some(save)] {
+                let line = super::ios_startup_line(game, next, stored, benchmark);
+                let upscaler = line.iter().position(|a| a == "--upscaler").unwrap();
+                assert_eq!(line[upscaler + 1], expected_upscaler);
+                let args = Args::try_parse_from(with_default_mode(line)).expect("iOS startup arguments must parse");
+                assert!(args.play);
+                assert_eq!(args.menu, next.is_none());
+                assert_eq!(args.load.as_deref(), next.map(|p| p.to_str().unwrap()));
+                assert!(args.log_frame_times.is_none(), "normal startup must retain vsync");
+                assert!(args.frame_cap.is_none(), "iOS defaults and saved settings control the cap");
+            }
+        }
+        let mut invalid = super::ios_startup_line(game, None, "", false);
+        invalid.extend(["--frame-cap".into(), "60".into()]);
+        assert!(Args::try_parse_from(invalid).is_err(), "regression fixture: the old flag requires frame-time logging");
     }
 
     /// #5135: `--graphics-only`'s help names every key it takes (graphics.rs `KEYS`).

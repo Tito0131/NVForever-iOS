@@ -79,11 +79,19 @@ assert "CARGO_INCREMENTAL: '0'" in workflow
 assert "CARGO_BUILD_JOBS: '3'" in workflow
 ios_source = read("engine/nvforever/src/ios_platform.rs")
 version = re.search(r'const VERSION: &str = "([^"]+)";', ios_source).group(1)
-# command_line_choice rejects a quality argument when the upscaler is Off.
-launch = re.search(r'let mut args=vec!\[(.*?)\];', ios_source, re.S)
+# Validate the real shared launch builder used by iOS, not a stale source location.
+main_source = read("engine/nvforever/src/main.rs")
+launch_start = main_source.index("fn ios_startup_line(")
+launch_end = main_source.index("\n}", launch_start)
+launch_body = main_source[launch_start:launch_end]
+launch = re.search(r'let mut args:\s*Vec<String>\s*=\s*vec!\[(.*?)\];', launch_body, re.S)
 assert launch, "Missing iOS launch arguments"
-assert '"--upscaler".into(),"off".into()' in launch.group(1), "Expected native default"
+assert re.search(r'"--upscaler"\.into\(\),\s*"off"\.into\(\)', launch.group(1)), "Expected native default"
 assert '"--upscaler-quality"' not in launch.group(1), "Off takes no quality argument"
+assert 'crate::ios_startup_line(&game,next.as_deref(),&stored,benchmark)' in ios_source
+assert '"--frame-cap"' not in launch_body and '"--log-frame-times"' not in launch_body, "iOS startup must not inject benchmark-only flags"
+assert 'args.frame_cap.unwrap_or(if cfg!(target_os = "ios") { 60 } else { 0 })' in main_source
+assert 'fn ios_startup_arguments_parse_without_frame_time_benchmarking()' in main_source
 assert 'std::env::set_var("NVF_SWAPCHAIN_LATENCY","2")' in ios_source
 assert 'let default_late=!direct_default;' in ios_source
 assert 'gpu_occlusion:Option<bool>' in ios_source

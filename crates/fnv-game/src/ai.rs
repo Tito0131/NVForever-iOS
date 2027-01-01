@@ -684,11 +684,16 @@ impl<'a> Game<'a> {
         out.extend(self.moved_refs_in(&self.loaded_cells).into_iter().filter(is_actor));
         // Dynamic actors in the active cells only; never enumerate the entire
         // save's created actors to find those currently relevant.
-        if self.world.last_created().is_some() {
-            let mut changed = Vec::new();
-            self.world.changed_in_cells(&self.loaded_cells, &mut changed);
-            out.extend(changed.into_iter().filter(|&r| r.is_dynamic() &&
-                self.world.peek(r).is_some_and(|s| !s.deleted() && is_actor_base(self.world.forms, s.base))));
+        if let Some(last) = self.world.last_created() {
+            if last.0.saturating_sub(FormId::FIRST_DYNAMIC.0) <= 64 {
+                out.extend(self.created_actors().into_iter().filter(|&r|
+                    self.cell_of(r).is_some_and(|c| self.loaded_cells.contains(&c))));
+            } else {
+                let mut changed = Vec::new();
+                self.world.changed_in_cells(&self.loaded_cells, &mut changed);
+                out.extend(changed.into_iter().filter(|&r| r.is_dynamic() &&
+                    self.world.peek(r).is_some_and(|s| !s.deleted() && is_actor_base(self.world.forms, s.base))));
+            }
         }
         out.retain(|r| self.cell_of(*r).is_some_and(|c| self.loaded_cells.contains(&c)));
         // Actors already running packages still advance at their scheduled times,
@@ -755,7 +760,11 @@ impl<'a> Game<'a> {
             } else {
                 due
             };
-            self.extra.entry(a).or_default().package_due = Some(due);
+            // Do not mark the actor's state dirty until its deadline changes.
+            // Otherwise every short scan wakes all downstream reference indices.
+            if self.extra.get(&a).and_then(|e| e.package_due) != Some(due) {
+                self.extra.entry(a).or_default().package_due = Some(due);
+            }
             next = next.min(due);
         }
         self.package_scan_due = next.max(now + SCAN_STEP);

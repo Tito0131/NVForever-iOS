@@ -560,10 +560,20 @@ impl<'a> Game<'a> {
         let mut at = 0;
         while at < lines.len() {
             let end = group_end(&dv, lines, at);
-            // A plain line is a group of one; a Random pool may be more.
-            let sayable: Vec<FormId> = lines[at..end].iter().copied().filter(|i| kept(i) && self.can_say_as(speaker, listener, *i, says)).collect();
-            let fresh: Vec<FormId> = sayable.iter().copied().filter(|i| !stale.contains(i)).collect();
-            let sayable = if fresh.is_empty() { sayable } else { fresh };
+            // A plain line is a group of one: no allocation or RNG is needed,
+            // including when the single line is stale (the original fallback).
+            if end == at + 1 {
+                let i = lines[at];
+                if kept(&i) && self.can_say_as(speaker, listener, i, says) {
+                    return Some(i);
+                }
+                at = end;
+                continue;
+            }
+            let mut sayable: Vec<FormId> = lines[at..end].iter().copied().filter(|i| kept(i) && self.can_say_as(speaker, listener, *i, says)).collect();
+            if !stale.is_empty() && sayable.iter().any(|i| !stale.contains(i)) {
+                sayable.retain(|i| !stale.contains(i));
+            }
             match sayable.len() {
                 0 => {}
                 1 => return Some(sayable[0]),

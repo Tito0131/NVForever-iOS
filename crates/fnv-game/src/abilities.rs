@@ -567,11 +567,21 @@ impl Game<'_> {
             }
         };
         let mut actors = cache.actors.clone();
-        actors.extend(self.moved.iter().filter(|r| is_actor(r)));
-        actors.extend(cache.created_actors.iter().copied());
-        for &r in &cache.relocated_actors {
-            if self.extra.get(&r).is_some_and(|e| e.current_package.is_some()) && self.cell_of(r).is_some_and(|c| self.loaded_cells.contains(&c)) {
-                actors.insert(r);
+        actors.extend(self.moved_refs_in(&self.loaded_cells).into_iter().filter(is_actor));
+        // For long saves, enumerate the active cells rather than every actor
+        // created or relocated anywhere. Retain the existing membership and
+        // package rules, including disabled/unloaded effect cleanup below.
+        if cache.created_actors.len().saturating_add(cache.relocated_actors.len()) > 64 {
+            let mut changed = Vec::new();
+            self.world.changed_in_cells(&self.loaded_cells, &mut changed);
+            actors.extend(changed.into_iter().filter(|r| cache.created_actors.contains(r) ||
+                (cache.relocated_actors.contains(r) && self.extra.get(r).is_some_and(|e| e.current_package.is_some()))));
+        } else {
+            actors.extend(cache.created_actors.iter().copied().filter(|&r| self.cell_of(r).is_some_and(|c| self.loaded_cells.contains(&c))));
+            for &r in &cache.relocated_actors {
+                if self.extra.get(&r).is_some_and(|e| e.current_package.is_some()) && self.cell_of(r).is_some_and(|c| self.loaded_cells.contains(&c)) {
+                    actors.insert(r);
+                }
             }
         }
         actors.retain(|r| self.effects_loaded(*r));

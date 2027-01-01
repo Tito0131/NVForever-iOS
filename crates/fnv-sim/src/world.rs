@@ -1468,7 +1468,13 @@ impl<'a> World<'a> {
     /// stood next to her, and still 1 after the player left her cell.] Called by the
     /// rules when a cell loads (`fnv_game::Game::set_loaded`).
     pub fn outfit(&mut self, id: FormId) -> Result<bool, SimError> {
-        if id == FormId::PLAYER_REF || self.get(id)?.outfitted {
+        // A read-only fast path must precede get(): get marks the reference
+        // dirty in every spatial/actor/co-op change index even when no equipment
+        // changes. Periodic AI scans can revisit hundreds of already dressed actors.
+        if id == FormId::PLAYER_REF || self.peek(id).is_some_and(|s| s.outfitted) {
+            return Ok(false);
+        }
+        if self.get(id)?.outfitted {
             return Ok(false);
         }
         let base = self.get(id)?.base;

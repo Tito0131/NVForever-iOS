@@ -681,11 +681,19 @@ impl<'a> Game<'a> {
         for c in &self.loaded_cells {
             out.extend(placed.by_cell.get(c).into_iter().flatten().filter(|r| is_actor(r)));
         }
-        out.extend(self.moved.iter().filter(|r| is_actor(r)));
-        // Actors scripts created (PlaceAtMe) choose packages as placed ones do.
-        out.extend(self.created_actors());
+        out.extend(self.moved_refs_in(&self.loaded_cells).into_iter().filter(is_actor));
+        // Dynamic actors in the active cells only; never enumerate the entire
+        // save's created actors to find those currently relevant.
+        if self.world.last_created().is_some() {
+            let mut changed = Vec::new();
+            self.world.changed_in_cells(&self.loaded_cells, &mut changed);
+            out.extend(changed.into_iter().filter(|&r| r.is_dynamic() &&
+                self.world.peek(r).is_some_and(|s| !s.deleted() && is_actor_base(self.world.forms, s.base))));
+        }
         out.retain(|r| self.cell_of(*r).is_some_and(|c| self.loaded_cells.contains(&c)));
-        out.extend(self.extra.iter().filter(|(r, e)| e.current_package.is_some() && is_actor(r)).map(|(r, _)| *r));
+        // Actors already running packages still advance at their scheduled times,
+        // including away from the player; enumerate only indexed package owners.
+        self.extra.extend_current_packages(&mut out, is_actor);
         out
     }
 

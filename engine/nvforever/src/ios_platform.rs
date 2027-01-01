@@ -393,24 +393,14 @@ pub fn run() -> AppExit {
         return exit;
     }
     startup_checkpoint("game data validated");
-    let mut args=vec!["mojave".into(),"--data".into(),game.display().to_string(),"--play".into(),"--window".into(),"borderless".into(),"--msaa".into(),"1".into(),"--graphics".into(),"vanilla".into(),"--no-grass".into(),"--no-sun-shadows".into(),"--no-lodgen".into(),"--upscaler".into(),"off".into(),"--frame-generation".into(),"off".into()];
-    // Start with the iOS factory 60 FPS / Low output / 60% world profile
-    // before the settings rows are loaded. Existing saved choices remain canonical.
-    if !benchmark_active() {
-        let stored=nvf_play::settings::SettingsFile::for_run(false).0
-            .and_then(|path|fs::read_to_string(path).ok()).unwrap_or_default();
-        let has=|key|fnv_install::ini_get(&stored,nvf_play::settings::SECTION,key).is_some();
-        if !has("upscaler") && !has("fsr-upscaling") {
-            if let Some(index)=args.iter().position(|arg|arg=="--upscaler") {
-                args[index+1]="sgsr2".into();
-                args.extend(["--upscaler-quality".into(),"balanced".into()]);
-            }
-        }
-        if !has("frame-cap") { args.extend(["--frame-cap".into(),"60".into()]); }
-    }
+    let benchmark=benchmark_active();
+    let stored=if !benchmark {
+        nvf_play::settings::SettingsFile::for_run(false).0
+            .and_then(|path|fs::read_to_string(path).ok()).unwrap_or_default()
+    } else { String::new() };
     // Use authored New Game / save restoration rather than a fabricated quest checkpoint.
     let next=marker().and_then(|p| {let bytes=fs::read(&p).ok()?;let value=serde_json::from_slice::<Option<PathBuf>>(&bytes).ok()?;let _=fs::remove_file(p);Some(value)}).flatten();
-    if let Some(save)=next {args.extend(["--load".into(),save.display().to_string()]);} else {args.push("--menu".into());}
+    let args=crate::ios_startup_line(&game,next.as_deref(),&stored,benchmark);
     startup_checkpoint("entering shared runtime");
     let exit = crate::run_with_args(args);
     startup_checkpoint(&format!("shared runtime returned: success={}", exit == AppExit::Success));

@@ -61,8 +61,9 @@ jobs:
     # an optimized device IPA. Other existing development branches are unchanged.
     if: ${{ github.event_name == 'workflow_dispatch' || (github.ref_name != 'platinum-native-reconstruction' && github.ref_name != 'platinum-sustained-efficiency' && github.ref_name != 'platinum-thermal-isolation' && github.ref_name != 'platinum-iphone-duo') || contains(github.event.head_commit.message, '[platinum-ipa]') }}
     # Explicit one-build fallback for the Duo diagnostic only: keep the normal SDK 27.1+ gate.
-    # The standard free macOS 26 arm64 image has Xcode 26.3; this is a comparison, not a release SDK.
-    runs-on: ${{ ((github.ref_name == 'platinum-iphone-duo' && contains(github.event.head_commit.message, '[platinum-duo-sdk26-diagnostic]')) && 'macos-26') || (github.ref_name == 'platinum-iphone-duo' && 'xcode-27') || inputs.runner || (github.ref_name == 'platinum-thermal-isolation' && contains(github.event.head_commit.message, '[platinum-macos26-intel]') && 'macos-26-intel') || 'macos-15-intel' }}
+    # SDK 26 diagnostic may explicitly opt into the existing macOS 26 Intel runner with isolated host caches.
+    # Otherwise retain the macOS 26 arm64 diagnostic runner; neither is a release SDK.
+    runs-on: ${{ (github.ref_name == 'platinum-iphone-duo' && contains(github.event.head_commit.message, '[platinum-duo-sdk26-diagnostic]') && contains(github.event.head_commit.message, '[platinum-duo-intel]') && 'macos-26-intel') || ((github.ref_name == 'platinum-iphone-duo' && contains(github.event.head_commit.message, '[platinum-duo-sdk26-diagnostic]')) && 'macos-26') || (github.ref_name == 'platinum-iphone-duo' && 'xcode-27') || inputs.runner || (github.ref_name == 'platinum-thermal-isolation' && contains(github.event.head_commit.message, '[platinum-macos26-intel]') && 'macos-26-intel') || 'macos-15-intel' }}
     timeout-minutes: 350
     env:
       DUO_SDK26_DIAGNOSTIC: ${{ (github.ref_name == 'platinum-iphone-duo' && contains(github.event.head_commit.message, '[platinum-duo-sdk26-diagnostic]')) }}
@@ -88,7 +89,11 @@ jobs:
           set -euo pipefail
           if [[ "$DUO_SDK26_DIAGNOSTIC" == true ]]; then
             sudo xcode-select -s /Applications/Xcode_26.3.app/Contents/Developer
-            echo 'PLATINUM_XCODE_CACHE=xcode26.3-macos26-arm64' >> "$GITHUB_ENV"
+            if [[ "$(uname -m)" == x86_64 ]]; then
+              echo 'PLATINUM_XCODE_CACHE=xcode26.3-macos26-intel' >> "$GITHUB_ENV"
+            else
+              echo 'PLATINUM_XCODE_CACHE=xcode26.3-macos26-arm64' >> "$GITHUB_ENV"
+            fi
             echo 'Duo diagnostic comparison only: intentionally linked with SDK 26.'
           elif [[ "${{ (github.ref_name == 'platinum-iphone-duo' && 'xcode-27') || inputs.runner || (github.ref_name == 'platinum-thermal-isolation' && contains(github.event.head_commit.message, '[platinum-macos26-intel]') && 'macos-26-intel') || 'macos-15-intel' }}" == xcode-27 ]]; then
             sudo xcode-select -s /Applications/Xcode_27.2.app/Contents/Developer

@@ -321,8 +321,57 @@ impl ScriptState {
     }
 }
 
+/// A human-readable log receipt, not a script-execution gate. Full structured
+/// trace and gameplay events are still delivered without sampling.
+#[cfg(any(target_os = "ios", test))]
+struct RepeatedBlockLog {
+    unit: String,
+    block: String,
+    last: Instant,
+    suppressed: u64,
+}
+
+#[cfg(any(target_os = "ios", test))]
+#[derive(Default)]
+struct BlockLogReceipts {
+    by_ref: HashMap<Option<FormId>, RepeatedBlockLog>,
+}
+
+#[cfg(any(target_os = "ios", test))]
+impl BlockLogReceipts {
+    fn report(&mut self, unit: &str, block: &str, on: Option<FormId>, now: Instant) -> Option<u64> {
+        if let Some(previous) = self.by_ref.get_mut(&on) {
+            if previous.unit == unit && previous.block == block {
+                if now.duration_since(previous.last).as_secs() < 5 {
+                    previous.suppressed = previous.suppressed.saturating_add(1);
+                    return None;
+                }
+                previous.last = now;
+                return Some(std::mem::take(&mut previous.suppressed));
+            }
+        } else if self.by_ref.len() >= 256 {
+            return Some(0);
+        }
+        self.by_ref.insert(on, RepeatedBlockLog { unit: unit.to_owned(), block: block.to_owned(), last: now, suppressed: 0 });
+        Some(0)
+    }
+
+    #[cfg(target_os = "ios")]
+    fn log(&mut self, unit: &str, block: &str, on: Option<FormId>) {
+        if let Some(suppressed) = self.report(unit, block, on, Instant::now()) {
+            if suppressed == 0 {
+                info!("script: {block} of {unit} ran on {on:?}");
+            } else {
+                info!("script: {block} of {unit} ran on {on:?} ({suppressed} repeated log lines skipped)");
+            }
+        }
+    }
+}
+
 /// The running game and what the engine side remembers between frames.
 pub struct Runtime {
+    #[cfg(target_os = "ios")]
+    block_logs: BlockLogReceipts,
     pub game: Game<'static>,
     /// The cell last handed to `Game::player_entered`.
     player_cell: Option<FormId>,
@@ -784,6 +833,8 @@ impl Runtime {
         }
         let mut rt = Runtime {
             game,
+            #[cfg(target_os = "ios")]
+            block_logs: BlockLogReceipts::default(),
             player_cell: None,
             inventory: InvView::default(),
             created_seen: None,
@@ -994,7 +1045,7 @@ impl Runtime {
     fn snapshot_inventory(&mut self) {
         let w = &self.game.world;
         self.inventory = InvView::of(w.peek(FormId::PLAYER_REF).and_then(|s| s.inventory.as_ref()));
-        self.created_seen = w.created().map(|(id, _)| id).last().or(self.created_seen);
+        self.created_seen = w.last_created().or(self.created_seen);
     }
 
     /// Inventory changes since the last script run (menus): OnAdd for items added,
@@ -2918,6 +2969,15 @@ pub(crate) fn run_scripts(
         crate::mod_log::frame(log, &mut rt.game, &events);
     }
     for e in &events {
+        #[cfg(target_os = "ios")]
+        if let EventKind::BlockRun { unit, block, on } = &e.kind {
+            if block != "OnTrigger" {
+                rt.block_logs.log(unit, block, *on);
+            }
+        } else {
+            log_event(rt.game.data, e);
+        }
+        #[cfg(not(target_os = "ios"))]
         log_event(rt.game.data, e);
         crate::dialogue::log_farewell(&mut rt.game, e);
         if let EventKind::LineStarted { info, .. } = &e.kind {
@@ -3315,6 +3375,8 @@ impl ScriptState {
         let game = Game::new(data, World::new(forms, refs, fnv_sim::SimConfig::default()), GameConfig::default());
         let rt = Runtime {
             game,
+            #[cfg(target_os = "ios")]
+            block_logs: BlockLogReceipts::default(),
             player_cell: None,
             inventory: InvView::default(),
             created_seen: None,
@@ -3713,3 +3775,23 @@ mod clearance_tests;
 
 #[cfg(test)]
 mod window_size_restore_tests;
+
+#[cfg(test)]
+mod block_log_receipt_tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn suppresses_only_matching_prints_and_reports_repeats() {
+        let mut logs = BlockLogReceipts::default();
+        let t = Instant::now();
+        let a = Some(FormId(10));
+        let b = Some(FormId(11));
+        assert_eq!(logs.report("script_a", "SayToDone", a, t), Some(0));
+        assert_eq!(logs.report("script_a", "SayToDone", a, t), None);
+        assert_eq!(logs.report("script_a", "SayToDone", b, t), Some(0));
+        assert_eq!(logs.report("script_a", "SayToDone", a, t + Duration::from_secs(5)), Some(1));
+        assert_eq!(logs.report("script_b", "SayToDone", a, t + Duration::from_secs(5)), Some(0));
+        assert_eq!(logs.report("script_b", "OnLoad", a, t + Duration::from_secs(5)), Some(0));
+    }
+}

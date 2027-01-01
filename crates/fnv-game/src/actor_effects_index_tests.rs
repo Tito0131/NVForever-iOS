@@ -123,3 +123,43 @@ fn give_abilities_reverts_race_abilities_when_override_is_cleared() {
     assert_eq!(g.extra[&dynamic_ref].ability_race, Some(base_race));
     assert!(g.extra[&dynamic_ref].ability_race_matches_base);
 }
+
+#[test]
+fn active_cell_queries_exclude_remote_history_and_follow_relocation() {
+    let (data, mut forms, refs) = empty_game();
+    let base = FormId(0x7000);
+    let near = FormId(0x7001);
+    let far = FormId(0x7002);
+    forms.sigs.insert(base, *b"NPC_");
+    let mut world = World::new(&forms, &refs, SimConfig::default());
+    let local = world.place(base, Some(near), [0.0; 3], [0.0; 3], 1).unwrap();
+    let remote: Vec<_> = (0..100).map(|_| world.place(base, Some(far), [0.0; 3], [0.0; 3], 1).unwrap()).collect();
+    let mut g = Game::new(&data, world, GameConfig::default());
+    g.moved.insert(local);
+    g.moved.extend(remote.iter().copied());
+    g.loaded_cells.insert(near);
+
+    // High-cardinality path; compare against the exact prior selection rule.
+    let expected = |g: &Game<'_>| g.moved.iter().copied()
+        .filter(|r| g.cell_of(*r).is_some_and(|c| g.loaded_cells.contains(&c)))
+        .collect::<Vec<_>>();
+    assert_eq!(g.moved_refs_in(&g.loaded_cells), expected(&g));
+    assert_eq!(g.package_actors().into_iter().collect::<Vec<_>>(), vec![local]);
+    assert_eq!(g.effects_actors().into_iter().filter(|r| *r != FormId::PLAYER_REF).collect::<Vec<_>>(), vec![local]);
+
+    // Mutate after both indices have been built, then swap the active area.
+    let incoming = remote[0];
+    g.world.get(local).unwrap().cell = Some(far);
+    g.world.get(incoming).unwrap().cell = Some(near);
+    assert_eq!(g.moved_refs_in(&g.loaded_cells), expected(&g));
+    assert_eq!(g.package_actors().into_iter().collect::<Vec<_>>(), vec![incoming]);
+    assert_eq!(g.effects_actors().into_iter().filter(|r| *r != FormId::PLAYER_REF).collect::<Vec<_>>(), vec![incoming]);
+
+    g.loaded_cells.clear();
+    g.loaded_cells.insert(far);
+    assert_eq!(g.moved_refs_in(&g.loaded_cells), expected(&g));
+    assert_eq!(g.package_actors().len(), 100);
+    let actual = g.effects_actors();
+    assert!(actual.contains(&local));
+    assert!(!actual.contains(&incoming));
+}

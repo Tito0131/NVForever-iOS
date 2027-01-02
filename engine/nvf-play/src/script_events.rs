@@ -494,13 +494,29 @@ pub struct InvView {
 }
 
 impl InvView {
+    /// Compare the exact script-visible inventory without allocating another view.
+    /// The inventory iterator yields one total per base in sorted order; equipped
+    /// groups can repeat a base, so compare the distinct sorted bases.
+    pub fn matches(&self, inv: Option<&Inventory>) -> bool {
+        let Some(inv) = inv else { return self.counts.is_empty() && self.equipped.is_empty() };
+        if !inv.iter().eq(self.counts.iter().map(|(&item, &count)| (item, count))) {
+            return false;
+        }
+        let mut last = None;
+        inv.equipped_iter().filter(|&item| {
+            let distinct = last != Some(item);
+            last = Some(item);
+            distinct
+        }).eq(self.equipped.iter().copied())
+    }
+
     pub fn of(inv: Option<&Inventory>) -> InvView {
         let Some(inv) = inv else { return InvView::default() };
         let mut counts = BTreeMap::new();
         for (item, n) in inv.iter() {
             *counts.entry(item).or_insert(0) += n;
         }
-        InvView { counts, equipped: inv.equipped().into_iter().collect() }
+        InvView { counts, equipped: inv.equipped_iter().collect() }
     }
 }
 
@@ -520,6 +536,9 @@ impl InvChanges {
 }
 
 pub fn inventory_changes(before: &InvView, after: &InvView) -> InvChanges {
+    if before == after {
+        return InvChanges::default();
+    }
     let mut c = InvChanges::default();
     let items: BTreeSet<FormId> = before.counts.keys().chain(after.counts.keys()).copied().collect();
     for item in items {
@@ -1354,6 +1373,16 @@ mod tests {
         let v = InvView::of(Some(&inv));
         assert_eq!(v.counts.get(&FormId(7)), Some(&3));
         assert!(v.equipped.contains(&FormId(7)));
+        assert!(v.matches(Some(&inv)));
+        assert!(!v.matches(None));
+        assert!(InvView::default().matches(None));
+        assert!(InvView::default().matches(Some(&Inventory::new())));
+        inv.clear_equipped(FormId(7));
+        assert!(!v.matches(Some(&inv)));
+        inv.set_equipped(FormId(7));
+        inv.add(FormId(7), 1);
+        assert!(!v.matches(Some(&inv)));
+        assert!(InvView::of(Some(&inv)).matches(Some(&inv)));
     }
 
     #[test]

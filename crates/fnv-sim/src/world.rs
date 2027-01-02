@@ -1135,6 +1135,21 @@ impl<'a> World<'a> {
         }
     }
 
+    /// Append materialised references in the requested cells, synchronising the
+    /// existing spatial index once for the whole query. No distant bucket is walked.
+    pub fn changed_in_cells(&self, cells: &BTreeSet<FormId>, out: &mut Vec<FormId>) {
+        if cells.is_empty() {
+            return;
+        }
+        let mut idx = self.cell_index.lock().unwrap_or_else(|e| e.into_inner());
+        idx.sync(&self.refs);
+        for cell in cells {
+            if let Some(bucket) = idx.by_cell.get(cell) {
+                out.extend_from_slice(bucket);
+            }
+        }
+    }
+
     /// [design, #2538] The applicable lock (`World::lock_source`), from runtime state
     /// or its placed XLOC at `World::lock_read_level`, without materialising it.
     pub fn lock_of(&self, id: FormId) -> Option<LockState> {
@@ -1453,7 +1468,13 @@ impl<'a> World<'a> {
     /// stood next to her, and still 1 after the player left her cell.] Called by the
     /// rules when a cell loads (`fnv_game::Game::set_loaded`).
     pub fn outfit(&mut self, id: FormId) -> Result<bool, SimError> {
-        if id == FormId::PLAYER_REF || self.get(id)?.outfitted {
+        // A read-only fast path must precede get(): get marks the reference
+        // dirty in every spatial/actor/co-op change index even when no equipment
+        // changes. Periodic AI scans can revisit hundreds of already dressed actors.
+        if id == FormId::PLAYER_REF || self.peek(id).is_some_and(|s| s.outfitted) {
+            return Ok(false);
+        }
+        if self.get(id)?.outfitted {
             return Ok(false);
         }
         let base = self.get(id)?.base;
@@ -3109,6 +3130,17 @@ impl<'a> World<'a> {
     /// (`RefState::deleted`).
     pub fn created(&self) -> impl Iterator<Item = (FormId, &RefState)> {
         self.sorted_refs.range(FormId::FIRST_DYNAMIC..).map(|&k| (k, &self.refs[&k]))
+    }
+
+    /// Dynamic references strictly newer than `previous` (or all if no receipt).
+    /// Seek to the lower bound instead of examining historical drops in every cell.
+    pub fn created_after(&self, previous: Option<FormId>) -> impl Iterator<Item = (FormId, &RefState)> {
+        use std::ops::Bound::{Excluded, Included, Unbounded};
+        let start = match previous.filter(|&id| id >= FormId::FIRST_DYNAMIC) {
+            Some(id) => Excluded(id),
+            None => Included(FormId::FIRST_DYNAMIC),
+        };
+        self.sorted_refs.range((start, Unbounded)).map(|&k| (k, &self.refs[&k]))
     }
 
     /// Current live, script-created actors, in deterministic FormID order.

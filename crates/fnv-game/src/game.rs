@@ -1461,6 +1461,7 @@ impl SaidLines {
 pub(crate) struct ExtraIndex {
     pub(crate) initialized: bool,
     pub(crate) package_ends: BTreeSet<FormId>,
+    pub(crate) current_packages: BTreeSet<FormId>,
     pub(crate) knocked_out: BTreeSet<FormId>,
     pub(crate) fatigue_damaged: BTreeSet<FormId>,
     pub(crate) head_crippled: BTreeSet<FormId>,
@@ -1538,6 +1539,17 @@ impl ExtraState {
         &self.dirty
     }
 
+    /// Exact even between index refreshes: pending writes may add or remove a package.
+    /// A fresh restore reads the map until the first normal refresh builds the index.
+    pub(crate) fn extend_current_packages(&self, out: &mut BTreeSet<FormId>, keep: impl Fn(&FormId) -> bool) {
+        if self.index.initialized {
+            out.extend(self.index.current_packages.iter().chain(self.dirty.iter())
+                .copied().filter(|r| keep(r) && self.refs.get(r).is_some_and(|e| e.current_package.is_some())));
+        } else {
+            out.extend(self.refs.iter().filter(|(r, e)| e.current_package.is_some() && keep(r)).map(|(&r, _)| r));
+        }
+    }
+
     pub(crate) fn refresh_index(&mut self) {
         if !self.index.initialized {
             self.index = ExtraIndex { initialized: true, ..ExtraIndex::default() };
@@ -1564,6 +1576,7 @@ impl ExtraIndex {
         }
 
         set(&mut self.package_ends, r, e.is_some_and(|e| e.package_ends.is_some()));
+        set(&mut self.current_packages, r, e.is_some_and(|e| e.current_package.is_some()));
         set(&mut self.knocked_out, r, e.is_some_and(|e| e.knocked_out.is_some()));
         set(&mut self.fatigue_damaged, r, e.is_some_and(|e| e.av_damage.contains_key(&crate::actor_values::FATIGUE)));
         set(&mut self.head_crippled, r, e.is_some_and(|e| e.head_crippled));
@@ -2294,7 +2307,7 @@ pub struct Game<'a> {
     /// running. Kept during the end result even after the line leaves `speech`. Never
     /// saved: it is set only while a result script runs, which a save cannot land inside.
     conversation_result_line: Option<[FormId; 3]>,
-    /// SayTo calls that found no line the speaker could say, (speaker, topic): their
+    /// Outstanding no-line SayTo completions, one per (speaker, topic): their
     /// SayToDone blocks run in the next frame ([`Game::say`]); saved, as a save lands
     /// between frames (`GameSnapshot::say_to_unsaid`).
     pub say_to_unsaid: Vec<(FormId, FormId)>,
@@ -6340,6 +6353,17 @@ impl<'a> Game<'a> {
         self.say_with(speaker, target, topic, say_to, false)
     }
 
+    /// Schedule one completion for a failed SayTo request until that completion runs.
+    /// Reissuing the same request while it is pending cannot finish another voice
+    /// line (none was started). Preserve first-request order and distinct topics;
+    /// a completion handler may queue a fresh request for the following tick.
+    pub(crate) fn queue_unsaid(&mut self, speaker: FormId, topic: FormId) {
+        let request = (speaker, topic);
+        if !self.say_to_unsaid.contains(&request) {
+            self.say_to_unsaid.push(request);
+        }
+    }
+
     /// [`Game::say`] for the script functions Say and SayTo: when no line of the topic
     /// passes the fixed-speaker check (the speaker is not the line's fixed speaker, and
     /// the line has no condition of its own naming who says it), judged from the data alone
@@ -6369,7 +6393,7 @@ impl<'a> Game<'a> {
         // SayTo still ends: its SayToDone blocks run in the next frame, as for a SayTo that
         // found no line, so a script waiting on them goes on.
         if say_to && target.is_some_and(|target| self.conversation_result_line == Some([speaker, target, topic])) {
-            self.say_to_unsaid.push((speaker, topic));
+            self.queue_unsaid(speaker, topic);
             return None;
         }
         // A line said through a talking activator is the activator's here ([`Game::say`]).
@@ -6413,7 +6437,7 @@ impl<'a> Game<'a> {
         let Some(info) = self.choose_said_line(speaker, listener, topic, in_stead) else {
             self.emit(EventKind::NoLine { speaker, topic });
             if say_to {
-                self.say_to_unsaid.push((speaker, topic));
+                self.queue_unsaid(speaker, topic);
             }
             return None;
         };
@@ -6927,6 +6951,32 @@ impl<'a> Game<'a> {
         self.data.actors.get(&base).is_some_and(|a| a.template_script && a.template.is_some()) || self.data.leveled_actors.contains_key(&base)
     }
 
+    /// Local members of the historical MoveTo/PlaceAtMe set. Small sets use the
+    /// cheap direct lookup; large saves query the spatial index instead of walking
+    /// every reference ever moved. Authored refs without materialised state (e.g.
+    /// reset cells) retain the same fallback to their placed cell as cell_of().
+    pub(crate) fn moved_refs_in(&self, cells: &BTreeSet<FormId>) -> Vec<FormId> {
+        if cells.is_empty() || self.moved.is_empty() {
+            return Vec::new();
+        }
+        let authored_count = cells.iter().filter_map(|c| self.world.placed.by_cell.get(c))
+            .fold(0usize, |n, refs| n.saturating_add(refs.len()));
+        if self.moved.len() <= authored_count.saturating_add(64) {
+            return self.moved.iter().copied()
+                .filter(|&r| self.cell_of(r).is_some_and(|c| cells.contains(&c))).collect();
+        }
+        let mut out = Vec::new();
+        self.world.changed_in_cells(cells, &mut out);
+        out.retain(|r| self.moved.contains(r));
+        for cell in cells {
+            out.extend(self.world.placed.by_cell.get(cell).into_iter().flatten().copied()
+                .filter(|r| self.moved.contains(r) && self.world.peek(*r).is_none()));
+        }
+        out.sort_unstable();
+        out.dedup();
+        out
+    }
+
     /// Scripted references now in `cells` and not deleted, disabled ones included, in
     /// FormID order: those placed there that stayed, and those moved or created there.
     fn scripted_refs_in(&self, cells: &BTreeSet<FormId>) -> Vec<FormId> {
@@ -6940,7 +6990,7 @@ impl<'a> Game<'a> {
                 out.extend(v.iter().copied().filter(|&r| present(r)));
             }
         }
-        out.extend(self.moved.iter().copied().filter(|&r| present(r)));
+        out.extend(self.moved_refs_in(cells).into_iter().filter(|&r| present(r)));
         out.sort_unstable();
         out.dedup();
         out
@@ -8518,7 +8568,10 @@ impl<'a> Game<'a> {
         g.due_children = s.due_children.clone();
         g.menu_under = s.menu_under;
         g.tutorial = s.tutorial.clone();
-        g.say_to_unsaid = s.say_to_unsaid.clone();
+        // Older saves can hold repeated pending requests. Keep the first in saved order.
+        for &(speaker, topic) in &s.say_to_unsaid {
+            g.queue_unsaid(speaker, topic);
+        }
         g.queued_ref_events = s.queued_ref_events.clone();
         g.door_open_seen = s.door_open_seen.clone();
         g.pp_restore_instances(&s.form_instances);
@@ -9498,3 +9551,37 @@ mod callable_allocation_tests;
 #[cfg(test)]
 #[path = "game/udf_hot_path_tests.rs"]
 mod udf_hot_path_tests;
+
+#[cfg(test)]
+mod active_package_index_tests {
+    use super::*;
+
+    #[test]
+    fn current_package_membership_tracks_pending_writes_removes_and_rebuilds() {
+        let mut state = ExtraState::default();
+        let a = FormId(10);
+        let b = FormId(11);
+        let c = FormId(12);
+        let package = FormId(20);
+        let check = |state: &ExtraState, expected: &[FormId]| {
+            let mut out = BTreeSet::new();
+            state.extend_current_packages(&mut out, |_| true);
+            assert_eq!(out.into_iter().collect::<Vec<_>>().as_slice(), expected);
+        };
+        state.entry(a).or_default().current_package = Some(package);
+        check(&state, &[a]);
+        state.refresh_index();
+        check(&state, &[a]);
+        state.get_mut(&a).unwrap().current_package = None;
+        state.entry(b).or_default().current_package = Some(package);
+        check(&state, &[b]);
+        state.refresh_index();
+        state.remove(&b);
+        state.insert(c, RefExtra { current_package: Some(package), ..Default::default() });
+        check(&state, &[c]);
+        for e in state.values_mut() { e.current_package = None; }
+        check(&state, &[]);
+        state.refresh_index();
+        check(&state, &[]);
+    }
+}

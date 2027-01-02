@@ -118,6 +118,17 @@ pub fn prepare_opening(game: &mut Game<'_>, code: u16) -> LifetimeReport {
 fn sync_open(game: &mut Game<'_>, open: BTreeSet<u16>, retire_closed: bool) -> LifetimeReport {
     let mut report = LifetimeReport::default();
     let Some(files) = game.ui_files.as_deref() else { return report };
+    // Ordinary play with no temporary menu to build or retire: no root vector,
+    // diagnostic decision snapshot, or menu lifetime housekeeping is needed.
+    // Check the live roots (not a cached menu flag), so script-created roots
+    // and a just-closed menu still take the normal retirement path.
+    if retire_closed && open.is_empty() && game.ui_tree.menus().all(|root| {
+        let tile = game.ui_tree.tile(root);
+        ALWAYS_LOADED.iter().any(|name| tile.name.eq_ignore_ascii_case(name))
+            || class_code(&game.ui_tree, root).is_none()
+    }) {
+        return report;
+    }
     if retire_closed {
         let roots: Vec<_> = game.ui_tree.menus().collect();
         for root in roots {

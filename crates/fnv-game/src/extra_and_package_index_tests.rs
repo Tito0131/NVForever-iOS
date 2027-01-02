@@ -87,6 +87,9 @@ fn newly_eligible_actors_choose_at_the_next_periodic_scan_in_form_id_order() {
     assert_eq!(g.package_scan_due, 11.0);
 
     let actors = std::array::from_fn::<_, 4, _>(|_| g.create_at(base, Some(cell), [0.0; 3], [0.0; 3]).unwrap());
+    assert_eq!(g.world.created_after(None).map(|(id, _)| id).collect::<Vec<_>>(), actors);
+    assert_eq!(g.world.created_after(Some(actors[1])).map(|(id, _)| id).collect::<Vec<_>>(), actors[2..]);
+    assert_eq!(g.world.created_after(Some(actors[3])).count(), 0);
     let [_, enabled, resurrected, unpaused] = actors;
     g.world.set_enabled(enabled, false).unwrap();
     g.extra.entry(resurrected).or_default().dead = true;
@@ -112,4 +115,24 @@ fn newly_eligible_actors_choose_at_the_next_periodic_scan_in_form_id_order() {
     g.time = 11.0;
     g.tick_packages();
     assert_eq!(chosen(&g), actors);
+}
+
+#[test]
+fn repeated_unsaid_requests_share_only_the_outstanding_completion() {
+    let (data, forms, refs) = empty_game();
+    let mut g = Game::new(&data, World::new(&forms, &refs, SimConfig::default()), GameConfig::default());
+    let a = FormId(0x6001);
+    let b = FormId(0x6002);
+    let topic = FormId(0x7001);
+    let other = FormId(0x7002);
+    for _ in 0..100 { g.queue_unsaid(a, topic); }
+    g.queue_unsaid(a, other);
+    g.queue_unsaid(b, topic);
+    g.queue_unsaid(a, topic);
+    assert_eq!(g.say_to_unsaid, vec![(a, topic), (a, other), (b, topic)]);
+    // The drain in update_speech removes all outstanding requests before invoking
+    // handlers. A new request after the drain can complete in the next update.
+    let _ = std::mem::take(&mut g.say_to_unsaid);
+    g.queue_unsaid(a, topic);
+    assert_eq!(g.say_to_unsaid, vec![(a, topic)]);
 }

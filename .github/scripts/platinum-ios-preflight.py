@@ -288,4 +288,23 @@ assert "id: sustained-package" in workflow
 assert "steps.sustained-package.outcome == 'success'" in workflow
 assert workflow.index("Upload signed iOS IPA") < workflow.index("Package Apple Sustained Execution comparison IPA") if "Upload signed iOS IPA" in workflow else workflow.index("Package Apple Sustained Execution comparison IPA") > workflow.index("codesign --force --sign -")
 
+# Keep the Duo orientation and Mods menu protections in the actual build inputs.
+duo_scene = read("engine/vendor/winit/src/platform_impl/ios/platinum_scene.rs")
+duo_view = read("engine/vendor/winit/src/platform_impl/ios/view.rs")
+duo_controller = read("engine/vendor/winit/src/platform_impl/ios/view_controller.rs")
+mods = read("engine/nvf-play/src/mobile_mods.rs")
+mods_layout = read("engine/nvf-play/src/mobile_mods_layout.rs")
+policies = read(".github/scripts/platinum-ios-policy-tests.rs")
+assert "fixedCoordinateSpace" in duo_scene
+assert "requestGeometryUpdateWithPreferences" in duo_scene
+assert "windowScene:didUpdateEffectiveGeometry:" in duo_scene
+assert "duo_adaptive_view()" in duo_scene and "duo_orientation_mask()" in duo_controller
+assert "if duo_adaptive_view() && previous_size" in duo_view
+assert all(x in workflow for x in ("UIInterfaceOrientationPortrait", "UIInterfaceOrientationLandscapeLeft", "UIInterfaceOrientationLandscapeRight"))
+assert "TextLayout::linebreak(LineBreak::NoWrap)" in mods
+assert "min_width: Val::Px(width)" in mods and "flex_wrap: FlexWrap::Wrap" in mods
+assert "rows_for_viewport(" in mods and "mobile_mods_layout.rs" in policies
+assert "actions_reserve_a_single_line_and_touch_target" in mods_layout
+assert "platinum_display_geometry.rs" in policies
+
 print(f"Platinum Engine {version}: profile, cache, packaging, shader, visibility, Metal, streaming and lifetime guards passed.")

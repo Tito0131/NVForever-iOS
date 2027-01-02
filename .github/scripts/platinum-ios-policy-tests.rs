@@ -30,3 +30,6 @@ mod display_geometry;
 
 #[path = "../../engine/nvforever/src/touch/adaptive_controls.rs"]
 mod adaptive_controls;
+
+#[path = "../../engine/nvf-play/src/mobile_mods_layout.rs"]
+mod mobile_mods_layout;

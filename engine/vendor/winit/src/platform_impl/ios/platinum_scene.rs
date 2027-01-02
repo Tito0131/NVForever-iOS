@@ -3,7 +3,7 @@
 use std::cell::{Cell, RefCell};
 use std::io::Write;
 use objc2::rc::Retained;
-use objc2::runtime::AnyObject;
+use objc2::runtime::{AnyClass, AnyObject};
 use objc2::{class, declare_class, msg_send, msg_send_id, mutability, ClassType, DeclaredClass};
 use objc2_foundation::{CGRect, MainThreadMarker, NSObject, NSString};
 use objc2_ui_kit::{UIInterfaceOrientationMask, UIResponder, UIScreen};
@@ -102,13 +102,29 @@ fn sync_duo_geometry_inner() {
     diagnostic_trace(&format!(
         "Duo orientation request: scene={}x{} orientation={} target_mask={}",
         bounds.size.width, bounds.size.height, orientation, mask.bits()));
-    let preferences: Retained<AnyObject> = unsafe {
-        let allocated = msg_send_id![class!(UIWindowSceneGeometryPreferencesIOS), alloc];
+    // Resolve the public UIKit class dynamically and handle a nil initializer
+    // rather than turning an unavailable geometry API into a startup panic.
+    let Some(preferences_class) = AnyClass::get("UIWindowSceneGeometryPreferencesIOS") else {
+        diagnostic_trace("Duo orientation preferences unavailable");
+        return;
+    };
+    let preferences: Option<Retained<AnyObject>> = unsafe {
+        let allocated: objc2::rc::Allocated<AnyObject> = msg_send_id![preferences_class, alloc];
         msg_send_id![allocated, initWithInterfaceOrientations: mask]
     };
-    let handler = block2::RcBlock::new(|error: &AnyObject| {
-        let description: Retained<NSString> = unsafe { msg_send_id![error, localizedDescription] };
-        diagnostic_trace(&format!("Duo orientation request denied: {}", description));
+    let Some(preferences) = preferences else {
+        diagnostic_trace("Duo orientation preferences initialization returned nil");
+        return;
+    };
+    let handler = block2::RcBlock::new(|error: *mut AnyObject| {
+        if let Some(error) = unsafe { error.as_ref() } {
+            let description: Option<Retained<NSString>> = unsafe { msg_send_id![error, localizedDescription] };
+            if let Some(description) = description {
+                diagnostic_trace(&format!("Duo orientation request denied: {}", description));
+            } else {
+                diagnostic_trace("Duo orientation request denied");
+            }
+        }
     });
     let _: () = unsafe { msg_send![&*scene, requestGeometryUpdateWithPreferences: &*preferences, errorHandler: &*handler] };
 }
@@ -239,9 +255,9 @@ declare_class!(
                 event_loop::platinum_lifecycle_note(1);
                 startup_trace("scene lifecycle: didBecomeActive", false);
                 resume(MainThreadMarker::new().unwrap());
-                DUO_REQUEST.with(|v| v.set(None));
-                sync_duo_geometry();
             }
+            DUO_REQUEST.with(|v| v.set(None));
+            sync_duo_geometry();
         }
         #[method(windowScene:didUpdateEffectiveGeometry:)]
         fn effective_geometry_changed(&self, _scene: &AnyObject, _previous: &AnyObject) {

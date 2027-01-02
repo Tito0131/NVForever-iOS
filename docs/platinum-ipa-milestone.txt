@@ -115,3 +115,7 @@ Runtime source: 229c209f69e8e1303f9f1f86e4175caa8a501241. User authorized this b
 
 Duo working baseline follow-up (2027-01-01)
 Build 473.1 launched successfully on tester's iPhone19,4. Next SDK26 diagnostic IPA includes the active-cell CPU workload changes, compass transparency fix, Duo-only root-view sizing and relaxed unfolded backing-scale budget, touch skip for intro and interruptible films, and film clock/audio underrun corrections. Keep normal iPhone display policy, selected settings, 60 FPS target, working macOS 26 Intel runner, mandatory preflight and package validation. Actual device screen coverage, film timing and performance remain unverified. Preserve the working 473.1 artifact.
+
+
+Duo longest-axis and Mods layout follow-up (2027-01-01)
+User authorizes the next IPA after a final audit. Retain the successful SDK 26 diagnostic macos-26-intel/Xcode 26.3 path, ARM64 iOS16 optimized profile, mandatory source/host policy checks and package validation. Include Duo-only active screen axis selection, scene coverage, safe orientation request handling, and shared Mods menu nonwrapping action widths and responsive pagination. Native compilation and tester verification remain pending.

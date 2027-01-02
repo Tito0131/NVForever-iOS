@@ -1,15 +1,17 @@
 //! Output pixel budget for resizable iOS views. Only the reduced-output
 //! presets participate; the explicitly selected Native preset stays native.
-const PHONE_POINT_AREA_BUDGET: f64 = 430_000.0;
+// Allow a full inner-display-sized scene at the user's requested scale.
+// Cap only larger, unexpected scene sizes rather than treating the inner panel as a phone.
+const DUO_POINT_AREA_BUDGET: f64 = 650_000.0;
 
 pub(super) fn bounded_scale(requested: f64, width: f64, height: f64) -> f64 {
     let area = width * height;
     if !width.is_finite() || !height.is_finite() || width <= 0.0 || height <= 0.0 || !area.is_finite() {
         return requested;
     }
-    if area <= PHONE_POINT_AREA_BUDGET { return requested; }
+    if area <= DUO_POINT_AREA_BUDGET { return requested; }
     // Quantize downward to avoid churn from subpoint changes in the scene.
-    let scale = (requested * (PHONE_POINT_AREA_BUDGET / area).sqrt() * 64.0).floor() / 64.0;
+    let scale = (requested * (DUO_POINT_AREA_BUDGET / area).sqrt() * 64.0).floor() / 64.0;
     scale.max(0.5).min(requested)
 }
 
@@ -27,10 +29,12 @@ mod tests {
     #[test]
     fn unfolded_budget_preserves_aspect_and_recovers_after_fold() {
         for scale in [1.5, 2.0] {
-            let inner = bounded_scale(scale,890.0,626.0);
+            assert_eq!(bounded_scale(scale,890.0,626.0),scale);
+            assert_eq!(bounded_scale(scale,626.0,890.0),scale);
+            let inner = bounded_scale(scale,1100.0,800.0);
             assert!(inner < scale);
-            assert!(890.0 * 626.0 * inner * inner <= PHONE_POINT_AREA_BUDGET * scale * scale);
-            assert_eq!(inner,bounded_scale(scale,626.0,890.0));
+            assert!(1100.0 * 800.0 * inner * inner <= DUO_POINT_AREA_BUDGET * scale * scale);
+            assert_eq!(inner,bounded_scale(scale,800.0,1100.0));
             assert_eq!(bounded_scale(scale,678.0,466.0),scale);
         }
     }

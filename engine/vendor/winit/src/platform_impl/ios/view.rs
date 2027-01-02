@@ -31,6 +31,12 @@ pub(crate) fn platinum_output_scale() -> Option<CGFloat> {
         .map(|value| value as CGFloat)
 }
 
+// Enable only on the detected foldable; normal phones keep the existing scene policy.
+fn duo_adaptive_view() -> bool {
+    static ADAPTIVE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ADAPTIVE.get_or_init(|| std::env::var_os("NVF_IOS_ADAPTIVE_ORIENTATIONS").is_some())
+}
+
 // Updated only by UIKit layout/inset callbacks; consumers get an internally
 // consistent physical-size, scale and logical-inset snapshot.
 pub(crate) type SafeAreaSnapshot = ([u32; 2], f32, [f32; 4]);
@@ -86,11 +92,13 @@ declare_class!(
             let mtm = MainThreadMarker::new().unwrap();
             let _: () = unsafe { msg_send![super(self), layoutSubviews] };
             let Some(window) = self.window() else { return; };
-            // Retain the legacy startup correction only outside scene mode.
-            // A UIWindowScene owns the frame and can resize it independently.
-            if !super::platinum_scene::enabled() {
+            // The window scene owns the window size, but the Duo's root render
+            // view must fill that window; safe-area insets only place touch/UI.
+            // Do not set the UIWindow frame or override the conventional scene path.
+            if !super::platinum_scene::enabled() || duo_adaptive_view() {
                 let window_bounds = window.bounds();
-                if self.frame() != window_bounds { self.setFrame(window_bounds); }
+                if window_bounds.size.width > 0.0 && window_bounds.size.height > 0.0
+                    && self.frame() != window_bounds { self.setFrame(window_bounds); }
             }
             if let Some(scale) = self.target_output_scale() {
                 if self.contentScaleFactor() != scale { self.setContentScaleFactor(scale); }
@@ -355,9 +363,7 @@ impl WinitView {
 
     fn target_output_scale(&self) -> Option<CGFloat> {
         let requested = platinum_output_scale()?;
-        static ADAPTIVE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        if !super::platinum_scene::enabled()
-            || !*ADAPTIVE.get_or_init(|| std::env::var_os("NVF_IOS_ADAPTIVE_ORIENTATIONS").is_some()) {
+        if !super::platinum_scene::enabled() || !duo_adaptive_view() {
             return Some(requested);
         }
         let size = self.bounds().size;
@@ -382,6 +388,13 @@ impl WinitView {
             [safe.left as f32, safe.top as f32, safe.right as f32, safe.bottom as f32],
         ));
         let previous = self.ivars().last_size.replace(Some(size));
+        if duo_adaptive_view() && (scale_changed || previous != Some(size)) {
+            let wb = window.bounds();
+            super::platinum_scene::diagnostic_trace(&format!(
+                "Duo geometry: window={}x{} view={}x{} scale={} pixels={}x{} safe_ltrb={},{},{},{}",
+                wb.size.width, wb.size.height, bounds.size.width, bounds.size.height,
+                scale_factor, size.width, size.height, safe.left, safe.top, safe.right, safe.bottom));
+        }
         let window_id = RootWindowId(window.id());
         if scale_changed {
             app_state::handle_nonuser_events(mtm,

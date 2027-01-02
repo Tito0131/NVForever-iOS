@@ -71,6 +71,7 @@ use bevy::prelude::*;
 #[cfg(feature = "intro-video")]
 use bevy::render::render_resource::{Extent3d, TextureDimension, TextureFormat};
 use bevy::window::PrimaryWindow;
+use bevy::input::touch::{TouchInput, TouchPhase};
 use fnv_game::functions::ui::FilmRequest;
 #[cfg(feature = "intro-video")]
 use infinitier_bik_decoder::{BikOutputFormat, BikPixels, BikStreamingDecoder};
@@ -96,8 +97,27 @@ const AHEAD: usize = 8;
 pub struct PlayIntro;
 
 /// What the decoder thread shares: the sound queue, its format, and stop / done flags.
+#[derive(Default)]
+struct FilmAudio {
+    samples: VecDeque<i16>,
+    // Silence already consumed during a decoder underrun is time that has passed.
+    // Discard the same number of late interleaved samples when decoding resumes.
+    missed: usize,
+}
+
+impl FilmAudio {
+    fn append(&mut self, samples: impl IntoIterator<Item = i16>) {
+        let mut samples = samples.into_iter();
+        while self.missed != 0 {
+            if samples.next().is_none() { return; }
+            self.missed -= 1;
+        }
+        self.samples.extend(samples);
+    }
+}
+
 struct Shared {
-    sound: Mutex<VecDeque<i16>>,
+    sound: Mutex<FilmAudio>,
     format: Mutex<Option<(u8, u32)>>,
     stop: AtomicBool,
     done: AtomicBool,
@@ -114,8 +134,10 @@ struct Playing {
     frame_secs: f64,
     /// A valid decoded frame has reached the live image; Android cover admission.
     frame_uploaded: bool,
-    /// Real time the first frame was shown.
+    /// Start of the playback clock, after an actual frame and available audio.
     started: Option<f64>,
+    /// Time since the film was opened, including decoder startup, for skip admission.
+    opened: Option<f64>,
     /// The next frame waiting for its time.
     waiting: Option<Frame>,
     sound: Option<Entity>,
@@ -134,10 +156,10 @@ enum Film {
 impl Film {
     /// Esc ends a scripted film only when the call made it interruptible; any key or
     /// click skips the intro.
-    fn skipped_by(&self, keys: &ButtonInput<KeyCode>, mouse: &ButtonInput<MouseButton>) -> bool {
+    fn skipped_by(&self, keys: &ButtonInput<KeyCode>, mouse: &ButtonInput<MouseButton>, tapped: bool) -> bool {
         match self {
-            Film::Intro => keys.get_just_pressed().next().is_some() || mouse.get_just_pressed().next().is_some(),
-            Film::Script(f) => f.interruptible && keys.just_pressed(KeyCode::Escape),
+            Film::Intro => tapped || keys.get_just_pressed().next().is_some() || mouse.get_just_pressed().next().is_some(),
+            Film::Script(f) => f.interruptible && (tapped || keys.just_pressed(KeyCode::Escape)),
         }
     }
 
@@ -240,8 +262,8 @@ impl Iterator for IntroDecoder {
     type Item = Sample;
 
     fn next(&mut self) -> Option<Sample> {
-        let s = self.0.shared.sound.lock().ok()?.pop_front();
-        match s {
+        let mut queue = self.0.shared.sound.lock().ok()?;
+        match queue.samples.pop_front() {
             Some(v) => Some(v as f32 / 32768.0),
             // Skipped: silence once the queue is played, until the sound's fade out ends it
             // (`audio_out::stop_sound`; the decoder thread sets `done` as it stops, so the
@@ -249,7 +271,10 @@ impl Iterator for IntroDecoder {
             // Waiting for the decoder: silence.
             None if self.0.shared.stop.load(Ordering::Relaxed) => Some(0.0),
             None if self.0.shared.done.load(Ordering::Relaxed) => None,
-            None => Some(0.0),
+            None => {
+                queue.missed = queue.missed.saturating_add(1);
+                Some(0.0)
+            }
         }
     }
 }
@@ -425,7 +450,7 @@ fn start(
             if f.letterboxed { ", letterboxed" } else { ", stretched" }
         ),
     }
-    let shared = Arc::new(Shared { sound: Mutex::new(VecDeque::new()), format: Mutex::new(None), stop: AtomicBool::new(false), done: AtomicBool::new(false) });
+    let shared = Arc::new(Shared { sound: Mutex::new(FilmAudio::default()), format: Mutex::new(None), stop: AtomicBool::new(false), done: AtomicBool::new(false) });
     let (tx, rx) = sync_channel::<Frame>(AHEAD);
     let s = shared.clone();
     std::thread::Builder::new()
@@ -442,7 +467,7 @@ fn start(
                                 f.get_or_insert((a.channels, a.sample_rate));
                             }
                             if let Ok(mut q) = s.sound.lock() {
-                                q.extend(a.samples);
+                                q.append(a.samples);
                             }
                         }
                         if let BikPixels::Rgba(px) = fr.video.pixels {
@@ -469,7 +494,7 @@ fn start(
             r.spawn((IntroPicture, ImageNode { image_mode: NodeImageMode::Stretch, ..ImageNode::new(image.clone()) }, Node { position_type: PositionType::Absolute, ..default() }));
         })
         .id();
-    intro.playing = Some(Playing { frames: Mutex::new(rx), shared, image, size: Vec2::new(w as f32, h as f32), frame_secs: frame_us.max(1) as f64 / 1e6, frame_uploaded: false, started: None, waiting: None, sound: None, root, film });
+    intro.playing = Some(Playing { frames: Mutex::new(rx), shared, image, size: Vec2::new(w as f32, h as f32), frame_secs: frame_us.max(1) as f64 / 1e6, frame_uploaded: false, started: None, opened: None, waiting: None, sound: None, root, film });
 }
 
 /// The part of the window a picture of `size` takes when fitted inside it.
@@ -486,6 +511,7 @@ fn play(
     real: Res<Time<Real>>,
     keys: crate::pad::ActionButtons<KeyCode>,
     mouse: crate::pad::ActionButtons<MouseButton>,
+    mut touches: MessageReader<TouchInput>,
     mut intro: ResMut<Intro>,
     mut images: ResMut<Assets<Image>>,
     mut sounds: ResMut<Assets<IntroSound>>,
@@ -497,22 +523,21 @@ fn play(
 ) {
     let keys = keys.snapshot();
     let mouse = mouse.snapshot();
+    // Read independently of the gameplay touch adapter: the film holds the world.
+    let tapped = touches.read().fold(false, |tap, event| tap || event.phase == TouchPhase::Started);
+    let tapped = cfg!(any(target_os = "ios", target_os = "android")) && tapped;
     let skip_after = intro.skip_after;
     let shot_at = intro.shot_at;
     let Some(p) = intro.playing.as_mut() else { return };
     let now = real.elapsed_secs_f64();
-    // The sound starts with the first frame shown, once its format is known.
-    if p.sound.is_none() {
-        let format = p.shared.format.lock().ok().and_then(|f| *f);
-        if let Some((ch, rate)) = format {
-            let (Some(channels), Some(rate)) = (NonZero::new(u16::from(ch.max(1))), NonZero::new(rate.max(1))) else { return };
-            let h = sounds.add(IntroSound { shared: p.shared.clone(), channels, rate });
-            p.sound = Some(commands.spawn((AudioPlayer::<IntroSound>(h), PlaybackSettings::DESPAWN)).id());
-        }
-    }
-    let started = *p.started.get_or_insert(now);
-    let elapsed = now - started;
-    let due = (elapsed / p.frame_secs) as u32;
+    let opened = *p.opened.get_or_insert(now);
+    let open_elapsed = now - opened;
+    // Don't advance the movie while the decoder is still starting. If the first
+    // frame is malformed, admit the next queued frame rather than hanging at zero.
+    let elapsed = p.started.map_or(0.0, |started| now - started);
+    let due = if p.started.is_none() && !p.frame_uploaded {
+        p.waiting.as_ref().map_or(0, |frame| frame.0)
+    } else { (elapsed / p.frame_secs) as u32 };
     // The newest frame whose time has come; older ones are dropped.
     let mut show: Option<Frame> = None;
     let mut ended = false;
@@ -545,6 +570,24 @@ fn play(
             }
         }
     }
+    // Start the audio and video clocks together, after a valid picture and a short
+    // decoded-audio cushion. Silent films and slow startup have a bounded wait.
+    if p.frame_uploaded && p.started.is_none() {
+        let format = p.shared.format.lock().ok().and_then(|f| *f);
+        let audio_ready = format.is_none_or(|(ch, rate)| {
+            let target = (usize::from(ch.max(1)) * rate.max(1) as usize) / 12;
+            p.shared.sound.lock().is_ok_and(|q| q.samples.len() >= target)
+        }) || p.shared.done.load(Ordering::Relaxed) || open_elapsed >= 0.25;
+        if audio_ready { p.started = Some(now); }
+    }
+    if p.started.is_some() && p.sound.is_none() {
+        let format = p.shared.format.lock().ok().and_then(|f| *f);
+        if let Some((ch, rate)) = format {
+            let (Some(channels), Some(rate)) = (NonZero::new(u16::from(ch.max(1))), NonZero::new(rate.max(1))) else { return };
+            let h = sounds.add(IntroSound { shared: p.shared.clone(), channels, rate });
+            p.sound = Some(commands.spawn((AudioPlayer::<IntroSound>(h), PlaybackSettings::DESPAWN)).id());
+        }
+    }
     if let (Ok(w), Ok(mut node)) = (windows.single(), pictures.single_mut()) {
         let window = Vec2::new(w.width(), w.height());
         let (size, offset) = if p.film.letterboxed() { contain(p.size, window) } else { (window, Vec2::ZERO) };
@@ -565,7 +608,7 @@ fn play(
     }
     let by_aid = skip_after.is_some_and(|s| elapsed >= f64::from(s));
     // Not the key or click that chose New Game, a moment before.
-    let pressed = elapsed > 0.3 && p.film.skipped_by(&keys, &mouse);
+    let pressed = open_elapsed > 0.3 && p.film.skipped_by(&keys, &mouse, tapped);
     let skipped = pressed || by_aid;
     if !(skipped || (ended && p.waiting.is_none())) {
         return;
@@ -602,6 +645,23 @@ mod tests {
         assert!(world_sound_held(true, None), "the pause menu or the intro holds them");
         assert!(world_sound_held(true, Some(false)), "muteAudio 1 holds them");
         assert!(!world_sound_held(true, Some(true)), "muteAudio 0 leaves them playing");
+    }
+
+    #[test]
+    fn taps_skip_only_interruptible_films_and_audio_does_not_replay_underruns() {
+        let keys = ButtonInput::<KeyCode>::default();
+        let mouse = ButtonInput::<MouseButton>::default();
+        assert!(Film::Intro.skipped_by(&keys, &mouse, true));
+        let mut f = film("video\\test.bik");
+        assert!(!Film::Script(f.clone()).skipped_by(&keys, &mouse, true));
+        f.interruptible = true;
+        assert!(Film::Script(f).skipped_by(&keys, &mouse, true));
+        let mut q = FilmAudio { missed: 3, ..Default::default() };
+        q.append(vec![1, 2]);
+        assert_eq!(q.missed, 1);
+        assert!(q.samples.is_empty());
+        q.append(vec![3, 4, 5]);
+        assert_eq!(q.samples.into_iter().collect::<Vec<_>>(), vec![4, 5]);
     }
 
     #[test]
@@ -649,10 +709,10 @@ mod tests {
         let (tx, rx) = std::sync::mpsc::sync_channel(4);
         let root = app.world_mut().spawn_empty().id();
         app.insert_resource(Intro { playing: Some(Playing {
-            frames: Mutex::new(rx), shared: Arc::new(Shared { sound: Mutex::new(VecDeque::new()),
+            frames: Mutex::new(rx), shared: Arc::new(Shared { sound: Mutex::new(FilmAudio::default()),
                 format: Mutex::new(None), stop: AtomicBool::new(false), done: AtomicBool::new(false) }),
             image: image.clone(), size: Vec2::ONE, frame_secs: 1.0, frame_uploaded: false,
-            started: None, waiting: None, sound: None, root, film: Film::Intro,
+            started: None, opened: None, waiting: None, sound: None, root, film: Film::Intro,
         }), ..default() });
         app.update();
         assert!(app.world().resource::<Intro>().is_playing());

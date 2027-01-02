@@ -111,3 +111,7 @@ The user authorizes the optimized native device IPA. Includes CPU-first retained
 
 Duo startup correction diagnostic IPA (2027-01-01)
 Runtime source: 229c209f69e8e1303f9f1f86e4175caa8a501241. User authorized this build after Build 468.2 established that UIKit window creation succeeds but shared CLI argument parsing rejects the injected --frame-cap 60 without --log-frame-times. The correction removes that redundant test-aid argument, retains the iOS 60 FPS and VSync defaults, stored settings, Duo-adaptive display profile and startup Metal checkpoints, and adds host parser regression coverage. Use the previously successful SDK 26 diagnostic comparison runner and unchanged mandatory preflight, native compile and packaging checks. No changes to the regular-iPhone workload branch. Regression test execution, native compilation and on-device rendering remain unverified; this is a diagnostic build, not a release compatibility certification.
+
+
+Duo working baseline follow-up (2027-01-01)
+Build 473.1 launched successfully on tester's iPhone19,4. Next SDK26 diagnostic IPA includes the active-cell CPU workload changes, compass transparency fix, Duo-only root-view sizing and relaxed unfolded backing-scale budget, touch skip for intro and interruptible films, and film clock/audio underrun corrections. Keep normal iPhone display policy, selected settings, 60 FPS target, working macOS 26 Intel runner, mandatory preflight and package validation. Actual device screen coverage, film timing and performance remain unverified. Preserve the working 473.1 artifact.

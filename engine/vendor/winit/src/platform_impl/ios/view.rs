@@ -32,7 +32,7 @@ pub(crate) fn platinum_output_scale() -> Option<CGFloat> {
 }
 
 // Enable only on the detected foldable; normal phones keep the existing scene policy.
-fn duo_adaptive_view() -> bool {
+pub(super) fn duo_adaptive_view() -> bool {
     static ADAPTIVE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ADAPTIVE.get_or_init(|| std::env::var_os("NVF_IOS_ADAPTIVE_ORIENTATIONS").is_some())
 }
@@ -103,7 +103,12 @@ declare_class!(
             if let Some(scale) = self.target_output_scale() {
                 if self.contentScaleFactor() != scale { self.setContentScaleFactor(scale); }
             }
+            let previous_size = self.ivars().last_size.get();
             self.publish_geometry(mtm, window, false);
+            // Fall back to a genuine resize notification, never a per-frame poll.
+            if duo_adaptive_view() && previous_size != self.ivars().last_size.get() {
+                super::platinum_scene::sync_duo_geometry();
+            }
         }
 
         #[method(safeAreaInsetsDidChange)]

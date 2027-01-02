@@ -15,9 +15,30 @@ pub(super) fn bounded_scale(requested: f64, width: f64, height: f64) -> f64 {
     scale.max(0.5).min(requested)
 }
 
+/// UIKit's fixed screen space is measured in portrait-up coordinates, even
+/// when the device's inner display is wider than it is tall in that position.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum WideAxis { PortraitUp, Landscape }
+
+pub(super) fn wide_axis(width: f64, height: f64) -> Option<WideAxis> {
+    if !width.is_finite() || !height.is_finite() || width <= 0.0 || height <= 0.0 || width == height {
+        return None;
+    }
+    Some(if width > height { WideAxis::PortraitUp } else { WideAxis::Landscape })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn longest_axis_follows_fixed_display_not_device_label() {
+        assert_eq!(wide_axis(393.0, 852.0), Some(WideAxis::Landscape));
+        assert_eq!(wide_axis(890.0, 626.0), Some(WideAxis::PortraitUp));
+        assert_eq!(wide_axis(626.0, 890.0), Some(WideAxis::Landscape));
+        assert_eq!(wide_axis(0.0, 890.0), None);
+        assert_eq!(wide_axis(f64::NAN, 890.0), None);
+        assert_eq!(wide_axis(800.0, 800.0), None);
+    }
     #[test]
     fn normal_phones_and_folded_view_keep_requested_scale() {
         for scale in [1.5, 2.0] {

@@ -57,7 +57,8 @@ declare_class!(
 
         #[method(supportedInterfaceOrientations)]
         fn supported_orientations(&self) -> UIInterfaceOrientationMask {
-            self.ivars().supported_orientations.get()
+            super::platinum_scene::duo_orientation_mask()
+                .unwrap_or_else(|| self.ivars().supported_orientations.get())
         }
 
         #[method(preferredScreenEdgesDeferringSystemGestures)]

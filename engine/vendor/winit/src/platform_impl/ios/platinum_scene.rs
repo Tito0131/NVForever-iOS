@@ -6,7 +6,8 @@ use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
 use objc2::{class, declare_class, msg_send, msg_send_id, mutability, ClassType, DeclaredClass};
 use objc2_foundation::{CGRect, MainThreadMarker, NSObject, NSString};
-use objc2_ui_kit::{UIResponder, UIScreen};
+use objc2_ui_kit::{UIInterfaceOrientationMask, UIResponder, UIScreen};
+use super::platinum_display_geometry::{wide_axis, WideAxis};
 use super::{app_state, event_loop, window::WinitUIWindow};
 use crate::event::{Event, WindowEvent};
 use crate::window::WindowId as RootWindowId;
@@ -16,6 +17,9 @@ thread_local! {
     static WINDOW: RefCell<Option<Retained<WinitUIWindow>>> = const { RefCell::new(None) };
     static LAUNCHED: Cell<bool> = const { Cell::new(false) };
     static ENGINE_RESUMED: Cell<bool> = const { Cell::new(false) };
+    static DUO_MASK: Cell<Option<UIInterfaceOrientationMask>> = const { Cell::new(None) };
+    static DUO_REQUEST: Cell<Option<UIInterfaceOrientationMask>> = const { Cell::new(None) };
+    static DUO_SYNCING: Cell<bool> = const { Cell::new(false) };
 }
 
 // Opt in by the actual packaged manifest, not an assumed OS version or model.
@@ -39,6 +43,76 @@ pub(super) fn screen_and_bounds() -> Option<(Retained<UIScreen>, CGRect)> {
     let bounds: CGRect = unsafe { msg_send![&*space, bounds] };
     Some((screen, bounds))
 }
+// Do not infer a fold from the current rotated view's aspect ratio. UIKit's
+// fixed screen coordinate space supplies the portrait-up axes of the active panel.
+fn duo_preferred_mask() -> Option<UIInterfaceOrientationMask> {
+    if !super::view::duo_adaptive_view() { return None; }
+    let (screen, _) = screen_and_bounds()?;
+    let space: Retained<AnyObject> = unsafe { msg_send_id![&*screen, fixedCoordinateSpace] };
+    let fixed: CGRect = unsafe { msg_send![&*space, bounds] };
+    match wide_axis(fixed.size.width as f64, fixed.size.height as f64)? {
+        WideAxis::PortraitUp => Some(UIInterfaceOrientationMask::Portrait),
+        WideAxis::Landscape => Some(UIInterfaceOrientationMask::Landscape),
+    }
+}
+
+pub(super) fn duo_orientation_mask() -> Option<UIInterfaceOrientationMask> {
+    duo_preferred_mask().or_else(|| DUO_MASK.with(Cell::get))
+}
+
+// Called by scene geometry/activation callbacks, not the game frame loop.
+// Keep the same scene, window and game session; UIKit rotates the entire view,
+// so the drawable, safe areas and touch coordinates share one coordinate system.
+pub(super) fn sync_duo_geometry() {
+    if !super::view::duo_adaptive_view() || event_loop::platinum_lifecycle_stamp() & 7 != 1 { return; }
+    if DUO_SYNCING.with(|v| v.replace(true)) { return; }
+    sync_duo_geometry_inner();
+    DUO_SYNCING.with(|v| v.set(false));
+}
+
+fn sync_duo_geometry_inner() {
+    let (Some(scene), Some(window), Some(mask), Some((_, bounds))) =
+        (current(), window(), duo_orientation_mask(), screen_and_bounds()) else { return; };
+    if !bounds.size.width.is_finite() || !bounds.size.height.is_finite()
+        || bounds.size.width <= 0.0 || bounds.size.height <= 0.0 { return; }
+
+    let changed = DUO_MASK.with(|v| v.replace(Some(mask))) != Some(mask);
+    if changed {
+        DUO_REQUEST.with(|v| v.set(None));
+        diagnostic_trace(&format!("Duo orientation policy: scene={}x{} target_mask={}", bounds.size.width, bounds.size.height, mask.bits()));
+        if let Some(controller) = window.rootViewController() {
+            let _: () = unsafe { msg_send![&*controller, setNeedsUpdateOfSupportedInterfaceOrientations] };
+        }
+    }
+
+    // The window fills the scene; don't derive its size from safe-area bounds.
+    if window.frame() != bounds { window.setFrame(bounds); }
+    let orientation: isize = unsafe { msg_send![&*scene, interfaceOrientation] };
+    let matches = match orientation {
+        1 => mask == UIInterfaceOrientationMask::Portrait,
+        3 | 4 => mask == UIInterfaceOrientationMask::Landscape,
+        _ => false,
+    };
+    if matches && bounds.size.width >= bounds.size.height {
+        DUO_REQUEST.with(|v| v.set(None));
+        return;
+    }
+    if DUO_REQUEST.with(|v| v.replace(Some(mask))) == Some(mask) { return; }
+
+    diagnostic_trace(&format!(
+        "Duo orientation request: scene={}x{} orientation={} target_mask={}",
+        bounds.size.width, bounds.size.height, orientation, mask.bits()));
+    let preferences: Retained<AnyObject> = unsafe {
+        let allocated = msg_send_id![class!(UIWindowSceneGeometryPreferencesIOS), alloc];
+        msg_send_id![allocated, initWithInterfaceOrientations: mask]
+    };
+    let handler = block2::RcBlock::new(|error: &AnyObject| {
+        let description: Retained<NSString> = unsafe { msg_send_id![error, localizedDescription] };
+        diagnostic_trace(&format!("Duo orientation request denied: {}", description));
+    });
+    let _: () = unsafe { msg_send![&*scene, requestGeometryUpdateWithPreferences: &*preferences, errorHandler: &*handler] };
+}
+
 pub(super) fn remember_window(window: &Retained<WinitUIWindow>) {
     if enabled() { WINDOW.with(|slot| *slot.borrow_mut() = Some(window.clone())); }
 }
@@ -165,7 +239,17 @@ declare_class!(
                 event_loop::platinum_lifecycle_note(1);
                 startup_trace("scene lifecycle: didBecomeActive", false);
                 resume(MainThreadMarker::new().unwrap());
+                DUO_REQUEST.with(|v| v.set(None));
+                sync_duo_geometry();
             }
+        }
+        #[method(windowScene:didUpdateEffectiveGeometry:)]
+        fn effective_geometry_changed(&self, _scene: &AnyObject, _previous: &AnyObject) {
+            sync_duo_geometry();
+        }
+        #[method(windowScene:didUpdateCoordinateSpace:interfaceOrientation:traitCollection:)]
+        fn coordinate_space_changed(&self, _scene: &AnyObject, _previous: &AnyObject, _orientation: isize, _traits: &AnyObject) {
+            sync_duo_geometry();
         }
         #[method(sceneWillResignActive:)]
         fn inactive(&self, _scene: &AnyObject) {
@@ -189,6 +273,8 @@ declare_class!(
             suspend(mtm);
             event_loop::platinum_lifecycle_note(3);
             publish_occlusion(mtm, true);
+            DUO_MASK.with(|v| v.set(None));
+            DUO_REQUEST.with(|v| v.set(None));
             SCENE.with(|slot| *slot.borrow_mut() = None);
         }
     }

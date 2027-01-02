@@ -263,6 +263,14 @@ fn text(p: &mut ChildSpawnerCommands, s: impl Into<String>, size: f32, ink: Colo
         Pickable::IGNORE,
     ));
 }
+// Fixed ASCII action labels use the same 15px font. Reserve enough space
+// before flex layout: min-content measurement otherwise shrinks wrapped
+// labels to a single glyph, making the whole menu grow vertically.
+const ACTION_FONT_SIZE: f32 = 15.0;
+const ACTION_PAD_X: f32 = 10.0;
+fn action_width(label: &str) -> f32 {
+    (label.chars().count() as f32 * ACTION_FONT_SIZE * 0.75 + ACTION_PAD_X * 2.0).max(44.0)
+}
 fn button(p: &mut ChildSpawnerCommands, s: impl Into<String>, a: Action, enabled: bool) {
     styled_button(p, s, a, enabled, false);
 }
@@ -273,11 +281,15 @@ fn styled_button(
     enabled: bool,
     selected: bool,
 ) {
+    let label = s.into();
+    let width = action_width(&label);
     let mut child = p.spawn((
         Node {
+            width: Val::Px(width),
+            min_width: Val::Px(width),
             min_height: Val::Px(44.0),
             flex_shrink: 0.0,
-            padding: UiRect::axes(Val::Px(10.0), Val::Px(3.0)),
+            padding: UiRect::axes(Val::Px(ACTION_PAD_X), Val::Px(3.0)),
             align_items: AlignItems::Center,
             justify_content: JustifyContent::Center,
             border_radius: BorderRadius::all(Val::Px(6.0)),
@@ -295,12 +307,14 @@ fn styled_button(
         child.insert((Button, a));
     }
     child.with_children(|p| {
-        text(
-            p,
-            s,
-            15.0,
-            INK.with_alpha(if enabled || selected { 1.0 } else { 0.5 }),
-        )
+        p.spawn((
+            Text::new(label),
+            TextFont { font_size: FontSize::Px(ACTION_FONT_SIZE), ..default() },
+            TextLayout::linebreak(LineBreak::NoWrap),
+            TextColor(INK.with_alpha(if enabled || selected { 1.0 } else { 0.5 })),
+            Node { flex_shrink: 0.0, ..default() },
+            Pickable::IGNORE,
+        ));
     });
 }
 fn row() -> Node {
@@ -308,7 +322,9 @@ fn row() -> Node {
         width: Val::Percent(100.0),
         flex_shrink: 0.0,
         align_items: AlignItems::Center,
+        flex_wrap: FlexWrap::Wrap,
         column_gap: Val::Px(7.0),
+        row_gap: Val::Px(3.0),
         ..default()
     }
 }
@@ -323,8 +339,8 @@ fn card_row() -> Node {
 fn labels(p: &mut ChildSpawnerCommands, title: impl Into<String>, subtitle: impl Into<String>) {
     p.spawn(Node {
         flex_grow: 1.0,
-        flex_basis: Val::Px(0.0),
-        min_width: Val::Px(0.0),
+        flex_basis: Val::Px(96.0),
+        min_width: Val::Px(96.0),
         flex_direction: FlexDirection::Column,
         ..default()
     })
@@ -530,13 +546,20 @@ pub(crate) fn update(
     // Leave room for header, status and pagination on compact landscape phones.
     // Only repaint on size class changes, never every frame.
     if let Ok(window) = windows.single() {
-        let height = window.height() / scale.as_ref().map_or(1.0, |s| s.0.max(0.1));
-        let rows = match height {
+        let ui_scale = scale.as_ref().map_or(1.0, |s| s.0.max(0.1));
+        let height = window.height() / ui_scale;
+        let content_width = window.width() / ui_scale * 0.86;
+        let rows: usize = match height {
             h if h >= 700.0 => 7,
             h if h >= 500.0 => 4,
             h if h >= 400.0 => 3,
             _ => 2,
         };
+        // Narrow scenes can wrap entire actions to an extra row. Reserve that
+        // height for the header and controls rather than overflowing the pager.
+        let rows = if content_width < 560.0 && height < 500.0 {
+            rows.saturating_sub(1).max(1)
+        } else { rows };
         if rows != m.rows {
             m.rows = rows;
             m.dirty = true;
@@ -554,5 +577,23 @@ pub(crate) fn update(
         if m.open {
             paint(&mut commands, &mut m);
         }
+    }
+}
+
+#[cfg(test)]
+mod layout_tests {
+    use super::*;
+    #[test]
+    fn actions_reserve_a_single_line_and_touch_target() {
+        for label in ["Folders", "All folders", "Load order", "Import", "Back",
+            "Enable all", "Disable all", "Disable every mod", "Open", "Remove",
+            "Refresh", "Previous", "Next", "Earlier", "Later", "Enable", "Disable"] {
+            let width = action_width(label);
+            assert!(width >= 44.0);
+            assert!(width - 2.0 * ACTION_PAD_X >= label.chars().count() as f32 * ACTION_FONT_SIZE * 0.75);
+        }
+        let header = ["All folders", "Load order", "Import", "Back"].iter()
+            .map(|label| action_width(label)).sum::<f32>() + 96.0 + 4.0 * 7.0;
+        assert!(header < 560.0);
     }
 }
